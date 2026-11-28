@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -509,28 +511,6 @@ func TestValidateContainerHostConfig(t *testing.T) {
 				t.Fatal("unsafe host config was accepted")
 			}
 		})
-	}
-}
-
-// mountAt returns the mount at target, if any.
-func mountAt(mounts []mount.Mount, target string) (mount.Mount, bool) {
-	for _, m := range mounts {
-		if m.Target == target {
-			return m, true
-		}
-	}
-	return mount.Mount{}, false
-}
-
-// assertBaselineTmpVolume checks Relay's always-present /tmp anonymous volume.
-func assertBaselineTmpVolume(t *testing.T, mounts []mount.Mount) {
-	t.Helper()
-	m, ok := mountAt(mounts, tmpVolumeTarget)
-	if !ok {
-		t.Fatalf("baseline mounts = %v, want an anonymous volume at %s", mounts, tmpVolumeTarget)
-	}
-	if m.Type != mount.TypeVolume || m.Source != "" || m.ReadOnly || m.VolumeOptions != nil {
-		t.Errorf("baseline /tmp mount = %+v, want an anonymous writable volume without options", m)
 	}
 }
 

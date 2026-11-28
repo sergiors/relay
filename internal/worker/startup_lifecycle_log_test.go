@@ -1,10 +1,11 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -19,61 +20,6 @@ import (
 	"time"
 )
 
-// startupLogRecord is the parsed shape of one captured JSON log line for
-// lifecycle-ordering assertions: the message, level, and the per-app fields
-// the startup lifecycle lines carry.
-type startupLogRecord struct {
-	Msg         string `json:"msg"`
-	Level       string `json:"level"`
-	App         string `json:"app"`
-	Fingerprint string `json:"fingerprint"`
-	Outcome     string `json:"outcome"`
-	Error       string `json:"error"`
-}
-
-// decodeStartupLog parses captured JSON log output, skipping any line that is
-// not a structured record. Callers run after the producing goroutines settled,
-// so every line is a complete record.
-func decodeStartupLog(raw string) []startupLogRecord {
-	var records []startupLogRecord
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var rec startupLogRecord
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
-		records = append(records, rec)
-	}
-	return records
-}
-
-// parseStartupLog is decodeStartupLog for the test goroutine: a line that is
-// not a structured record fails the test instead of silently dropping it.
-func parseStartupLog(t *testing.T, raw string) []startupLogRecord {
-	t.Helper()
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if !json.Valid([]byte(line)) {
-			t.Fatalf("captured log line is not JSON: %q", line)
-		}
-	}
-	return decodeStartupLog(raw)
-}
-
-// captureStartupLog returns a debug-level JSON logger writing into a
-// concurrency-safe buffer, for tests that assert lifecycle messages, fields,
-// and ordering.
-func captureStartupLog() (*slog.Logger, *testutil.SyncBuffer) {
-	logs := &testutil.SyncBuffer{}
-	return slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	})), logs
-}
-
 // startupLogHas reports whether the captured log already holds the message
 // for the app. Fake goroutines call it to observe ordering; it never fails the
 // test, so an unparseable line counts as "not present".
@@ -84,17 +30,6 @@ func startupLogHas(raw, msg, app string) bool {
 		}
 	}
 	return false
-}
-
-// startupRecordsForMsg filters captured records by exact message.
-func startupRecordsForMsg(records []startupLogRecord, msg string) []startupLogRecord {
-	var out []startupLogRecord
-	for _, rec := range records {
-		if rec.Msg == msg {
-			out = append(out, rec)
-		}
-	}
-	return out
 }
 
 // startupRecordsForApp filters captured records by app field.

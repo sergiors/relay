@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -8,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"relay/internal/app"
 	"relay/internal/runtime/node"
 	"relay/internal/runtime/plan"
 )
@@ -628,14 +629,4 @@ func TestTypeScriptIgnoredFileChangesNeitherFingerprint(t *testing.T) {
 	if depAfter != depBefore {
 		t.Error("editing a .gitignored .ts file must not change the dependency fingerprint")
 	}
-}
-
-// fpOf computes the app fingerprint for dir, failing the test on error.
-func fpOf(t *testing.T, dir string) string {
-	t.Helper()
-	f, err := app.Fingerprint(dir)
-	if err != nil {
-		t.Fatalf("function fingerprint: %v", err)
-	}
-	return f
 }

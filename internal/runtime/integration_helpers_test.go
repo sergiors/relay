@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration || e2e
 
 // Shared helpers for the Docker integration suite (client/manager construction,
 // image/container listing, cleanup, bounded polling, hardened HostConfig
@@ -8,6 +8,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +16,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"relay/internal/state"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -934,3 +937,244 @@ func depRepoName(ref string) string {
 	repo, _, _ := strings.Cut(ref, ":")
 	return repo
 }
+
+// buildServiceHost builds a tiny nodejs24.x app directory containing a
+// long-lived service.js (keeps node alive with an interval) alongside a trivial
+// invocation handler, then m.Prepare-builds its image and returns the app
+// handle plus the prepared image ref.
+func buildServiceHost(t *testing.T, ctx context.Context, fnName string) (app.App, string) {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir, "template.yaml", `
+runtime: nodejs24.x
+events:
+  - handler: index.hi
+    pattern:
+      event_name: [INSERT]
+`)
+	writeFile(t, dir, "index.js", "export function hi(e, context){ console.log('hi'); }\n")
+	// Long-lived service entrypoint in a nested subdirectory: an interval keeps
+	// node alive indefinitely. The file lives at <dir>/app/service.js, which the
+	// image COPYies to /app/app/service.js (the app dir is the /app root).
+	//
+	// The handler stops on SIGTERM (Docker's stop signal). Without it node as PID
+	// 1 ignores SIGTERM (the kernel reserves default signal actions for PID 1),
+	// so every StopServiceContainers call would pay the daemon's full 10s
+	// SIGKILL grace period — 10s of dead time per container per test that proves
+	// nothing about Relay's lifecycle. A real long-lived service handles SIGTERM;
+	// the container-state transitions under test are identical either way.
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatalf("mkdir app: %v", err)
+	}
+	writeFile(t, dir, "app/service.js", `
+process.on("SIGTERM", () => process.exit(0));
+console.log("started");
+setInterval(() => {}, 1 << 30);
+`)
+	fn := app.App{Name: fnName, Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
+	prepared, err := mPrepare(ctx, t, fn)
+	if err != nil {
+		t.Fatalf("prepare %s: %v", fnName, err)
+	}
+	return fn, prepared.Image
+}
+
+// retireAppImages retires fn's superseded images through the production
+// primitives the runner's app-removal path drives: AppImageTags lists
+// the app's own Relay-owned tags, and each is handed to RemoveImageNow
+// (whose container-reference guard refuses an image a service container still
+// references). Transitional refusals (ErrImageInUse / ErrImageRetiring /
+// ErrManagerShuttingDown) are the normal skip state, mirroring
+// RemoveImagesExcept and the runner's cleanup retry path, and are not counted.
+// It returns how many images were actually removed.
+func retireAppImages(t *testing.T, ctx context.Context, m *Manager, fn string) int {
+	t.Helper()
+	tags, err := m.AppImageTags(ctx, fn)
+	if err != nil {
+		t.Fatalf("AppImageTags(%s): %v", fn, err)
+	}
+	removed := 0
+	for _, tag := range tags {
+		err := m.RemoveImageNow(ctx, tag)
+		if err == nil {
+			removed++
+			continue
+		}
+		if errors.Is(err, ErrImageInUse) || errors.Is(err, ErrImageRetiring) || errors.Is(err, ErrManagerShuttingDown) {
+			t.Logf("retire %s: transitional skip: %v", tag, err)
+			continue
+		}
+		t.Fatalf("RemoveImageNow(%s): %v", tag, err)
+	}
+	return removed
+}
+
+// waitForServiceRunning polls until at least one of fn's service containers is
+// running.
+func waitForServiceRunning(t *testing.T, ctx context.Context, m *Manager, fn string) {
+	t.Helper()
+	if !pollUntil(ctx, 30*time.Second, func() bool {
+		list, err := m.ServiceContainerList(ctx)
+		if err != nil {
+			return false
+		}
+		for _, c := range list {
+			if c.App == fn && c.State == container.StateRunning {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("no running service container for %s", fn)
+	}
+}
+
+// countServiceContainers returns how many service containers belong to fn.
+func countServiceContainers(t *testing.T, ctx context.Context, m *Manager, fn string) int {
+	t.Helper()
+	list, err := m.ServiceContainerList(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	n := 0
+	for _, c := range list {
+		if c.App == fn {
+			n++
+		}
+	}
+	return n
+}
+
+// assertBuiltPlatform pins the explicit build target on a REAL image: Linux at
+// the architecture the worker resolves (on this suite's linux/arm64 daemon that
+// is exactly linux/arm64).
+func assertBuiltPlatform(t *testing.T, osName, architecture string) {
+	t.Helper()
+	if osName != "linux" || architecture != runtime.GOARCH {
+		t.Fatalf("built image platform = %s/%s, want linux/%s (the explicit build target)",
+			osName, architecture, runtime.GOARCH)
+	}
+}
+
+// runImageCommand runs a one-off container from image (overriding its
+// ENTRYPOINT) and returns the combined stdout+stderr. It is used to probe the
+// built image's filesystem (e.g. that the uv binary is present) without going
+// through the execution-container protocol. The container is force-removed via
+// t.Cleanup even on failure.
+func runImageCommand(ctx context.Context, t *testing.T, image string, argv []string) (string, error) {
+	t.Helper()
+	cli, err := client.NewClientWithOpts(client.FromEnv)
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	defer cli.Close()
+
+	createResp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
+			Image:      image,
+			Entrypoint: argv,
+			Labels:     map[string]string{"relay.test": "uv-probe"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create probe container: %v", err)
+	}
+	id := createResp.ID
+	t.Cleanup(func() { _ = removeContainer(cli, id) })
+
+	if _, err := cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+		t.Fatalf("start probe container: %v", err)
+	}
+	wait := cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	select {
+	case res := <-wait.Result:
+		logs, _ := readContainerLogs(ctx, cli, id)
+		if res.Error != nil {
+			return logs, fmt.Errorf("probe wait: %s: %s", res.Error.Message, logs)
+		}
+		if res.StatusCode != 0 {
+			return logs, fmt.Errorf("probe exited %d: %s", res.StatusCode, logs)
+		}
+		return logs, nil
+	case err := <-wait.Error:
+		return "", err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// stateDepCoordinator adapts state.State's dependency-image lease API to
+// runtime.DependencyImageCoordinator, so the managers below coordinate through
+// REAL cross-process PostgreSQL state rather than a process-local fake. This
+// is the small adapter the contract allows for packages outside runtime.
+type stateDepCoordinator struct {
+	st *state.State
+}
+
+func (c stateDepCoordinator) AcquireUse(
+	ctx context.Context, depRef string,
+) (DependencyImageLease, error) {
+	inner, err := c.st.AcquireDependencyImageUse(ctx, depRef)
+	if err != nil {
+		return nil, err
+	}
+	return stateDepLease{inner: inner}, nil
+}
+
+func (c stateDepCoordinator) TryAcquireGC(
+	ctx context.Context, depRef string,
+) (DependencyImageLease, bool, error) {
+	inner, ok, err := c.st.TryAcquireDependencyImageGC(ctx, depRef)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	return stateDepLease{inner: inner}, true, nil
+}
+
+// newAppFromTemplate writes templateYAML into dir, parses it, and returns the
+// app handle carrying the PARSED template. Prepare derives the build's handler
+// modules from fn.Template.Events (template.yaml is Relay configuration, never
+// baked), so a hand-stamped runtime-only template would declare NO handlers:
+// the Node engine would transpile no TypeScript sources and the handler would
+// fail at invocation with module-not-found. The parsed template is the exact
+// production shape the loader produces.
+func newAppFromTemplate(t *testing.T, name, dir, templateYAML string) app.App {
+	t.Helper()
+	writeFile(t, dir, "template.yaml", templateYAML)
+	tmpl, err := app.ParseTemplate([]byte(templateYAML))
+	if err != nil {
+		t.Fatalf("parse template: %v", err)
+	}
+	return app.App{Name: name, Dir: dir, Template: tmpl}
+}
+
+func readContainerLogs(ctx context.Context, cli *client.Client, id string) (string, error) {
+	res, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	defer res.Close()
+	// Without a TTY, ContainerLogs returns the multiplexed stream, so demux
+	// stdout+stderr the same way Relay's execution container does.
+	var out bytes.Buffer
+	if _, err := stdcopy.StdCopy(&out, &out, res); err != nil {
+		return out.String(), err
+	}
+	return out.String(), nil
+}
+
+// stateDepLease adapts the state lease; Verify/Release are the runtime
+// contract's method shapes.
+type stateDepLease struct {
+	inner state.DependencyImageLease
+}
+
+func (l stateDepLease) Verify(ctx context.Context) error { return l.inner.Verify(ctx) }
+
+func (l stateDepLease) Release() error { return l.inner.Release() }

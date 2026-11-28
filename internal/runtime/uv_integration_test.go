@@ -7,85 +7,14 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/moby/moby/api/pkg/stdcopy"
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/client"
-
 	"relay/internal/app"
 	"relay/internal/testutil"
 )
-
-// runImageCommand runs a one-off container from image (overriding its
-// ENTRYPOINT) and returns the combined stdout+stderr. It is used to probe the
-// built image's filesystem (e.g. that the uv binary is present) without going
-// through the execution-container protocol. The container is force-removed via
-// t.Cleanup even on failure.
-func runImageCommand(ctx context.Context, t *testing.T, image string, argv []string) (string, error) {
-	t.Helper()
-	cli, err := client.NewClientWithOpts(client.FromEnv)
-	if err != nil {
-		t.Fatalf("client: %v", err)
-	}
-	defer cli.Close()
-
-	createResp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{
-			Image:      image,
-			Entrypoint: argv,
-			Labels:     map[string]string{"relay.test": "uv-probe"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create probe container: %v", err)
-	}
-	id := createResp.ID
-	t.Cleanup(func() { _ = removeContainer(cli, id) })
-
-	if _, err := cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
-		t.Fatalf("start probe container: %v", err)
-	}
-	wait := cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
-	select {
-	case res := <-wait.Result:
-		logs, _ := readContainerLogs(ctx, cli, id)
-		if res.Error != nil {
-			return logs, fmt.Errorf("probe wait: %s: %s", res.Error.Message, logs)
-		}
-		if res.StatusCode != 0 {
-			return logs, fmt.Errorf("probe exited %d: %s", res.StatusCode, logs)
-		}
-		return logs, nil
-	case err := <-wait.Error:
-		return "", err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-func readContainerLogs(ctx context.Context, cli *client.Client, id string) (string, error) {
-	res, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-	})
-	if err != nil {
-		return "", err
-	}
-	defer res.Close()
-	// Without a TTY, ContainerLogs returns the multiplexed stream, so demux
-	// stdout+stderr the same way Relay's execution container does.
-	var out bytes.Buffer
-	if _, err := stdcopy.StdCopy(&out, &out, res); err != nil {
-		return out.String(), err
-	}
-	return out.String(), nil
-}
 
 // uvLockFixture is a committed uv.lock resolved by the pinned uv 0.12.17 for a
 // project whose only dependency is six==1.16.0. Embedding the exact lock (rather

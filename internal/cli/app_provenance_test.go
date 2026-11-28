@@ -1,9 +1,11 @@
+//go:build !integration && !e2e
+
 // This file holds the default-suite unit coverage for the `app inspect`
 // provenance and fingerprint presentation: lookupAppProvenance is exercised
 // through the injected ImageProvenanceLookup seam with a transport-free fake,
 // and the renderer through plain detail structs, so no test here needs
 // PostgreSQL or Docker. The command-level wiring lives in
-// app_provenance_integration_test.go.
+// app_provenance_e2e_test.go.
 
 package cli
 

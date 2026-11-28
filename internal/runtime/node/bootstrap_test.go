@@ -1,42 +1,12 @@
+//go:build !integration && !e2e
+
 package node
 
 import (
-	"io/fs"
 	"regexp"
 	"strings"
 	"testing"
 )
-
-// embeddedModuleSources returns the shared embedded Node runtime module set:
-// the bootstrap plus every sibling module it imports, exactly as the engine
-// embeds and ships them into the /relay image directory. The resolve hook is
-// excluded because it is planned separately into source-mounted images only,
-// never carried by the shared module set, and the service health probe is
-// excluded because it belongs to Relay, not the image.
-func embeddedModuleSources(t *testing.T) map[string]string {
-	t.Helper()
-	entries, err := fs.ReadDir(runtimeModules, ".")
-	if err != nil {
-		t.Fatalf("read embedded node modules: %v", err)
-	}
-	sources := make(map[string]string)
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".mjs") ||
-			name == resolveHookFile || name == healthcheckFile {
-			continue
-		}
-		content, err := runtimeModules.ReadFile(name)
-		if err != nil {
-			t.Fatalf("read embedded module %s: %v", name, err)
-		}
-		sources[name] = string(content)
-	}
-	if len(sources) == 0 {
-		t.Fatal("no embedded node modules found")
-	}
-	return sources
-}
 
 // joinedModuleSources joins the embedded module set's contents, so a constant
 // that the split bootstrap moved into one of its sibling modules still holds a

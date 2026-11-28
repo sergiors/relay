@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 // Focused regression tests for the watch-recovery implementation in
@@ -199,23 +201,6 @@ func fixtureWithoutLoops(
 		t.Fatalf("prepare watch: %v", err)
 	}
 	return r
-}
-
-// shutdownSkeletonReconciler registers cleanup for a skeleton reconciler whose
-// Start never ran: pending debounce timers are stopped and the done channel is
-// closed so the test-started pump exits. It must NOT be used on a reconciler
-// whose Start already ran (Start closes done itself).
-func shutdownSkeletonReconciler(t *testing.T, r *Reconciler) {
-	t.Helper()
-	t.Cleanup(func() {
-		r.mu.Lock()
-		for name, timer := range r.timers {
-			timer.Stop()
-			delete(r.timers, name)
-		}
-		r.mu.Unlock()
-		close(r.done)
-	})
 }
 
 // assertRegistryPrepared polls until name is a registered, prepared entry.

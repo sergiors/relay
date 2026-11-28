@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 // This file holds the default-suite unit coverage for the `app ls` UPDATED
 // column and the `app inspect` generation/fingerprint rows rendered by
 // app_render.go. Every test drives the renderers with plain state structs, so

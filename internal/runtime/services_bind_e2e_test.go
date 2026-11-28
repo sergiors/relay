@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e && !relayincontainer
 
 // This file verifies SERVICE_BIND_ADDR host publication against a real Docker
 // daemon, covering what unit scripting cannot: Docker itself allocates the

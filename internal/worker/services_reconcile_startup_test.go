@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
@@ -17,60 +19,6 @@ import (
 	"relay/internal/runner"
 	"relay/internal/runtime"
 )
-
-// svcDeadlineDocker is a minimal reconciler.Docker fake that records the
-// deadline of every ctx passed to ServiceContainerList. Apply drives Reconcile,
-// which lists containers once per call; Reconcile now derives its own fresh
-// per-operation bound from the LIFECYCLE context the worker passes, so each
-// per-app Apply is still observable as its OWN bounded (~reconcileTimeout)
-// listing, not one shared deadline consumed across apps.
-type svcDeadlineDocker struct {
-	mu        sync.Mutex
-	deadlines []time.Time // deadline (local time) of each ServiceContainerList call; zero = no deadline
-}
-
-func (f *svcDeadlineDocker) ResolveServiceImage(
-	_ context.Context, _ string, tmpl *app.Template, svc app.Service, appImage string,
-) (runtime.ServiceImage, error) {
-	entry, err := runtime.ServiceEntry(tmpl.Runtime, svc.Entrypoint)
-	if err != nil {
-		return runtime.ServiceImage{}, err
-	}
-	return runtime.ServiceImage{Ref: appImage, Entry: entry}, nil
-}
-
-func (f *svcDeadlineDocker) StartService(_ context.Context, _ runtime.ServiceSpec, _ int) (string, error) {
-	return "id-1", nil
-}
-
-func (f *svcDeadlineDocker) ServiceContainerList(ctx context.Context) ([]runtime.ServiceContainer, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if d, ok := ctx.Deadline(); ok {
-		f.deadlines = append(f.deadlines, d)
-	} else {
-		f.deadlines = append(f.deadlines, time.Time{})
-	}
-	return nil, nil
-}
-
-func (f *svcDeadlineDocker) StopServiceContainers(_ context.Context, _ []runtime.ServiceContainer) error {
-	return nil
-}
-
-func (f *svcDeadlineDocker) RemoveAppServiceContainers(_ context.Context, _ string) (int, error) {
-	return 0, nil
-}
-
-func (f *svcDeadlineDocker) NetworkExists(_ context.Context, _ string) (bool, error) {
-	return true, nil
-}
-
-func (f *svcDeadlineDocker) recordedDeadlines() []time.Time {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]time.Time(nil), f.deadlines...)
-}
 
 // TestReconcileTimeoutIsShortAndIndependentOfBuildTimeout pins the worker's
 // normal-operation budget: reconcileTimeout is exactly 30s for service

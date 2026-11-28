@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
@@ -7,7 +9,6 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
-	"relay/internal/app"
 	"relay/internal/observability/metrics"
 	"relay/internal/state"
 )
@@ -150,26 +151,6 @@ func TestFuncSnapshotStatsPoolCountersMapping(t *testing.T) {
 	if a.WarmAcquiresTotal != 4 || a.ColdStartsTotal != 1 || a.DiscardedTotal != 2 {
 		t.Fatalf("a pool counters = %+v, want warm 4 cold 1 discarded 2", a)
 	}
-}
-
-// byApp finds the AppStat for name in a snapshot, or a zero value.
-func byApp(fs []metrics.AppStat, name string) metrics.AppStat {
-	for _, f := range fs {
-		if f.App == name {
-			return f
-		}
-	}
-	return metrics.AppStat{}
-}
-
-// stateApp builds a minimal app.App for seeding state rows in
-// worker tests without importing the reconciler's helpers.
-func stateApp(name, dir string) app.App {
-	tmpl, err := app.ParseTemplate([]byte("runtime: nodejs24.x\nevents:\n  - handler: index.hi\n    pattern:\n      event_name: [INSERT]\n"))
-	if err != nil {
-		panic(err)
-	}
-	return app.App{Name: name, Dir: dir, Template: tmpl}
 }
 
 // TestFuncSnapshotStatsTimestampsMapping verifies the flush mapper: unix

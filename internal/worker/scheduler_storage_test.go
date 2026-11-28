@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
@@ -9,25 +11,6 @@ import (
 
 	"relay/internal/cron"
 )
-
-// fakeSchedulerStorage records the scheduler-storage wiring decisions so the
-// worker's required-outbox-but-not-global behavior is provable without a real
-// state DB or gocron.
-type fakeSchedulerStorage struct {
-	setOutbox      int
-	startRetry     int
-	markUnavail    int
-	startBootstrap int
-	opener         cron.OutboxOpener
-}
-
-func (f *fakeSchedulerStorage) SetOutbox(cron.Outbox)             { f.setOutbox++ }
-func (f *fakeSchedulerStorage) StartPendingRetry(context.Context) { f.startRetry++ }
-func (f *fakeSchedulerStorage) MarkStorageUnavailable()           { f.markUnavail++ }
-func (f *fakeSchedulerStorage) StartStorageBootstrap(_ context.Context, open cron.OutboxOpener) {
-	f.startBootstrap++
-	f.opener = open
-}
 
 // TestWireSchedulerStorageWithoutSharedHandleMarksUnavailable pins the
 // startup-unavailable path: a nil shared handle marks the scheduler unavailable

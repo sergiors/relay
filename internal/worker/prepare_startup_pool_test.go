@@ -1,162 +1,21 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
 	"relay/internal/app"
 	"relay/internal/runner"
-	"relay/internal/runtime"
-	"relay/internal/source"
 )
-
-// poolPark is one deterministic per-app gate around a blockingPreparer call. It
-// closes arrived exactly when the app's preparation starts, blocks that call on
-// its own release, and closes returned exactly when the call completes — so a
-// test admits apps one at a time by channel signal, never by sleep, and can
-// prove prepareApps joins the work it already admitted.
-type poolPark struct {
-	arrived     chan struct{}
-	arrivedOnce sync.Once
-	release     chan struct{}
-	releaseOnce sync.Once
-	returned    chan struct{}
-	returnOnce  sync.Once
-}
-
-func newPoolPark() *poolPark {
-	return &poolPark{
-		arrived:  make(chan struct{}),
-		release:  make(chan struct{}),
-		returned: make(chan struct{}),
-	}
-}
-
-// await models an admitted preparation that remains active until its manager
-// finishes cleanup, even after the caller's context has been cancelled.
-func (p *poolPark) await(ctx context.Context) error {
-	<-p.release
-	return ctx.Err()
-}
-
-func (p *poolPark) markArrived()  { p.arrivedOnce.Do(func() { close(p.arrived) }) }
-func (p *poolPark) free()         { p.releaseOnce.Do(func() { close(p.release) }) }
-func (p *poolPark) markReturned() { p.returnOnce.Do(func() { close(p.returned) }) }
 
 func releasePoolParks(parks map[string]*poolPark) {
 	for _, park := range parks {
 		park.free()
 	}
-}
-
-// blockingPreparer stands in for the runtime Manager behind the appPreparer
-// seam while behaving like a real blocking build: it parks inside
-// PrepareWithFingerprintAndSelection at the caller's gates, counts live
-// concurrency, and reports the configured effective MAX_CONCURRENT_BUILDS —
-// the value prepareApps sizes its worker pool with. An app with no
-// pre-created park runs immediately (it never blocks); an app listed in fail
-// returns that error after unblocking. Parks are fixed before the goroutines
-// start, so only the guarded counters change concurrently.
-type blockingPreparer struct {
-	maxConcurrentBuilds int
-
-	// parks is built once before any Prepare and read-only afterwards.
-	parks map[string]*poolPark
-
-	failMu sync.Mutex
-	fail   map[string]error
-
-	mu     sync.Mutex
-	calls  int
-	active int
-	peak   int
-}
-
-func newBlockingPreparer(max int, parks map[string]*poolPark) *blockingPreparer {
-	return &blockingPreparer{maxConcurrentBuilds: max, parks: parks}
-}
-
-func (b *blockingPreparer) setFail(name string, err error) {
-	b.failMu.Lock()
-	defer b.failMu.Unlock()
-	if b.fail == nil {
-		b.fail = make(map[string]error)
-	}
-	b.fail[name] = err
-}
-
-func (b *blockingPreparer) failFor(name string) error {
-	b.failMu.Lock()
-	defer b.failMu.Unlock()
-	return b.fail[name]
-}
-
-func (b *blockingPreparer) PrepareWithFingerprintAndSelection(
-	ctx context.Context,
-	fn app.App,
-	_ string,
-	_ *source.Selection,
-) (*runtime.Prepared, error) {
-	b.mu.Lock()
-	b.calls++
-	b.active++
-	if b.active > b.peak {
-		b.peak = b.active
-	}
-	b.mu.Unlock()
-
-	defer func() {
-		b.mu.Lock()
-		b.active--
-		b.mu.Unlock()
-	}()
-
-	// A scripted failure exits immediately, before any park: it models a build
-	// that fails without blocking a pool worker behind it.
-	if err := b.failFor(fn.Name); err != nil {
-		return nil, err
-	}
-
-	if park := b.parks[fn.Name]; park != nil {
-		park.markArrived()
-		if err := park.await(ctx); err != nil {
-			park.markReturned()
-			return nil, err
-		}
-		park.markReturned()
-	}
-
-	return &runtime.Prepared{
-		Name:        fn.Name,
-		Image:       "img-" + fn.Name,
-		Fingerprint: "built-" + fn.Name,
-	}, nil
-}
-
-func (b *blockingPreparer) MaxConcurrentBuilds() int {
-	if b.maxConcurrentBuilds > 0 {
-		return b.maxConcurrentBuilds
-	}
-	return runtime.DefaultMaxConcurrentBuilds
-}
-
-func (b *blockingPreparer) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
-}
-
-func (b *blockingPreparer) peakActive() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.peak
-}
-
-func (b *blockingPreparer) callCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.calls
 }
 
 // startupAppsFor returns hand-built startup records in the given names' order;
@@ -170,19 +29,6 @@ func startupAppsFor(names ...string) []startupApp {
 		})
 	}
 	return startup
-}
-
-// waitArrived blocks until the named app's preparation started; the timeout is
-// a deadlock failure bound only.
-func waitArrivedIn(t *testing.T, parks map[string]*poolPark, names ...string) {
-	t.Helper()
-	for _, name := range names {
-		select {
-		case <-parks[name].arrived:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s did not arrive in time", name)
-		}
-	}
 }
 
 // assertNotArrived proves the named apps' preparations have not started: a
@@ -207,36 +53,6 @@ func assertNotReturned(t *testing.T, done <-chan []*runner.PreparedApp) {
 	case got := <-done:
 		t.Fatalf("prepareApps returned while parked preparations were unfinished: %+v", got)
 	default:
-	}
-}
-
-// collectPrepared waits for prepareApps' result and asserts startup-order
-// preservation plus the expected availability of each entry by name.
-func collectPrepared(t *testing.T, done <-chan []*runner.PreparedApp, names []string, unavailable map[string]bool) []*runner.PreparedApp {
-	t.Helper()
-	select {
-	case prepared := <-done:
-		if len(prepared) != len(names) {
-			t.Fatalf("prepared = %d entries, want %d", len(prepared), len(names))
-		}
-		for i, pf := range prepared {
-			if pf.Name() != names[i] {
-				t.Fatalf("prepared[%d].Name() = %q, want %q (startup order preserved)", i, pf.Name(), names[i])
-			}
-			if unavailable[pf.Name()] {
-				if pf.Prepared() != nil {
-					t.Fatalf("%s should be unavailable", pf.Name())
-				}
-				continue
-			}
-			if pf.Prepared() == nil {
-				t.Fatalf("%s should be available", pf.Name())
-			}
-		}
-		return prepared
-	case <-time.After(2 * time.Second):
-		t.Fatal("prepareApps did not finish")
-		return nil
 	}
 }
 

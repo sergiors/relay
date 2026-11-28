@@ -1,10 +1,9 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
 	"context"
-	"io"
-	"log/slog"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,175 +13,6 @@ import (
 	"relay/internal/runtime"
 )
 
-// ctxRecordDocker is a reconciler.Docker fake that records the context every
-// method received and can block selected methods until their context is done. It
-// lets the worker-level tests assert the context passed DOWN into Apply and the
-// standalone operations, without a daemon.
-type ctxRecordDocker struct {
-	mu           sync.Mutex
-	observations []ctxObservation
-	block        map[string]bool // method name -> block until ctx done
-	entered      map[string]chan struct{}
-	containers   []runtime.ServiceContainer
-}
-
-type ctxObservation struct {
-	op          string
-	hasDeadline bool
-	deadline    time.Time
-	at          time.Time
-	err         error
-}
-
-func newCtxRecordDocker() *ctxRecordDocker {
-	return &ctxRecordDocker{
-		block:   map[string]bool{},
-		entered: map[string]chan struct{}{},
-	}
-}
-
-func (d *ctxRecordDocker) record(op string, ctx context.Context) {
-	dl, ok := ctx.Deadline()
-	d.mu.Lock()
-	if d.entered[op] == nil {
-		d.entered[op] = make(chan struct{}, 1)
-	}
-	d.observations = append(d.observations, ctxObservation{
-		op: op, hasDeadline: ok, deadline: dl, at: time.Now(), err: ctx.Err(),
-	})
-	ch := d.entered[op]
-	d.mu.Unlock()
-	// Non-blocking signal on a buffered channel: safe if record is somehow
-	// called more than once for the same op (no double-close).
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
-func (d *ctxRecordDocker) maybeBlock(method string, ctx context.Context) bool {
-	d.mu.Lock()
-	block := d.block[method]
-	d.mu.Unlock()
-	if block {
-		<-ctx.Done()
-		return true
-	}
-	return false
-}
-
-func (d *ctxRecordDocker) ResolveServiceImage(
-	ctx context.Context, _ string, tmpl *app.Template, svc app.Service, appImage string,
-) (runtime.ServiceImage, error) {
-	d.record("resolve", ctx)
-	if d.maybeBlock("resolve", ctx) {
-		return runtime.ServiceImage{}, ctx.Err()
-	}
-	entry, err := runtime.ServiceEntry(tmpl.Runtime, svc.Entrypoint)
-	if err != nil {
-		return runtime.ServiceImage{}, err
-	}
-	return runtime.ServiceImage{Ref: appImage, Entry: entry}, nil
-}
-
-func (d *ctxRecordDocker) StartService(ctx context.Context, _ runtime.ServiceSpec, _ int) (string, error) {
-	d.record("start", ctx)
-	if d.maybeBlock("start", ctx) {
-		return "", ctx.Err()
-	}
-	return "id-1", nil
-}
-
-func (d *ctxRecordDocker) ServiceContainerList(ctx context.Context) ([]runtime.ServiceContainer, error) {
-	d.record("list", ctx)
-	if d.maybeBlock("list", ctx) {
-		return nil, ctx.Err()
-	}
-	return append([]runtime.ServiceContainer(nil), d.containers...), nil
-}
-
-func (d *ctxRecordDocker) StopServiceContainers(ctx context.Context, _ []runtime.ServiceContainer) error {
-	d.record("stop", ctx)
-	return nil
-}
-
-func (d *ctxRecordDocker) RemoveAppServiceContainers(ctx context.Context, _ string) (int, error) {
-	d.record("remove", ctx)
-	if d.maybeBlock("remove", ctx) {
-		return 0, ctx.Err()
-	}
-	return 0, nil
-}
-
-func (d *ctxRecordDocker) NetworkExists(ctx context.Context, _ string) (bool, error) {
-	d.record("network", ctx)
-	return true, nil
-}
-
-func (d *ctxRecordDocker) forOp(op string) []ctxObservation {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var out []ctxObservation
-	for _, o := range d.observations {
-		if o.op == op {
-			out = append(out, o)
-		}
-	}
-	return out
-}
-
-func (d *ctxRecordDocker) waitEntered(t *testing.T, op string) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		d.mu.Lock()
-		ch := d.entered[op]
-		d.mu.Unlock()
-		if ch != nil {
-			select {
-			case <-ch:
-				return
-			default:
-			}
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %q to be entered", op)
-}
-
-// tryEntered reports whether an un-consumed entry signal is pending for op,
-// without blocking. It reads the entered channel under the same mutex record
-// writes it, so it is race-free alongside concurrent Docker calls.
-func (d *ctxRecordDocker) tryEntered(op string) bool {
-	d.mu.Lock()
-	ch := d.entered[op]
-	d.mu.Unlock()
-	if ch == nil {
-		return false
-	}
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
-}
-
-// waitCount waits until at least n calls to op have been recorded. Unlike
-// waitEntered it does not consume an entry signal, so a subsequent waitEntered
-// still observes the same op.
-func (d *ctxRecordDocker) waitCount(t *testing.T, op string, n int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(d.forOp(op)) >= n {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %d %q call(s)", n, op)
-}
-
 // applyServiceTemplate is a single entrypoint service whose convergence touches
 // resolve, env, and start — the ops the live/startup paths must bound.
 func applyServiceTemplate() *app.Template {
@@ -190,26 +20,6 @@ func applyServiceTemplate() *app.Template {
 		Runtime:  "nodejs24.x",
 		Services: []app.Service{{Entrypoint: "service.js", Port: 80, Replicas: 1}},
 	}
-}
-
-// startCoordinatorFixture builds a started coordinator over a fresh fake, and
-// returns the coordinator plus a stop app that cancels the lifecycle and
-// joins the workers. The worker lifecycle is the parent in production; here a
-// test-owned context stands in for it.
-func startCoordinatorFixture(t *testing.T, svcCtrl *reconciler.ServiceReconciler) (*reconciler.ServiceCoordinator, func()) {
-	t.Helper()
-	coordinator := reconciler.NewServiceCoordinator(svcCtrl)
-	lifecycle, cancel := context.WithCancel(context.Background())
-	coordinator.Start(lifecycle)
-	stop := func() {
-		cancel()
-		joinCtx, joinCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer joinCancel()
-		if err := coordinator.Join(joinCtx); err != nil {
-			t.Fatalf("join: %v", err)
-		}
-	}
-	return coordinator, stop
 }
 
 // TestEnqueueLiveServicesBoundsEachOperationToReconcileTimeout pins the live
@@ -449,8 +259,4 @@ func TestEnqueueStartupServicesUnavailableWithServicesSkips(t *testing.T) {
 			t.Fatalf("unavailable-with-services must not call %q, got %d call(s)", op, got)
 		}
 	}
-}
-
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }

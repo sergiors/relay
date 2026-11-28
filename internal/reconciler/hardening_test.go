@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -170,18 +172,6 @@ func TestAddWatchRecursiveSymlinkLoopBounded(t *testing.T) {
 
 // --- helpers ---
 
-func waitAllWatched(t *testing.T, r *Reconciler, paths []string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if allWatched(r, paths) {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for watches on %v", paths)
-}
-
 func waitNoWatched(t *testing.T, r *Reconciler, paths []string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -192,15 +182,6 @@ func waitNoWatched(t *testing.T, r *Reconciler, paths []string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for watches on %v to be released", paths)
-}
-
-func allWatched(r *Reconciler, paths []string) bool {
-	for _, p := range paths {
-		if _, ok := r.watches.Load(p); !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func noneWatched(r *Reconciler, paths []string) bool {

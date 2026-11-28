@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -14,7 +16,6 @@ import (
 	"time"
 
 	"relay/internal/dlq"
-	"relay/internal/runtime"
 	"relay/internal/worker"
 )
 
@@ -27,65 +28,6 @@ import (
 // lease clock itself is exercised against real PostgreSQL (see the state
 // package's replay-claim suite); here the fake store's claim model plus a
 // blocking runner executor make the interleavings observable deterministically.
-
-// blockingReplayExecutor is a runner.Executor that records the handler it ran
-// and blocks inside Execute until Release is called, so a test can hold one
-// CLI's replay mid-execution while another operation races the held claim. The
-// executor deliberately ignores its context: the worker does not cancel an
-// executing replay when the CLI disconnects, so the block is broken only by the
-// test's release, never by cancellation.
-type blockingReplayExecutor struct {
-	mu          sync.Mutex
-	handlers    []string
-	completed   bool
-	entered     chan struct{}
-	release     chan struct{}
-	onceEnter   sync.Once
-	onceRelease sync.Once
-}
-
-func newBlockingReplayExecutor() *blockingReplayExecutor {
-	return &blockingReplayExecutor{entered: make(chan struct{}), release: make(chan struct{})}
-}
-
-func (e *blockingReplayExecutor) Execute(
-	_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string,
-) error {
-	e.mu.Lock()
-	e.handlers = append(e.handlers, handler)
-	e.mu.Unlock()
-	e.onceEnter.Do(func() { close(e.entered) })
-	<-e.release
-	e.mu.Lock()
-	e.completed = true
-	e.mu.Unlock()
-	return nil
-}
-
-// Release unblocks the executing handler (idempotent: every caller shares one
-// close, so double cleanup is safe).
-func (e *blockingReplayExecutor) Release() { e.onceRelease.Do(func() { close(e.release) }) }
-
-func (e *blockingReplayExecutor) waitEntered(t *testing.T) {
-	t.Helper()
-	select {
-	case <-e.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the replay handler was never entered; nothing is executing")
-	}
-}
-
-func (e *blockingReplayExecutor) count() int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.handlers)
-}
-
-func (e *blockingReplayExecutor) hasCompleted() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.completed
-}
 
 // runCLIContext is runCLIWithDeps with a caller-supplied context, so a test can
 // cancel mid-command (the Ctrl-C path) instead of ending only with the test.

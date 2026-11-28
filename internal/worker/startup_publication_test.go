@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
@@ -57,19 +59,6 @@ func (f *startupPublicationStateFake) RecordReconcileFailure(
 ) (bool, error) {
 	f.failures = append(f.failures, name)
 	return true, nil
-}
-
-func startupTestApp(t *testing.T, name string, withServices bool) app.App {
-	t.Helper()
-	text := "runtime: nodejs24.x\nevents:\n  - handler: index.handler\n    pattern:\n      event_name: [INSERT]\n"
-	tmpl, err := app.ParseTemplate([]byte(text))
-	if err != nil {
-		t.Fatalf("parse startup template: %v", err)
-	}
-	if withServices {
-		tmpl.Services = []app.Service{{Entrypoint: "service.js", Port: 8080, Replicas: 1}}
-	}
-	return app.App{Name: name, Dir: t.TempDir(), Template: tmpl}
 }
 
 func startupPreparedCandidate(fn app.App, image, selection string) *runner.PreparedApp {

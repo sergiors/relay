@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -5,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"relay/internal/app"
@@ -38,46 +39,6 @@ func dependencyRefForTest(t *testing.T, fn app.App) string {
 		t.Fatalf("dependency fingerprint %q: %v", fn.Name, err)
 	}
 	return depImageRef(fp)
-}
-
-// raceGate is a deterministic one-shot entry/release pair used to park a
-// scripted daemon call at a precise point. entered closes when the call is first
-// observed; the caller releases it (or the request context ends, so a wedged test
-// cannot leak the goroutine past its bound).
-type raceGate struct {
-	entered     chan struct{}
-	release     chan struct{}
-	enteredOnce sync.Once
-	releaseOnce sync.Once
-}
-
-func newRaceGate() *raceGate {
-	return &raceGate{entered: make(chan struct{}), release: make(chan struct{})}
-}
-
-// wait blocks until the gate's daemon call is observed. The timeout is a deadlock
-// failure bound only: on success the signal is delivered by the scripted daemon at
-// the exact request entry, never by a delay.
-func (g *raceGate) wait(t *testing.T, what string) {
-	t.Helper()
-	select {
-	case <-g.entered:
-	case <-deadlockGuard(t):
-		t.Fatalf("%s was never entered", what)
-	}
-}
-
-// releaseAll unblocks the gate exactly once; it is safe to defer on every path.
-func (g *raceGate) releaseAll() { g.releaseOnce.Do(func() { close(g.release) }) }
-
-// parked blocks the calling scripted request until the test releases the gate or
-// the request context ends. It is called from a route's onRequest after the gate
-// has been signaled.
-func (g *raceGate) parked(req *http.Request) {
-	select {
-	case <-g.release:
-	case <-req.Context().Done():
-	}
 }
 
 // TestPrepareDependencyLeaseSpansBuildVsGC is the deterministic proof of the

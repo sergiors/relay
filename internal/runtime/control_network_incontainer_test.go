@@ -1,4 +1,4 @@
-//go:build relayincontainer
+//go:build e2e && relayincontainer
 
 // Targeted in-Docker integration test for the control-network topology. It
 // runs the runtime.Manager test process ITSELF inside a Docker container with
@@ -25,9 +25,14 @@
 //     inspected to confirm it joined BOTH the per-node control network and the
 //     application network.
 //
-// The build tag is isolated on purpose: the normal host-run integration suite
-// (-tags=integration) never compiles this file, so Linux CI is unaffected and
-// the known macOS host→unpublished-bridge-IP blocker is not worked around here
+// The constraint is `e2e && relayincontainer` on purpose, and every ORDINARY
+// runtime E2E file carries `e2e && !relayincontainer`: -tags=e2e alone runs
+// those ordinary files and never compiles this one, while the nested
+// tags=e2e,relayincontainer build runs ONLY this file (plus shared helpers) —
+// no -run name selection is needed in either mode. The host-run integration
+// suite (-tags=integration) never compiles this file either, so Linux CI is
+// unaffected and the known macOS host→unpublished-bridge-IP blocker is not
+// worked around here
 // (running THESE tests on a macOS host is unsupported by design; they must run
 // inside a Linux container, where the control-network address is directly
 // routable in-container).
@@ -39,8 +44,8 @@
 //	  -v "$PWD":/src -w /src \
 //	  -e GOCACHE=/tmp/go-build -e CGO_ENABLED=0 \
 //	  golang:1.27-alpine \
-//	  go test -tags=relayincontainer -count=1 -timeout 20m -v \
-//	    ./internal/runtime -run '^TestRelayInContainerControlNetwork'
+//	  go test -tags=e2e,relayincontainer -count=1 -timeout 20m -v \
+//	    ./internal/runtime
 //
 // Requirements: outbound network access for module/runtime base-image pulls,
 // and the default container hostname (do NOT pass --hostname). No Postgres is

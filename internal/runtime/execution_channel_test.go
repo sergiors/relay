@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 // Unit tests for establishing the execution channel (execution_channel.go):

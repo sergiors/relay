@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -11,10 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/app"
 	"relay/internal/dlq"
 	"relay/internal/runner"
-	"relay/internal/runtime"
 	"relay/internal/schedule"
 )
 
@@ -798,32 +798,6 @@ func TestDLQReplayForwardsTraceControlPath(t *testing.T) {
 	}
 }
 
-// dlqReplayExecutor records the exact handlers it executed, so the full-stack
-// replay test proves only the recorded handler ran.
-type dlqReplayExecutor struct {
-	mu       sync.Mutex
-	handlers []string
-	payloads [][]byte
-	fail     bool
-}
-
-func (e *dlqReplayExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, eventJSON []byte, _ []string) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.handlers = append(e.handlers, handler)
-	e.payloads = append(e.payloads, append([]byte(nil), eventJSON...))
-	if e.fail {
-		return fmt.Errorf("handler boom")
-	}
-	return nil
-}
-
-func (e *dlqReplayExecutor) got() ([]string, [][]byte) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.handlers...), append([][]byte(nil), e.payloads...)
-}
-
 // dlqReplayRunner wires the REAL runner (over a recording executor) through the
 // real worker query socket and returns deps whose DLQ opener yields store. It is
 // the full end-to-end replay path without Docker.
@@ -838,32 +812,6 @@ func dlqReplayRunner(t *testing.T, store *fakeDLQStore, exec *dlqReplayExecutor)
 func dlqReplayRunnerWithExecutor(t *testing.T, store *fakeDLQStore, exec runner.Executor) Dependencies {
 	t.Helper()
 	return dlqReplayRunnerOn(t, withFakeDLQ(t, store), exec)
-}
-
-// dlqReplayRunnerOn wires the caller-built dependencies (deeper tests override
-// deps.OpenDLQ afterwards) with the real runner over exec at deps.SocketPath.
-// Two matching event rules: a replay must run only the recorded handler, not
-// every matching rule.
-func dlqReplayRunnerOn(t *testing.T, deps Dependencies, exec runner.Executor) Dependencies {
-	t.Helper()
-	tmpl, err := app.ParseTemplate([]byte(`runtime: nodejs24.x
-events:
-  - handler: events.created.handler
-    pattern: {}
-  - handler: events.other.handler
-    pattern: {}
-`))
-	if err != nil {
-		t.Fatalf("parse template: %v", err)
-	}
-	prepared := runner.NewPrepared(
-		app.App{Name: "user-events", Template: tmpl},
-		&runtime.Prepared{Name: "user-events", Image: "x"},
-		exec,
-	)
-	run := runner.New([]*runner.PreparedApp{prepared}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	startTestSocketWithReplayer(t, deps.SocketPath, run)
-	return deps
 }
 
 // TestDLQReplayExecutesExactHandlerAndDeletes verifies the end-to-end replay: the

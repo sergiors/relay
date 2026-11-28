@@ -1,22 +1,30 @@
 #!/bin/sh
 set -eu
 
-/usr/local/bin/dockerd-entrypoint.sh dockerd > /var/log/dockerd.log 2>&1 &
-docker_pid=$!
+docker_started=0
 
-trap 'kill "$docker_pid" 2>/dev/null || true' EXIT
-
-attempt=0
-until docker info >/dev/null 2>&1; do
-    attempt=$((attempt + 1))
-
-    if [ "$attempt" -ge 60 ]; then
-        cat /var/log/dockerd.log
-        exit 1
+start_docker() {
+    if [ "$docker_started" -eq 1 ]; then
+        return
     fi
 
-    sleep 1
-done
+    /usr/local/bin/dockerd-entrypoint.sh dockerd > /var/log/dockerd.log 2>&1 &
+    docker_pid=$!
+    docker_started=1
+    trap 'kill "$docker_pid" 2>/dev/null || true' EXIT
+
+    attempt=0
+    until docker info >/dev/null 2>&1; do
+        attempt=$((attempt + 1))
+
+        if [ "$attempt" -ge 60 ]; then
+            cat /var/log/dockerd.log
+            exit 1
+        fi
+
+        sleep 1
+    done
+}
 
 ensure_go_cache_ownership() {
     ci_uid=$(id -u ci)
@@ -35,16 +43,22 @@ ensure_go_cache_ownership() {
 run_unit() {
     ensure_go_cache_ownership
     su-exec ci env GOCACHE=/home/ci/.cache/go-build go vet ./...
-    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-unit
-    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-unit-race
+    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-race
 }
 
 run_integration() {
+    start_docker
     ensure_go_cache_ownership
     docker pull redis:8-alpine
     su-exec ci env GOCACHE=/home/ci/.cache/go-build go vet -tags=integration ./...
     su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration
-    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-race
+}
+
+run_e2e() {
+    start_docker
+    ensure_go_cache_ownership
+    su-exec ci env GOCACHE=/home/ci/.cache/go-build go vet -tags=e2e ./...
+    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-e2e
 }
 
 run_python() {
@@ -74,6 +88,9 @@ case "${1:-all}" in
     integration)
         run_integration
         ;;
+    e2e)
+        run_e2e
+        ;;
     python)
         run_python
         ;;
@@ -83,11 +100,21 @@ case "${1:-all}" in
     all)
         run_unit
         run_integration
+        run_e2e
+        run_python
+        run_node
+        ;;
+    full)
+        run_unit
+        run_integration
+        run_e2e
+        su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-race
+        su-exec ci make GOCACHE=/home/ci/.cache/go-build test-e2e-race
         run_python
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|python|node|all]"
+        echo "Usage: run-ci [unit|integration|e2e|python|node|all|full]"
         exit 2
         ;;
 esac

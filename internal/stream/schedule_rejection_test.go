@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package stream
 
 import (
@@ -20,9 +22,6 @@ import (
 //   - the reserved kind is authoritative on retry, so a changed template cannot
 //     flip an invalid rejection into an obsolete ACK (or vice versa);
 //   - a terminal-retained hash is inert (never re-reserved, never re-opened).
-
-// seamInvocation is the "<app>/<handler>" identity the seam tests key on.
-func seamInvocation(d ScheduleDescriptor) string { return "fn/" + d.Handler }
 
 // TestScheduleRejectionCodecRoundTrip pins the reserved rejection-field codec:
 // each kind encodes to its stable string, and an unknown/empty value does not

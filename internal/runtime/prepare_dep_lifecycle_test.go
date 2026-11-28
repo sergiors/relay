@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -82,33 +84,6 @@ func (g *countingRaceGate) slot(idx int) chan struct{} {
 
 func (g *countingRaceGate) releaseAll() {
 	g.releaseAllOnce.Do(func() { close(g.releaseAllCh) })
-}
-
-// deadlockGuardBound is the failure bound for runtime concurrency-test waits.
-// Each signal is closed deterministically at an exact production boundary, so
-// the bound only turns a stuck preparation or lost signal into a focused
-// failure. It sits far above normal CI scheduling latency, which a fixed 2s
-// bound misreported as a deadlock under contention. Never use it as a pacing
-// delay or shrink it to a latency expectation.
-const deadlockGuardBound = 30 * time.Second
-
-// deadlockGuardDeadlineMargin keeps a wait's guard just inside the test's own
-// deadline, so a genuinely stuck wait still reports its focused message before
-// go test panics the whole package at that deadline.
-const deadlockGuardDeadlineMargin = time.Second
-
-// deadlockGuard arms that bound, trimmed to just inside the test's own deadline
-// when one exists. A negative bound (deadline already within the margin) fires
-// immediately and still fails with the wait's focused message rather than a
-// blanket package timeout.
-func deadlockGuard(t *testing.T) <-chan time.Time {
-	bound := deadlockGuardBound
-	if deadline, ok := t.Deadline(); ok {
-		if remaining := time.Until(deadline) - deadlockGuardDeadlineMargin; remaining < bound {
-			bound = remaining
-		}
-	}
-	return time.After(bound)
 }
 
 // awaitPrepare waits for one completed preparation. The signal is sent only

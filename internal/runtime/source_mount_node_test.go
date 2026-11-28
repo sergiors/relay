@@ -1,11 +1,11 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,16 +13,6 @@ import (
 	"relay/internal/runtime/node"
 	"relay/internal/runtime/plan"
 )
-
-// writeNodeTestFile writes a file under dir, failing the test on error. It is the
-// unit-test (no integration build tag) counterpart of integration_helpers'
-// writeFile, which is compiled only under -tags=integration.
-func writeNodeTestFile(t *testing.T, dir, name, content string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-}
 
 // nodeMountedPlan returns the exact Node source-mounted build plan the Manager
 // computes for fn, so a test can pin the relay.bootstrap label an existing image

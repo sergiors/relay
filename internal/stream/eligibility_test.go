@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package stream
 
 import (
@@ -6,30 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
-
-// activeToken extracts the claim token from a well-formed active marker
-// ("running:<dl>:<n>:<token>" or "next_attempt_at:<dl>:<n>:<token>"). It is the
-// in-memory fake's CAS key, mirroring the scripts' token comparison. It returns
-// "" for a non-active marker.
-func activeToken(v string) string {
-	switch {
-	case strings.HasPrefix(v, "running:"):
-		_, claim, ok := parseActiveValue(v[len("running:"):])
-		if ok {
-			return claim.Token
-		}
-	case strings.HasPrefix(v, "next_attempt_at:"):
-		_, claim, ok := parseActiveValue(v[len("next_attempt_at:"):])
-		if ok {
-			return claim.Token
-		}
-	}
-	return ""
-}
 
 // fakeInvocationStore is an in-memory invocationStateStore that models the
 // documented value grammar of the Redis-backed invocationStore

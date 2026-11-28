@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package node
 
 import (
@@ -6,8 +8,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"testing"
 
@@ -333,31 +333,6 @@ func planFile(t *testing.T, p plan.BuildPlan, filePath string) plan.File {
 	}
 	t.Fatalf("plan has no %s; planned paths: %v", filePath, paths)
 	return plan.File{}
-}
-
-// runtimeOtelImports returns every @opentelemetry package specifier the
-// embedded runtime modules import or require — the exact set the private
-// managed-OTel manifest must declare so the bootstrap can resolve each one
-// from /relay/otel (pnpm exposes only declared dependencies at the project
-// root).
-func runtimeOtelImports(t *testing.T) []string {
-	t.Helper()
-	re := regexp.MustCompile(`"(@opentelemetry/[^"]+)"`)
-	found := map[string]bool{}
-	for _, src := range embeddedModuleSources(t) {
-		for _, match := range re.FindAllStringSubmatch(src, -1) {
-			found[match[1]] = true
-		}
-	}
-	if len(found) == 0 {
-		t.Fatal("no @opentelemetry package specifier found in the embedded runtime modules")
-	}
-	imports := make([]string, 0, len(found))
-	for name := range found {
-		imports = append(imports, name)
-	}
-	sort.Strings(imports)
-	return imports
 }
 
 // otelEnginePins maps each managed package name to its exact engine pin: the

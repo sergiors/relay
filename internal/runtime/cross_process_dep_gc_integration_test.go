@@ -71,47 +71,6 @@ import (
 	"relay/internal/testutil"
 )
 
-// stateDepCoordinator adapts state.State's dependency-image lease API to
-// runtime.DependencyImageCoordinator, so the managers below coordinate through
-// REAL cross-process PostgreSQL state rather than a process-local fake. This
-// is the small adapter the contract allows for packages outside runtime.
-type stateDepCoordinator struct {
-	st *state.State
-}
-
-func (c stateDepCoordinator) AcquireUse(
-	ctx context.Context, depRef string,
-) (DependencyImageLease, error) {
-	inner, err := c.st.AcquireDependencyImageUse(ctx, depRef)
-	if err != nil {
-		return nil, err
-	}
-	return stateDepLease{inner: inner}, nil
-}
-
-func (c stateDepCoordinator) TryAcquireGC(
-	ctx context.Context, depRef string,
-) (DependencyImageLease, bool, error) {
-	inner, ok, err := c.st.TryAcquireDependencyImageGC(ctx, depRef)
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	return stateDepLease{inner: inner}, true, nil
-}
-
-// stateDepLease adapts the state lease; Verify/Release are the runtime
-// contract's method shapes.
-type stateDepLease struct {
-	inner state.DependencyImageLease
-}
-
-func (l stateDepLease) Verify(ctx context.Context) error { return l.inner.Verify(ctx) }
-
-func (l stateDepLease) Release() error { return l.inner.Release() }
-
 // gcGuardTransport is Manager B's transport: it reaches the REAL daemon with
 // exactly two deviations — the listing filter and the DELETE guard below.
 type gcGuardTransport struct {

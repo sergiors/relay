@@ -1,37 +1,11 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
 	"maps"
 	"testing"
-
-	"relay/internal/runtime"
 )
-
-// Relay Docker label keys the service-container cleanup filters on. They mirror
-// the unexported constants in internal/runtime/labels.go: this package cannot
-// import them, and the strict label set is the ownership contract, so the
-// literals are pinned by TestServiceContainerOwnedBy.
-const (
-	testLabelType   = "relay.type"
-	testLabelApp    = "relay.app"
-	testLabelNodeID = "relay.node_id"
-)
-
-// serviceContainerOwnedBy reports whether labels identify a service container
-// belonging to app on the given manager/node identity. Ownership is strict and
-// label-derived: relay.type must be exactly the Relay service type (the
-// Relay-owned service population), and both relay.app and relay.node_id must
-// match. A container with a foreign or missing type, another app, or another
-// node's identity is never selected, so cleanup cannot stop or remove an
-// unrelated container.
-func serviceContainerOwnedBy(labels map[string]string, app, nodeID string) bool {
-	if app == "" || nodeID == "" {
-		return false
-	}
-	return labels[testLabelType] == runtime.ContainerTypeService &&
-		labels[testLabelApp] == app &&
-		labels[testLabelNodeID] == nodeID
-}
 
 // TestServiceContainerOwnedBy pins the strict ownership predicate used by the
 // Docker integration cleanup. Matching a returned container by App or name alone

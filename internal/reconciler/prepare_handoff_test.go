@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -10,64 +12,6 @@ import (
 	"relay/internal/runtime"
 	"relay/internal/source"
 )
-
-// selectionSpyBuilder records the fingerprint and selection the reconciler
-// hands to the selection-aware Prepare. It implements BOTH Builder and the
-// optional selectionPreparer, so it stands in for the runtime Manager and lets a
-// test prove the reconciler passes through the identity it already computed.
-type selectionSpyBuilder struct {
-	plainCalls     int
-	selectionCalls int
-	gotFingerprint string
-	gotSelection   *source.Selection
-	gotName        string
-	// builtFingerprint, when non-empty, is returned as Prepared.Fingerprint
-	// instead of echoing the supplied value. It stands in for the snapshot-derived
-	// identity the real Manager returns, so a test can prove the reconciler
-	// records and seeds the BUILT identity rather than the pre-build scan.
-	builtFingerprint string
-}
-
-func (s *selectionSpyBuilder) Prepare(_ context.Context, fn app.App) (*runtime.Prepared, error) {
-	s.plainCalls++
-	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name}, nil
-}
-
-func (s *selectionSpyBuilder) PrepareWithFingerprintAndSelection(
-	_ context.Context,
-	fn app.App,
-	fingerprint string,
-	selection *source.Selection,
-) (*runtime.Prepared, error) {
-	s.selectionCalls++
-	s.gotName = fn.Name
-	s.gotFingerprint = fingerprint
-	s.gotSelection = selection
-	built := fingerprint
-	if s.builtFingerprint != "" {
-		built = s.builtFingerprint
-	}
-	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name, Fingerprint: built}, nil
-}
-
-func (s *selectionSpyBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
-}
-
-// RefreshRuntimeImageSelections and PublishPrepared complete the fenced seam so
-// the spy exercises the same deferred-prepare / fenced-publication pair as the
-// production Manager.
-func (s *selectionSpyBuilder) RefreshRuntimeImageSelections(context.Context) ([]string, error) {
-	return nil, nil
-}
-
-func (s *selectionSpyBuilder) PublishPrepared(
-	_ context.Context,
-	_ *runtime.Prepared,
-	publish func() error,
-) error {
-	return publish()
-}
 
 // TestReconcileHandsComputedFingerprintAndSelectionToBuilder is the live-rebuild
 // handoff regression: the reconciler computes each app's fingerprint and

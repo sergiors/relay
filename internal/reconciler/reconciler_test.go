@@ -1,12 +1,12 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
-	"context"
 	"log/slog"
 
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,74 +14,6 @@ import (
 	"relay/internal/runner"
 	"relay/internal/runtime"
 )
-
-var errBoom = contextCanceledSentinel{}
-
-type contextCanceledSentinel struct{}
-
-func (contextCanceledSentinel) Error() string { return "boom" }
-
-// Records Prepare calls and can be configured to fail or return a prepared
-// handle, without touching Docker or Redis.
-type fakeBuilder struct {
-	mu      sync.Mutex
-	prepCnt int
-	fail    bool
-}
-
-func (f *fakeBuilder) Prepare(ctx context.Context, fn app.App) (*runtime.Prepared, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.prepCnt++
-	if f.fail {
-		return nil, errBoom
-	}
-	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name}, nil
-}
-
-func (f *fakeBuilder) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string) error {
-	return nil
-}
-
-func (f *fakeBuilder) prepares() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.prepCnt
-}
-
-const template = "runtime: nodejs24.x\nevents:\n  - handler: index.hi\n    pattern:\n      event_name: [INSERT]\n"
-
-func writeFnDir(t *testing.T, root, name string) string {
-	t.Helper()
-	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", dir, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(template), 0o644); err != nil {
-		t.Fatalf("write template: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){}\n"), 0o644); err != nil {
-		t.Fatalf("write index: %v", err)
-	}
-	return dir
-}
-
-func initialFn(name, dir string) *runner.PreparedApp {
-	tmpl := mustParse(template)
-	return runner.NewPrepared(
-		app.App{Name: name, Dir: dir, Template: tmpl},
-		&runtime.Prepared{Name: name, Image: "img-" + name},
-		&fakeBuilder{},
-	)
-}
-
-func mustParse(s string) *app.Template {
-	t, err := app.ParseTemplate([]byte(s))
-	if err != nil {
-		panic(err)
-	}
-	return t
-}
 
 // A dir present on disk but not in the registry is built (Prepare called) and
 // added.
@@ -340,19 +272,6 @@ func TestReconcileAllDiscoversAndRemoves(t *testing.T) {
 	}
 }
 
-// waitForPrepare polls until the builder has recorded want prepare calls.
-func waitForPrepare(t *testing.T, b *fakeBuilder, want int) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if b.prepares() >= want {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("prepare calls = %d, want >= %d", b.prepares(), want)
-}
-
 // TestReconcileSameImageRetireSkipped verifies the Retire hook does not fire
 // when the rebuilt image reference equals the old one (a same-image
 // re-prepare, or an unavailable->available retry with a stable fingerprint):
@@ -383,15 +302,4 @@ func TestReconcileSameImageRetireSkipped(t *testing.T) {
 	if pf := reg.GetByName("same"); pf == nil || pf.Prepared() == nil || pf.Prepared().Image != "img-same" {
 		t.Fatalf("registry should serve the same image, got %+v", reg.GetByName("same"))
 	}
-}
-
-// fixedImageBuilder always returns the same image reference.
-type fixedImageBuilder struct{ image string }
-
-func (b *fixedImageBuilder) Prepare(_ context.Context, fn app.App) (*runtime.Prepared, error) {
-	return &runtime.Prepared{Name: fn.Name, Image: b.image}, nil
-}
-
-func (b *fixedImageBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
 }

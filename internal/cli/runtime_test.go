@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -5,8 +7,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/urfave/cli/v3"
 
 	"relay/internal/runtime"
 	"relay/internal/state"
@@ -17,32 +17,12 @@ import (
 // failures propagate honestly, and the renderers' observable output/status
 // rules are pinned on fixtures.
 
-// flattened collapses all whitespace runs to single spaces, so assertions on
-// tabwriter-rendered tables stay independent of column padding.
-func flattened(text string) string {
-	return strings.Join(strings.Fields(text), " ")
-}
-
 // runRuntime runs one `relay runtime ...` invocation against the default
 // fixture and returns its captured stdout and the command error.
 func runRuntime(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	out, _, err := runCLI(t, "", append([]string{"runtime"}, args...)...)
 	return out, err
-}
-
-// requireExitCode2 pins that a usage error is the cli.Exit(msg, 2) form: the
-// message is exactly what cmd/main.go would print and the exit code is the
-// usage-error code, not a generic failure.
-func requireExitCode2(t *testing.T, err error, wantMessage string) {
-	t.Helper()
-	if err == nil || err.Error() != wantMessage {
-		t.Fatalf("err = %v, want %q", err, wantMessage)
-	}
-	var coder cli.ExitCoder
-	if !errors.As(err, &coder) || coder.ExitCode() != 2 {
-		t.Fatalf("err = %v (%T), want a cli.Exit code 2 usage error", err, coder)
-	}
 }
 
 // TestRuntimeBareInvocationShowsSubcommandHelp pins the namespace command: a
@@ -375,22 +355,6 @@ func TestRuntimeCheckStatusClassification(t *testing.T) {
 			}
 		})
 	}
-}
-
-// pinnedCLI and otherDigestCLI are shape-valid digest fixtures for renderer
-// unit tests (the CLI package has no runtime-package digest helper).
-var (
-	pinnedCLI      = "sha256:" + strings.Repeat("a", 64)
-	otherDigestCLI = "sha256:" + strings.Repeat("b", 64)
-)
-
-// abbreviatedDigest returns the display-only abbreviation of a valid digest:
-// "sha256:" plus the first 12 hex characters — the exact cell `runtime ls`,
-// `runtime check`, and `runtime update --all` print unless --no-trunc is given.
-// The length is spelled out (never taken from the production helper) so a
-// change to the displayed width fails these tests loudly.
-func abbreviatedDigest(digest string) string {
-	return digest[:len("sha256:")+12]
 }
 
 // TestRuntimeDigestForDisplayPassesThroughSpecialAndNonDigestValues pins the

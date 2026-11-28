@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -377,43 +379,6 @@ func TestManagerDependencyFingerprintFoldWithSelection(t *testing.T) {
 	}
 }
 
-// expectedPinnedDependencyRef derives the content-addressed dependency image
-// reference an app CURRENTLY resolves to under a selection, with the exact
-// production helpers (lookup -> engine Plan -> snapshot ->
-// dependencyFingerprintFrom). It fails the test when the app declares no
-// dependency layer.
-func expectedPinnedDependencyRef(t *testing.T, fn app.App, sel imageSelection) string {
-	t.Helper()
-	if fn.Template == nil {
-		t.Fatalf("function %q has no template", fn.Name)
-	}
-	spec, err := lookup(fn.Template.Runtime)
-	if err != nil {
-		t.Fatalf("lookup %q: %v", fn.Template.Runtime, err)
-	}
-	eng, err := engineFor(spec)
-	if err != nil {
-		t.Fatalf("engine for %q: %v", fn.Template.Runtime, err)
-	}
-	p, err := eng.Plan(spec, fn.Dir, templateHandlers(fn))
-	if err != nil {
-		t.Fatalf("plan %q: %v", fn.Name, err)
-	}
-	if p.Deps.IsZero() {
-		t.Fatalf("function %q declares no dependency layer", fn.Name)
-	}
-	snap, err := snapshotDependency(fn.Dir, p.Deps)
-	if err != nil {
-		t.Fatalf("snapshot %q: %v", fn.Name, err)
-	}
-	defer snap.release()
-	fp, err := dependencyFingerprintFrom(arch, platform, spec, p.Deps, snap, sel)
-	if err != nil {
-		t.Fatalf("dependency fingerprint %q: %v", fn.Name, err)
-	}
-	return depImageRef(fp)
-}
-
 // capturedBuild records one POST /build the scripted daemon observed: the
 // tagged image, the query parameters (explicit target platform and label JSON),
 // and the full context tar (the rendered Dockerfile).
@@ -584,49 +549,6 @@ func newSelectionManager(t *testing.T, cl *client.Client, selections []RuntimeIm
 		tweak(m)
 	}
 	return m
-}
-
-// nodeHandlerFixture stages a dependency-less Node handler app: template.yaml
-// parsed exactly as the loader would produce it (so the handler participates in
-// planning) plus the index.js source.
-func nodeHandlerFixture(t *testing.T, name string) (string, app.App) {
-	t.Helper()
-	dir := t.TempDir()
-	templateYAML := "runtime: nodejs24.x\nevents:\n  - handler: index.handler\n    pattern:\n      status: [COMPLETED]\n"
-	writeFixtureFile(t, dir, "template.yaml", templateYAML)
-	tmpl, err := app.ParseTemplate([]byte(templateYAML))
-	if err != nil {
-		t.Fatalf("parse template: %v", err)
-	}
-	writeNodeTestFile(t, dir, "index.js", "export function handler(event, context) { return 1; }\n")
-	return dir, app.App{Name: name, Dir: dir, Template: tmpl}
-}
-
-// writeFixtureFile writes one fixture file into dir, failing the test on error.
-func writeFixtureFile(t *testing.T, dir, name, content string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
-	}
-}
-
-// pythonHandlerFixture stages a Python handler app; withRequirements adds the
-// dependency manifest so the app declares a dependency layer. The template is
-// parsed exactly as the loader would produce it, so its handlers participate in
-// planning.
-func pythonHandlerFixture(t *testing.T, dir, name string, withRequirements bool) app.App {
-	t.Helper()
-	templateYAML := "runtime: python3.14\nevents:\n  - handler: handler.run\n    pattern:\n      status: [COMPLETED]\n"
-	writeFixtureFile(t, dir, "template.yaml", templateYAML)
-	tmpl, err := app.ParseTemplate([]byte(templateYAML))
-	if err != nil {
-		t.Fatalf("parse template: %v", err)
-	}
-	writeFixtureFile(t, dir, "handler.py", "def run(event, context):\n    print('ok')\n")
-	if withRequirements {
-		writeFixtureFile(t, dir, "requirements.txt", "six==1.16.0\n")
-	}
-	return app.App{Name: name, Dir: dir, Template: tmpl}
 }
 
 // preparePinned runs Prepare on a fresh scripted daemon/manager scenario and

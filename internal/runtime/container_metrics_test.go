@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -29,19 +31,9 @@ func stateLabels(name, state string) []metrics.Label {
 	return []metrics.Label{{Name: "app", Value: name}, {Name: "state", Value: state}}
 }
 
-// acquireLabels is the app+outcome label set for a runtime acquire read.
-func acquireLabels(name, outcome string) []metrics.Label {
-	return []metrics.Label{{Name: "app", Value: name}, {Name: "outcome", Value: outcome}}
-}
-
 // gauge reads a labeled runtime gauge.
 func gauge(reg *metrics.Registry, name string, labels []metrics.Label) int64 {
 	return int64(reg.GaugeLabels(name, labels))
-}
-
-// counters is a convenience snapshot of the acquire/discard counters for fn.
-func acquireCount(reg *metrics.Registry, fn, outcome string) int64 {
-	return reg.CounterLabels(metrics.MetricRuntimeContainerAcquires, acquireLabels(fn, outcome))
 }
 
 func discardCount(reg *metrics.Registry, fn, reason string) int64 {

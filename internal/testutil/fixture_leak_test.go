@@ -1,186 +1,25 @@
-// Fixture-build leak-check helpers for the runner suite, shared by the
-// integration-tagged no-leak contract tests. They are deliberately NOT behind
-// the integration tag: the bounded-poll verdict is daemon-independent (its
-// container reads are behind a lister seam), so its contract is unit-tested
-// without a daemon, while the client wrapper carries the real read.
-package runner
+// Contract suite for the shared fail-closed fixture leak-check verdict in
+// this package. It was previously duplicated verbatim as the unit-scoped
+// contract tests of internal/runtime and internal/runner (each testing its
+// own copy of the helpers); the implementations are now consolidated in
+// testutil, so these identical assertions live here exactly once, against the
+// single shared implementation. fixtureLeakPollInterval preserves the finer
+// of the two historical retry cadences; every assertion holds for either.
+package testutil
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/moby/moby/client"
 )
 
-// awaitNoFixtureIntermediate polls (bounded) until a successful daemon read
-// resolves whether any container whose command carries nonce exists, returning
-// the observed matches and, when the daemon could not be read at all, its
-// error. It is the leak check behind the no-leak fixture-build tests.
-//
-// Verdict semantics are fail-closed:
-//
-//   - a successful read with matches returns them immediately: nonce matches
-//     are terminal state (the nonce is unique per build and nothing removes a
-//     just-built leak), so a regression fails fast instead of paying the
-//     window;
-//   - a successful read with no matches returns (nil, nil) — the only verdict
-//     that lets a caller pass. "No leak" is a positive observation, never an
-//     inference from unreadable silence;
-//   - container-read failures never satisfy the wait: they are retried until
-//     the window elapses, and if no read ever succeeds the last error is
-//     returned for the caller to fail on, so an unobservable daemon cannot
-//     masquerade as clean;
-//   - every read is issued with a context bounded by min(parent deadline, this
-//     window) and canceled after the attempt. The read is synchronous and MUST
-//     honor its context — the real ContainerList does. WithDeadline signals
-//     cancellation at the bound but cannot preempt a read that ignores it;
-//     the guard is that any result such a read still returns is gated once it
-//     returns on the same effective bound (the window, or an earlier parent
-//     deadline) AND on parent termination, and anything obtained after either
-//     is rejected — so a late read can never deliver a passing verdict,
-//     though only a context-honoring read is prevented from stalling the
-//     caller past the stated timeout.
-func awaitNoFixtureIntermediate(ctx context.Context, cli *client.Client, nonce string, timeout time.Duration) ([]string, error) {
-	return awaitFixtureListVerdict(ctx, timeout, func(readCtx context.Context) ([]string, error) {
-		list, err := cli.ContainerList(readCtx, client.ContainerListOptions{All: true})
-		if err != nil {
-			return nil, err
-		}
-		var matched []string
-		for _, c := range list.Items {
-			if strings.Contains(c.Command, nonce) {
-				matched = append(matched, fmt.Sprintf("id=%s command=%q", c.ID[:12], c.Command))
-			}
-		}
-		return matched, nil
-	})
-}
-
-// fixtureListPollInterval is the delay between container reads while the leak
-// check window is open. The first read is immediate; subsequent in-window
-// failures wait this long (clamped to the remaining window) between retries.
-const fixtureListPollInterval = 50 * time.Millisecond
-
-// fixtureWindowClosed is the leak-check window's single boundary predicate:
-// a read result is unobservable-in-window (rejected) exactly when the window
-// deadline has been reached, inclusive — now == deadline is closed, anything
-// strictly before is an in-window observation. Being a pure comparison, both
-// inclusive-boundary sides are unit-testable without wall-clock or sleeps.
-func fixtureWindowClosed(now, deadline time.Time) bool {
-	return !now.Before(deadline)
-}
-
-// awaitFixtureListVerdict is the daemon-independent core of the leak check:
-// it polls read until it yields a successful IN-WINDOW verdict or the window
-// elapses. A nil error is always a verdict — non-nil matches fail the caller,
-// nil matches pass it — and verdicts are only ever read from the window's
-// inside:
-//
-//   - each read is issued with a context whose deadline IS the window edge
-//     via WithDeadline(parent, window deadline) — the earlier of the two when
-//     the parent has one — and canceled as soon as the attempt returns. The
-//     read is synchronous and MUST honor its context (the real Docker
-//     ContainerList does): WithDeadline signals cancellation at the window
-//     edge but cannot preempt a read that ignores it — the guard against such
-//     a read is the late-result rejection below, which applies once it
-//     returns;
-//   - any result is rejected once it arrives outside the EFFECTIVE bound —
-//     the window edge or an earlier parent deadline — or after the parent
-//     context ended: a read that went past its bounded context must not
-//     deliver a passing verdict by outliving either. Matches — and any read
-//     error — stay visible through the returned error;
-//   - a read error is never a verdict: the poll retries it with context-aware
-//     waits, and only when the window closes without a single in-window
-//     successful read does it surface that for the caller to fail closed on.
-//
-// The read runs on the calling goroutine only.
-func awaitFixtureListVerdict(parent context.Context, timeout time.Duration, read func(context.Context) ([]string, error)) ([]string, error) {
-	const windowClosed = "no in-window container read: the fixture leak-check window elapsed"
-	deadline := time.Now().Add(timeout)
-	// The binding bound is the EFFECTIVE deadline: the earlier of this window
-	// and any parent deadline — exactly what the read context carries — and
-	// the parent ending (canceled or past its own deadline) ends the check as
-	// well. WithDeadline applies the bound to every read's context, and every
-	// RESULT is gated on the same effective bound identically, so a
-	// successful-looking result can never be accepted from outside it.
-	effective := deadline
-	if pDeadline, ok := parent.Deadline(); ok && pDeadline.Before(deadline) {
-		effective = pDeadline
-	}
-	var lastReadErr error // most recent in-window read failure, folded into the final window error
-	for {
-		if fixtureWindowClosed(time.Now(), effective) {
-			if lastReadErr != nil {
-				return nil, fmt.Errorf("%s (last read error: %w)", windowClosed, lastReadErr)
-			}
-			return nil, errors.New(windowClosed)
-		}
-
-		// WithDeadline(parent, deadline) is the helper window edge itself —
-		// no sampled-remaining step to drift it — and automatically keeps an
-		// earlier parent deadline when one exists. The cancel is
-		// unconditional so an abandoned read's context never outlives its
-		// attempt.
-		readCtx, cancel := context.WithDeadline(parent, deadline)
-		matched, err := read(readCtx)
-		cancel()
-
-		// Gate the just-obtained result against the SAME effective bound the
-		// read context carries, and against parent termination (canceled or
-		// past its own deadline): a read that went past its bounded context
-		// and returned afterward gets its result rejected here — never a
-		// passing verdict; matches — and any read error — stay visible
-		// through the returned error.
-		if parentErr := parent.Err(); parentErr != nil || fixtureWindowClosed(time.Now(), effective) {
-			if len(matched) > 0 {
-				if err != nil {
-					return nil, fmt.Errorf("read result rejected as unobservable-in-window, reporting %d matching container(s) (last read error: %w): %v", len(matched), err, matched)
-				}
-				return nil, fmt.Errorf("read result rejected as unobservable-in-window, reporting %d matching container(s): %v", len(matched), matched)
-			}
-			if parentErr != nil {
-				return nil, fmt.Errorf("no in-window container read before the parent context ended: %w", parentErr)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("%s (last read error: %w)", windowClosed, err)
-			}
-			return nil, errors.New(windowClosed)
-		}
-		if err == nil {
-			return matched, nil
-		}
-		lastReadErr = err
-
-		// An in-window read failure is not a verdict: retry until the window
-		// closes. The pre-read remaining window is stale here — this read
-		// consumed part of it — so recompute; the gate above guarantees time
-		// is left, and stopping explicitly when none remains keeps the retry
-		// from sleeping past the window edge.
-		remaining := time.Until(effective)
-		if remaining <= 0 {
-			return nil, fmt.Errorf("%s (last read error: %w)", windowClosed, lastReadErr)
-		}
-		wait := fixtureListPollInterval
-		if remaining < wait {
-			wait = remaining
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-parent.Done():
-			timer.Stop()
-			return nil, fmt.Errorf("container list interrupted: %w", parent.Err())
-		case <-timer.C:
-		}
-	}
-}
+const fixtureLeakPollInterval = 25 * time.Millisecond
 
 func TestAwaitFixtureListVerdictCleanObservationPassesImmediately(t *testing.T) {
 	reads := 0
-	leaked, err := awaitFixtureListVerdict(context.Background(), 5*time.Second, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 5*time.Second, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		reads++
 		return nil, nil
 	})
@@ -198,7 +37,7 @@ func TestAwaitFixtureListVerdictCleanObservationPassesImmediately(t *testing.T) 
 func TestAwaitFixtureListVerdictLeakObservationFailsFastWithMatches(t *testing.T) {
 	reads := 0
 	want := []string{`id=0123456789ab command="/bin/sh -c '#(nop) ' 'CMD []'"`}
-	leaked, err := awaitFixtureListVerdict(context.Background(), 5*time.Second, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 5*time.Second, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		reads++
 		return want, nil
 	})
@@ -214,10 +53,11 @@ func TestAwaitFixtureListVerdictLeakObservationFailsFastWithMatches(t *testing.T
 }
 
 func TestAwaitFixtureListVerdictFailsClosedWhenReadsNeverSucceed(t *testing.T) {
-	// The window closes while every read failed: the wait must surface an
-	// error, not a nil matches slice that reads as "no leak".
+	// The window closes while every read failed: the check must surface an
+	// error for the caller to fail on, not a nil matches slice that reads as
+	// "no leak".
 	reads := 0
-	leaked, err := awaitFixtureListVerdict(context.Background(), 80*time.Millisecond, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 80*time.Millisecond, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		reads++
 		return nil, errors.New("daemon unreachable")
 	})
@@ -234,12 +74,12 @@ func TestAwaitFixtureListVerdictFailsClosedWhenReadsNeverSucceed(t *testing.T) {
 
 func TestAwaitFixtureListVerdictRetriesAfterFailedReads(t *testing.T) {
 	// A failed read is never a verdict: the wait must keep polling until a
-	// successful read resolves clean or leak. Both continuations are pinned so
-	// a future change that stops on the first error or treats it as clean
-	// fails here.
+	// successful in-window read resolves clean or leak. Both continuations are
+	// pinned so a future change that stops on the first error or treats it as
+	// clean fails here.
 	t.Run("error then clean", func(t *testing.T) {
 		reads := 0
-		leaked, err := awaitFixtureListVerdict(context.Background(), 5*time.Second, func(context.Context) ([]string, error) {
+		leaked, err := AwaitFixtureListVerdict(context.Background(), 5*time.Second, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 			reads++
 			if reads == 1 {
 				return nil, errors.New("daemon unreachable")
@@ -255,7 +95,7 @@ func TestAwaitFixtureListVerdictRetriesAfterFailedReads(t *testing.T) {
 	})
 	t.Run("error then leak", func(t *testing.T) {
 		reads := 0
-		leaked, err := awaitFixtureListVerdict(context.Background(), 5*time.Second, func(context.Context) ([]string, error) {
+		leaked, err := AwaitFixtureListVerdict(context.Background(), 5*time.Second, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 			reads++
 			if reads == 1 {
 				return nil, errors.New("daemon unreachable")
@@ -283,7 +123,7 @@ func TestAwaitFixtureListVerdictBoundsStalledReadsToTheWindow(t *testing.T) {
 	var gotDeadline bool
 	reads := 0
 	start := time.Now()
-	leaked, err := awaitFixtureListVerdict(context.Background(), timeout, func(readCtx context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), timeout, fixtureLeakPollInterval, func(readCtx context.Context) ([]string, error) {
 		reads++
 		if dl, ok := readCtx.Deadline(); ok {
 			gotDeadline = dl.Before(time.Now().Add(10 * time.Second))
@@ -323,7 +163,7 @@ func TestAwaitFixtureListVerdictRejectsALateCleanRead(t *testing.T) {
 	const timeout = 80 * time.Millisecond
 	reads := 0
 	start := time.Now()
-	leaked, err := awaitFixtureListVerdict(context.Background(), timeout, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), timeout, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		reads++
 		<-time.After(150 * time.Millisecond) // ignores its bounded context
 		return nil, nil                      // late, clean-looking
@@ -346,7 +186,7 @@ func TestAwaitFixtureListVerdictKeepsALateLeakVisibleAsFailure(t *testing.T) {
 	// A late read reporting matches can never pass either — the result is
 	// rejected — but the matches stay visible in the returned error so the
 	// leak is diagnosable rather than silently swallowed by the timeout.
-	leaked, err := awaitFixtureListVerdict(context.Background(), 80*time.Millisecond, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 80*time.Millisecond, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		<-time.After(150 * time.Millisecond) // ignores its bounded context
 		return []string{`id=0123456789ab command="late leak"`}, nil
 	})
@@ -358,43 +198,11 @@ func TestAwaitFixtureListVerdictKeepsALateLeakVisibleAsFailure(t *testing.T) {
 	}
 }
 
-func TestAwaitFixtureListVerdictStopsPollingWhenParentIsCanceled(t *testing.T) {
-	// The retry wait must be context-aware: with the parent already canceled,
-	// the first read fails and the wait must end the check immediately instead
-	// of sleeping out the window.
-	parent, cancel := context.WithCancel(context.Background())
-	cancel()
-	reads := 0
-	start := time.Now()
-	leaked, err := awaitFixtureListVerdict(parent, 5*time.Second, func(readCtx context.Context) ([]string, error) {
-		reads++
-		select {
-		case <-readCtx.Done():
-			// A canceled parent cancels the read context too.
-			return nil, readCtx.Err()
-		case <-time.After(5 * time.Second):
-			return nil, nil
-		}
-	})
-	if err == nil {
-		t.Fatal("a parent-canceled check must fail, not pass")
-	}
-	if leaked != nil {
-		t.Fatalf("leaked = %v, want nil", leaked)
-	}
-	if reads != 1 {
-		t.Fatalf("read issued %d times after parent cancellation, want 1: the retry wait must honor parent.Done", reads)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("the check ran for %v after an already-canceled parent", elapsed)
-	}
-}
-
 // TestAwaitFixtureListVerdictPerReadBoundaries pins the read-context boundary
 // contract deterministically: WithDeadline(parent, window) gives every read A
 // deadline that is exactly the earlier of the two (pinned by Time.Equal
 // against the parent's, no wall-clock slop), and the window's closure is an
-// inclusive boundary pinned by the pure fixtureWindowClosed predicate — a
+// inclusive boundary pinned by the pure FixtureWindowClosed predicate — a
 // result at the deadline instant is rejected, one nanosecond before is an
 // in-window observation — with no sleeps or live timing windows.
 func TestAwaitFixtureListVerdictPerReadBoundaries(t *testing.T) {
@@ -411,7 +219,7 @@ func TestAwaitFixtureListVerdictPerReadBoundaries(t *testing.T) {
 		reads := 0
 		var firstReadDeadline time.Time
 		var gotDeadline bool
-		leaked, err := awaitFixtureListVerdict(parent, 10*time.Second, func(readCtx context.Context) ([]string, error) {
+		leaked, err := AwaitFixtureListVerdict(parent, 10*time.Second, fixtureLeakPollInterval, func(readCtx context.Context) ([]string, error) {
 			reads++
 			if dl, ok := readCtx.Deadline(); ok {
 				firstReadDeadline = dl
@@ -441,10 +249,10 @@ func TestAwaitFixtureListVerdictPerReadBoundaries(t *testing.T) {
 		// instant as unobservable-in-window and one nanosecond before as an
 		// in-window observation.
 		deadline := time.Now()
-		if !fixtureWindowClosed(deadline, deadline) {
+		if !FixtureWindowClosed(deadline, deadline) {
 			t.Fatal("a result returned exactly at the window deadline must be classified closed (late/rejected), not in-window")
 		}
-		if fixtureWindowClosed(deadline.Add(-time.Nanosecond), deadline) {
+		if FixtureWindowClosed(deadline.Add(-time.Nanosecond), deadline) {
 			t.Fatal("a result returned one nanosecond before the deadline must be classified in-window")
 		}
 	})
@@ -455,7 +263,7 @@ func TestAwaitFixtureListVerdictKeepsALateMatchAndErrorDiagnosable(t *testing.T)
 	// error in the returned diagnostic rather than dropping it: the matches
 	// make the check fail either way, and the read error must survive for the
 	// operator.
-	leaked, err := awaitFixtureListVerdict(context.Background(), 80*time.Millisecond, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 80*time.Millisecond, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		<-time.After(150 * time.Millisecond) // ignores its bounded context
 		return []string{`id=0123456789ab command="late leak"`}, errors.New("daemon unreachable mid-read")
 	})
@@ -473,6 +281,39 @@ func TestAwaitFixtureListVerdictKeepsALateMatchAndErrorDiagnosable(t *testing.T)
 	}
 }
 
+// TestAwaitFixtureListVerdictStopsPollingWhenParentIsCanceled verifies that
+// the retry wait must be context-aware: with the parent already canceled, the
+// first read fails and the wait must end the check immediately instead of
+// sleeping out the window.
+func TestAwaitFixtureListVerdictStopsPollingWhenParentIsCanceled(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	cancel()
+	reads := 0
+	start := time.Now()
+	leaked, err := AwaitFixtureListVerdict(parent, 5*time.Second, fixtureLeakPollInterval, func(readCtx context.Context) ([]string, error) {
+		reads++
+		select {
+		case <-readCtx.Done():
+			// A canceled parent cancels the read context too.
+			return nil, readCtx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, nil
+		}
+	})
+	if err == nil {
+		t.Fatal("a parent-canceled check must fail, not pass")
+	}
+	if leaked != nil {
+		t.Fatalf("leaked = %v, want nil", leaked)
+	}
+	if reads != 1 {
+		t.Fatalf("read issued %d times after parent cancellation, want 1: the retry wait must honor parent.Done", reads)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the check ran for %v after an already-canceled parent", elapsed)
+	}
+}
+
 // TestAwaitFixtureListVerdictRejectsCleanAfterParentEnded pins the
 // effective-bound gate: a result is rejected whenever the parent context has
 // ended — canceled or past its own deadline — even when the read ignored its
@@ -484,7 +325,7 @@ func TestAwaitFixtureListVerdictRejectsCleanAfterParentEnded(t *testing.T) {
 	t.Run("already-canceled parent, context-ignoring clean read", func(t *testing.T) {
 		parent, cancel := context.WithCancel(context.Background())
 		cancel()
-		leaked, err := awaitFixtureListVerdict(parent, 5*time.Second, func(context.Context) ([]string, error) {
+		leaked, err := AwaitFixtureListVerdict(parent, 5*time.Second, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 			// Ignores its context: returns a clean-looking result although
 			// the parent was already canceled before the read was issued.
 			return nil, nil
@@ -509,7 +350,7 @@ func TestAwaitFixtureListVerdictRejectsCleanAfterParentEnded(t *testing.T) {
 			cancel()
 			close(release)
 		}()
-		leaked, err := awaitFixtureListVerdict(parent, time.Minute, func(context.Context) ([]string, error) {
+		leaked, err := AwaitFixtureListVerdict(parent, time.Minute, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 			close(started)
 			<-release
 			// A clean-looking result, but obtained strictly after the parent
@@ -537,7 +378,7 @@ func TestAwaitFixtureListVerdictRejectsCleanAfterParentEnded(t *testing.T) {
 // wall-clock comparison.
 func TestAwaitFixtureListVerdictStopsRetryingAtTheWindow(t *testing.T) {
 	reads := 0
-	leaked, err := awaitFixtureListVerdict(context.Background(), 500*time.Millisecond, func(context.Context) ([]string, error) {
+	leaked, err := AwaitFixtureListVerdict(context.Background(), 500*time.Millisecond, fixtureLeakPollInterval, func(context.Context) ([]string, error) {
 		reads++
 		if reads == 1 {
 			// Consume most of the window, then fail inside it.

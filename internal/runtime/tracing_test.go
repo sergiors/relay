@@ -1,58 +1,20 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"relay/internal/observability/tracing"
 )
-
-// spanRecorder pairs the in-memory exporter with the provider so tests can
-// force-flush before reading. It installs the provider through the production
-// Setup seam (restoring globals on cleanup); runtime package tests are not
-// parallel, so the global swap is race-free.
-type spanRecorder struct {
-	exp      *tracetest.InMemoryExporter
-	provider *tracing.Provider
-}
-
-func withSpanRecorder(t *testing.T) *spanRecorder {
-	t.Helper()
-	// The production Setup honors OTEL_SDK_DISABLED; clear it so an ambient
-	// value in the test environment cannot disable the injected exporter.
-	t.Setenv("OTEL_SDK_DISABLED", "")
-	prev := otel.GetTracerProvider()
-	prevProp := otel.GetTextMapPropagator()
-	exp := tracetest.NewInMemoryExporter()
-	provider, err := tracing.Setup(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), tracing.WithExporter(exp))
-	if err != nil {
-		t.Fatalf("tracing.Setup: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = provider.Shutdown(context.Background())
-		otel.SetTracerProvider(prev)
-		otel.SetTextMapPropagator(prevProp)
-	})
-	return &spanRecorder{exp: exp, provider: provider}
-}
-
-func (r *spanRecorder) spans(t *testing.T) tracetest.SpanStubs {
-	t.Helper()
-	if err := r.provider.ForceFlush(context.Background()); err != nil {
-		t.Fatalf("ForceFlush: %v", err)
-	}
-	return r.exp.GetSpans()
-}
 
 func spanNames(spans tracetest.SpanStubs) []string {
 	out := make([]string, 0, len(spans))

@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -10,24 +12,6 @@ import (
 
 	"relay/internal/testutil"
 )
-
-// writeStageDir creates a git staging directory (app.StagingPrefix) directly
-// under root with a valid template, mirroring what internal/git/materialize.go
-// briefly does via os.MkdirTemp(dst, ".sync-*") while copying an app in.
-func writeStageDir(t *testing.T, root, name string) string {
-	t.Helper()
-	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir stage %s: %v", dir, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(template), 0o644); err != nil {
-		t.Fatalf("write stage template: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){}\n"), 0o644); err != nil {
-		t.Fatalf("write stage index: %v", err)
-	}
-	return dir
-}
 
 // TestAppForPathIgnoresStagingDir pins the event-mapping filter: a path
 // under a Relay-owned staging directory never maps to an app name, so no

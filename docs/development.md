@@ -29,24 +29,79 @@ Run formatting, static analysis, and tests with the repository's Makefile:
 ```sh
 make fmt
 make vet
+make test
 make test-unit
-make test-unit-race
+make test-race
 make test-integration
 make test-integration-race
+make test-e2e
+make test-e2e-race
 make test-all
-make test-race
 ```
 
-`make test-unit` runs `go test ./...`; `make test-unit-race` runs the same unit
-suite with the race detector. Integration targets use the `integration` build
-tag and a 20-minute timeout. `make test-all` runs unit and integration tests,
-and `make test-race` runs both suites with the race detector. Formatting uses
-`go fmt ./...`, and vet runs `go vet ./...`.
+`make test` and `make test-unit` run the fast, unit-only suite. `make test-race`
+runs that suite with the race detector. Integration and E2E targets select
+packages dynamically from test files carrying their respective positive
+`integration` or `e2e` build tag; each package has a 20-minute timeout.
+`make test-all` runs unit, integration, and E2E tests without the race detector.
+`make test-integration-race` and `make test-e2e-race` run the corresponding
+tagged suites with the race detector. `GOTEST` can replace the Go test command
+(for example, `make test-integration GOTEST="go test -json"`), and `GOCACHE`
+can select the Go build cache. Formatting uses `go fmt ./...`, and vet runs
+`go vet ./...`.
 
-Unit tests require only Go. Integration tests require PostgreSQL
-(`TEST_DATABASE_URL`, defaulting to the CI DSN), Redis (`REDIS_TEST_ADDR`,
-defaulting to `localhost:6379`), Docker, Node 24+, Python 3.14+, and Git. The
-integration suite fails if a required dependency is unavailable.
+Unit tests stay beside implementation. In mixed packages, unit test files are
+excluded from tagged builds with `!integration && !e2e`; shared test helpers
+remain available to both. Integration and E2E package selection is discovered
+from positive build tags, not hand-maintained test-name or package lists. New
+black-box tests should go under `tests/integration/<area>` or
+`tests/e2e/<area>` where practical. Existing package-local E2E tests remain
+where they depend on private CLI fixtures, runtime manager state, or discovery
+lifecycle details. The runner's Redis delivery tests use fake executors and
+remain integration tests, not real-app E2E.
+
+Unit tests require Go only. Integration tests fail if a required dependency is
+unavailable: PostgreSQL (`TEST_DATABASE_URL`, defaulting to the CI DSN), Redis
+(`REDIS_TEST_ADDR`, defaulting to `localhost:6379`), Docker, Node 24+, Python
+3.14+, and Git. E2E dependencies vary by package: CLI and discovery E2E tests
+use PostgreSQL but do not require Docker; runtime E2E tests require a reachable
+Docker daemon. The complete `test-e2e` target requires PostgreSQL and Docker.
+
+The control-network E2E case must run inside a Linux Docker container, not as a
+host Go process. `make test-e2e` and `make test-e2e-race` run it in
+`golang:1.27`, mounting the project and Docker socket; the test container must
+keep Docker's default container-ID hostname (do not pass `--hostname`). Running
+the Make targets from local DinD CI or the GitHub Ubuntu integration job
+provides this setup.
+
+The local CI runner is available through Make:
+
+```sh
+make ci-local-unit
+make ci-local-python
+make ci-local-node
+make ci-local-integration
+make ci-local-e2e
+make ci-local
+make ci-local-full
+```
+
+Unit, Python, and Node-only commands do not start Docker-in-Docker, PostgreSQL,
+or Redis. Integration commands start PostgreSQL and Redis; E2E commands start
+PostgreSQL. Complete CI commands start both services. The runner starts its
+private Docker daemon only for Docker-backed suites. The standard `ci-local`
+mirrors pull-request CI, including
+unit race tests and normal integration/E2E tests. `ci-local-full` additionally
+runs integration and E2E race suites. `make ci-local-down` stops the local
+services while preserving caches. `make ci-local-clean` removes only this
+Compose project's containers and named volumes, including its private Docker
+image/build cache; it does not prune or affect the host Docker daemon.
+`GOTEST` also passes through the local Compose runner; for JSON output use
+`make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.
+
+GitHub's regular CI workflow runs on pushes to `main` and pull requests. The
+full integration/E2E race suites run separately on the weekly schedule or when
+the `Integration race tests` workflow is manually dispatched.
 
 The public handler libraries are independently managed and have no monorepo
 workspace. They are optional for Relay's execution, but should be normal

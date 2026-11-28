@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -90,13 +92,4 @@ func TestAppCommandHelp(t *testing.T) {
 			t.Fatalf("%v: stdout missing %q:\n%s", c.args, c.want, out)
 		}
 	}
-}
-
-// normWS collapses runs of whitespace (including newlines) in s to single
-// spaces, so tabwriter column padding changes from label-length edits do not
-// break assertions that care about label/value content rather than alignment.
-// Exact-alignment contract anchors are kept in the dedicated render tests
-// (e.g. TestPrintStats).
-func normWS(s string) string {
-	return strings.Join(strings.Fields(s), " ")
 }

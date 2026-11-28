@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package discovery
 
 import (
@@ -17,19 +19,6 @@ func routable(app, service, host, path, addr string, hostPort int) routableEndpo
 	}
 }
 
-// onlyRouter returns the sole router and its identifier.
-func onlyRouter(t *testing.T, cfg traefikConfig) (string, traefikRouter) {
-	t.Helper()
-	if len(cfg.HTTP.Routers) != 1 {
-		t.Fatalf("routers = %v, want exactly one", cfg.HTTP.Routers)
-	}
-	for id, router := range cfg.HTTP.Routers {
-		return id, router
-	}
-	t.Fatal("unreachable: no routers but one was iterated")
-	return "", traefikRouter{}
-}
-
 // routerForRule returns the unique router carrying the exact rule.
 func routerForRule(t *testing.T, cfg traefikConfig, rule string) traefikRouter {
 	t.Helper()
@@ -46,14 +35,6 @@ func routerForRule(t *testing.T, cfg traefikConfig, rule string) traefikRouter {
 			rule, matches, cfg.HTTP.Routers)
 	}
 	return found
-}
-
-func serverURLs(svc traefikService) []string {
-	urls := make([]string, len(svc.LoadBalancer.Servers))
-	for i, server := range svc.LoadBalancer.Servers {
-		urls[i] = server.URL
-	}
-	return urls
 }
 
 // conflictSummaries flattens conflicts to comparable strings preserving the

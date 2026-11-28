@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -98,16 +100,6 @@ func (f *otelExecuteFixture) lastFrameEnv() map[string]string {
 		return nil
 	}
 	return f.cs[len(f.cs)-1].lastEnv()
-}
-
-// hasEntry reports whether a K=V slice carries the exact name=value entry.
-func hasEntry(entries []string, want string) bool {
-	for _, entry := range entries {
-		if entry == want {
-			return true
-		}
-	}
-	return false
 }
 
 // hasName reports whether a K=V slice carries the given variable name.

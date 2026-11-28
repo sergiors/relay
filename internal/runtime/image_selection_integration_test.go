@@ -11,7 +11,6 @@ package runtime
 
 import (
 	"context"
-	"runtime"
 	"testing"
 	"time"
 
@@ -75,17 +74,6 @@ func assertPinnedImageLabels(
 	}
 	if labels[labelProvenancePlatform] != platform {
 		t.Errorf("relay.provenance.platform = %q, want the explicit target %q", labels[labelProvenancePlatform], platform)
-	}
-}
-
-// assertBuiltPlatform pins the explicit build target on a REAL image: Linux at
-// the architecture the worker resolves (on this suite's linux/arm64 daemon that
-// is exactly linux/arm64).
-func assertBuiltPlatform(t *testing.T, osName, architecture string) {
-	t.Helper()
-	if osName != "linux" || architecture != runtime.GOARCH {
-		t.Fatalf("built image platform = %s/%s, want linux/%s (the explicit build target)",
-			osName, architecture, runtime.GOARCH)
 	}
 }
 

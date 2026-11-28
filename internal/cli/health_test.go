@@ -1,7 +1,8 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
-	"context"
 	"io"
 	"log/slog"
 	"strings"
@@ -9,15 +10,6 @@ import (
 
 	"relay/internal/worker"
 )
-
-// fakeReadinessChecker is a deterministic worker.ReadinessChecker for CLI
-// health tests.
-type fakeReadinessChecker struct {
-	ready  bool
-	reason string
-}
-
-func (f fakeReadinessChecker) Ready(context.Context) (bool, string) { return f.ready, f.reason }
 
 // startHealthSocket starts a real worker query socket at path with the given
 // readiness checker wired, so `relay health` is exercised end to end against a

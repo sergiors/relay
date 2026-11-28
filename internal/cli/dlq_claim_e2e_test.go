@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e
 
 // This file pins the CLI replay-claim contract against the REAL production
 // store seam (openPostgresDLQStore -> state.State) and the real worker socket:

@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -126,10 +128,3 @@ func TestReconcileWithStatusRemovedServiceNotifiesReconciling(t *testing.T) {
 		t.Fatalf("stops = %v, want [old-1]", f.stops)
 	}
 }
-
-// errServiceConverge is the sentinel service-convergence failure used above.
-var errServiceConverge = &boomError{"service converge failed"}
-
-type boomError struct{ msg string }
-
-func (e *boomError) Error() string { return e.msg }

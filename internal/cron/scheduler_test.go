@@ -1,153 +1,20 @@
+//go:build !integration && !e2e
+
 package cron
 
 import (
 	"bytes"
 	"context"
-	"errors"
-	"io"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	oteltrace "go.opentelemetry.io/otel/trace"
-
 	"relay/internal/app"
 	"relay/internal/observability/metrics"
 	"relay/internal/schedule"
 )
-
-// errBoom is a sentinel publish error used to exercise the non-fatal error path.
-var errBoom = errors.New("boom")
-
-// pubResult is one scripted PublishOccurrence outcome.
-type pubResult struct {
-	published bool
-	err       error
-}
-
-// fakePublisher records the (app, handler, due instant) of each published
-// occurrence along with a scripted result. Results are consumed in order from
-// script; once exhausted the last entry repeats. With an empty script the
-// default published/err fields are used (the original behavior). When block is
-// non-nil, a publish blocks until the job's ctx is cancelled OR block is closed,
-// and then observes whether the ctx was cancelled. Every publish also signals
-// fired and observes ctx cancellation while signaling, so a retry loop is
-// released by cancellation rather than leaking.
-type fakePublisher struct {
-	mu        sync.Mutex
-	calls     []schedule.Occurrence
-	ids       map[string]int
-	script    []pubResult
-	next      int
-	published bool
-	err       error
-	fired     chan struct{} // signals a completed publish
-	block     chan struct{}
-	cancel    chan struct{} // closed when a publish observed ctx cancellation
-	cancels   int
-	ctxSpans  []oteltrace.SpanContext // span context observed on each publish call
-}
-
-func newFakePublisher(n int) *fakePublisher {
-	return &fakePublisher{published: true, fired: make(chan struct{}, n), cancel: make(chan struct{}, n), ids: map[string]int{}}
-}
-
-func (f *fakePublisher) PublishOccurrence(ctx context.Context, o schedule.Occurrence) (bool, error) {
-	if f.block != nil {
-		select {
-		case <-ctx.Done():
-			f.observeCancel()
-			return false, ctx.Err()
-		case <-f.block:
-		}
-	}
-	f.mu.Lock()
-	pub, err := f.published, f.err
-	if len(f.script) > 0 {
-		s := f.script[min(f.next, len(f.script)-1)]
-		f.next++
-		pub, err = s.published, s.err
-	}
-	f.calls = append(f.calls, o)
-	if f.ids == nil {
-		f.ids = map[string]int{}
-	}
-	f.ids[o.ID()]++
-	f.ctxSpans = append(f.ctxSpans, oteltrace.SpanContextFromContext(ctx))
-	f.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		f.observeCancel()
-		return false, ctx.Err()
-	case f.fired <- struct{}{}:
-	}
-	return pub, err
-}
-
-func (f *fakePublisher) observeCancel() {
-	f.mu.Lock()
-	f.cancels++
-	f.mu.Unlock()
-	select {
-	case f.cancel <- struct{}{}:
-	default:
-	}
-}
-
-func (f *fakePublisher) got() []schedule.Occurrence {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]schedule.Occurrence(nil), f.calls...)
-}
-
-// callCount returns how many publish attempts were recorded.
-func (f *fakePublisher) callCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.calls)
-}
-
-// callsFor returns how many attempts recorded exactly the given occurrence ID.
-func (f *fakePublisher) callsFor(id string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.ids[id]
-}
-
-// spans returns the span context observed on each publish call.
-func (f *fakePublisher) spans() []oteltrace.SpanContext {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]oteltrace.SpanContext(nil), f.ctxSpans...)
-}
-
-func (f *fakePublisher) waitFired(n int) bool {
-	for i := 0; i < n; i++ {
-		select {
-		case <-f.fired:
-		case <-time.After(3 * time.Second):
-			return false
-		}
-	}
-	return true
-}
-
-func (f *fakePublisher) waitCancel(n int) bool {
-	for i := 0; i < n; i++ {
-		select {
-		case <-f.cancel:
-		case <-time.After(3 * time.Second):
-			return false
-		}
-	}
-	return true
-}
-
-func testLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
 
 func schedTemplate(handler, cron, timezone, timeout string) *app.Template {
 	t := &app.Template{Runtime: "nodejs24.x"}

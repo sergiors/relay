@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
@@ -131,13 +133,6 @@ func (f *fakeServiceEndpointSource) probePolicy() runtime.ServiceProbePolicy {
 	defer f.mu.Unlock()
 	return f.policy
 }
-
-// staticLeaseSource serves one fixed global lease.
-type staticLeaseSource struct {
-	lease *state.NodeLease
-}
-
-func (s *staticLeaseSource) Lease() *state.NodeLease { return s.lease }
 
 // newServiceEndpointFixture builds a publisher whose loop is NOT started; the
 // test drives syncOnce directly for deterministic call counts.

@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 // Unit tests for the persistent execution-channel wire format (protocol.go):

@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -493,12 +495,6 @@ func serviceEnvironmentFingerprint(port int) string {
 func serviceResources() string {
 	return app.DefaultResourceLimits().Fingerprint()
 }
-
-// testReconcileTimeout is the normal-operation budget the service tests pass to
-// Reconcile. It mirrors the worker's 30s reconcileTimeout so the tests exercise
-// the same per-operation bounding production does, without hard-coding the value
-// into the tests' semantics.
-const testReconcileTimeout = 30 * time.Second
 
 // reconcile runs Reconcile with a background LIFECYCLE context, no prepared env,
 // no secrets, no service networks, and a discarded logger — the common shape

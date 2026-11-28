@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -67,42 +69,6 @@ func invokeDeps(t *testing.T) Dependencies {
 			return nil, nil, errors.New("app invoke must not open the state DB")
 		},
 	}
-}
-
-// startTestSocketWithInvoker starts a real worker query socket at path with the
-// given manual invoker, so the CLI's socket round trip is exercised end to end
-// using the test's injected Dependencies.
-func startTestSocketWithInvoker(t *testing.T, path string, invoker worker.AppInvoker) {
-	t.Helper()
-	s, err := worker.NewSocketServer(
-		path,
-		fakePoolSnapshotter{pools: nil},
-		nil,
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-	)
-	if err != nil {
-		t.Fatalf("NewSocketServer: %v", err)
-	}
-	s.SetInvoker(invoker)
-	t.Cleanup(func() { _ = s.Close() })
-}
-
-// startTestSocketWithReplayer starts a real worker query socket at path with the
-// given DLQ replayer wired, so `relay dlq replay` can be exercised end to end
-// against the live runner seam.
-func startTestSocketWithReplayer(t *testing.T, path string, replayer worker.HandlerReplayer) {
-	t.Helper()
-	s, err := worker.NewSocketServer(
-		path,
-		fakePoolSnapshotter{pools: nil},
-		nil,
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-	)
-	if err != nil {
-		t.Fatalf("NewSocketServer: %v", err)
-	}
-	s.SetReplayer(replayer)
-	t.Cleanup(func() { _ = s.Close() })
 }
 
 // trackingReader records reads so a test can prove stdin was never touched.

@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 // Unit tests for one reused executionContainer speaking the persistent framed

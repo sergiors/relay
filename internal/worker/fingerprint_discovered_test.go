@@ -1,8 +1,8 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 
 	"relay/internal/app"
@@ -132,22 +132,5 @@ func TestStartupSeedFingerprintsPrefersBuiltIdentity(t *testing.T) {
 	}
 	if len(seeds) != len(functions) {
 		t.Fatalf("seed map size = %d, want one entry per function %d", len(seeds), len(functions))
-	}
-}
-
-// writeWorkerApp creates root/name/template.yaml and a source file so the
-// loader and fingerprint have real inputs.
-func writeWorkerApp(t *testing.T, root, name, source string) {
-	t.Helper()
-	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", dir, err)
-	}
-	const tmpl = "runtime: python3.14\nevents:\n  - handler: main.handler\n    pattern:\n      event_name: [INSERT]\n"
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(tmpl), 0o644); err != nil {
-		t.Fatalf("write template: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "main.py"), []byte(source), 0o644); err != nil {
-		t.Fatalf("write source: %v", err)
 	}
 }

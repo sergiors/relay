@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e && !relayincontainer
 
 // Engine end-to-end smoke tests: real Python/Node app builds executed
 // against a real Docker daemon, including the bundled example apps.
@@ -24,9 +24,9 @@ import (
 var repoRoot = func() string {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
-		panic("cannot locate engine_e2e_integration_test.go via runtime.Caller")
+		panic("cannot locate engine_e2e_test.go via runtime.Caller")
 	}
-	// thisFile = <repo>/internal/runtime/engine_e2e_integration_test.go
+	// thisFile = <repo>/internal/runtime/engine_e2e_test.go
 	return filepath.Join(filepath.Dir(thisFile), "..", "..")
 }()
 

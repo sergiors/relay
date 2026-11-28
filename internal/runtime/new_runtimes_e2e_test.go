@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e && !relayincontainer
 
 // New-runtime Docker integration coverage for the two added runtime versions:
 // python3.15 and nodejs26.x. The established suite exercises the same engines
@@ -53,23 +53,6 @@ func writeFileIn(t *testing.T, dir, rel, content string) {
 	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
 		t.Fatalf("write %s: %v", rel, err)
 	}
-}
-
-// newAppFromTemplate writes templateYAML into dir, parses it, and returns the
-// app handle carrying the PARSED template. Prepare derives the build's handler
-// modules from fn.Template.Events (template.yaml is Relay configuration, never
-// baked), so a hand-stamped runtime-only template would declare NO handlers:
-// the Node engine would transpile no TypeScript sources and the handler would
-// fail at invocation with module-not-found. The parsed template is the exact
-// production shape the loader produces.
-func newAppFromTemplate(t *testing.T, name, dir, templateYAML string) app.App {
-	t.Helper()
-	writeFile(t, dir, "template.yaml", templateYAML)
-	tmpl, err := app.ParseTemplate([]byte(templateYAML))
-	if err != nil {
-		t.Fatalf("parse template: %v", err)
-	}
-	return app.App{Name: name, Dir: dir, Template: tmpl}
 }
 
 // TestIntegrationPython315PrepareUvDepsSyncAsyncAndWarmReuse proves the full

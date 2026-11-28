@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 // This file holds the state-free `relay app ...` argument/usage guards in the
 // default (untagged) suite: each path returns its error before deps.OpenState
 // runs, so testDeps suffices and unexpected state access fails loudly. The

@@ -26,6 +26,8 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           version: "0.9.26"
+          enable-cache: true
+          cache-dependency-glob: packages/python/uv.lock
 
       - name: Sync
         working-directory: packages/python
@@ -59,6 +61,14 @@ jobs:
       - name: Set up pnpm
         run: npm install --global pnpm@12.15.0
 
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ runner.os }}-pnpm-public-${{ hashFiles('packages/node/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-public-
+
       - name: Install
         working-directory: packages/node
         run: pnpm install --frozen-lockfile
@@ -87,11 +97,8 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: make test-unit
-
       - name: Test (race)
-        run: make test-unit-race
+        run: make test-race
 
   integration:
     name: Integration tests
@@ -140,10 +147,28 @@ jobs:
         with:
           node-version: 24
 
+      - name: Set up pnpm
+        run: npm install --global pnpm@12.15.0
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ runner.os }}-pnpm-runtime-otel-${{ hashFiles('internal/runtime/node/otel/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-runtime-otel-
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.26"
+          enable-cache: true
+          cache-dependency-glob: packages/python/uv.lock
 
       - name: Verify integration tools
         run: |
@@ -153,25 +178,28 @@ jobs:
       - name: Vet (integration tag)
         run: go vet -tags=integration ./...
 
+      - name: Vet (E2E tag)
+        run: go vet -tags=e2e ./...
+
       - name: Test
         shell: bash
         run: |
           set -o pipefail
           make test-integration GOTEST="go test -json" 2>&1 | tee integration-test.log
 
-      - name: Test (race)
+      - name: Test (E2E)
         shell: bash
         run: |
           set -o pipefail
-          make test-integration-race GOTEST="go test -json" 2>&1 | tee integration-race.log
+          make test-e2e GOTEST="go test -json" 2>&1 | tee e2e-test.log
 
-      - name: Upload integration test logs
+      - name: Upload test logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: integration-test-logs
+          name: integration-e2e-test-logs
           path: |
             integration-test.log
-            integration-race.log
+            e2e-test.log
           if-no-files-found: warn
           retention-days: 3

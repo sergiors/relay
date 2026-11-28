@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cli
 
 import (
@@ -26,24 +28,6 @@ func TestAppInspectRuntimePoolStartingRow(t *testing.T) {
 	if !strings.Contains(out, "Starting: 1") {
 		t.Errorf("starting row missing:\n%s", out)
 	}
-}
-
-// fakePoolSnapshotter is an in-memory worker.PoolSnapshotter for CLI tests, so
-// the live query socket can be exercised without Docker or a runtime.Manager.
-type fakePoolSnapshotter struct {
-	pools map[string]runtime.PoolSnapshot
-}
-
-func (f fakePoolSnapshotter) PoolSnapshot(name string) (runtime.PoolSnapshot, bool) {
-	s, ok := f.pools[name]
-	return s, ok
-}
-
-// noPoolProvider is the in-process provider shape that answers every app with
-// not-found: wired but unable to resolve a live pool (an embedding host or test
-// exists, but this app's pool does not).
-func noPoolProvider(string) (runtime.PoolSnapshot, bool) {
-	return runtime.PoolSnapshot{}, false
 }
 
 // recordingPoolSnapshotter is a fakePoolSnapshotter that also records which app

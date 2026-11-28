@@ -1,0 +1,109 @@
+name: Integration race tests
+
+on:
+  schedule:
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-race:
+    name: Integration and E2E race tests
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_BUILDKIT: 1
+      TEST_DATABASE_URL: postgres://relay:relay@localhost:5432/relay?sslmode=disable
+      REDIS_TEST_ADDR: localhost:6379
+      NODE_ID: relay-ci
+
+    services:
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Set up pnpm
+        run: npm install --global pnpm@12.15.0
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: ${{ runner.os }}-pnpm-runtime-otel-${{ hashFiles('internal/runtime/node/otel/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-runtime-otel-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.26"
+          enable-cache: true
+          cache-dependency-glob: packages/python/uv.lock
+
+      - name: Verify integration tools
+        run: |
+          python3 --version
+          git --version
+
+      - name: Test (integration race)
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-integration-race GOTEST="go test -json" 2>&1 | tee integration-race.log
+
+      - name: Test (E2E race)
+        shell: bash
+        run: |
+          set -o pipefail
+          make test-e2e-race GOTEST="go test -json" 2>&1 | tee e2e-race.log
+
+      - name: Upload race test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-e2e-race-test-logs
+          path: |
+            integration-race.log
+            e2e-race.log
+          if-no-files-found: warn
+          retention-days: 3

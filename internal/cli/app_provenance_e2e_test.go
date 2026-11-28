@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e
 
 // This file holds the command-level provenance coverage for `relay app
 // inspect`: the injected ReadImageProvenance seam is faked so no test contacts

@@ -35,15 +35,10 @@ services:
       DOCKER_HOST: unix:///var/run/docker.sock
       DOCKER_TLS_CERTDIR: ""
       DOCKER_BUILDKIT: "1"
+      GOTEST: "${GOTEST:-go test}"
       TEST_DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
       REDIS_TEST_ADDR: redis:6379
       NODE_ID: relay-ci-local
-
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
 
     working_dir: /src
 
@@ -53,6 +48,7 @@ services:
       - go-build:/home/ci/.cache/go-build
       - uv-cache:/home/ci/.cache/uv
       - pnpm-cache:/home/ci/.local/share/pnpm/store
+      - dind-data:/var/lib/docker
 
 
 volumes:
@@ -60,3 +56,4 @@ volumes:
   go-build:
   uv-cache:
   pnpm-cache:
+  dind-data:

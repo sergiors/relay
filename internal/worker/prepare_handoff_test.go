@@ -1,76 +1,14 @@
+//go:build !integration && !e2e
+
 package worker
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	"relay/internal/app"
-	"relay/internal/runtime"
 	"relay/internal/source"
 )
-
-// handoffCapture is one recorded selection-aware Prepare handoff.
-type handoffCapture struct {
-	fingerprint string
-	selection   *source.Selection
-}
-
-// startupSpyPreparer implements the worker's narrow appPreparer seam (and
-// runner.Executor) and records what prepareApps hands to the
-// selection-aware Prepare, per app name. It stands in for the runtime
-// Manager so the startup handoff is provable without Docker: the fingerprint and
-// selection must be the ones the startup resolver produced, not a recomputation.
-type startupSpyPreparer struct {
-	// mu guards the recording fields: prepareApps calls Prepare concurrently for
-	// distinct apps.
-	mu        sync.Mutex
-	calls     int
-	callsByFn map[string]handoffCapture
-	// maxConcurrentBuilds sizes prepareApps' worker pool; zero means the runtime
-	// default, mirroring a directly constructed Manager.
-	maxConcurrentBuilds int
-	// overrideFingerprint, when non-empty, is returned as the Prepared.Fingerprint
-	// instead of echoing the supplied value. It stands in for the snapshot-derived
-	// identity the real Prepare returns, so a test can prove callers persist the
-	// RETURNED identity rather than the value they supplied.
-	overrideFingerprint string
-}
-
-func (s *startupSpyPreparer) PrepareWithFingerprintAndSelection(
-	_ context.Context,
-	fn app.App,
-	fingerprint string,
-	selection *source.Selection,
-) (*runtime.Prepared, error) {
-	s.mu.Lock()
-	s.calls++
-	if s.callsByFn == nil {
-		s.callsByFn = make(map[string]handoffCapture)
-	}
-	s.callsByFn[fn.Name] = handoffCapture{fingerprint: fingerprint, selection: selection}
-	built := fingerprint
-	if s.overrideFingerprint != "" {
-		built = s.overrideFingerprint
-	}
-	s.mu.Unlock()
-	return &runtime.Prepared{
-		Name:        fn.Name,
-		Image:       "img-" + fn.Name,
-		Fingerprint: built,
-	}, nil
-}
-
-func (s *startupSpyPreparer) MaxConcurrentBuilds() int {
-	if s.maxConcurrentBuilds > 0 {
-		return s.maxConcurrentBuilds
-	}
-	return runtime.DefaultMaxConcurrentBuilds
-}
-
-func (s *startupSpyPreparer) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
-}
 
 // TestSelectAndFingerprintAppsResolvesOncePerApp is the injected
 // counter proof for the startup identity pass: the resolver is called EXACTLY

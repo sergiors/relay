@@ -1,81 +1,11 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
-	"regexp"
 	"slices"
-	"strings"
 	"testing"
 )
-
-// runningInIntermediateID matches one classic-builder stream LINE that STARTS
-// an intermediate container: the bare "Running in <id>" form or the daemon's
-// " ---> Running in <id>" prefix form. The phrase is anchored to the whole line
-// so stray hex or text elsewhere in step output can never be mistaken for an
-// ID, and the ID must be at least 12 hex characters (the daemon's truncated
-// form, up to a full container ID).
-var runningInIntermediateID = regexp.MustCompile(`^[ \t]*(?:--->[ \t]+)?Running in ([0-9a-fA-F]{12,})[ \t]*$`)
-
-// removedIntermediateID matches one classic-builder stream LINE that REMOVES a
-// previously started intermediate container: "Removed intermediate container
-// <id>", optionally with the daemon's " ---> " prefix. It is line-anchored for
-// the same reason as runningInIntermediateID. A FAILED removal instead prints
-// "Removing intermediate container <id>: <err>" — different phrase, and the
-// container was not removed, so it stays a retained leftover.
-var removedIntermediateID = regexp.MustCompile(`^[ \t]*(?:--->[ \t]+)?Removed intermediate container ([0-9a-fA-F]{12,})[ \t]*$`)
-
-// failedBuildIntermediateIDs extracts the classic-builder intermediate
-// containers a FAILED build RETAINS, processing the propagated stream text as
-// ordered lines. It records every ID a "Running in <id>" line STARTS, in first
-// appearance order, case-normalized and deduplicated. A "Removed intermediate
-// container <id>" line retires ONLY a started ID whose exact normalized value it
-// names and only when that start was already seen, so a removal can never
-// suppress a candidate whose start line comes later (or that was never started
-// at all). The returned IDs are therefore started-minus-subsequently-removed:
-// the daemon removes each successful step's container as the build proceeds, so
-// a late failure propagates a stream naming already-deleted containers; those
-// are not leftovers, and probing them would falsely report a missing required
-// intermediate. Both full and truncated (12+ hex) IDs are accepted, and
-// association is exact normalized equality, never a prefix match. Only the
-// builder's two recognizable phrases are matched — never arbitrary hex
-// substrings of step content — so the returned IDs are the daemon's own debug
-// leftovers of THE failed build, and inspecting them (exact-ID probe) is what
-// distinguishes a REQUIRED missing intermediate (its NotFound must fail the
-// test) from any unrelated container's absence on a shared daemon. A stream
-// with no removal lines yields every started ID, so a build that retained all
-// of them is preserved.
-func failedBuildIntermediateIDs(errText string) []string {
-	var (
-		started []string
-		seen    = map[string]bool{}
-		removed = map[string]bool{}
-	)
-	for line := range strings.SplitSeq(errText, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if m := removedIntermediateID.FindStringSubmatch(line); m != nil {
-			id := strings.ToLower(m[1])
-			// Retire only an already-started ID: a removal line is meaningful
-			// solely for a container this stream started earlier.
-			if seen[id] {
-				removed[id] = true
-			}
-			continue
-		}
-		if m := runningInIntermediateID.FindStringSubmatch(line); m != nil {
-			id := strings.ToLower(m[1])
-			if !seen[id] {
-				seen[id] = true
-				started = append(started, id)
-			}
-		}
-	}
-	var out []string
-	for _, id := range started {
-		if !removed[id] {
-			out = append(out, id)
-		}
-	}
-	return out
-}
 
 // TestFailedBuildIntermediateIDsParsing pins the parse seam the failed-build
 // integration test uses to identify the daemon's RETAINED debug intermediates:

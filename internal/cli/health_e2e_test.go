@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e
 
 // This file exercises the `relay health` command's real path — the CLI dialing
 // the worker's control socket — end to end.

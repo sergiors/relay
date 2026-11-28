@@ -249,7 +249,7 @@ func TestIntegrationBuildScratchImageLeavesNoIntermediateContainers(t *testing.T
 		t.Fatalf("scratch image %s must exist after the helper build; a vacuously failed build cannot prove cleanup", ref)
 	}
 
-	leaked, listErr := awaitNoFixtureIntermediate(ctx, cli, nonce, 30*time.Second)
+	leaked, listErr := testutil.AwaitNoFixtureIntermediate(ctx, cli, nonce, 30*time.Second, 50*time.Millisecond)
 	if listErr != nil {
 		// Fail-closed: without a single successful container list, "no leak"
 		// was never observed — an unreadable daemon must fail the test rather

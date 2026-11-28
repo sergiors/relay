@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -244,24 +246,6 @@ func distEngineResponse(
 		t.Fatalf("marshal distribution inspect body: %v", err)
 	}
 	return string(raw)
-}
-
-// stubAuthProvider is a RegistryAuthProvider returning a fixed encoded header
-// for every reference; it records what it was asked about. An empty encoded
-// value means "resolved to anonymous access", like a registryauth.Store
-// without configured credentials.
-type stubAuthProvider struct {
-	encoded  string
-	err      error
-	requests []string
-}
-
-func (s *stubAuthProvider) EncodedAuthFor(_ context.Context, imageRef string) (string, error) {
-	s.requests = append(s.requests, imageRef)
-	if s.err != nil {
-		return "", s.err
-	}
-	return s.encoded, nil
 }
 
 // encodedBasicAuth renders the X-Registry-Auth header value Docker clients

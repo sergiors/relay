@@ -1,9 +1,10 @@
+//go:build !integration && !e2e
+
 package stream
 
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"testing"
 	"time"
@@ -18,57 +19,6 @@ import (
 	"relay/internal/observability/tracing"
 	"relay/internal/schedule"
 )
-
-// withSpanRecorder installs an SDK provider backed by an in-memory exporter
-// through the production Setup seam, restoring the globals on cleanup. The
-// stream package's tests do not run in parallel, so the global swap is
-// race-free within the package.
-type spanRecorder struct {
-	exp      *tracetest.InMemoryExporter
-	provider *tracing.Provider
-}
-
-func withSpanRecorder(t *testing.T) *spanRecorder {
-	t.Helper()
-	// The production Setup honors OTEL_SDK_DISABLED; clear it so an ambient
-	// value in the test environment cannot disable the injected exporter.
-	t.Setenv("OTEL_SDK_DISABLED", "")
-	prev := otel.GetTracerProvider()
-	prevProp := otel.GetTextMapPropagator()
-	exp := tracetest.NewInMemoryExporter()
-	provider, err := tracing.Setup(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), tracing.WithExporter(exp))
-	if err != nil {
-		t.Fatalf("tracing.Setup: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = provider.Shutdown(context.Background())
-		otel.SetTracerProvider(prev)
-		otel.SetTextMapPropagator(prevProp)
-	})
-	return &spanRecorder{exp: exp, provider: provider}
-}
-
-func (r *spanRecorder) spans(t *testing.T) tracetest.SpanStubs {
-	t.Helper()
-	if err := r.provider.ForceFlush(context.Background()); err != nil {
-		t.Fatalf("ForceFlush: %v", err)
-	}
-	return r.exp.GetSpans()
-}
-
-func spanByName(t *testing.T, rec *spanRecorder, name string) tracetest.SpanStub {
-	t.Helper()
-	var found []tracetest.SpanStub
-	for _, s := range rec.spans(t) {
-		if s.Name == name {
-			found = append(found, s)
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("found %d spans named %q, want 1", len(found), name)
-	}
-	return found[0]
-}
 
 func attrString(span tracetest.SpanStub, key string) string {
 	for _, kv := range span.Attributes {

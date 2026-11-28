@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package cron
 
 import (
@@ -21,11 +23,6 @@ import (
 	"relay/internal/schedule"
 	"relay/internal/testutil"
 )
-
-// noWait is the deterministic Scheduler.wait used by retry tests: it never
-// sleeps and never cancels, so the bounded retry policy is exercised without
-// wall-clock waits.
-func noWait(context.Context, time.Duration) bool { return true }
 
 // mustParse parses a schedule or fails the test.
 func mustParse(t *testing.T, expr string, loc *time.Location) robfigcron.Schedule {

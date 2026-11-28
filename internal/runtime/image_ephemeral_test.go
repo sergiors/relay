@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package runtime
 
 import (
@@ -949,25 +951,6 @@ func TestPrepareValidatesBaselineTmpOnBuildAndReusePaths(t *testing.T) {
 	}
 }
 
-// safeWritableTargetsArchive is an image archive whose /tmp, /run, and
-// /var/cache trees are ordinary directories, so validating any path Relay
-// mounts an anonymous volume over against it succeeds. It doubles as the
-// scripted daemon's default ImageSave answer (see newScriptedDockerClient).
-func safeWritableTargetsArchive(t *testing.T) string {
-	t.Helper()
-	return imageSaveBody(t, archiveLayer{
-		name: "blobs/sha256/layer0", gzip: true,
-		body: layerTar(t,
-			archiveEntry{name: "tmp", typ: tar.TypeDir},
-			archiveEntry{name: "run", typ: tar.TypeDir},
-			archiveEntry{name: "run/cache", typ: tar.TypeDir},
-			archiveEntry{name: "var", typ: tar.TypeDir},
-			archiveEntry{name: "var/cache", typ: tar.TypeDir},
-			archiveEntry{name: "var/cache/data", typ: tar.TypeDir},
-		),
-	})
-}
-
 func TestImageEphemeralValidationCacheKeysByImageAndTargetSet(t *testing.T) {
 	var cache imageEphemeralValidationCache
 	var calls atomic.Int32
@@ -1296,4 +1279,23 @@ func TestStartServiceRetriesImageEphemeralValidationAfterFailure(t *testing.T) {
 	if saves != 2 {
 		t.Fatalf("ImageSave calls = %d, want 2 (a failure must not be reused)", saves)
 	}
+}
+
+// safeWritableTargetsArchive is an image archive whose /tmp, /run, and
+// /var/cache trees are ordinary directories, so validating any path Relay
+// mounts an anonymous volume over against it succeeds. It doubles as the
+// scripted daemon's default ImageSave answer (see newScriptedDockerClient).
+func safeWritableTargetsArchive(t *testing.T) string {
+	t.Helper()
+	return imageSaveBody(t, archiveLayer{
+		name: "blobs/sha256/layer0", gzip: true,
+		body: layerTar(t,
+			archiveEntry{name: "tmp", typ: tar.TypeDir},
+			archiveEntry{name: "run", typ: tar.TypeDir},
+			archiveEntry{name: "run/cache", typ: tar.TypeDir},
+			archiveEntry{name: "var", typ: tar.TypeDir},
+			archiveEntry{name: "var/cache", typ: tar.TypeDir},
+			archiveEntry{name: "var/cache/data", typ: tar.TypeDir},
+		),
+	})
 }

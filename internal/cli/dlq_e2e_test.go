@@ -1,4 +1,4 @@
-//go:build integration
+//go:build e2e
 
 // This file exercises the `relay dlq` commands against a real PostgreSQL via
 // the production OpenDLQStore path (openPostgresDLQStore -> state.State).

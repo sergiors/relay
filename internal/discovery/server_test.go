@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package discovery
 
 import (
@@ -23,7 +25,6 @@ const (
 	conflictMsg = "Discovery: duplicate route conflict"
 	resolvedMsg = "Discovery: duplicate route conflict resolved"
 	readFailMsg = "Discovery: read service registry failed"
-	traefikPath = "/discovery/traefik"
 )
 
 // readerFunc adapts a function to the EndpointReader seam so tests can script
@@ -40,17 +41,6 @@ func (f readerFunc) ReadEligibleServiceRegistryEndpoints(
 // The worker hands its *state.State handle directly to NewServer; pin that the
 // persistence seam is satisfied by the real implementation at compile time.
 var _ EndpointReader = (*state.State)(nil)
-
-// registryEndpoint builds a state registry row carrying both the routing facts
-// and the persistence-only details that must never reach a response body.
-func registryEndpoint(
-	app, service, host, path, addr string, hostPort int,
-) state.ServiceRegistryEndpoint {
-	return state.ServiceRegistryEndpoint{
-		App: app, Service: service, Host: host, Path: path,
-		AdvertiseAddr: addr, HostPort: hostPort,
-	}
-}
 
 // logRecord captures one structured log emission for assertions.
 type logRecord struct {
@@ -120,15 +110,6 @@ func newTestServer(t *testing.T, reader EndpointReader, logger *slog.Logger) *Se
 		t.Fatal("NewServer with a non-empty address returned nil")
 	}
 	return s
-}
-
-// pollTraefik issues one GET through the assembled handler.
-func pollTraefik(t *testing.T, s *Server) *httptest.ResponseRecorder {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, traefikPath, nil)
-	s.handler.ServeHTTP(rec, req)
-	return rec
 }
 
 // emptyReader answers every read with an empty registry.

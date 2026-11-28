@@ -198,17 +198,34 @@ or troubleshooting.
 ## Validation
 
 - `make fmt`, `make vet`
-- `make test-unit` (`go test ./...`), `make test-unit-race`
-  (`go test -race ./...`)
-- `make test-integration` (integration tag, 20m timeout),
-  `make test-integration-race`, `make test-all` (unit + integration)
+- `make test` / `make test-unit` (unit-only), `make test-race` (unit race)
+- `make test-integration` / `make test-integration-race` (positive
+  `integration`-tagged packages, 20m per-package timeout)
+- `make test-e2e` / `make test-e2e-race` (positive `e2e`-tagged packages,
+  20m per-package timeout), `make test-all` (unit + integration + E2E)
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
-  `-tags=integration` when needed.
+  `-tags=integration` or `-tags=e2e` when needed.
 
-Unit tests require Go only. Integration tests fail rather than skip when
+Unit tests stay beside their implementation. In packages that mix unit and
+tagged tests, unit test files use `!integration && !e2e`; shared `_test.go`
+helpers remain available to every applicable build. Integration and E2E
+package selection is generated from positive build tags, not maintained
+test-name or package lists. New black-box tests should live under
+`tests/integration/<area>` or `tests/e2e/<area>` when that can be done without
+exposing production internals. Package-local E2E tests remain where they need
+private CLI fixtures, runtime manager state, or discovery lifecycle details.
+Redis delivery through the runner's fake executor is component integration,
+not real-app E2E. Full integration/E2E race runs are available locally and in
+the scheduled/manual workflow, not standard PR CI.
+
+Unit tests require Go only. Integration/E2E tests fail rather than skip when
 required dependencies are unavailable: PostgreSQL (`TEST_DATABASE_URL`, default
-CI DSN), Redis (`REDIS_TEST_ADDR`, default `localhost:6379`), and Docker (client
-uses `FromEnv`), plus Node 24, Python 3.14, and Git on the runner.
+CI DSN), Redis (`REDIS_TEST_ADDR`, default `localhost:6379`) for integration,
+Docker (client uses `FromEnv`) for Docker-backed suites, plus Node 24, Python
+3.14, and Git where needed. The local
+`ci-local-unit`, `ci-local-python`, and `ci-local-node` targets do not start
+Docker-in-Docker or the PostgreSQL/Redis services. Use `ci-local-clean` to
+remove only the local CI Compose project's named volumes and cached images.
 
 For behavior and detailed contracts, consult `README.md`, `docs/*.md`, relevant
 `internal/*/doc.go` files, `Makefile`, and `.github/workflows/ci.yaml`. In

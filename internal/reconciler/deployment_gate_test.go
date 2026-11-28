@@ -1,3 +1,5 @@
+//go:build !integration && !e2e
+
 package reconciler
 
 import (
@@ -9,46 +11,6 @@ import (
 	"relay/internal/runner"
 	"relay/internal/source"
 )
-
-// deploymentEvent is one captured DeploymentProgress or DeploymentDrift
-// callback invocation.
-type deploymentEvent struct {
-	name   string
-	phase  string
-	detail string
-}
-
-// deploymentRecorder installs the two cluster callbacks on a Config and
-// returns the slices they append to. reconcileApp runs synchronously in these
-// tests, so plain slices need no locking.
-func deploymentRecorder(cfg *Config) (progress, drifts *[]deploymentEvent) {
-	prog := []deploymentEvent{}
-	drift := []deploymentEvent{}
-	cfg.DeploymentProgress = func(name, phase, errMessage string) {
-		prog = append(prog, deploymentEvent{name: name, phase: phase, detail: errMessage})
-	}
-	cfg.DeploymentDrift = func(name, reason string) {
-		drift = append(drift, deploymentEvent{name: name, detail: reason})
-	}
-	return &prog, &drift
-}
-
-// containsEvent matches every non-empty field of want against the recorded
-// events: drift records assert name+detail, progress records assert
-// name+phase, so each slice's meaningful fields are pinned without requiring
-// the other slice's payload.
-func containsEvent(events []deploymentEvent, want deploymentEvent) bool {
-	for _, e := range events {
-		if e.name != want.name || e.phase != want.phase {
-			continue
-		}
-		if want.detail != "" && e.detail != want.detail {
-			continue
-		}
-		return true
-	}
-	return false
-}
 
 // authorizationFor computes the cluster authorization triple (fingerprint,
 // template identity) for an app as it currently exists on disk — the exact
