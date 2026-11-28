@@ -59,8 +59,8 @@ func TestPrepareSourceMountNodeSourceOnlyChangeDoesNotBuildDependency(t *testing
 	fn := app.App{Name: "node-source-only", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
 
 	var first buildCounts
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&first, nil, nil),
 	)
 	m := newLifecycleManager(t, cli, context.Background())
@@ -84,8 +84,8 @@ func TestPrepareSourceMountNodeSourceOnlyChangeDoesNotBuildDependency(t *testing
 	present := fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`, labelBootstrap, mustBootstrapHash(t, nodeMountedPlan(t, fn)))
 
 	var second buildCounts
-	cli2 := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", body: present},
+	cli2 := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json", body: present},
 		countBuildsRoute(&second, nil, nil),
 	)
 	m2 := newLifecycleManager(t, cli2, context.Background(), coordOf(m))
@@ -123,8 +123,8 @@ func TestPrepareSourceMountNodeDependencyChangeBuildsNewGeneration(t *testing.T)
 	fn := app.App{Name: "node-dep-change", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
 
 	var first buildCounts
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&first, nil, nil),
 	)
 	m := newLifecycleManager(t, cli, context.Background())
@@ -149,8 +149,8 @@ func TestPrepareSourceMountNodeDependencyChangeBuildsNewGeneration(t *testing.T)
 
 	var second buildCounts
 	var depCtx, appCtx []byte
-	cli2 := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli2 := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&second, &depCtx, &appCtx),
 	)
 	m2 := newLifecycleManager(t, cli2, context.Background(), coordOf(m))

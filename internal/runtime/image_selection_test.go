@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/moby/moby/client"
@@ -432,18 +433,126 @@ func (b capturedBuild) dockerfile(t *testing.T) string {
 
 // newBuildCaptureScripts scripts a daemon whose images are all absent and whose
 // builds all succeed, recording every build in call order.
+// imageInspectRef extracts the image ref from a daemon ImageInspect path
+// (/v1.56/images/<ref>/json), reporting false for any other shape.
+func imageInspectRef(r *http.Request) (string, bool) {
+	const marker = "/images/"
+	at := strings.Index(r.URL.Path, marker)
+	if at < 0 || !strings.HasSuffix(r.URL.Path, "/json") {
+		return "", false
+	}
+	return strings.TrimSuffix(r.URL.Path[at+len(marker):], "/json"), true
+}
+
+// builtTagSet is the concurrency-safe registry of image tags a scripted
+// prepare harness has built, shared between the image-inspect serve and the
+// build routes when several preparations run concurrently.
+type builtTagSet struct {
+	mu   sync.Mutex
+	tags map[string]bool
+}
+
+func (s *builtTagSet) register(tag string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tags == nil {
+		s.tags = map[string]bool{}
+	}
+	s.tags[tag] = true
+}
+
+func (s *builtTagSet) has(tag string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tags[tag]
+}
+
+// registerBuiltTag records the tag a build request created, for
+// builtImageInspectServe.
+func registerBuiltTag(builtTags *builtTagSet, r *http.Request) {
+	if tag := r.URL.Query().Get("t"); tag != "" {
+		builtTags.register(tag)
+	}
+}
+
+// newBuildPathScriptedDockerClient is newScriptedDockerClient for prepare
+// harnesses that build images: it serves marker image-inspect routes (GET, path
+// "/json", with no static body or serve) as builtImageInspectServe over ONE tag
+// set shared with the client's build routes, whose requested tags it records
+// automatically. Preparation-time /tmp validation therefore observes the
+// just-built image, while the pre-build reuse probe still sees it absent.
+func newBuildPathScriptedDockerClient(t *testing.T, routes ...dockerRoute) *client.Client {
+	t.Helper()
+	builtTags := &builtTagSet{}
+	for i, rt := range routes {
+		switch {
+		case rt.method == http.MethodGet && rt.path == "/json" &&
+			rt.serve == nil && rt.body == "" && rt.status == 0:
+			routes[i].serve = builtImageInspectServe(builtTags, nil)
+		case rt.method == http.MethodPost && rt.path == "/build":
+			orig := rt
+			rt.onRequest = func(req *http.Request) {
+				if orig.onRequest != nil {
+					orig.onRequest(req)
+				}
+				// Registered only when the build route returns, i.e. when the
+				// build completed: a parked (still in-flight) build must keep
+				// reporting absent so concurrent preparations join it instead
+				// of observing phantom presence.
+				registerBuiltTag(builtTags, req)
+			}
+			routes[i] = rt
+		}
+	}
+	return newScriptedDockerClient(t, routes...)
+}
+
+// builtImageInspectServe answers ImageInspect for build-path prepare
+// harnesses: a tag registered in builtTags reports present (its Config
+// carrying the current bootstrap label when labels is non-nil, which the reuse
+// probe requires); any other ref answers 404 so the reuse probe falls through
+// to a build. Preparation-time /tmp validation inspects the just-built tag and
+// therefore observes the image as a real daemon would after the build.
+func builtImageInspectServe(
+	builtTags *builtTagSet,
+	labels func() map[string]string,
+) func(*http.Request) (int, string) {
+	return func(r *http.Request) (int, string) {
+		// The daemon path carries the API version prefix
+		// (/v1.56/images/<ref>/json), so the ref is extracted at the marker.
+		const marker = "/images/"
+		at := strings.Index(r.URL.Path, marker)
+		if at < 0 {
+			return http.StatusNotFound, `{"message":"no such image"}`
+		}
+		ref := strings.TrimSuffix(r.URL.Path[at+len(marker):], "/json")
+		if !builtTags.has(ref) {
+			return http.StatusNotFound, `{"message":"no such image"}`
+		}
+		config := "{}"
+		if labels != nil {
+			if encoded, err := json.Marshal(labels()); err == nil {
+				config = `{"Labels":` + string(encoded) + `}`
+			}
+		}
+		return http.StatusOK, `{"Id":"sha256:scripted-` + ref + `","Config":` + config + `}`
+	}
+}
+
 func newBuildCaptureScripts(t *testing.T) (*client.Client, *[]capturedBuild) {
 	t.Helper()
 	builds := &[]capturedBuild{}
+	builtTags := &builtTagSet{}
 	cl := newScriptedDockerClient(t,
 		dockerRoute{
-			method: http.MethodGet, path: "/images/",
-			status: http.StatusNotFound, body: `{"message":"no such image"}`,
+			method: http.MethodGet, path: "/json",
+			serve: builtImageInspectServe(builtTags, nil),
 		},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onRequest: func(r *http.Request) {
 				*builds = append(*builds, capturedBuild{request: r})
+				registerBuiltTag(builtTags, r)
 			},
 			onBody: func(b []byte) {
 				last := &(*builds)[len(*builds)-1]

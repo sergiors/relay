@@ -118,14 +118,14 @@ func (m *Manager) createExecutionContainer(
 	if err != nil {
 		return nil, fmt.Errorf("docker run: %w", err)
 	}
-	// Validate the image's writable destinations BEFORE create. Execution
-	// containers always receive Relay's anonymous /tmp volume, and Docker
-	// follows a rootfs symlink at the mount destination even under
-	// ReadonlyRootfs. Pin the immutable image ID here so the target validation
-	// and the subsequent create cannot describe different bytes, and use the
-	// Manager-scoped cache so warm-pool replicas of one image stream its archive
-	// at most once.
-	pinnedImage, err := m.validateExecutionImage(ctx, image)
+	// Require the image's writable-destination validation BEFORE create.
+	// Execution containers always receive Relay's anonymous /tmp volume, and
+	// Docker follows a rootfs symlink at the mount destination even under
+	// ReadonlyRootfs. Prepare already resolved and validated that exact image
+	// content outside the handler deadline; this path pins the current immutable
+	// ID and only checks its cache entry, so a retagged reference fails closed
+	// instead of streaming the archive on the invocation context.
+	pinnedImage, err := m.requireValidatedExecutionImage(ctx, image)
 	if err != nil {
 		return nil, fmt.Errorf("docker run: %w", err)
 	}
@@ -135,13 +135,13 @@ func (m *Manager) createExecutionContainer(
 	)
 }
 
-// validateExecutionImage inspects image to its immutable content ID, enforces
-// Relay's image-declared VOLUME contract with /tmp coverage, and proves that the
-// implicit /tmp volume target is an existing, non-symlink directory in that
-// exact image. The returned ID is what the caller creates from, so validation
-// and create cannot race a moving reference. Successful target validations are
-// reused per immutable image ID through the Manager cache; a warm-pool replica
-// therefore does not re-stream the image archive.
+// validateExecutionImage fully validates image's execution writable targets:
+// it inspects image to its immutable content ID, enforces Relay's
+// image-declared VOLUME contract with /tmp coverage, and proves the /tmp rootfs
+// target is safe. Successful target validations are seeded in the Manager cache
+// by exact image ID and [/tmp]. Preparation calls this outside the handler
+// invocation deadline; it is also the direct full-validation entry point for
+// tests and embedding callers.
 func (m *Manager) validateExecutionImage(
 	ctx context.Context,
 	image string,
@@ -155,6 +155,34 @@ func (m *Manager) validateExecutionImage(
 		ctx, imageID, []string{tmpVolumeTarget},
 	); err != nil {
 		return "", err
+	}
+	return imageID, nil
+}
+
+// requireValidatedExecutionImage inspects image to its immutable content ID,
+// enforces Relay's image-declared VOLUME contract with /tmp coverage, and
+// requires that Relay already validated that exact content's /tmp target during
+// preparation. It deliberately performs NO ImageSave or archive scan: that work
+// runs once in Prepare, outside the handler invocation deadline. A tag that was
+// retagged to new bytes after preparation (or an image whose ID could not be
+// resolved) produces a different immutable ID whose cache entry is absent, so
+// the create fails closed instead of running unvalidated content. The returned
+// ID is what the caller creates from, preserving the inspect/create pin.
+func (m *Manager) requireValidatedExecutionImage(
+	ctx context.Context,
+	image string,
+) (string, error) {
+	imageID, err := validateImageDeclaredVolumes(
+		ctx, m.cli, image, tmpVolumeTarget)
+	if err != nil {
+		return "", err
+	}
+	if !m.ephemeralChecks.validated(imageID, []string{tmpVolumeTarget}) {
+		return "", fmt.Errorf(
+			"execution image %q content %s has no completed preparation-time "+
+				"/tmp validation; refusing to create a container from "+
+				"unvalidated image bytes",
+			image, imageID)
 	}
 	return imageID, nil
 }

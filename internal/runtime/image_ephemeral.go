@@ -3,8 +3,10 @@ package runtime
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +39,17 @@ const (
 	maxImageArchiveLayers          = 4096
 	maxImageLayerRecords           = 4096
 	maxImageArchiveRelevantRecords = 65536
+)
+
+// Image config and OCI index blobs are metadata, not filesystem layers, and are
+// always tiny in a real save. They are buffered so their content digests can be
+// verified after manifest.json (which may appear last) identifies them. The
+// entry and byte bounds keep a hostile archive from turning that capture into
+// unbounded memory.
+const (
+	maxImageMetadataBlobBytes       = 1 << 20
+	maxImageCapturedMetadataBytes   = 8 << 20
+	maxImageCapturedMetadataEntries = 128
 )
 
 // errImageLayerTooManyRecords fails closed when a layer repeats relevant paths
@@ -129,8 +142,15 @@ func validateImageEphemeralTargets(
 		return fmt.Errorf("inspect image filesystem %q: %w", imageID, err)
 	}
 	defer saved.Close()
-	state, err := readImageFilesystem(inspectCtx, saved, relevant)
+	state, identity, err := readImageArchive(inspectCtx, saved, relevant)
 	if err != nil {
+		return fmt.Errorf("inspect image filesystem %q: %w", imageID, err)
+	}
+	// The validation is cached by imageID, and the layer cache is keyed by
+	// layer content digests. When the archive exposes an immutable identity
+	// (OCI index or legacy config), prove that it describes the ID the caller
+	// pinned instead of trusting a mismatched archive.
+	if err := identity.validateImageID(imageID); err != nil {
 		return fmt.Errorf("inspect image filesystem %q: %w", imageID, err)
 	}
 	for _, destination := range destinations {
@@ -239,13 +259,40 @@ func (c *imageEphemeralValidationCache) validate(
 	return err
 }
 
+// validated reports whether a successful validation for the exact image ID and
+// target set is already known. An in-flight validation is NOT treated as valid:
+// callers that must fail closed before a create cannot wait on or bypass a
+// validation that has not completed.
+func (c *imageEphemeralValidationCache) validated(
+	imageID string,
+	destinations []string,
+) bool {
+	key := ephemeralImageValidationKey{
+		imageID: imageID,
+		targets: ephemeralTargetsKey(destinations),
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	select {
+	case <-entry.done:
+		return entry.err == nil
+	default:
+		return false
+	}
+}
+
 // validateImageEphemeralTargetsCached is the Manager-scoped form of
-// validateImageEphemeralTargets used by service creates. Successful validations are
-// reused per immutable image content ID and exact destination set, and
-// concurrent requests for the same pair coalesce onto one archive read, so
-// repeated replicas do not each stream the same image. Failures are never
-// reused, and a missing immutable ID still fails closed before any cache
-// lookup.
+// validateImageEphemeralTargets used by preparation and service creates.
+// Successful validations are reused per immutable image content ID and exact
+// destination set, and concurrent requests for the same pair coalesce onto one
+// archive read, so repeated replicas do not each stream the same image. It is
+// also the seeding point for execution creates: they only consult the cached
+// success and never scan on the invocation context. Failures are never reused,
+// and a missing immutable ID still fails closed before any cache lookup.
 func (m *Manager) validateImageEphemeralTargetsCached(
 	ctx context.Context,
 	imageID string,
@@ -318,109 +365,592 @@ func ephemeralPathAndAncestors(containerPath string) []string {
 }
 
 // readImageFilesystem reads a Docker save archive and returns the FINAL type of
-// every relevant path. Docker's save format is either a legacy Docker archive
-// (`<id>/layer.tar`) or, with the containerd image store, an OCI layout
-// (`blobs/sha256/...`); both carry a Docker-style manifest.json listing layer
-// order. Layers may be uncompressed or gzip-compressed.
-//
-// The manifest can appear after the layers, so per-layer relevant mutations are
-// collected by outer archive name and replayed in manifest order. Only relevant
-// paths are retained, and archive file contents are never written or executed.
+// every relevant path. It is the test-facing form of readImageArchive; callers
+// that need the archive's self-declared identity use that function directly.
 func readImageFilesystem(
 	ctx context.Context,
 	archive io.Reader,
 	relevant map[string]struct{},
 ) (map[string]imageFSEntryKind, error) {
+	state, _, err := readImageArchive(ctx, archive, relevant)
+	return state, err
+}
+
+// imageArchiveIdentity is the immutable identity an archive declares for itself.
+// configDigest is the config blob's verified content digest; legacyConfig marks
+// the legacy `<config-hex>.json` naming. hasIndex and indexDigests describe an
+// OCI layout's top-level index, whose manifest list is what Docker pins as the
+// containerd-store image ID.
+type imageArchiveIdentity struct {
+	configDigest string
+	legacyConfig bool
+	hasIndex     bool
+	indexDigests []string
+}
+
+// validateImageID proves that the archive describes the image ID the caller
+// pinned. OCI archives are checked against their index; legacy archives against
+// their config digest. An archive that exposes neither form is still safe to
+// scan because every cached layer is keyed by the digest of its actual bytes,
+// but there is no image-ID claim to compare in that case.
+func (id imageArchiveIdentity) validateImageID(imageID string) error {
+	if id.hasIndex {
+		if imageID == id.configDigest {
+			return nil
+		}
+		for _, digest := range id.indexDigests {
+			if imageID == digest {
+				return nil
+			}
+		}
+		return fmt.Errorf(
+			"image archive index does not describe image %q", imageID)
+	}
+	if id.legacyConfig && imageID != id.configDigest {
+		return fmt.Errorf(
+			"image archive config %s does not match image %q",
+			id.configDigest, imageID)
+	}
+	return nil
+}
+
+// readImageArchive reads a Docker save archive and returns the final type of
+// every relevant path plus the archive's verified identity. Docker's save format
+// is either a legacy Docker archive (`<id>/layer.tar`) or, with the containerd
+// image store, an OCI layout (`blobs/sha256/...`); both carry a Docker-style
+// manifest.json listing layer order. Layers may be uncompressed or
+// gzip-compressed.
+//
+// The manifest can appear after the layers, so per-layer relevant mutations are
+// collected by outer archive name and replayed in manifest order. Only relevant
+// paths are retained, and archive file contents are never written or executed.
+func readImageArchive(
+	ctx context.Context,
+	archive io.Reader,
+	relevant map[string]struct{},
+) (map[string]imageFSEntryKind, imageArchiveIdentity, error) {
+	return readImageArchiveWithCache(
+		ctx, archive, relevant, processImageLayerScanCache)
+}
+
+// readImageArchiveWithCache is readImageArchive with an explicit layer-scan
+// cache. Production uses the process-wide cache; tests use a fresh one to
+// isolate reuse from earlier archives.
+//
+// Metadata blobs small enough to be a config or OCI manifest are captured up to
+// a bounded budget, because manifest.json may name them only after they have
+// streamed past. Layer scans are reused only under the digest of the layer's
+// actual bytes: a digest-named blob is verified against its name, and an
+// unnamed legacy layer is keyed by the hash computed while scanning it. Archive
+// file contents are never written or executed.
+func readImageArchiveWithCache(
+	ctx context.Context,
+	archive io.Reader,
+	relevant map[string]struct{},
+	cache *imageLayerScanCache,
+) (map[string]imageFSEntryKind, imageArchiveIdentity, error) {
+	relevantKey := relevantPathsKey(relevant)
 	tr := tar.NewReader(archive)
 	scans := make(map[string]*imageLayerScan)
+	captured := make(map[string][]byte)
+	capturedBytes := 0
+	seen := make(map[string]struct{})
+	var manifestJSON, indexJSON []byte
+	var seenManifest, seenIndex bool
 	archiveRecords := 0
-	var manifestJSON []byte
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, imageArchiveIdentity{}, err
 		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read image archive: %w", err)
+			return nil, imageArchiveIdentity{},
+				fmt.Errorf("read image archive: %w", err)
 		}
 		name, err := cleanArchiveEntryName(hdr.Name)
 		if err != nil {
-			return nil, err
+			return nil, imageArchiveIdentity{}, err
 		}
 		if name == "manifest.json" {
-			data, err := readBoundedManifest(tr)
+			if seenManifest {
+				return nil, imageArchiveIdentity{}, errors.New(
+					"image archive has duplicate manifest.json")
+			}
+			seenManifest = true
+			data, err := readBoundedImageMetadata(tr, "manifest")
 			if err != nil {
-				return nil, err
+				return nil, imageArchiveIdentity{}, err
 			}
 			manifestJSON = data
 			continue
 		}
-		if !isImageLayerCandidate(name) {
+		if name == "index.json" {
+			if seenIndex {
+				return nil, imageArchiveIdentity{}, errors.New(
+					"image archive has duplicate index.json")
+			}
+			seenIndex = true
+			data, err := readBoundedImageMetadata(tr, "index")
+			if err != nil {
+				return nil, imageArchiveIdentity{}, err
+			}
+			indexJSON = data
+			continue
+		}
+		if !isImageMetadataCandidate(name) {
 			continue
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
-		if _, seen := scans[name]; !seen &&
-			len(scans) >= maxImageArchiveLayers {
-			return nil, fmt.Errorf(
-				"image archive exceeds %d layers",
-				maxImageArchiveLayers)
+		if _, ok := seen[name]; ok {
+			return nil, imageArchiveIdentity{}, fmt.Errorf(
+				"image archive contains duplicate entry %q", name)
 		}
-		scan := &imageLayerScan{}
-		scan.err = scanImageLayer(ctx, tr, relevant, scan, &archiveRecords)
+		if len(seen) >= maxImageArchiveLayers {
+			return nil, imageArchiveIdentity{}, fmt.Errorf(
+				"image archive exceeds %d layers", maxImageArchiveLayers)
+		}
+		seen[name] = struct{}{}
+		if canCaptureImageMetadata(
+			hdr.Size, len(captured), capturedBytes,
+		) {
+			data, err := readImageMetadataEntry(tr, hdr.Size)
+			if err != nil {
+				return nil, imageArchiveIdentity{}, err
+			}
+			if isImageLayerCandidate(name) && !looksLikeJSONBlob(data) {
+				// Small layer blobs are scanned here instead of being
+				// retained, so many of them cannot consume the bounded
+				// metadata budget before the config is seen.
+				declaredDigest, _ := imageArchiveBlobDigest(name)
+				scan, err := scanImageLayerContent(
+					ctx, cache,
+					imageLayerScanKey{relevant: relevantKey},
+					declaredDigest, bytes.NewReader(data), relevant,
+					&archiveRecords,
+				)
+				if err != nil {
+					return nil, imageArchiveIdentity{}, err
+				}
+				if errors.Is(scan.err, errImageArchiveTooManyRecords) {
+					return nil, imageArchiveIdentity{}, scan.err
+				}
+				scans[name] = scan
+				continue
+			}
+			captured[name] = data
+			capturedBytes += len(data)
+			continue
+		}
+		if !isImageLayerCandidate(name) {
+			continue
+		}
+		declaredDigest, _ := imageArchiveBlobDigest(name)
+		scan, err := scanImageLayerContent(
+			ctx, cache,
+			imageLayerScanKey{relevant: relevantKey},
+			declaredDigest, tr, relevant, &archiveRecords,
+		)
+		if err != nil {
+			return nil, imageArchiveIdentity{}, err
+		}
 		if errors.Is(scan.err, errImageArchiveTooManyRecords) {
-			return nil, scan.err
+			return nil, imageArchiveIdentity{}, scan.err
 		}
 		scans[name] = scan
 	}
+
 	if len(manifestJSON) == 0 {
-		return nil, errors.New("image archive has no manifest.json")
+		return nil, imageArchiveIdentity{},
+			errors.New("image archive has no manifest.json")
 	}
 	var manifest []imageSaveManifestEntry
 	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-		return nil, fmt.Errorf("decode image manifest: %w", err)
+		return nil, imageArchiveIdentity{},
+			fmt.Errorf("decode image manifest: %w", err)
 	}
 	if len(manifest) != 1 {
-		return nil, fmt.Errorf(
+		return nil, imageArchiveIdentity{}, fmt.Errorf(
 			"image archive describes %d images, want exactly one",
 			len(manifest))
 	}
 	if len(manifest[0].Layers) == 0 {
-		return nil, errors.New("image archive declares no layers")
+		return nil, imageArchiveIdentity{},
+			errors.New("image archive declares no layers")
 	}
 
-	state := make(map[string]imageFSEntryKind)
+	layerNames := make([]string, 0, len(manifest[0].Layers))
 	for _, layerName := range manifest[0].Layers {
 		name, err := cleanArchiveEntryName(layerName)
 		if err != nil {
-			return nil, err
+			return nil, imageArchiveIdentity{}, err
+		}
+		layerNames = append(layerNames, name)
+	}
+
+	identity, err := imageArchiveIdentityFromConfig(manifest[0].Config, captured)
+	if err != nil {
+		return nil, imageArchiveIdentity{}, err
+	}
+	if len(indexJSON) > 0 {
+		digests, err := parseImageIndexDigests(indexJSON)
+		if err != nil {
+			return nil, imageArchiveIdentity{}, err
+		}
+		identity.hasIndex = true
+		identity.indexDigests = digests
+	}
+
+	state := make(map[string]imageFSEntryKind)
+	for _, name := range layerNames {
+		if err := ctx.Err(); err != nil {
+			return nil, imageArchiveIdentity{}, err
 		}
 		scan, ok := scans[name]
 		if !ok {
-			return nil, fmt.Errorf("image archive is missing layer %q", name)
+			data, capturedLayer := captured[name]
+			if !capturedLayer {
+				return nil, imageArchiveIdentity{}, fmt.Errorf(
+					"image archive is missing layer %q", name)
+			}
+			declaredDigest, _ := imageArchiveBlobDigest(name)
+			scan, err = scanImageLayerContent(
+				ctx, cache,
+				imageLayerScanKey{relevant: relevantKey},
+				declaredDigest, bytes.NewReader(data), relevant,
+				&archiveRecords,
+			)
+			if err != nil {
+				return nil, imageArchiveIdentity{}, err
+			}
+			if errors.Is(scan.err, errImageArchiveTooManyRecords) {
+				return nil, imageArchiveIdentity{}, scan.err
+			}
+			scans[name] = scan
 		}
 		if scan.err != nil {
-			return nil, fmt.Errorf("inspect image layer %q: %w", name, scan.err)
+			return nil, imageArchiveIdentity{}, fmt.Errorf(
+				"inspect image layer %q: %w", name, scan.err)
 		}
 		applyImageLayer(state, scan)
 	}
-	return state, nil
+	return state, identity, nil
 }
 
-// readBoundedManifest reads manifest.json without allowing an unbounded
-// in-memory allocation.
-func readBoundedManifest(r io.Reader) ([]byte, error) {
+// isImageMetadataCandidate identifies entries whose bytes may be needed after
+// manifest.json is read: layer candidates plus JSON metadata such as a legacy
+// Docker config (`<config-hex>.json`).
+func isImageMetadataCandidate(name string) bool {
+	return isImageLayerCandidate(name) || strings.HasSuffix(name, ".json")
+}
+
+func canCaptureImageMetadata(size int64, entries, bytes int) bool {
+	return size >= 0 && size <= maxImageMetadataBlobBytes &&
+		entries < maxImageCapturedMetadataEntries &&
+		bytes+int(size) <= maxImageCapturedMetadataBytes
+}
+
+func readImageMetadataEntry(r io.Reader, size int64) ([]byte, error) {
+	if size < 0 || size > maxImageMetadataBlobBytes {
+		return nil, fmt.Errorf(
+			"image archive entry size %d exceeds metadata bound", size)
+	}
+	data := make([]byte, int(size))
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, fmt.Errorf("read image archive entry: %w", err)
+	}
+	return data, nil
+}
+
+// looksLikeJSONBlob distinguishes metadata blobs (config, OCI index, image
+// manifest) from tar or gzip layer blobs. A false negative only changes when a
+// layer is scanned, never how it is interpreted; a false positive only retains
+// a layer within the bounded metadata budget until the manifest orders it.
+func looksLikeJSONBlob(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+// imageArchiveIdentityFromConfig verifies that the manifest's config entry was
+// captured and that its content matches the digest its archive name declares.
+func imageArchiveIdentityFromConfig(
+	configName string,
+	captured map[string][]byte,
+) (imageArchiveIdentity, error) {
+	if strings.TrimSpace(configName) == "" {
+		return imageArchiveIdentity{},
+			errors.New("image archive declares no config")
+	}
+	name, err := cleanArchiveEntryName(configName)
+	if err != nil {
+		return imageArchiveIdentity{}, err
+	}
+	data, ok := captured[name]
+	if !ok {
+		return imageArchiveIdentity{}, fmt.Errorf(
+			"image archive is missing config blob %q", name)
+	}
+	sum := sha256.Sum256(data)
+	content := fmt.Sprintf("sha256:%x", sum)
+	if digest, ok := imageArchiveBlobDigest(name); ok {
+		if digest != content {
+			return imageArchiveIdentity{}, fmt.Errorf(
+				"image config content does not match declared digest %s",
+				digest)
+		}
+		return imageArchiveIdentity{configDigest: digest}, nil
+	}
+	stem, ok := strings.CutSuffix(name, ".json")
+	if ok && isLowerHexDigest(path.Base(stem)) {
+		legacy := "sha256:" + path.Base(stem)
+		if legacy != content {
+			return imageArchiveIdentity{}, fmt.Errorf(
+				"image config content does not match %q", name)
+		}
+		return imageArchiveIdentity{
+			configDigest: legacy,
+			legacyConfig: true,
+		}, nil
+	}
+	return imageArchiveIdentity{}, fmt.Errorf(
+		"image archive config entry %q has no verifiable digest", name)
+}
+
+func parseImageIndexDigests(data []byte) ([]string, error) {
+	var index struct {
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal(data, &index); err != nil {
+		return nil, fmt.Errorf("decode image index: %w", err)
+	}
+	if len(index.Manifests) == 0 {
+		return nil, errors.New("image index declares no manifests")
+	}
+	digests := make([]string, 0, len(index.Manifests))
+	for _, manifest := range index.Manifests {
+		digest, ok := normalizeImageDigest(manifest.Digest)
+		if !ok {
+			return nil, fmt.Errorf(
+				"image index has invalid manifest digest %q",
+				manifest.Digest)
+		}
+		digests = append(digests, digest)
+	}
+	return digests, nil
+}
+
+const imageArchiveSHA256Prefix = "blobs/sha256/"
+
+// imageArchiveBlobDigest returns the content digest an OCI blob name declares.
+func imageArchiveBlobDigest(name string) (string, bool) {
+	digest, ok := strings.CutPrefix(name, imageArchiveSHA256Prefix)
+	if !ok || !isLowerHexDigest(digest) {
+		return "", false
+	}
+	return "sha256:" + digest, true
+}
+
+func normalizeImageDigest(raw string) (string, bool) {
+	digest, ok := strings.CutPrefix(raw, "sha256:")
+	if !ok || !isLowerHexDigest(digest) {
+		return "", false
+	}
+	return "sha256:" + digest, true
+}
+
+func isLowerHexDigest(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func relevantPathsKey(relevant map[string]struct{}) string {
+	paths := make([]string, 0, len(relevant))
+	for p := range relevant {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return strings.Join(paths, "\x00")
+}
+
+func imageLayerRecordCount(scan *imageLayerScan) int {
+	return len(scan.entries) + len(scan.removals)
+}
+
+func addImageArchiveRecords(archiveRecords *int, records int) error {
+	if records < 0 || records > maxImageArchiveRelevantRecords ||
+		*archiveRecords > maxImageArchiveRelevantRecords-records {
+		return errImageArchiveTooManyRecords
+	}
+	*archiveRecords += records
+	return nil
+}
+
+// scanImageLayerContent returns the relevant mutations of one layer, reusing a
+// cached scan when the blob's declared content digest is already known. A
+// digest-named layer is always re-hashed before reuse, so a corrupt or
+// mismatched archive cannot inherit another image's scan. A layer whose archive
+// name carries no digest (legacy Docker layers) is scanned first and only then
+// keyed by the digest of its actual bytes.
+func scanImageLayerContent(
+	ctx context.Context,
+	cache *imageLayerScanCache,
+	key imageLayerScanKey,
+	declaredDigest string,
+	content io.Reader,
+	relevant map[string]struct{},
+	archiveRecords *int,
+) (*imageLayerScan, error) {
+	if declaredDigest == "" {
+		scan, digest, err := scanAndHashImageLayer(
+			ctx, content, relevant, archiveRecords, "")
+		if err != nil {
+			return nil, err
+		}
+		if scan.err == nil {
+			key.digest = digest
+			cache.store(key, scan, imageLayerRecordCount(scan))
+		}
+		return scan, nil
+	}
+	key.digest = declaredDigest
+	for {
+		scan, records, hit, pending, leader := cache.acquire(key)
+		if hit {
+			if err := verifyImageLayerDigest(content, declaredDigest); err != nil {
+				return nil, err
+			}
+			if err := addImageArchiveRecords(archiveRecords, records); err != nil {
+				return nil, err
+			}
+			return scan, nil
+		}
+		if leader {
+			return scanImageLayerAsLeader(
+				ctx, cache, key, declaredDigest, content, relevant,
+				archiveRecords, pending,
+			)
+		}
+		select {
+		case <-pending.done:
+			if pending.err != nil {
+				// The leader's failure can be specific to its archive (its
+				// aggregate bound) or its context. Retry with this archive's
+				// bytes and context rather than inheriting that outcome.
+				continue
+			}
+			if err := verifyImageLayerDigest(content, declaredDigest); err != nil {
+				return nil, err
+			}
+			if err := addImageArchiveRecords(
+				archiveRecords, imageLayerRecordCount(pending.scan),
+			); err != nil {
+				return nil, err
+			}
+			return pending.scan, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func scanImageLayerAsLeader(
+	ctx context.Context,
+	cache *imageLayerScanCache,
+	key imageLayerScanKey,
+	declaredDigest string,
+	content io.Reader,
+	relevant map[string]struct{},
+	archiveRecords *int,
+	pending *imageLayerScanPending,
+) (*imageLayerScan, error) {
+	scan, _, err := scanAndHashImageLayer(
+		ctx, content, relevant, archiveRecords, declaredDigest)
+	if err != nil {
+		cache.fail(key, pending, err)
+		return nil, err
+	}
+	if scan.err != nil {
+		// A per-layer failure (or a cancelled scan) is not reusable: wake
+		// waiters so each retries against its own bytes and context.
+		cache.fail(key, pending, scan.err)
+		return scan, nil
+	}
+	cache.complete(key, pending, scan, imageLayerRecordCount(scan))
+	return scan, nil
+}
+
+// scanAndHashImageLayer scans a layer while hashing its exact bytes. The raw
+// reader is always drained so the digest covers the whole blob, including bytes
+// the tar or gzip reader did not need to reach layer EOF.
+func scanAndHashImageLayer(
+	ctx context.Context,
+	content io.Reader,
+	relevant map[string]struct{},
+	archiveRecords *int,
+	declaredDigest string,
+) (*imageLayerScan, string, error) {
+	hasher := sha256.New()
+	scan := &imageLayerScan{}
+	scan.err = scanImageLayer(
+		ctx, io.TeeReader(content, hasher), relevant, scan, archiveRecords)
+	_, drainErr := io.Copy(io.Discard, content)
+	digest := fmt.Sprintf("sha256:%x", hasher.Sum(nil))
+	if declaredDigest != "" && digest != declaredDigest {
+		return nil, "", fmt.Errorf(
+			"image layer content does not match declared digest %s",
+			declaredDigest)
+	}
+	if scan.err != nil {
+		return scan, digest, nil
+	}
+	if drainErr != nil {
+		return nil, "", fmt.Errorf("read image archive: %w", drainErr)
+	}
+	return scan, digest, nil
+}
+
+func verifyImageLayerDigest(
+	content io.Reader,
+	declaredDigest string,
+) error {
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, content); err != nil {
+		return fmt.Errorf("read image archive: %w", err)
+	}
+	digest := fmt.Sprintf("sha256:%x", hasher.Sum(nil))
+	if digest != declaredDigest {
+		return fmt.Errorf(
+			"image layer content does not match declared digest %s",
+			declaredDigest)
+	}
+	return nil
+}
+
+// readBoundedImageMetadata reads a manifest or index blob without allowing an
+// unbounded in-memory allocation.
+func readBoundedImageMetadata(r io.Reader, label string) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxImageManifestBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read image manifest: %w", err)
+		return nil, fmt.Errorf("read image %s: %w", label, err)
 	}
 	if len(data) > maxImageManifestBytes {
 		return nil, fmt.Errorf(
-			"image manifest exceeds %d bytes", maxImageManifestBytes)
+			"image %s exceeds %d bytes", label, maxImageManifestBytes)
 	}
 	return data, nil
 }

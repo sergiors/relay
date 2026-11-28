@@ -72,8 +72,8 @@ func TestPrepareTagAndStagedBytesShareOneSnapshot(t *testing.T) {
 	reference.Discard()
 
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{}`,
 			onBody: func(b []byte) { contextTar = append([]byte(nil), b...) },
@@ -140,8 +140,8 @@ func TestPrepareSnapshotFailureRejectsBuild(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "index.js"), 0o644) })
 
 	builds := 0
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{method: http.MethodPost, path: "/build", body: `{}`, onMatch: func() { builds++ }},
 	)
 	m := newLifecycleManager(t, cli, context.Background())
@@ -186,8 +186,8 @@ func TestPrepareMutationDuringBlockedBuildKeepsCapturedIdentity(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{}`,
 			onBody: func(b []byte) { contextTar = append([]byte(nil), b...) },
@@ -275,8 +275,8 @@ func TestPrepareReleasesSnapshotOnSuccessAndFailure(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function h(event, context){}\n"), 0o644); err != nil {
 				t.Fatalf("write source: %v", err)
 			}
-			cli := newScriptedDockerClient(t,
-				dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+			cli := newBuildPathScriptedDockerClient(t,
+				dockerRoute{method: http.MethodGet, path: "/json"},
 				dockerRoute{method: http.MethodPost, path: "/build", body: tc.body},
 			)
 			m := newLifecycleManager(t, cli, context.Background())
@@ -329,8 +329,8 @@ func TestPrepareReleasesSnapshotOnCancellation(t *testing.T) {
 	defer cancelLifecycle()
 
 	entered := make(chan struct{})
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build",
 			onRequest: func(*http.Request) { close(entered) },

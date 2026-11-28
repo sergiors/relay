@@ -70,8 +70,8 @@ func TestPrepareStagesBuildRootsInsideBuildTempSession(t *testing.T) {
 	}
 
 	seen := false
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{}`,
 			onRequest: func(*http.Request) { _, seen = leakedBuildContextTempDir(sess.Dir()) },

@@ -163,9 +163,9 @@ func TestPrepareDependencyLeaseReleasedOnDependencyBuildFailure(t *testing.T) {
 	fn, image, depRef := dependencyLifecycleFixture(t, "dep-build-fail")
 
 	builtTag := ""
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build",
 			body:      `{"errorDetail":{"message":"install failed"}}`,
@@ -207,10 +207,10 @@ func TestPrepareAppBuildFailurePrunesOrphanedDependency(t *testing.T) {
 	fn, image, depRef := dependencyLifecycleFixture(t, "fn-build-fail")
 
 	dels := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/json", body: depGCImageListJSON(depRef)},
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			fail: func(req *http.Request) error {
@@ -261,10 +261,10 @@ func TestPrepareAppBuildFailureKeepsDependencyHeldByAnotherPreparation(t *testin
 	fn, image, depRef := dependencyLifecycleFixture(t, "fn-build-fail-shared")
 
 	dels := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/json", body: depGCImageListJSON(depRef)},
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			fail: func(req *http.Request) error {
@@ -324,10 +324,10 @@ func TestPrepareAppBuildFailureCleanupErrorPreservesBuildError(t *testing.T) {
 	var removeFails atomic.Bool
 	removeFails.Store(true)
 	dels := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/json", body: depGCImageListJSON(depRef)},
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			fail: func(req *http.Request) error {
@@ -393,9 +393,9 @@ func TestPrepareDependencyLeaseReleasedOnCancellation(t *testing.T) {
 
 	entered := make(chan struct{})
 	var enteredOnce sync.Once
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build",
 			onRequest: func(req *http.Request) {
@@ -463,10 +463,10 @@ func TestPrepareMultipleDependencyLeasesSpanGC(t *testing.T) {
 	defer appGate.releaseAll()
 
 	dels := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{method: http.MethodGet, path: "/images/json", body: depGCImageListJSON(depRef)},
 		dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", status: http.StatusNotFound, body: `{"message":"no such image"}`},
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onRequest: func(req *http.Request) {

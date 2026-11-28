@@ -62,8 +62,8 @@ func TestBuildContextTempDirRemovedOnBuildSuccess(t *testing.T) {
 	}
 
 	seen := false
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{}`,
 			onRequest: func(*http.Request) { _, seen = leakedBuildContextTempDir(base) },
@@ -95,8 +95,8 @@ func TestBuildContextTempDirRemovedOnBuildFailure(t *testing.T) {
 	}
 
 	seen := false
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"errorDetail":{"message":"boom"}}`,
 			onRequest: func(*http.Request) { _, seen = leakedBuildContextTempDir(base) },
@@ -133,8 +133,8 @@ func TestBuildContextTempDirRemovedOnBuildCancellation(t *testing.T) {
 
 	entered := make(chan struct{})
 	seen := false
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build",
 			onRequest: func(*http.Request) {
@@ -201,7 +201,7 @@ func TestDependencyBuildContextTempDirRemoved(t *testing.T) {
 				t.Fatalf("write requirements: %v", err)
 			}
 			seen := false
-			cli := newScriptedDockerClient(t,
+			cli := newBuildPathScriptedDockerClient(t,
 				dockerRoute{
 					method: http.MethodPost, path: "/build", body: tc.body,
 					onRequest: func(*http.Request) { _, seen = leakedBuildContextTempDir(base) },

@@ -128,12 +128,18 @@ func sharedDepRoutes(
 	depBuilds, appBuilds *atomic.Int64,
 	onBuild func(req *http.Request, tag string),
 ) []dockerRoute {
+	builtTags := &builtTagSet{}
 	return []dockerRoute{
 		{
-			// Every image inspect: the shared layer is absent until built;
-			// the app images are always absent in this fake daemon.
-			method: http.MethodGet, path: "/images/",
+			// Every image inspect: the shared layer is absent until built; an
+			// app image is absent until this preparation's own build created
+			// it (its preparation-time /tmp validation then sees it), and the
+			// app images are otherwise absent in this fake daemon.
+			method: http.MethodGet, path: "/json",
 			serve: func(req *http.Request) (int, string) {
+				if ref, ok := imageInspectRef(req); ok && builtTags.has(ref) {
+					return http.StatusOK, `{"Id":"sha256:built","Config":{}}`
+				}
 				if req.URL.Path == "/images/"+depRef+"/json" && exists.Load() {
 					return http.StatusOK, "{}"
 				}
@@ -157,6 +163,9 @@ func sharedDepRoutes(
 				if tag == depRef {
 					exists.Store(true)
 				}
+				// Registered only once the build completed, so a parked
+				// build still reports absent to concurrent preparations.
+				registerBuiltTag(builtTags, req)
 			},
 		},
 	}

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -532,19 +533,29 @@ func TestIntegrationUnprivilegedExternalImageService(t *testing.T) {
 // fixtures cannot prove the daemon's actual save format. A real image whose
 // /tmp is a symlink — which Docker would follow when mounting the anonymous
 // volume, redirecting it over /etc despite ReadonlyRootfs — and a real image
-// with no /tmp at all both fail closed before any container exists, on both
-// the service and execution create paths, while a normal image passes.
+// with no /tmp at all both fail closed before any container exists. The
+// execution half runs through the preparation-time seam (the only execution
+// path that streams archives — creates are cache-only) and then proves the
+// create path refuses closed on the unvalidated content; a normal image passes
+// preparation and feeds the create path its cache entry.
 //
-// The execution path is driven through the Manager's execution-image
-// validation seam: the full create entry requires a provisioned control
-// network whose route proof needs a Linux Docker host (see
+// The execution path is driven through the Manager's seams directly: the full
+// createExecutionContainer entry requires a provisioned control network whose
+// route proof needs a Linux Docker host (see
 // ensureControlNetwork), so this test deliberately avoids newManager and runs
 // on hosts where those manager-driven integration tests cannot.
 func TestIntegrationImageValidationRejectsHostileTmpTargets(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	m := &Manager{cli: cli, log: testutil.DiscardLogger(), nodeID: "test-node"}
+	// ImageSave responses are counted so the cache-only create-path checks can
+	// prove they never stream an archive on the real daemon.
+	var imageSaves atomic.Int32
+	m := &Manager{
+		cli:    imageSaveCountingClient(t, &imageSaves),
+		log:    testutil.DiscardLogger(),
+		nodeID: "test-node",
+	}
 
 	buildFixture := func(name, dockerfile string) string {
 		ref := "relay-test-tmp-target-" + name + "-" +
@@ -586,11 +597,27 @@ CMD ["sleep", "3600"]
 				t.Fatalf("StartService error = %v, want it to contain %q",
 					err, tc.want)
 			}
-			// Execution path: the Manager's execution image validation.
-			if _, err := m.validateExecutionImage(ctx, tc.image); err == nil ||
-				!strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("validateExecutionImage error = %v, want it to contain %q",
+			// Execution path: preparation-time validation — the only
+			// execution path that streams the archive — rejects against the
+			// real daemon archive, before any create.
+			if err := m.validatePreparedExecutionImage(
+				ctx, "svc-tmp-target", tc.image,
+			); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validatePreparedExecutionImage error = %v, want it to contain %q",
 					err, tc.want)
+			}
+			// The create path is cache-only: with the failed validation never
+			// cached, it must refuse the unvalidated content WITHOUT streaming
+			// the archive on the invocation context.
+			savesBefore := imageSaves.Load()
+			if _, err := m.requireValidatedExecutionImage(ctx, tc.image); err == nil ||
+				!strings.Contains(err.Error(),
+					"has no completed preparation-time /tmp validation") {
+				t.Fatalf("requireValidatedExecutionImage error = %v, want the fail-closed refusal", err)
+			}
+			if streamed := imageSaves.Load() - savesBefore; streamed != 0 {
+				t.Fatalf("ImageSave calls during the create-path check = %d, want 0 "+
+					"(the cache-only create must never stream the archive)", streamed)
 			}
 		})
 	}
@@ -608,12 +635,24 @@ CMD ["sleep", "3600"]
 	}
 
 	t.Run("image with a real /tmp directory passes", func(t *testing.T) {
-		id, err := m.validateExecutionImage(ctx, normalImage)
+		// Preparation validates against the real archive and seeds the cache...
+		if err := m.validatePreparedExecutionImage(
+			ctx, "svc-tmp-target", normalImage,
+		); err != nil {
+			t.Fatalf("preparation-time validation of a normal image: %v", err)
+		}
+		// ...and the execution create path consumes that exact cache entry
+		// without streaming the archive itself.
+		savesBefore := imageSaves.Load()
+		id, err := m.requireValidatedExecutionImage(ctx, normalImage)
 		if err != nil {
-			t.Fatalf("validation of a normal image: %v", err)
+			t.Fatalf("create-path check after preparation: %v", err)
 		}
 		if !strings.HasPrefix(id, "sha256:") {
 			t.Fatalf("validated image ID = %q, want an immutable sha256 ID", id)
+		}
+		if streamed := imageSaves.Load() - savesBefore; streamed != 0 {
+			t.Fatalf("ImageSave calls during the create-path check = %d, want 0", streamed)
 		}
 	})
 }

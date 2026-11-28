@@ -127,8 +127,8 @@ func writeBuildApp(t *testing.T, name string) app.App {
 // wiring the runtime-backed prepare path needs.
 func buildCapManager(t *testing.T, capacity int, buildBody string, builds *atomic.Int64) *Manager {
 	t.Helper()
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{method: http.MethodPost, path: "/build", body: buildBody, onMatch: func() {
 			if builds != nil {
 				builds.Add(1)
@@ -356,8 +356,8 @@ func TestPrepareBuildLimitReleasesPermit(t *testing.T) {
 		// The first build fails; subsequent builds succeed, so the follow-up
 		// preparation proves the permit was released by actually completing.
 		var buildCalls atomic.Int64
-		cli := newScriptedDockerClient(t,
-			dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		cli := newBuildPathScriptedDockerClient(t,
+			dockerRoute{method: http.MethodGet, path: "/json"},
 			dockerRoute{
 				method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 				fail: func(req *http.Request) error {
@@ -406,8 +406,8 @@ func TestPrepareBuildLimitReleasesPermit(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enteredOnce sync.Once
-		cli := newScriptedDockerClient(t,
-			dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		cli := newBuildPathScriptedDockerClient(t,
+			dockerRoute{method: http.MethodGet, path: "/json"},
 			dockerRoute{
 				method: http.MethodPost, path: "/build",
 				onRequest: func(req *http.Request) { enteredOnce.Do(func() { close(entered) }) },

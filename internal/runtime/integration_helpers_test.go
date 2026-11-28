@@ -12,9 +12,11 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -545,6 +547,27 @@ func execInContainer(
 		t.Fatalf("exec %v on %s did not finish", cmd, id)
 	}
 	return stdout.String() + stderr.String(), exitCode
+}
+
+// imageSaveCountingClient returns a second real-daemon client (the same env
+// resolution testutil.RequireDocker already proved reachable) with a response
+// hook counting ImageSave responses (GET .../images/get). It lets an
+// integration test prove that a cache-only path never streams an image archive
+// against the real daemon.
+func imageSaveCountingClient(t *testing.T, saves *atomic.Int32) *client.Client {
+	t.Helper()
+	cli, err := client.New(client.FromEnv, client.WithResponseHook(
+		func(resp *http.Response) {
+			if resp.Request != nil && resp.Request.Method == http.MethodGet &&
+				strings.Contains(resp.Request.URL.Path, "/images/get") {
+				saves.Add(1)
+			}
+		}))
+	if err != nil {
+		t.Fatalf("docker client with ImageSave counter: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
 }
 
 // awaitAppLogsFor polls the app's native logs until every wanted substring

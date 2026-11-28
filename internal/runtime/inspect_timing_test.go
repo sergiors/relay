@@ -53,7 +53,7 @@ func TestPrepareLogsInspectionTimingOnReuseAndMiss(t *testing.T) {
 		image := ImageRef(fn.Name, fp)
 		bootstrap := bootstrapForTest(t, fn)
 
-		cli := newScriptedDockerClient(t,
+		cli := newBuildPathScriptedDockerClient(t,
 			dockerRoute{method: http.MethodGet, path: "/images/" + image + "/json", body: imageInspectJSON(image, bootstrap)},
 		)
 		m, logs := newLogCapturingManager(t, cli)
@@ -77,8 +77,8 @@ func TestPrepareLogsInspectionTimingOnReuseAndMiss(t *testing.T) {
 		}
 		fn := app.App{Name: "miss-timing", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
 
-		cli := newScriptedDockerClient(t,
-			dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		cli := newBuildPathScriptedDockerClient(t,
+			dockerRoute{method: http.MethodGet, path: "/json"},
 			dockerRoute{method: http.MethodPost, path: "/build", body: `{}`},
 		)
 		m, logs := newLogCapturingManager(t, cli)
@@ -107,7 +107,7 @@ func TestEnsureDependencyImageLogsInspectionTimingOnReuseAndMiss(t *testing.T) {
 
 	// --- Reuse: the dependency image is already present. ---
 	t.Run("reuse", func(t *testing.T) {
-		cli := newScriptedDockerClient(t,
+		cli := newBuildPathScriptedDockerClient(t,
 			dockerRoute{method: http.MethodGet, path: "/images/" + depRef + "/json", body: `{"Id":"sha256:abc"}`},
 		)
 		m, logs := newLogCapturingManager(t, cli)
@@ -123,8 +123,8 @@ func TestEnsureDependencyImageLogsInspectionTimingOnReuseAndMiss(t *testing.T) {
 
 	// --- Miss/build: the dependency image is absent, so the probe misses. ---
 	t.Run("miss", func(t *testing.T) {
-		cli := newScriptedDockerClient(t,
-			dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		cli := newBuildPathScriptedDockerClient(t,
+			dockerRoute{method: http.MethodGet, path: "/json"},
 			dockerRoute{method: http.MethodPost, path: "/build", body: `{}`},
 		)
 		m, logs := newLogCapturingManager(t, cli)

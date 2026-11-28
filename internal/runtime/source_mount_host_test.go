@@ -272,13 +272,15 @@ func TestPrepareRecordsDaemonVisibleSourcePath(t *testing.T) {
 
 	const hostname = "abcdef012345"
 	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", body: present},
+		// The specific container inspect must precede the generic image
+		// inspect: both paths end in /json.
 		dockerRoute{
 			method: http.MethodGet, path: "/containers/" + hostname + "/json",
 			body: fmt.Sprintf(
 				`{"Id":%q,"Config":{"Hostname":%q},"Mounts":[{"Type":"bind","Source":"/host/mapped","Destination":%q}]}`,
 				hostname+strings.Repeat("f", 52), hostname, dir),
 		},
+		dockerRoute{method: http.MethodGet, path: "/json", body: present},
 	)
 	m := newLifecycleManager(t, cli, context.Background())
 	m.sourceMount = true

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -64,11 +66,38 @@ func layerTar(t *testing.T, entries ...archiveEntry) []byte {
 
 // imageSaveBody builds the archive returned by Docker's ImageSave API. Layers
 // precede manifest.json, matching the real daemon's order, so the production
-// parser must retain per-layer mutations until it learns their order.
+// parser must retain per-layer mutations until it learns their order. The
+// config blob is content-addressed, as the daemon's is, so the parser can verify
+// the identity the manifest names.
 func imageSaveBody(t *testing.T, layers ...archiveLayer) string {
+	t.Helper()
+	return imageSaveArchive(t, false, layers...)
+}
+
+// imageSaveBodyAddressed is imageSaveBody with each layer named by the digest
+// of its stored bytes, matching containerd-store OCI blobs. It lets cache tests
+// exercise the pre-known-digest reuse path.
+func imageSaveBodyAddressed(t *testing.T, layers ...archiveLayer) string {
+	t.Helper()
+	return imageSaveArchive(t, true, layers...)
+}
+
+func imageSaveArchive(t *testing.T, addressed bool, layers ...archiveLayer) string {
 	t.Helper()
 	var outer bytes.Buffer
 	tw := tar.NewWriter(&outer)
+	config := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configSum := sha256.Sum256(config)
+	configName := fmt.Sprintf("blobs/sha256/%x", configSum)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: configName, Typeflag: tar.TypeReg, Mode: 0o644,
+		Size: int64(len(config)),
+	}); err != nil {
+		t.Fatalf("write config header: %v", err)
+	}
+	if _, err := tw.Write(config); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
 	names := make([]string, 0, len(layers))
 	for _, layer := range layers {
 		body := layer.body
@@ -83,19 +112,24 @@ func imageSaveBody(t *testing.T, layers ...archiveLayer) string {
 			}
 			body = compressed.Bytes()
 		}
+		name := layer.name
+		if addressed {
+			sum := sha256.Sum256(body)
+			name = fmt.Sprintf("blobs/sha256/%x", sum)
+		}
 		if err := tw.WriteHeader(&tar.Header{
-			Name: layer.name, Typeflag: tar.TypeReg, Mode: 0o644,
+			Name: name, Typeflag: tar.TypeReg, Mode: 0o644,
 			Size: int64(len(body)),
 		}); err != nil {
-			t.Fatalf("write layer %q: %v", layer.name, err)
+			t.Fatalf("write layer %q: %v", name, err)
 		}
 		if _, err := tw.Write(body); err != nil {
-			t.Fatalf("write layer body %q: %v", layer.name, err)
+			t.Fatalf("write layer body %q: %v", name, err)
 		}
-		names = append(names, layer.name)
+		names = append(names, name)
 	}
 	manifest, err := json.Marshal([]imageSaveManifestEntry{{
-		Config: "blobs/sha256/config",
+		Config: configName,
 		Layers: names,
 	}})
 	if err != nil {
@@ -121,6 +155,19 @@ func imageSaveRoute(body string) dockerRoute {
 		method: http.MethodGet,
 		path:   "/images/get",
 		body:   body,
+	}
+}
+
+// imageSaveRouteCounting serves body for ImageSave while counting requests, so
+// tests can pin exactly how often an image archive was streamed.
+func imageSaveRouteCounting(body string, saves *int) dockerRoute {
+	return dockerRoute{
+		method: http.MethodGet,
+		path:   "/images/get",
+		body:   body,
+		onMatch: func() {
+			*saves++
+		},
 	}
 }
 
@@ -628,50 +675,78 @@ func TestStartServiceRejectsSymlinkedOrMissingTmpBeforeCreate(t *testing.T) {
 	}
 }
 
-// TestExecutionCreateRejectsSymlinkedOrMissingTmpBeforeCreate pins the same
-// baseline /tmp proof on the execution create path, through the production
-// Manager entry: execution containers never configure additional ephemeral
-// destinations, but their always-present /tmp volume is validated against the
-// immutable image before any container is created. A final subtest proves a
-// normal image still passes validation and reaches ContainerCreate.
+// newExecutionCreateTestSUT wires a Manager for execution-create unit tests:
+// a provisioned control network, scripted image inspects for the ref and its
+// pinned content ID, and a container-create route that fails after recording
+// the attempt. Extra routes (typically an explicit ImageSave answer) are
+// matched before the scripted daemon's defaults.
+func newExecutionCreateTestSUT(
+	t *testing.T, image string, routes ...dockerRoute,
+) (*Manager, *int) {
+	t.Helper()
+	creates := 0
+	control := controlNetworkName("unit-node")
+	all := append([]dockerRoute{
+		imageWithoutDeclaredVolumesRoute(image),
+		imageWithoutDeclaredVolumesRoute("sha256:clean"),
+		networkInspectRoute("/networks/"+control,
+			defaultControlNetFixture(control, "unit-node", "172.30.0.0/16").json(t)),
+	}, routes...)
+	all = append(all, dockerRoute{
+		method: http.MethodPost, path: "/containers/create",
+		status:  http.StatusInternalServerError,
+		body:    `{"message":"scripted create failure"}`,
+		onMatch: func() { creates++ },
+	})
+	m := &Manager{
+		cli:            newScriptedDockerClient(t, all...),
+		log:            testutil.DiscardLogger(),
+		nodeID:         "unit-node",
+		controlNetwork: control,
+	}
+	return m, &creates
+}
+
+// startTestExecutionCreate drives the production execution create entry.
+func startTestExecutionCreate(m *Manager, image string) error {
+	_, err := m.createExecutionContainer(context.Background(),
+		containerOps{controlNetwork: controlNetworkName("unit-node")},
+		m.cli, m.log, "fn", image, nil, nil,
+		app.ResourceLimits{}, RunMeta{}, "", "")
+	return err
+}
+
+// seedExecutionTmpValidation records the preparation-time /tmp validation for
+// an immutable image ID exactly as Prepare's seam does, for tests whose subject
+// is the create path rather than Prepare itself.
+func seedExecutionTmpValidation(t *testing.T, m *Manager, imageID string) {
+	t.Helper()
+	if err := m.validateImageEphemeralTargetsCached(
+		context.Background(), imageID, []string{tmpVolumeTarget},
+	); err != nil {
+		t.Fatalf("seed preparation-time /tmp validation for %s: %v", imageID, err)
+	}
+}
+
+// TestExecutionCreateRejectsSymlinkedOrMissingTmpBeforeCreate pins the baseline
+// /tmp proof for execution containers under preparation-time validation: each
+// hostile image is rejected while the Prepare-time seam streams the archive —
+// before any container exists — and because a failed validation is never
+// cached, the subsequent create fails closed on the missing cache entry without
+// streaming the archive itself or reaching ContainerCreate. A final subtest
+// pins the positive path: a validated image reaches ContainerCreate and the
+// create does NOT re-scan the archive.
 func TestExecutionCreateRejectsSymlinkedOrMissingTmpBeforeCreate(t *testing.T) {
 	const image = "executor:hostile-tmp"
-	newSUT := func(t *testing.T, routes ...dockerRoute) (*Manager, *int) {
-		t.Helper()
-		creates := 0
-		control := controlNetworkName("unit-node")
-		routes = append(routes,
-			networkInspectRoute("/networks/"+control,
-				defaultControlNetFixture(control, "unit-node", "172.30.0.0/16").json(t)),
-			dockerRoute{
-				method: http.MethodPost, path: "/containers/create",
-				body:    `{"Id":"unexpected"}`,
-				onMatch: func() { creates++ },
-			},
-		)
-		m := &Manager{
-			cli:            newScriptedDockerClient(t, routes...),
-			log:            testutil.DiscardLogger(),
-			nodeID:         "unit-node",
-			controlNetwork: control,
-		}
-		return m, &creates
-	}
-	start := func(m *Manager) error {
-		_, err := m.createExecutionContainer(context.Background(),
-			containerOps{controlNetwork: controlNetworkName("unit-node")},
-			m.cli, m.log, "fn", image, nil, nil,
-			app.ResourceLimits{}, RunMeta{}, "", "")
-		return err
-	}
-
-	t.Run("symlinked /tmp", func(t *testing.T) {
-		m, creates := newSUT(t,
-			dockerRoute{
-				method: http.MethodGet, path: "/images/" + image + "/json",
-				body: `{"Id":"sha256:hostile-tmp","Config":{}}`,
-			},
-			imageSaveRoute(imageSaveBody(t, archiveLayer{
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		archiveBody string
+		want        string
+	}{
+		{
+			name: "symlinked /tmp",
+			archiveBody: imageSaveBody(t, archiveLayer{
 				name: "blobs/sha256/layer0", gzip: true,
 				body: layerTar(t,
 					archiveEntry{name: "etc", typ: tar.TypeDir},
@@ -679,91 +754,199 @@ func TestExecutionCreateRejectsSymlinkedOrMissingTmpBeforeCreate(t *testing.T) {
 						name: "tmp", typ: tar.TypeSymlink, linkname: "/etc",
 					},
 				),
-			})),
-		)
-		err := start(m)
-		if err == nil || !strings.Contains(err.Error(),
-			`redirected through symlink "/tmp"`) {
-			t.Fatalf("createExecutionContainer error = %v, want the /tmp symlink rejection", err)
-		}
-		if *creates != 0 {
-			t.Fatalf("Docker ContainerCreate calls = %d, want none", *creates)
-		}
-	})
-
-	t.Run("file at /tmp", func(t *testing.T) {
-		m, creates := newSUT(t,
-			dockerRoute{
-				method: http.MethodGet, path: "/images/" + image + "/json",
-				body: `{"Id":"sha256:hostile-tmp","Config":{}}`,
-			},
-			imageSaveRoute(imageSaveBody(t, archiveLayer{
+			}),
+			want: `redirected through symlink "/tmp"`,
+		},
+		{
+			name: "file at /tmp",
+			archiveBody: imageSaveBody(t, archiveLayer{
 				name: "blobs/sha256/layer0", gzip: true,
 				body: layerTar(t, archiveEntry{name: "tmp", typ: tar.TypeReg}),
-			})),
-		)
-		err := start(m)
-		if err == nil || !strings.Contains(err.Error(),
-			`writable destination "/tmp" has non-directory component "/tmp"`) {
-			t.Fatalf("createExecutionContainer error = %v, want the non-directory-/tmp rejection", err)
-		}
-		if *creates != 0 {
-			t.Fatalf("Docker ContainerCreate calls = %d, want none", *creates)
-		}
-	})
-
-	t.Run("missing /tmp", func(t *testing.T) {
-		m, creates := newSUT(t,
-			dockerRoute{
-				method: http.MethodGet, path: "/images/" + image + "/json",
-				body: `{"Id":"sha256:hostile-tmp","Config":{}}`,
-			},
-			imageSaveRoute(imageSaveBody(t, archiveLayer{
+			}),
+			want: `writable destination "/tmp" has non-directory component "/tmp"`,
+		},
+		{
+			name: "missing /tmp",
+			archiveBody: imageSaveBody(t, archiveLayer{
 				name: "blobs/sha256/layer0", gzip: true,
 				body: layerTar(t, archiveEntry{name: "run", typ: tar.TypeDir}),
-			})),
-		)
-		err := start(m)
+			}),
+			want: `writable destination "/tmp" must already exist as a directory`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saves := 0
+			m, creates := newExecutionCreateTestSUT(t, image,
+				imageSaveRouteCounting(tc.archiveBody, &saves))
+			// The preparation-time seam (what Prepare calls) streams the
+			// archive and rejects the hostile /tmp target.
+			err := m.validatePreparedExecutionImage(ctx, "fn", image)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validatePreparedExecutionImage error = %v, want it to contain %q",
+					err, tc.want)
+			}
+			if saves != 1 {
+				t.Fatalf("ImageSave calls = %d, want 1 from the preparation-time scan", saves)
+			}
+			// A failed validation is never cached, so the create must refuse
+			// closed WITHOUT streaming the archive itself.
+			err = startTestExecutionCreate(m, image)
+			if err == nil || !strings.Contains(err.Error(),
+				"has no completed preparation-time /tmp validation") {
+				t.Fatalf("createExecutionContainer error = %v, want the fail-closed refusal", err)
+			}
+			if *creates != 0 {
+				t.Fatalf("Docker ContainerCreate calls = %d, want none", *creates)
+			}
+			if saves != 1 {
+				t.Fatalf("ImageSave calls after create = %d, want 1 (create must never stream)", saves)
+			}
+		})
+	}
+
+	t.Run("image with a real /tmp reaches create without a rescan", func(t *testing.T) {
+		saves := 0
+		m, creates := newExecutionCreateTestSUT(t, image,
+			imageSaveRouteCounting(safeWritableTargetsArchive(t), &saves))
+		// Preparation validates and seeds the cache...
+		if err := m.validatePreparedExecutionImage(ctx, "fn", image); err != nil {
+			t.Fatalf("validatePreparedExecutionImage: %v", err)
+		}
+		if saves != 1 {
+			t.Fatalf("ImageSave calls after preparation = %d, want 1", saves)
+		}
+		// ...and the create consumes the cached result without re-streaming.
+		err := startTestExecutionCreate(m, image)
+		if err == nil || !strings.Contains(err.Error(), "scripted create failure") {
+			t.Fatalf("createExecutionContainer error = %v, want the create to be reached", err)
+		}
+		if *creates != 1 {
+			t.Fatalf("Docker ContainerCreate calls = %d, want 1", *creates)
+		}
+		if saves != 1 {
+			t.Fatalf("ImageSave calls = %d, want 1 (the create must not rescan a prepared image)", saves)
+		}
+	})
+}
+
+// TestExecutionCreateFailsClosedForUnvalidatedImageID pins the cache-only
+// create contract: an image whose exact content was never validated (a fresh
+// manager, or a tag retagged to new bytes after preparation) is refused before
+// ContainerCreate, and the refusal never falls back to streaming the archive —
+// the scan that must stay off the handler invocation deadline.
+func TestExecutionCreateFailsClosedForUnvalidatedImageID(t *testing.T) {
+	t.Run("no preparation-time validation", func(t *testing.T) {
+		const image = "executor:unvalidated"
+		saves := 0
+		m, creates := newExecutionCreateTestSUT(t, image,
+			imageSaveRouteCounting(safeWritableTargetsArchive(t), &saves))
+		err := startTestExecutionCreate(m, image)
 		if err == nil || !strings.Contains(err.Error(),
-			`writable destination "/tmp" must already exist as a directory`) {
-			t.Fatalf("createExecutionContainer error = %v, want the missing-/tmp rejection", err)
+			"has no completed preparation-time /tmp validation") {
+			t.Fatalf("createExecutionContainer error = %v, want the fail-closed refusal", err)
 		}
 		if *creates != 0 {
 			t.Fatalf("Docker ContainerCreate calls = %d, want none", *creates)
 		}
+		if saves != 0 {
+			t.Fatalf("ImageSave calls = %d, want 0 (an unvalidated create must never stream)", saves)
+		}
 	})
+	t.Run("validated for different image content", func(t *testing.T) {
+		const image = "executor:retagged"
+		saves := 0
+		m, creates := newExecutionCreateTestSUT(t, image,
+			imageSaveRouteCounting(safeWritableTargetsArchive(t), &saves))
+		// Preparation validated one immutable content...
+		seedExecutionTmpValidation(t, m, "sha256:validated-content")
+		if saves != 1 {
+			t.Fatalf("ImageSave calls after seed = %d, want 1", saves)
+		}
+		// ...but the ref now resolves to different bytes (sha256:clean), whose
+		// cache entry is absent: fail closed instead of trusting the stale pass.
+		err := startTestExecutionCreate(m, image)
+		if err == nil || !strings.Contains(err.Error(),
+			"has no completed preparation-time /tmp validation") {
+			t.Fatalf("createExecutionContainer error = %v, want the fail-closed refusal", err)
+		}
+		if *creates != 0 {
+			t.Fatalf("Docker ContainerCreate calls = %d, want none", *creates)
+		}
+		if saves != 1 {
+			t.Fatalf("ImageSave calls = %d, want 1 (the create must not rescan the retagged image)", saves)
+		}
+	})
+}
 
-	t.Run("image with a real /tmp reaches create", func(t *testing.T) {
-		control := controlNetworkName("unit-node")
-		creates := 0
-		m := &Manager{
-			cli: newScriptedDockerClient(t,
-				// The default ImageSave answer validates; both the ref inspect
-				// and the pinned-ID re-inspect before create must be modeled.
-				imageWithoutDeclaredVolumesRoute(image),
-				imageWithoutDeclaredVolumesRoute("sha256:clean"),
-				networkInspectRoute("/networks/"+control,
-					defaultControlNetFixture(control, "unit-node", "172.30.0.0/16").json(t)),
-				dockerRoute{
-					method: http.MethodPost, path: "/containers/create",
-					status:  http.StatusInternalServerError,
-					body:    `{"message":"scripted create failure"}`,
-					onMatch: func() { creates++ },
-				},
-			),
-			log:            testutil.DiscardLogger(),
-			nodeID:         "unit-node",
-			controlNetwork: control,
-		}
-		err := start(m)
-		if err == nil || !strings.Contains(err.Error(), "scripted create failure") {
-			t.Fatalf("createExecutionContainer error = %v, want the create to be "+
-				"reached after baseline /tmp validation", err)
-		}
-		if creates != 1 {
-			t.Fatalf("Docker ContainerCreate calls = %d, want 1", creates)
-		}
-	})
+// TestPrepareValidatesBaselineTmpOnBuildAndReusePaths pins that BOTH branches
+// of Prepare run the /tmp image-filesystem validation — the freshly built image
+// and a reused local image (the earlier-process case no in-memory cache covers)
+// — so a valid cache entry always exists before any execution create.
+func TestPrepareValidatesBaselineTmpOnBuildAndReusePaths(t *testing.T) {
+	ctx := context.Background()
+	builtTags := &builtTagSet{}
+	var bootstrapLabel string
+	builds := 0
+	saves := 0
+	cli := newScriptedDockerClient(t,
+		dockerRoute{
+			method: http.MethodGet, path: "/json",
+			serve: builtImageInspectServe(builtTags, func() map[string]string {
+				return map[string]string{labelBootstrap: bootstrapLabel}
+			}),
+		},
+		dockerRoute{
+			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
+			onRequest: func(r *http.Request) {
+				builds++
+				registerBuiltTag(builtTags, r)
+				// The build's labels query carries the bootstrap identity the
+				// reuse probe must later match.
+				if raw := r.URL.Query().Get("labels"); raw != "" {
+					var labels map[string]string
+					if err := json.Unmarshal([]byte(raw), &labels); err != nil {
+						t.Errorf("decode build labels %q: %v", raw, err)
+						return
+					}
+					bootstrapLabel = labels[labelBootstrap]
+				}
+			},
+		},
+		imageSaveRouteCounting(safeWritableTargetsArchive(t), &saves),
+	)
+	_, fn := nodeHandlerFixture(t, "prepare-tmp-validation")
+
+	// Build path: no local image exists, so Prepare builds it and then
+	// validates the new image's /tmp target.
+	m1 := newLifecycleManager(t, cli, ctx)
+	prepared1, err := m1.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare (build path): %v", err)
+	}
+	if builds != 1 || saves != 1 {
+		t.Fatalf("after build path: builds=%d ImageSave=%d, want 1 and 1",
+			builds, saves)
+	}
+
+	// Reuse path: a FRESH manager — an earlier worker process with a cold
+	// cache — finds the local image present with its current bootstrap label,
+	// so Prepare reuses it and must still stream the validation once.
+	m2 := newLifecycleManager(t, cli, ctx)
+	prepared2, err := m2.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare (reuse path): %v", err)
+	}
+	if builds != 1 {
+		t.Fatalf("builds = %d after the reuse prepare, want 1 (reuse, not rebuild)",
+			builds)
+	}
+	if saves != 2 {
+		t.Fatalf("ImageSave calls = %d, want 2 (the reuse path validated too)", saves)
+	}
+	if prepared2.Image != prepared1.Image {
+		t.Fatalf("reuse prepared image = %q, want the same identity %q",
+			prepared2.Image, prepared1.Image)
+	}
 }
 
 // safeWritableTargetsArchive is an image archive whose /tmp, /run, and
@@ -910,6 +1093,60 @@ func TestImageEphemeralValidationCacheDoesNotRetainFailure(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("failed validation was reused: %d invocations, want 2", got)
+	}
+}
+
+// TestImageEphemeralValidationCacheValidatedLookup pins the cache-only
+// create's lookup contract: only a COMPLETED successful validation counts —
+// an absent, in-flight, or failed entry must all report false so an execution
+// create either waits at Prepare or fails closed, never mid-scan.
+func TestImageEphemeralValidationCacheValidatedLookup(t *testing.T) {
+	const imageID = "sha256:lookup"
+	targets := []string{tmpVolumeTarget}
+	key := ephemeralImageValidationKey{
+		imageID: imageID,
+		targets: ephemeralTargetsKey(targets),
+	}
+
+	var cache imageEphemeralValidationCache
+	if cache.validated(imageID, targets) {
+		t.Fatal("absent entry reported as validated")
+	}
+
+	// In-flight: not valid until the scan completes successfully.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- cache.validate(context.Background(), key,
+			func(context.Context) error {
+				close(started)
+				<-release
+				return nil
+			})
+	}()
+	<-started
+	if cache.validated(imageID, targets) {
+		t.Fatal("in-flight validation reported as validated")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("validation: %v", err)
+	}
+	if !cache.validated(imageID, targets) {
+		t.Fatal("completed successful validation not reported as validated")
+	}
+
+	// A failed validation is never reported as validated.
+	var failing imageEphemeralValidationCache
+	transient := errors.New("transient scan failure")
+	if err := failing.validate(context.Background(), key,
+		func(context.Context) error { return transient },
+	); !errors.Is(err, transient) {
+		t.Fatalf("failing validation error = %v, want %v", err, transient)
+	}
+	if failing.validated(imageID, targets) {
+		t.Fatal("failed validation reported as validated")
 	}
 }
 

@@ -128,7 +128,7 @@ func TestPrepareDependencyLeaseSpansBuildVsGC(t *testing.T) {
 	defer fnBuild.releaseAll()
 
 	dels := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		// The GC inventory: one tagged managed dependency image, unreferenced.
 		dockerRoute{method: http.MethodGet, path: "/images/json", body: depGCImageListJSON(depRef)},
 		// The dependency existence probe parks the lease-gated window open, then
@@ -143,7 +143,7 @@ func TestPrepareDependencyLeaseSpansBuildVsGC(t *testing.T) {
 			},
 		},
 		// The app image is absent, forcing the build path.
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		// A single build route dispatching on the tag query: the dependency build
 		// parks on depBuild, the app build on fnBuild.
 		dockerRoute{

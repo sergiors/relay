@@ -1586,6 +1586,11 @@ func TestStartContainerJoinsControlNetworkPlusNetworks(t *testing.T) {
 	t.Run("NETWORKS unset still joins the control network", func(t *testing.T) {
 		var createBody []byte
 		m, networkCreates := newSUT(t, append(failingCreate(&createBody), controlRoute())...)
+		// Production Prepare seeds the preparation-time /tmp validation before
+		// any execution create; seed it here so the test reaches ContainerCreate.
+		if err := m.validatePreparedExecutionImage(context.Background(), "fn", "img"); err != nil {
+			t.Fatalf("preparation-time validation: %v", err)
+		}
 		_, err := m.startContainer(context.Background(), "fn",
 			resolvedImage{ref: "img"}, nil, app.ResourceLimits{}, RunMeta{})
 		if err == nil {
@@ -1614,6 +1619,11 @@ func TestStartContainerJoinsControlNetworkPlusNetworks(t *testing.T) {
 				networkInspectRoute("/networks/backend", `{"Name":"backend","Labels":{}}`),
 				networkInspectRoute("/networks/frontend", `{"Name":"frontend","Labels":{}}`))...)
 		m.networks = []string{"backend", "frontend"}
+		// Production Prepare seeds the preparation-time /tmp validation before
+		// any execution create; seed it here so the test reaches ContainerCreate.
+		if err := m.validatePreparedExecutionImage(context.Background(), "fn", "img"); err != nil {
+			t.Fatalf("preparation-time validation: %v", err)
+		}
 		_, err := m.startContainer(context.Background(), "fn",
 			resolvedImage{ref: "img"}, nil, app.ResourceLimits{}, RunMeta{})
 		if err == nil {

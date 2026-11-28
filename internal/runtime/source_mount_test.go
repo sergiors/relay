@@ -145,8 +145,8 @@ func TestPrepareSourceMountBakesNoSourceAndRecordsMount(t *testing.T) {
 
 	var tag, labelsJSON string
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onRequest: func(r *http.Request) {
@@ -214,9 +214,9 @@ func TestPrepareSourceMountReusesImageAcrossSourceOnlyChange(t *testing.T) {
 	boot := mustBootstrapHash(t, builtPlan)
 
 	builds := 0
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{
-			method: http.MethodGet, path: "/images/",
+			method: http.MethodGet, path: "/json",
 			body: fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`, labelBootstrap, boot),
 		},
 		dockerRoute{
@@ -264,7 +264,7 @@ func TestPrepareSourceMountReusesImageAcrossSourceOnlyChange(t *testing.T) {
 // read-only bind.
 func TestStartExecutionContainerSerializesSourceMount(t *testing.T) {
 	var createBody []byte
-	cli := newScriptedDockerClient(t, dockerRoute{
+	cli := newBuildPathScriptedDockerClient(t, dockerRoute{
 		method: http.MethodGet, path: "/images/img/json", body: `{"Id":"sha256:img","Config":{}}`,
 	}, dockerRoute{
 		method: http.MethodPost, path: "/containers/create",
@@ -310,7 +310,7 @@ func TestStartExecutionContainerSerializesSourceMount(t *testing.T) {
 // cwd sees /app/src and host modules can never shadow /app/node_modules.
 func TestStartExecutionContainerSerializesNodeSourceMountConfig(t *testing.T) {
 	var createBody []byte
-	cli := newScriptedDockerClient(t, dockerRoute{
+	cli := newBuildPathScriptedDockerClient(t, dockerRoute{
 		method: http.MethodGet, path: "/images/img/json", body: `{"Id":"sha256:img","Config":{}}`,
 	}, dockerRoute{
 		method: http.MethodPost, path: "/containers/create",
@@ -364,7 +364,7 @@ func TestPrepareDependencyFingerprintFailureRemovesSnapshot(t *testing.T) {
 	fn := app.App{Name: "dep-fp-fail", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
 
 	// No route is needed: the fingerprint failure returns before any Docker call.
-	cli := newScriptedDockerClient(t)
+	cli := newBuildPathScriptedDockerClient(t)
 	m := newLifecycleManager(t, cli, context.Background())
 	m.depFingerprint = func(arch, platform string, spec plan.Spec, deps plan.Deps, snap dependencySnapshot) (string, error) {
 		return "", errors.New("fingerprint boom")
@@ -397,8 +397,8 @@ func TestPrepareSourceMountNodeUsesDistinctTarget(t *testing.T) {
 
 	var tag, labelsJSON string
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onRequest: func(r *http.Request) {
@@ -669,8 +669,8 @@ func TestPrepareSourceMountDependencyChangeBuildsNewGeneration(t *testing.T) {
 	fn := app.App{Name: "dep-change", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
 
 	var first buildCounts
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&first, nil, nil),
 	)
 	m := newLifecycleManager(t, cli, context.Background())
@@ -695,8 +695,8 @@ func TestPrepareSourceMountDependencyChangeBuildsNewGeneration(t *testing.T) {
 
 	var second buildCounts
 	var depCtx, appCtx []byte
-	cli2 := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli2 := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&second, &depCtx, &appCtx),
 	)
 	m2 := newLifecycleManager(t, cli2, context.Background(), coordOf(m))
@@ -739,8 +739,8 @@ func TestPrepareSourceMountSourceOnlyChangeDoesNotBuildDependency(t *testing.T) 
 	fn := app.App{Name: "source-only", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
 
 	var first buildCounts
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		countBuildsRoute(&first, nil, nil),
 	)
 	m := newLifecycleManager(t, cli, context.Background())
@@ -774,8 +774,8 @@ func TestPrepareSourceMountSourceOnlyChangeDoesNotBuildDependency(t *testing.T) 
 	present := fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`, labelBootstrap, mustBootstrapHash(t, builtPlan))
 
 	var second buildCounts
-	cli2 := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", body: present},
+	cli2 := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json", body: present},
 		countBuildsRoute(&second, nil, nil),
 	)
 	m2 := newLifecycleManager(t, cli2, context.Background(), coordOf(m))

@@ -132,17 +132,21 @@ func TestPrepareHOTReloadRebuildsOnPinChange(t *testing.T) {
 	}
 	fn := app.App{Name: "mount-pin", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
 
-	// The scripted image probe always reports the image ABSENT for the first
-	// two preparations and PRESENT afterwards with the matching bootstrap label,
-	// modeling a daemon that has both built images. The reuse probe reads the
-	// relay.bootstrap label, so the third preparation must reuse (no build).
+	// The scripted image probe reports each app image ABSENT until this
+	// preparation's own build created it, then PRESENT with the matching
+	// bootstrap label — modeling a daemon that has both built images while
+	// still forcing the first two preparations down the build path (including
+	// their preparation-time /tmp validation inspect), and letting the third
+	// preparation reuse.
 	bootstrapHashA := hotReloadBootstrapHash(t, fn.Dir, pinnedDigestA)
 	buildCount := 0
-	cli := newScriptedDockerClient(t,
+	builtTags := &builtTagSet{}
+	cli := newBuildPathScriptedDockerClient(t,
 		dockerRoute{
-			method: http.MethodGet, path: "/images/",
-			serve: func(*http.Request) (int, string) {
-				if buildCount < 2 {
+			method: http.MethodGet, path: "/json",
+			serve: func(req *http.Request) (int, string) {
+				ref, ok := imageInspectRef(req)
+				if !ok || !builtTags.has(ref) {
 					return http.StatusNotFound, `{"message":"no such image"}`
 				}
 				return 200, fmt.Sprintf(`{"Id":"sha256:mounted","Config":{"Labels":{%q:%q}}}`,
@@ -151,6 +155,9 @@ func TestPrepareHOTReloadRebuildsOnPinChange(t *testing.T) {
 		},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
+			onRequest: func(req *http.Request) {
+				registerBuiltTag(builtTags, req)
+			},
 			onMatch: func() { buildCount++ },
 		},
 	)
@@ -244,8 +251,8 @@ func hotReloadBootstrapHash(t *testing.T, dir, digest string) string {
 func prepareAndStage(t *testing.T, fn app.App, digest string) (string, []byte) {
 	t.Helper()
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onBody: func(b []byte) { contextTar = append([]byte(nil), b...) },

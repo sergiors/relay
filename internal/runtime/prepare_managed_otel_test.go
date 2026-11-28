@@ -30,10 +30,14 @@ func TestPrepareManagedOtelScopedToInvocationHandlerApps(t *testing.T) {
 
 	prepare := func(t *testing.T, fn app.App) *Prepared {
 		t.Helper()
+		builtTags := &builtTagSet{}
 		cli := newScriptedDockerClient(t,
-			dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound,
-				body: `{"message":"no such image"}`},
-			dockerRoute{method: http.MethodPost, path: "/build", body: `{}`},
+			dockerRoute{method: http.MethodGet, path: "/json",
+				serve: builtImageInspectServe(builtTags, nil)},
+			dockerRoute{method: http.MethodPost, path: "/build", body: `{}`,
+				onRequest: func(r *http.Request) {
+					registerBuiltTag(builtTags, r)
+				}},
 		)
 		m := newLifecycleManager(t, cli, context.Background())
 		got, err := m.Prepare(context.Background(), fn)

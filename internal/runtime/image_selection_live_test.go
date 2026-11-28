@@ -193,10 +193,14 @@ func TestPrepareCapturesOneRuntimeSelectionAcrossRefresh(t *testing.T) {
 	}
 	var builds []capturedBuild
 	var m *Manager
+	builtTags := &builtTagSet{}
 	cl := newScriptedDockerClient(t,
 		dockerRoute{
-			method: http.MethodGet, path: "/images/", status: http.StatusNotFound,
-			body: `{"message":"no such image"}`,
+			method: http.MethodGet, path: "/json",
+			// The pre-build reuse probe finds no image (see builtTags below);
+			// the just-built tag reports present for preparation-time /tmp
+			// validation.
+			serve: builtImageInspectServe(builtTags, nil),
 			onMatch: func() {
 				// The selection is captured before image reuse is checked. Change
 				// the manager snapshot at this precise boundary; this prepare must
@@ -211,7 +215,10 @@ func TestPrepareCapturesOneRuntimeSelectionAcrossRefresh(t *testing.T) {
 		},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
-			onRequest: func(r *http.Request) { builds = append(builds, capturedBuild{request: r}) },
+			onRequest: func(r *http.Request) {
+				builds = append(builds, capturedBuild{request: r})
+				registerBuiltTag(builtTags, r)
+			},
 			onBody: func(b []byte) {
 				last := &builds[len(builds)-1]
 				last.tar = append([]byte(nil), b...)

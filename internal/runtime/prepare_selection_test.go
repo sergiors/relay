@@ -70,8 +70,8 @@ func TestPrepareWithSelectionUsesSuppliedSelection(t *testing.T) {
 	}
 
 	var contextTar []byte
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{}`,
 			onBody: func(b []byte) { contextTar = append([]byte(nil), b...) },
@@ -119,8 +119,8 @@ func TestEnsureDependencyImageUsesSuppliedFingerprint(t *testing.T) {
 	const sentinel = "sentinel-fingerprint-not-derived-from-snapshot"
 
 	var builtTag string
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{
 			method: http.MethodPost, path: "/build", body: `{"stream":"ok"}`,
 			onRequest: func(req *http.Request) { builtTag = req.URL.Query().Get("t") },
@@ -176,8 +176,8 @@ func TestPrepareComputesDependencyFingerprintOnce(t *testing.T) {
 
 	// Both the dependency image and the app image report absent, so the
 	// dependency and app builds both run.
-	cli := newScriptedDockerClient(t,
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+	cli := newBuildPathScriptedDockerClient(t,
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{method: http.MethodPost, path: "/build", body: `{}`},
 	)
 	m := newLifecycleManager(t, cli, context.Background())

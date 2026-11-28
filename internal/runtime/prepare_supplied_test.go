@@ -36,9 +36,9 @@ func TestPrepareWithFingerprintRuntimeUsesSnapshotIdentity(t *testing.T) {
 	want := snapshot.Fingerprint()
 	t.Cleanup(snapshot.Discard)
 
-	cli := newScriptedDockerClient(t,
+	cli := newBuildPathScriptedDockerClient(t,
 		// No existing image -> build path; an empty successful build response.
-		dockerRoute{method: http.MethodGet, path: "/images/", status: http.StatusNotFound, body: `{"message":"no such image"}`},
+		dockerRoute{method: http.MethodGet, path: "/json"},
 		dockerRoute{method: http.MethodPost, path: "/build", body: `{}`},
 	)
 	m := newLifecycleManager(t, cli, context.Background())

@@ -80,6 +80,12 @@ func TestExecuteContainerCreateVsRetire(t *testing.T) {
 	m.nodeID = "test-host"
 	m.controlNetwork = controlNetworkName(m.nodeID)
 
+	// Production Prepare seeds the preparation-time /tmp validation for the
+	// exact content before any execution create; seed it for the ID the resolve
+	// route reports so this test reaches the blocked create without re-running
+	// the whole Prepare flow.
+	seedExecutionTmpValidation(t, m, "sha256:relay-app-a")
+
 	prepared := &Prepared{Name: "a", Image: image}
 	execDone := make(chan error, 1)
 	go func() { execDone <- m.Execute(context.Background(), prepared, "h", nil, nil) }()

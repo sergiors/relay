@@ -798,6 +798,14 @@ func (m *Manager) prepare(
 			reuseAttrs = append(reuseAttrs, "dependency", depRef)
 		}
 		m.log.Info("App: image reused", reuseAttrs...)
+		// The image may be reused from an earlier process or an earlier build.
+		// Validate its immutable execution writable targets NOW, while the
+		// preparation context (not a handler invocation deadline) is active, so
+		// the first warm-container create never streams the image archive. The
+		// validation is cached by exact image ID and [/tmp] for that create.
+		if err := m.validatePreparedExecutionImage(ctx, fn.Name, image); err != nil {
+			return nil, err
+		}
 		// The prepare succeeded (the image is present and current). Plain Prepare
 		// callers activate it immediately; publication-aware callers activate only
 		// after the generation is accepted.
@@ -962,6 +970,15 @@ func (m *Manager) prepare(
 	// continues with the dependency-protection re-proof and then returns the
 	// accepted handle. The deployment owner records the published/ready
 	// transitions.
+	//
+	// Validate the freshly built execution image's immutable writable targets
+	// here, while the preparation context (not a handler invocation deadline) is
+	// active. The image lease is still held, so validation and the later create
+	// cannot be separated by a retirement. The Manager cache is seeded by exact
+	// image ID and [/tmp], so warm-container creates only do a cache lookup.
+	if err := m.validatePreparedExecutionImage(ctx, fn.Name, image); err != nil {
+		return nil, err
+	}
 	// The build succeeded. Plain Prepare callers activate the exact image now;
 	// publication-aware callers do so only after acceptance, so a generation
 	// rejected by the selection fence never touches the live warm pool.
@@ -971,6 +988,24 @@ func (m *Manager) prepare(
 	leaseTransferred = true
 	prepared.Dependency = depRef
 	return prepared, nil
+}
+
+// validatePreparedExecutionImage validates, once per preparation, the image
+// policy an execution container will depend on: no uncovered image-declared
+// VOLUME and an existing, non-symlink /tmp rootfs directory. It resolves the
+// reference to its immutable content ID and seeds the Manager-scoped target
+// cache for exactly that ID and [/tmp]. The preparation context is used
+// deliberately: this scan must not run on a handler invocation deadline (the
+// default is 6s, while an image archive scan can take longer). Service-only
+// images and external service images keep their own StartService validation.
+func (m *Manager) validatePreparedExecutionImage(
+	ctx context.Context,
+	appName, image string,
+) error {
+	if _, err := m.validateExecutionImage(ctx, image); err != nil {
+		return fmt.Errorf("app %q: validate execution image: %w", appName, err)
+	}
+	return nil
 }
 
 // activatePrepared applies a prepared generation's warm-container side effects:
