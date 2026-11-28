@@ -9,16 +9,28 @@ GOTEST ?= $(GO) test
 GOMODCACHE ?= $(shell $(GO) env GOMODCACHE)
 E2E_GO_IMAGE ?= golang:1.27
 
+# Package-local tagged exceptions keep conventional filenames beside their
+# package: _integration_test.go, _e2e_test.go, and _incontainer_e2e_test.go for
+# the nested control-network topology case. They are discovered from go list
+# file metadata by filename suffix — never a maintained package list — while
+# the physical tests/ trees run directly below. Under plain -tags=e2e the
+# in-container file is excluded by its e2e && relayincontainer constraint, and
+# only the dedicated in-container suffix selects packages for the nested run,
+# so ordinary E2E files never enter it.
+integration-exceptions = $$(GOCACHE=$(GOCACHE) $(GO) list -tags=integration -f '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}' ./internal/... | grep '_integration_test\.go' | cut -d' ' -f1 | sort -u)
+e2e-exceptions = $$(GOCACHE=$(GOCACHE) $(GO) list -tags=e2e -f '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}' ./internal/... | grep '_e2e_test\.go' | cut -d' ' -f1 | sort -u)
+incontainer-e2e-exceptions = $$(GOCACHE=$(GOCACHE) $(GO) list -tags=e2e,relayincontainer -f '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}' ./internal/... | grep '_incontainer_e2e_test\.go' | cut -d' ' -f1 | sort -u)
+
 test: test-unit
 
 test-unit:
 	GOCACHE=$(GOCACHE) $(GOTEST) ./...
 
 test-integration:
-	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=integration $$(sh .ci/tagged-test-packages.sh integration)
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=integration ./tests/integration/... $(integration-exceptions)
 
 test-e2e:
-	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=e2e $$(sh .ci/tagged-test-packages.sh e2e)
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=e2e ./tests/e2e/... $(e2e-exceptions)
 	docker run --rm \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v "$(CURDIR):/src" \
@@ -27,7 +39,7 @@ test-e2e:
 		-w /src -e GOCACHE=/go-cache \
 		$(E2E_GO_IMAGE) $(GOTEST) -timeout 20m \
 		-tags=e2e,relayincontainer -count=1 \
-		$$(sh .ci/tagged-test-packages.sh e2e-relayincontainer)
+		$(incontainer-e2e-exceptions)
 
 test-all: test-unit test-integration test-e2e
 
@@ -35,10 +47,10 @@ test-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race ./...
 
 test-integration-race:
-	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=integration $$(sh .ci/tagged-test-packages.sh integration)
+	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=integration ./tests/integration/... $(integration-exceptions)
 
 test-e2e-race:
-	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e $$(sh .ci/tagged-test-packages.sh e2e)
+	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/... $(e2e-exceptions)
 	docker run --rm \
 		-v /var/run/docker.sock:/var/run/docker.sock \
 		-v "$(CURDIR):/src" \
@@ -47,7 +59,7 @@ test-e2e-race:
 		-w /src -e GOCACHE=/go-cache \
 		$(E2E_GO_IMAGE) $(GOTEST) -race -timeout 20m \
 		-tags=e2e,relayincontainer -count=1 \
-		$$(sh .ci/tagged-test-packages.sh e2e-relayincontainer)
+		$(incontainer-e2e-exceptions)
 
 fmt:
 	$(GO) fmt ./...

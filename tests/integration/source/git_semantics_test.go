@@ -1,6 +1,6 @@
 //go:build integration
 
-package source
+package source_test
 
 import (
 	"errors"
@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"relay/internal/source"
 )
 
 func TestGitIgnoreMatchesGitSemantics(t *testing.T) {
@@ -72,7 +74,7 @@ func TestGitIgnoreMatchesGitSemantics(t *testing.T) {
 			}
 		}
 		// our source
-		selection, err := ForDir(repo)
+		selection, err := source.ForDir(repo)
 		if err != nil {
 			t.Fatalf("ForDir: %v", err)
 		}

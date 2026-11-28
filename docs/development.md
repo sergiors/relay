@@ -40,25 +40,28 @@ make test-all
 ```
 
 `make test` and `make test-unit` run the fast, unit-only suite. `make test-race`
-runs that suite with the race detector. Integration and E2E targets select
-packages dynamically from test files carrying their respective positive
-`integration` or `e2e` build tag; each package has a 20-minute timeout.
-`make test-all` runs unit, integration, and E2E tests without the race detector.
-`make test-integration-race` and `make test-e2e-race` run the corresponding
-tagged suites with the race detector. `GOTEST` can replace the Go test command
-(for example, `make test-integration GOTEST="go test -json"`), and `GOCACHE`
-can select the Go build cache. Formatting uses `go fmt ./...`, and vet runs
-`go vet ./...`.
+runs that suite with the race detector. Integration and E2E targets run the
+physical `tests/integration/...` and `tests/e2e/...` trees directly, plus
+package-local exception files named `_integration_test.go` / `_e2e_test.go`
+discovered from `go list` file metadata by suffix; each package has a
+20-minute timeout. `make test-all` runs unit, integration, and E2E tests
+without the race detector. `make test-integration-race` and `make test-e2e-race`
+run the corresponding tagged suites with the race detector. `GOTEST` can
+replace the Go test command (for example, `make test-integration GOTEST="go
+test -json"`), and `GOCACHE` can select the Go build cache. Formatting uses
+`go fmt ./...`, and vet runs `go vet ./...`.
 
 Unit tests stay beside implementation. In mixed packages, unit test files are
 excluded from tagged builds with `!integration && !e2e`; shared test helpers
-remain available to both. Integration and E2E package selection is discovered
-from positive build tags, not hand-maintained test-name or package lists. New
-black-box tests should go under `tests/integration/<area>` or
-`tests/e2e/<area>` where practical. Existing package-local E2E tests remain
-where they depend on private CLI fixtures, runtime manager state, or discovery
-lifecycle details. The runner's Redis delivery tests use fake executors and
-remain integration tests, not real-app E2E.
+remain available to both. Tagged tests that stay package-local keep the
+conventional `_integration_test.go` / `_e2e_test.go` filenames (the nested
+control-network case uses `_incontainer_e2e_test.go`); selection reads those
+suffixes from `go list` file metadata instead of maintained test-name or
+package lists. New black-box tests should go under `tests/integration/<area>`
+or `tests/e2e/<area>` where practical. Existing package-local E2E tests remain
+where they depend on private CLI fixtures or runtime manager state. The
+runner's Redis delivery tests use fake executors and remain integration tests,
+not real-app E2E.
 
 Unit tests require Go only. Integration tests fail if a required dependency is
 unavailable: PostgreSQL (`TEST_DATABASE_URL`, defaulting to the CI DSN), Redis
@@ -67,10 +70,13 @@ unavailable: PostgreSQL (`TEST_DATABASE_URL`, defaulting to the CI DSN), Redis
 use PostgreSQL but do not require Docker; runtime E2E tests require a reachable
 Docker daemon. The complete `test-e2e` target requires PostgreSQL and Docker.
 
-The control-network E2E case must run inside a Linux Docker container, not as a
-host Go process. `make test-e2e` and `make test-e2e-race` run it in
-`golang:1.27`, mounting the project and Docker socket; the test container must
-keep Docker's default container-ID hostname (do not pass `--hostname`). Running
+The control-network E2E case (the only `_incontainer_e2e_test.go` file) must
+run inside a Linux Docker container, not as a host Go process. `make test-e2e`
+and `make test-e2e-race` run it in `golang:1.27`, mounting the project and
+Docker socket; its `e2e && relayincontainer` build constraint keeps it out of
+the normal host E2E run, and only its dedicated filename suffix selects it for
+the nested run. The test container must keep Docker's default container-ID
+hostname (do not pass `--hostname`). Running
 the Make targets from local DinD CI or the GitHub Ubuntu integration job
 provides this setup.
 
