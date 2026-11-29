@@ -252,13 +252,21 @@ func (p *appPool) discardContainer(pc *pooledContainer, reason string) {
 // Manager's lifetime; a fresh container is never admitted on phantom capacity,
 // and a later invocation must travel the warm saturation/backpressure path
 // rather than over-committing.
-func (p *appPool) discardContainerContext(ctx context.Context, pc *pooledContainer, reason string) bool {
+//
+// The teardown is always attempted, even for a container that already reports
+// dead: dead() includes a fatal channel failure observed BEFORE any teardown
+// claim, and once normal admission has closed the container's own self-discard is
+// refused, so "dead" does NOT imply an owner is already tearing it down. The
+// container's claimDiscard CAS keeps the attempt idempotent — an in-flight or
+// completed teardown makes this a no-op — and an unowned one is claimed here, so
+// the removal-confirmation wait below always has an owner that can close it.
+func (p *appPool) discardContainerContext(
+	ctx context.Context, pc *pooledContainer, reason string,
+) bool {
 	if pc == nil {
 		return false
 	}
-	if !pc.c.dead() {
-		discardOnContext(pc.c, ctx, reason)
-	}
+	discardOnContext(pc.c, ctx, reason)
 	released := false
 	if containerRemovalConfirmed(ctx, pc.c) {
 		released = pc.releaseContainerWarmSlot()
@@ -277,7 +285,8 @@ func (p *appPool) discardContainerContext(ctx context.Context, pc *pooledContain
 // self-teardown to report its removal outcome and each Docker call are separately
 // bounded by containerOpTimeout, so this cannot block forever. Dead containers
 // are still recorded (their own path tore them down, e.g. process_exit while
-// idle), but their discard is not attempted again.
+// idle); the teardown attempt is idempotent, so it is a no-op when that path
+// already claimed it.
 func (p *appPool) discardReaped(ctx context.Context, reaped []*pooledContainer) {
 	for _, pc := range reaped {
 		reason := pc.retireReason

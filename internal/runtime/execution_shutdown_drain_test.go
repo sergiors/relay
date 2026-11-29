@@ -64,6 +64,10 @@ type shutdownDrainFixture struct {
 	// channelClosedAtKill records whether the execution channel was already
 	// closed when the first force-kill was issued.
 	channelClosedAtKill atomic.Bool
+	// removes counts the scripted Docker container-removal calls, so a test can
+	// distinguish a teardown that physically removed the container from one
+	// that gave up before issuing the call.
+	removes atomic.Int32
 }
 
 // waitRoute builds the scripted /wait route. While confirmExit is set, a wait
@@ -115,7 +119,10 @@ func newShutdownDrainFixture(t *testing.T, confirmExit bool) *shutdownDrainFixtu
 				}
 			},
 		},
-		dockerRoute{method: http.MethodDelete, path: "/containers/", body: "{}"},
+		dockerRoute{
+			method: http.MethodDelete, path: "/containers/", body: "{}",
+			onMatch: func() { f.removes.Add(1) },
+		},
 	)
 
 	f.c = &executionContainer{
@@ -556,4 +563,121 @@ func TestShutdownTeardownWithoutTeardownPhaseStaysImmediate(t *testing.T) {
 		t.Errorf("operations after teardown = %d, want 0", n)
 	}
 	f.assertGoroutinesJoined(t)
+}
+
+// TestCacheCloseTearsDownDeadButUnclaimedContainer is the regression for the
+// Runtime Manager shutdown deadlock between a container's self-discard gate and
+// the pool's teardown. Given an idle execution container whose channel fails
+// AFTER normal admission has closed, the reader/monitor poison it (dead() is
+// true) but its own discard is refused by the closed gate, so claimDiscard
+// never succeeds and no owner will ever close c.closed. When the
+// cache-teardown phase then closes the pool, the teardown must NOT read dead()
+// as proof that another owner is tearing the container down: it must attempt
+// its own idempotent discard — the claim CAS turns a genuine race into a
+// no-op — so the physical kill/remove happens and the removal-confirmation
+// wait below has an owner that can close it. The old code skipped the discard
+// for any dead container, so the bounded close returned with the container
+// still alive, its removal unconfirmed, and the monitor goroutine still
+// parked: every assertion after the close pins one half of that. The watchdog
+// on the close prevents a true hang from wedging the test process, while the
+// assertions — not the close returning — are what distinguish correct cleanup
+// from a timeout escape.
+func TestCacheCloseTearsDownDeadButUnclaimedContainer(t *testing.T) {
+	f := newShutdownDrainFixture(t, false) // the bootstrap never confirms exit
+	f.waitWatcherAdmitted(t)
+
+	// Manager shutdown sequence: normal work closes (cancelling the watcher's
+	// long-lived wait), then the cache-teardown phase opens.
+	f.ops.closeNormal()
+	select {
+	case <-f.c.watchDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the exit watcher did not conclude when normal admission closed")
+	}
+	f.ops.openTeardown()
+
+	// The execution channel fails while the container is idle. The reader
+	// records the fatal failure and the monitor routes it, but the monitor's
+	// self-discard is refused by the closed normal gate, so no teardown claim
+	// is taken.
+	_ = f.peer.Close()
+	select {
+	case <-f.c.readerDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the protocol reader did not conclude after the channel failed")
+	}
+	// The reader buffers the failure signal BEFORE exiting, so the monitor
+	// draining it proves the failure was routed (the refused self-discard has
+	// no other observable effect on an idle container with no pending
+	// invocation).
+	if !pollUntil(nil, execChannelWatchdog, func() bool { return len(f.c.connErr) == 0 }) {
+		t.Fatal("the death monitor never consumed the reader's failure signal")
+	}
+
+	// Given: dead via the channel failure, but with no teardown claimed and no
+	// removal confirmed — the state the old pool teardown misread as "another
+	// owner is already handling it".
+	if !f.c.dead() {
+		t.Fatal("the failed channel must poison the container (dead)")
+	}
+	if f.c.dying.Load() {
+		t.Fatal("the self-discard must be refused by the closed gate (claim still unclaimed)")
+	}
+	if f.c.removalConfirmed() {
+		t.Fatal("no teardown has run, so the removal cannot be confirmed")
+	}
+
+	// The container sits IDLE in a real cache/pool, exactly as a warm
+	// container does when its channel fails between invocations.
+	cc := newContainerCache()
+	cc.ops = f.ops // wired the way NewManager wires it (mgr.containers.ops)
+	p := cc.poolFor(f.c.fn, 1)
+	image, config := f.c.image, cc.appConfig(f.c.fn)
+	p.mu.Lock()
+	p.active = newGeneration(image, config)
+	pc := &pooledContainer{c: f.c, image: image, config: config, gen: p.active}
+	p.active.idle = append(p.active.idle, pc)
+	p.mu.Unlock()
+
+	// When: the cache-teardown phase closes with a bounded context, wired the
+	// way Manager.CloseContext drives it (beginTeardown -> closeContext).
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	teardownCtx, release, err := f.ops.beginTeardown(ctx)
+	if err != nil {
+		t.Fatalf("beginTeardown: %v", err)
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		cc.closeContext(teardownCtx)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("cache close hung on the dead-but-unclaimed container")
+	}
+	release()
+
+	// Then: the pool teardown itself claimed and physically tore the container
+	// down; the bounded close returned only after that, never because it
+	// waited out an owner that did not exist.
+	if n := f.kills.Load(); n != 1 {
+		t.Errorf("kills = %d, want 1 (the cache teardown must kill the dead container)", n)
+	}
+	if n := f.removes.Load(); n != 1 {
+		t.Errorf("removes = %d, want 1 (the cache teardown must remove the dead container)", n)
+	}
+	if !f.c.removalConfirmed() {
+		t.Error("the scripted remove must confirm the physical container is gone")
+	}
+	select {
+	case <-f.c.removalDone():
+	default:
+		t.Error("removalDone must be closed once the teardown recorded its outcome")
+	}
+	f.assertGoroutinesJoined(t)
+	if n := f.ops.count(); n != 0 {
+		t.Errorf("operations after cache teardown = %d, want 0", n)
+	}
 }

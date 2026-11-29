@@ -1186,9 +1186,11 @@ func (cc *containerCache) acquireVersion(
 		kept := p.active.idle[:0]
 		for _, pc := range p.active.idle {
 			if pc.c.dead() {
-				// The container tore itself down while idle (its own monitor
-				// path): drop the slot AND record the discard once, using the
-				// reason it recorded. discardReaped skips the redundant teardown.
+				// The container reports dead while idle: drop the slot now so it
+				// can never be leased again, and let discardReaped record the
+				// discard once, using the reason it recorded. Teardown disposition
+				// is claim-based there: an already-claimed container makes the
+				// attempt a no-op, while a dead-but-unclaimed one is torn down.
 				reaped = append(reaped, pc)
 				continue
 			}
@@ -1669,8 +1671,8 @@ func (p *appPool) beginRemoveLocked() ([]*pooledContainer, *discardOp) {
 
 // teardownDiscards discards the containers beginRemoveLocked removed from the
 // pool's ownership using the operation reserved for the whole batch. It runs
-// outside the pool lock; dead containers are still recorded (their own path
-// already tore them down) but not discarded again.
+// outside the pool lock; a dead container is still recorded, and the idempotent
+// teardown attempt acts only when no other owner has already claimed it.
 func (p *appPool) teardownDiscards(op *discardOp, discard []*pooledContainer) {
 	p.discardReservedBatch(op, discard, func(*pooledContainer) string { return reasonAppRemove })
 }
@@ -1801,9 +1803,10 @@ func (p *appPool) evictIdle(ctx context.Context, now time.Time, timeout time.Dur
 				// discarded; never leave it to be leased again.
 				evict = append(evict, pc)
 			case pc.c.dead():
-				// Already discarded by its own path: the slot is dropped, but
-				// the container's death is still counted as one discard (its own
-				// reason, e.g. process_exit, is recorded).
+				// The container reports dead, so it is dropped from leasing and
+				// handed to the claim-based teardown: an existing claim keeps its
+				// recorded reason, while an unclaimed container is cleaned by the
+				// pool (falling back to idle_timeout for the discard metric).
 				evict = append(evict, pc)
 			case timeout > 0 && now.Sub(pc.idleSince) >= timeout:
 				evict = append(evict, pc)
@@ -2070,8 +2073,11 @@ func (p *appPool) release(pc *pooledContainer) {
 			reason = reasonImageChanged
 		}
 	case pc.c.dead():
-		// Already discarded by its own path (timeout/process exit/protocol
-		// error): drop it, nothing to tear down.
+		// The container reports dead, so it can never be leased again: drop it
+		// rather than return it to idle. Its own recorded reason is kept for the
+		// discard metric, and cleanup is claim-based — an already-claimed
+		// teardown is a no-op, while a dead-but-unclaimed container is torn down
+		// here.
 		drop = true
 	case gen != p.active:
 		// A draining generation's container finished after being superseded:
@@ -2122,9 +2128,11 @@ func (p *appPool) release(pc *pooledContainer) {
 	p.signalLocked()
 	p.mu.Unlock()
 
-	// When reason is "" the container already tore itself down
-	// (timeout/process_exit/protocol_error) and its own recorded reason is used
-	// for the discard metric; otherwise the pool reason is applied.
+	// A dead container is never reused; its cleanup is idempotent and
+	// claim-based, so an existing claim keeps its outcome and an unclaimed one is
+	// claimed here. reason stays "" for the dead case: the container's own
+	// recorded reason is used when present, and recordDiscard reports an empty
+	// resolved reason as protocol_error.
 	p.discardReserved(op, pc, reason)
 	if removing {
 		p.cache.maybeDeletePool(p.name, p)
