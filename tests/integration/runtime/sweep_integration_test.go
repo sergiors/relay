@@ -2,7 +2,7 @@
 
 // Orphan-container sweep integration test: nodeID/label scoping against a
 // real daemon with this worker, another worker, and an unrelated container.
-package runtime
+package runtime_test
 
 import (
 	"context"

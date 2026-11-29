@@ -1,6 +1,6 @@
 //go:build e2e && !relayincontainer
 
-package runtime
+package runtime_test
 
 import (
 	"context"

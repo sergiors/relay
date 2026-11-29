@@ -3,7 +3,7 @@
 // Env/secret injection integration tests, observed through the container's
 // native Docker logs (Relay never forwards app output), including multiline
 // secrets and the operational-log leak checks.
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -29,7 +29,7 @@ const pemValue = "-----BEGIN PRIVATE KEY-----\nMIIB\nline2\n\nindented:  value\n
 // into the execution container's environment, and that template.yaml is NOT
 // baked into the image (it is Relay configuration, not app source).
 func TestIntegrationAppEnvInjection(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -67,7 +67,7 @@ export function env(event, context) {
 	if err := m.Execute(ctx, prepared, "index.env", event, []string{"GREETING=hello"}); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "GREETING=hello")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "GREETING=hello")
 	// template.yaml must NOT be in the image.
 	if strings.Contains(logs, "template.yaml") {
 		t.Errorf("template.yaml must not be baked into the image, got: %s", logs)
@@ -78,7 +78,7 @@ export function env(event, context) {
 // per invocation and that rotating the value between executions takes effect
 // without a rebuild (the image is prepared once; the fingerprint is unchanged).
 func TestIntegrationSecretInjectionAndRotation(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -112,14 +112,14 @@ export function secret(event, context) {
 	if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v1"}); err != nil {
 		t.Fatalf("execute v1: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "TOKEN=v1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=v1")
 
 	// Rotate the value; the second execution sees v2 with NO rebuild (the
 	// prepared image and fingerprint are unchanged).
 	if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v2"}); err != nil {
 		t.Fatalf("execute v2: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "TOKEN=v2")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=v2")
 	if prepared.Fingerprint != fp1 {
 		t.Errorf("fingerprint changed across secret rotation: %s -> %s", fp1, prepared.Fingerprint)
 	}
@@ -139,7 +139,7 @@ export function secret(event, context) {
 // value (handler stdout lives in the container's native Docker logs, never
 // in the op log).
 func TestIntegrationMultilineSecretInjection(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -181,7 +181,7 @@ export function secret(event, context) {
 	// Relay-added prefix: the assertion is on the VALUE's exact bytes as
 	// observed in the container's Docker logs. Every segment of the fixture
 	// must arrive, in order, including the blank line.
-	gotStdout, _ := awaitAppStreamsFor(t, ctx, m.cli, fn.Name, "<end>")
+	gotStdout, _ := awaitAppStreamsFor(t, ctx, cli, fn.Name, "<end>")
 	expected := "PK<begin>" + pemValue + "<end>"
 	if !strings.Contains(gotStdout, expected) {
 		t.Errorf("handler output missing the exact multiline value;\nexpected:\n%q\n\ngot:\n%q", expected, gotStdout)
@@ -199,7 +199,7 @@ export function secret(event, context) {
 // the same secret both resolve it (the provider is shared, resolution is
 // per-invocation).
 func TestIntegrationMultipleAppsSameSecret(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	// Both apps reference the same secret name; the runner resolves it per
 	// invocation. This test drives the runtime layer directly with the resolved
@@ -238,7 +238,7 @@ export function secret(event, context) {
 			if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=shared-value"}); err != nil {
 				t.Fatalf("execute: %v", err)
 			}
-			_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "TOKEN=shared-value")
+			_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=shared-value")
 		})
 	}
 }
@@ -250,17 +250,13 @@ export function secret(event, context) {
 // lines and the stderr line must still appear there even though every Relay
 // operational log line is discarded at ERROR.
 func TestIntegrationAppOutputIgnoresLogLevel(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	// Relay-operational logger discards everything below ERROR; handler output
 	// must be unaffected because it lives in the container's native Docker logs
 	// and never flows through the operational logger.
 	opLogger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-	m, err := newCoordinatedRealManager(t, opLogger, nil)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	defer m.Close()
+	m := newManagerWithLogger(t, opLogger)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -297,7 +293,7 @@ export async function emit(event, context) {
 		t.Fatalf("execute: %v", err)
 	}
 
-	stdout, stderr := awaitAppStreamsFor(t, ctx, m.cli, fn.Name,
+	stdout, stderr := awaitAppStreamsFor(t, ctx, cli, fn.Name,
 		"out-first", "out-second", "err-line",
 	)
 	if !strings.Contains(stdout, "out-first") || !strings.Contains(stdout, "out-second") {

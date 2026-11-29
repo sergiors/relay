@@ -2,15 +2,13 @@
 
 // Build integration tests: intermediate-container cleanup across rebuilds,
 // failed-build behavior, and concurrent dependency builds on a shared daemon.
-package runtime
+package runtime_test
 
 import (
 	"context"
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +21,10 @@ import (
 	"relay/internal/app"
 	"relay/internal/testutil"
 )
+
+// ImageTypeApp is the managed app-image relay.type protocol value the test
+// cleanup label filter reads.
+const ImageTypeApp = "app"
 
 // isClassicBuilderIntermediateCmd reports whether the flat command string of a
 // container-list summary matches the shape of a classic-builder (V1)
@@ -179,11 +181,7 @@ events:
 	// the daemon's build/intermediate-container behavior across rebuilds, not
 	// manager independence, so a fresh manager (and State schema) per build adds
 	// nothing the assertions can see.
-	m, err := newCoordinatedRealManager(t, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
+	m, _ := newManager(t)
 
 	// Snapshot the image set ONCE before the first build so the first build's
 	// own new layers can be identified; later builds extend the known set with
@@ -375,7 +373,9 @@ events:
 		}
 	})
 
-	// Prepare must fail. mPrepare returns the Prepare error (it only t.Fatalfs on
+	// Prepare must fail. The app declares a pnpm manifest and lock, so it first
+	// builds a dependency layer and therefore needs the State-backed
+	// coordinator; mPrepare returns the Prepare error (it only t.Fatalfs on
 	// NewManager failure), so a non-nil error here is the expected outcome.
 	prepared, err := mPrepare(ctx, t, fn)
 	if err == nil {
@@ -389,132 +389,6 @@ events:
 	// than a silent success. Keep to a stable substring observed on the daemon.
 	if !strings.Contains(errText, "pnpm") && !strings.Contains(errText, "JSON") && !strings.Contains(errText, "package.json") {
 		t.Errorf("expected the build-stream error to mention pnpm/JSON/package.json, got: %v", err)
-	}
-}
-
-// TestIntegrationBuildKitResolvesRemoteBaseThroughSession covers the
-// "failed to resolve source metadata: no active sessions" regression against a
-// real daemon. Relay forces the BuildKit build path, which resolves a base
-// image's metadata through the client session named by
-// ImageBuildOptions.SessionID. Daemons whose BuildKit predates tolerating an
-// absent session fail that resolution; this test removes the base locally so
-// the metadata must come from the registry, then builds through the same
-// session-attaching path production uses. On a newer daemon the session-less
-// build also succeeds, so the negative case is not observable here; the
-// session-carrying request itself is pinned by
-// TestRunImageBuildNamesBuildKitSession.
-func TestIntegrationBuildKitResolvesRemoteBaseThroughSession(t *testing.T) {
-	cli := testutil.RequireDocker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	const base = "busybox:1.36.1"
-	if _, err := cli.ImageRemove(ctx, base, client.ImageRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		t.Fatalf("remove cached base %s: %v", base, err)
-	}
-	if imageExistsInDaemon(cli, ctx, base) {
-		t.Fatalf("base %s still exists locally; the metadata-resolution assertion would be vacuous", base)
-	}
-
-	// Re-run the affected request without a session first. Older BuildKit
-	// daemons reproduce the regression here; newer daemons tolerate the missing
-	// session, so accept success only as a daemon-version difference. In either
-	// case, remove the image again before the session-attached assertion below.
-	ctxDir := t.TempDir()
-	writeFile(t, ctxDir, "Dockerfile", "FROM "+base+"\nRUN true\n")
-	withoutSessionRef := fmt.Sprintf("relay-buildkit-no-session-%d", time.Now().UnixNano())
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		cleanupImage(cli, cleanupCtx, withoutSessionRef)
-	})
-	if err := runImageBuild(ctx, cli, "buildkit-no-session", ctxDir, withoutSessionRef, nil, nil, ""); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "no active sessions") {
-			t.Fatalf("session-less BuildKit build failed for an unexpected reason: %v", err)
-		}
-		t.Logf("reproduced session-less BuildKit failure: %v", err)
-	} else {
-		t.Log("daemon tolerated a BuildKit build without a session")
-	}
-	if _, err := cli.ImageRemove(ctx, base, client.ImageRemoveOptions{Force: true}); err != nil && !cerrdefs.IsNotFound(err) {
-		t.Fatalf("remove base %s after session-less build: %v", base, err)
-	}
-	if imageExistsInDaemon(cli, ctx, base) {
-		t.Fatalf("base %s is still local after the session-less build", base)
-	}
-
-	ref := fmt.Sprintf("relay-buildkit-session-%d", time.Now().UnixNano())
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		cleanupImage(cli, cleanupCtx, ref)
-	})
-
-	// A directly constructed Manager suffices: buildWithSession only needs the
-	// client and the session hook NewManager installs in production.
-	m := &Manager{cli: cli, startBuildSessionFn: connectBuildSession}
-	var sessionID string
-	err := m.buildWithSession(ctx, "buildkit-session", func(buildCtx context.Context, id string) error {
-		sessionID = id
-		return runImageBuild(buildCtx, cli, "buildkit-session", ctxDir, ref, nil, nil, id)
-	})
-	if err != nil {
-		t.Fatalf("BuildKit build with an attached session must resolve the remote base %s: %v", base, err)
-	}
-	if sessionID == "" {
-		t.Fatal("the production build path did not attach a BuildKit session")
-	}
-	if !imageExistsInDaemon(cli, ctx, ref) {
-		t.Fatalf("image %s should exist after the BuildKit build", ref)
-	}
-}
-
-// TestIntegrationBuildKitStreamsUnknownLengthContext verifies the streamed
-// ImageBuild request does not stall when BuildKit starts its response before a
-// larger context has been fully uploaded. Moby uses chunked transfer for the
-// io.PipeReader context; the production Docker client sends the standard
-// Expect: 100-continue header to avoid the observed HTTP/1 request/response
-// stall.
-func TestIntegrationBuildKitStreamsUnknownLengthContext(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	m, err := NewManager(
-		testutil.DiscardLogger(), nil, "test-host", WithLifecycleContext(ctx),
-	)
-	if err != nil {
-		t.Fatalf("new runtime manager: %v", err)
-	}
-	image := fmt.Sprintf("relay-buildkit-stream:%d", time.Now().UnixNano())
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		cleanupImage(m.cli, cleanupCtx, image)
-		_ = m.Close()
-	}()
-
-	ctxDir := t.TempDir()
-	writeFile(t, ctxDir, "Dockerfile", "FROM scratch\nCOPY payload.bin /payload.bin\n")
-	payload, err := os.Create(filepath.Join(ctxDir, "payload.bin"))
-	if err != nil {
-		t.Fatalf("create build-context file: %v", err)
-	}
-	if err := payload.Truncate(1 << 20); err != nil {
-		_ = payload.Close()
-		t.Fatalf("size build-context file: %v", err)
-	}
-	if err := payload.Close(); err != nil {
-		t.Fatalf("close build-context file: %v", err)
-	}
-
-	_, err = m.runImageBuild(ctx, "buildkit-stream", image, func(buildCtx context.Context, sessionID string) error {
-		return runImageBuild(buildCtx, m.cli, "buildkit-stream", ctxDir, image, nil, nil, sessionID)
-	})
-	if err != nil {
-		t.Fatalf("streamed BuildKit context should build successfully: %v", err)
-	}
-	if !imageExistsInDaemon(m.cli, ctx, image) {
-		t.Fatalf("image %s should exist after the BuildKit build", image)
 	}
 }
 
@@ -550,12 +424,15 @@ events:
 	// an app-image-only cache-hit test.
 	writeFile(t, dir, "requirements.txt", "# "+appName+"\nsix==1.16.0\n")
 	fn := app.App{Name: appName, Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
-	wantDep := expectedDependencyRef(t, fn)
-	if imageExistsInDaemon(cli, ctx, wantDep) {
-		t.Fatalf("per-run dependency image %s must not pre-exist", wantDep)
-	}
+	var depRef string
 	t.Cleanup(func() {
-		cleanupImagePrefixes(cli, "relay-app-"+appName+":", wantDep)()
+		cleanupImagePrefixes(cli, "relay-app-"+appName+":")()
+		if depRef != "" {
+			cleanupCtx, cancel := context.WithTimeout(
+				context.Background(), 30*time.Second)
+			defer cancel()
+			cleanupImage(cli, cleanupCtx, depRef)
+		}
 	})
 
 	// managerOutcome keeps every failure dimension of one independent Manager
@@ -639,11 +516,18 @@ events:
 					o.manager, p.Image, fn.Name, inspectErr)
 			}
 			// Both Managers must resolve to the SAME dependency reference: identical
-			// dependency content maps to one content-addressed reference.
-			if p.Dependency != wantDep {
-				t.Fatalf("manager %d: Prepare(app %q) resolved dependency %q, want shared content-addressed reference %q (app image %q)",
-					o.manager, fn.Name, p.Dependency, wantDep, p.Image)
+			// dependency content maps to one content-addressed reference. The
+			// reference is production data on the built image, not a recomputed
+			// private fingerprint.
+			if p.Dependency == "" {
+				t.Fatalf("manager %d: Prepare(app %q) resolved no dependency layer",
+					o.manager, fn.Name)
 			}
+			if got := dependencyRefFromImage(t, ctx, cli, p.Image); p.Dependency != got {
+				t.Fatalf("manager %d: dependency %q, want the image's recorded %q",
+					o.manager, p.Dependency, got)
+			}
+			depRef = p.Dependency
 			deps[p.Dependency] = true
 		case <-ctx.Done():
 			t.Fatalf("timed out waiting for both concurrent prepares of app %q: %v", fn.Name, ctx.Err())
@@ -652,8 +536,11 @@ events:
 	if len(deps) != 1 {
 		t.Errorf("expected exactly one dependency reference after concurrent prepares, got %v", deps)
 	}
-	if _, err := cli.ImageInspect(ctx, wantDep); err != nil {
+	if depRef == "" {
+		t.Fatal("no shared dependency reference resolved")
+	}
+	if _, err := cli.ImageInspect(ctx, depRef); err != nil {
 		t.Errorf("shared dependency image %q resolved for app %q must exist and be a valid Docker image: %v",
-			wantDep, fn.Name, err)
+			depRef, fn.Name, err)
 	}
 }

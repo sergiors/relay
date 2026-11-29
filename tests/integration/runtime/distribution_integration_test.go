@@ -1,6 +1,6 @@
 //go:build integration
 
-package runtime
+package runtime_test
 
 // Live Docker Engine Distribution API coverage: the resolver's contract against
 // REAL registries — an official public multi-platform tag (Docker Hub) and a

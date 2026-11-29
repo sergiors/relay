@@ -4,7 +4,7 @@
 // classic requirements.txt path (installed with uv, not pip) and the native
 // uv-project path (pyproject.toml + a committed uv.lock, installed frozen), plus
 // the guarantee that the uv binary is present even with no dependencies.
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -94,7 +94,7 @@ func TestIntegrationRequirementsInstalledWithUvAndExecutes(t *testing.T) {
 	fn := newUvPythonApp(t, "uv-req", map[string]string{
 		"requirements.txt": "six==1.16.0\n",
 	})
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
 	prepared, err := m.Prepare(ctx, fn)
 	if err != nil {
@@ -106,7 +106,7 @@ func TestIntegrationRequirementsInstalledWithUvAndExecutes(t *testing.T) {
 	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "six version 1.16.0")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
 }
 
 // TestIntegrationNativeUvProjectExecutes verifies the native uv path end to end:
@@ -124,7 +124,7 @@ func TestIntegrationNativeUvProjectExecutes(t *testing.T) {
 		"pyproject.toml": uvFixturePyproject,
 		"uv.lock":        uvLockFixture,
 	})
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
 	prepared, err := m.Prepare(ctx, fn)
 	if err != nil {
@@ -136,7 +136,7 @@ func TestIntegrationNativeUvProjectExecutes(t *testing.T) {
 	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "six version 1.16.0")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
 }
 
 // TestIntegrationPythonNoDepsHasUvBinary verifies uv is copied into a Python

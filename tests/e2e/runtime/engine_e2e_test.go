@@ -2,13 +2,12 @@
 
 // Engine end-to-end smoke tests: real Python/Node app builds executed
 // against a real Docker daemon, including the bundled example apps.
-package runtime
+package runtime_test
 
 import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,19 +15,6 @@ import (
 	"relay/internal/app"
 	"relay/internal/testutil"
 )
-
-// repoRoot is the repository root, derived from THIS source file's location
-// (internal/runtime/x.go -> repo root) rather than the test working directory,
-// so the real example app directories under examples/apps/ resolve
-// regardless of where `go test` is invoked from.
-var repoRoot = func() string {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		panic("cannot locate engine_e2e_test.go via runtime.Caller")
-	}
-	// thisFile = <repo>/internal/runtime/engine_e2e_test.go
-	return filepath.Join(filepath.Dir(thisFile), "..", "..")
-}()
 
 // readRealTemplate loads the template.yaml from one of the real example
 // app directories and returns the parsed template alongside its dir.
@@ -137,7 +123,7 @@ async def completed(event, context):
 // loop changed or was closed, so a regression to a per-invocation loop fails
 // Execute rather than silently passing.
 func TestIntegrationPythonWarmLoopReuse(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -182,7 +168,7 @@ async def touch(event, context):
 			t.Fatalf("execute %s: %v", id, err)
 		}
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "touch 1757-0 call=1 reused=True", "touch 1757-1 call=2 reused=True")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "touch 1757-0 call=1 reused=True", "touch 1757-1 call=2 reused=True")
 }
 
 func TestIntegrationNodeEndToEnd(t *testing.T) {
@@ -231,7 +217,7 @@ export async function created(event, context) {
 // live in the events/ namespace package
 // (events.created / events.updated / events.deleted).
 func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir, tmpl := readRealTemplate(t, "user-events-python")
 	fn := app.App{Name: "user-events-python", Dir: dir, Template: tmpl}
@@ -273,7 +259,7 @@ func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
 		t.Fatalf("execute events.deleted.handler: %v", err)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name,
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name,
 		"User created: user_123",
 		"User updated: user_123",
 		"User deleted: user_123",
@@ -287,7 +273,7 @@ func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
 // "handler" -> /app/handler.js. No package.json is present, exercising the
 // injected ESM package.json path.
 func TestIntegrationRealWelcomeEmailNodeEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir, tmpl := readRealTemplate(t, "welcome-email-node")
 	fn := app.App{Name: "welcome-email-node", Dir: dir, Template: tmpl}
@@ -305,7 +291,7 @@ func TestIntegrationRealWelcomeEmailNodeEndToEnd(t *testing.T) {
 		t.Fatalf("execute handler.handler: %v", err)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "Sending welcome email to john@example.com")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "Sending welcome email to john@example.com")
 	t.Logf("captured handler output:\n%s", logs)
 }
 
@@ -313,7 +299,7 @@ func TestIntegrationRealWelcomeEmailNodeEndToEnd(t *testing.T) {
 // imports a missing dependency surfaces the REAL import error through Execute,
 // not a "module not found" message.
 func TestIntegrationNodeBrokenDependencyEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -364,7 +350,7 @@ export function run(event, context) {
 				want, err)
 		}
 	}
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "missing-package")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "missing-package")
 	t.Logf("execute error: %v", err)
 	t.Logf("container logs: %s", logs)
 }
@@ -384,7 +370,7 @@ func tsTemplate(handlers ...string) *app.Template {
 // .ts import graph and no package.json: Relay transpiles the sources to generated
 // .mjs at build time and the unchanged Node bootstrap executes them.
 func TestIntegrationNodeTSEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -421,14 +407,14 @@ export function message(event: { event_id: string }): string {
 		t.Fatalf("execute: %v", err)
 	}
 	// The transpiled handler's stdout is observable in the container's native Docker logs.
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ts created 1757-0")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "ts created 1757-0")
 }
 
 // TestIntegrationNodeTSDepsEndToEnd proves packages left external by the bundler
 // resolve at runtime from the dependency layer: the .ts handler imports a real
 // CJS dependency installed into /app/node_modules by the dependency image.
 func TestIntegrationNodeTSDepsEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -451,7 +437,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 `)
 
 	fn := app.App{Name: "node-ts-deps-e2e", Dir: dir, Template: tsTemplate("index.handler")}
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -468,7 +454,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	}
 	// picocolors.red wraps the text in ANSI escapes; match the inner text. The
 	// import resolves at runtime from the dependency layer's node_modules.
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "dep 1757-0")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "dep 1757-0")
 }
 
 // TestIntegrationNodeTSExampleEndToEnd drives the real
@@ -476,11 +462,11 @@ export function handler(event: { event_id: string }, context: unknown): void {
 // at src/handler.ts importing two local .ts modules (a type module and a message
 // module), with a committed tsconfig.json and pnpm-lock.yaml.
 func TestIntegrationNodeTSExampleEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir, tmpl := readRealTemplate(t, "order-confirmation-typescript")
 	fn := app.App{Name: "order-confirmation-typescript", Dir: dir, Template: tmpl}
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -500,7 +486,7 @@ func TestIntegrationNodeTSExampleEndToEnd(t *testing.T) {
 		t.Fatalf("execute src.handler.handler: %v", err)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name,
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name,
 		"confirmation sent to jane@example.com",
 		"ord_42",
 		"$99.50",
@@ -512,7 +498,7 @@ func TestIntegrationNodeTSExampleEndToEnd(t *testing.T) {
 // executes several TypeScript handlers: both modules are bundled by the single
 // combined build RUN and both run through the reused image.
 func TestIntegrationNodeTSMultipleHandlersEndToEnd(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
@@ -560,7 +546,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 		t.Fatalf("execute events.deleted.handler: %v", err)
 	}
 
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "created ts 1", "deleted ts 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "created ts 1", "deleted ts 2")
 }
 
 // TestIntegrationNodeTSAmbiguousFailsPrepare pins the build-time ambiguity error:

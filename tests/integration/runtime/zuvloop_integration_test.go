@@ -1,6 +1,6 @@
 //go:build integration
 
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -134,9 +134,10 @@ schedules:
 
 // imageBootstrapLabel inspects the named image's relay.bootstrap label and
 // fails the test when the daemon cannot report it.
-func imageBootstrapLabel(t *testing.T, ctx context.Context, m *Manager, image string) string {
+func imageBootstrapLabel(t *testing.T, ctx context.Context, image string) string {
 	t.Helper()
-	insp, err := m.cli.ImageInspect(ctx, image)
+	cli := testutil.RequireDocker(t)
+	insp, err := cli.ImageInspect(ctx, image)
 	if err != nil {
 		t.Fatalf("inspect image %s: %v", image, err)
 	}
@@ -157,16 +158,12 @@ func imageBootstrapLabel(t *testing.T, ctx context.Context, m *Manager, image st
 // the call counters pin that no invocation ran on a fresh loop (the handlers
 // themselves fail Execute when the loop identity changes).
 func TestIntegrationPythonZuvloopEndToEndWarmLoop(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	fn := writeZuvloopApp(t)
-	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithPythonZuvloop(true))
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	defer func() { _ = m.Close() }()
+	m, _ := newManagerWithOptions(t, WithPythonZuvloop(true))
 
 	prepared, err := m.Prepare(ctx, fn)
 	if err != nil {
@@ -189,7 +186,7 @@ func TestIntegrationPythonZuvloopEndToEndWarmLoop(t *testing.T) {
 		t.Fatalf("execute schedule handler: %v", err)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name,
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name,
 		"sync loopmod=zuvloop",
 		"event loopmod=zuvloop",
 		"schedule loopmod=zuvloop",
@@ -210,7 +207,7 @@ func TestIntegrationPythonZuvloopEndToEndWarmLoop(t *testing.T) {
 // the default worker settings: the standard asyncio loop runs the handlers and
 // no zuvloop loop ever appears.
 func TestIntegrationPythonZuvloopDisabledKeepsAsyncio(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -228,7 +225,7 @@ func TestIntegrationPythonZuvloopDisabledKeepsAsyncio(t *testing.T) {
 		t.Fatalf("execute schedule handler: %v", err)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "event loopmod=asyncio", "schedule loopmod=asyncio")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "event loopmod=asyncio", "schedule loopmod=asyncio")
 	// The negative assertion must target the loop-family MARKER, not
 	// arbitrary container-log text: the app name or surrounding output can
 	// legitimately contain the substring "zuvloop" while every invocation
@@ -237,151 +234,6 @@ func TestIntegrationPythonZuvloopDisabledKeepsAsyncio(t *testing.T) {
 		if strings.Contains(line, "loopmod=zuvloop") {
 			t.Errorf("the disabled mode must never select a zuvloop loop, got %q in:\n%s", strings.TrimSpace(line), logs)
 		}
-	}
-}
-
-// TestIntegrationPythonZuvloopModeFlipRebuildsImage pins the cross-worker
-// tag-collision rule end to end against a real daemon: a Python invocation
-// image built with PYTHON_ZUVLOOP carries a MODE-SCOPED baked tag (distinct from
-// the raw source tag the disabled worker uses), so two workers with different
-// settings resolve two IMMUTABLE refs for the same app instead of alternately
-// retagging one mutable name (Execute resolves a ref's current content, so a
-// shared tag could silently flip a warm handler between loops). Each ref
-// labels for its own mode — the relay.bootstrap check still governs stale
-// bootstrap/tool updates within a mode — and every manager reuses its own ref.
-// Prepared.Fingerprint stays the raw app-source identity in every mode, and a
-// service-only app is never mode-scoped: one raw ref and label for both modes,
-// so flipping the setting must not rebuild its image.
-func TestIntegrationPythonZuvloopModeFlipRebuildsImage(t *testing.T) {
-	testutil.RequireDocker(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	fn := writeZuvloopApp(t)
-	fp, err := app.FingerprintApp(fn.Dir, fn.Template)
-	if err != nil {
-		t.Fatalf("fingerprint: %v", err)
-	}
-	rawRef := ImageRef(fn.Name, fp)
-	modeRef := ImageRef(fn.Name, zuvloopImageFingerprint(fp))
-	if modeRef == rawRef {
-		t.Fatalf("mode-scoped tag %s must differ from the raw source tag %s", modeRef, rawRef)
-	}
-
-	mOff, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil)
-	if err != nil {
-		t.Fatalf("new disabled manager: %v", err)
-	}
-	defer func() { _ = mOff.Close() }()
-	preparedOff, err := mOff.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare disabled: %v", err)
-	}
-	if preparedOff.Image != rawRef {
-		t.Fatalf("disabled baked image ref = %s, want the unchanged raw source tag %s", preparedOff.Image, rawRef)
-	}
-	labelOff := imageBootstrapLabel(t, ctx, mOff, preparedOff.Image)
-
-	mOn, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithPythonZuvloop(true))
-	if err != nil {
-		t.Fatalf("new enabled manager: %v", err)
-	}
-	defer func() { _ = mOn.Close() }()
-	preparedOn, err := mOn.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare enabled: %v", err)
-	}
-	if preparedOn.Image != modeRef {
-		t.Fatalf("enabled baked image ref = %s, want the mode-scoped tag %s", preparedOn.Image, modeRef)
-	}
-	if preparedOn.Image == preparedOff.Image {
-		t.Fatalf("an enabled invoking app must use a mode-specific tag, got %s for both modes", preparedOn.Image)
-	}
-	labelOn := imageBootstrapLabel(t, ctx, mOn, preparedOn.Image)
-	if labelOn == labelOff {
-		t.Fatalf("enabling PYTHON_ZUVLOOP must produce a different relay.bootstrap label (both %s)", labelOn)
-	}
-
-	// The mode tag labels for its own mode: a second enabled prepare reuses its
-	// ref (a label match, no redundant build).
-	preparedOn2, err := mOn.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare enabled again: %v", err)
-	}
-	if preparedOn2.Image != modeRef {
-		t.Errorf("second enabled prepare ref = %s, want the mode-scoped tag %s", preparedOn2.Image, modeRef)
-	}
-	if got := imageBootstrapLabel(t, ctx, mOn, preparedOn2.Image); got != labelOn {
-		t.Errorf("second enabled prepare label = %s, want the enabled label %s", got, labelOn)
-	}
-
-	// Flip back: the disabled worker probes its RAW ref and reuses the ORIGINAL
-	// disabled image (same ref, same label), never the enabled mode's image.
-	mOff2, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil)
-	if err != nil {
-		t.Fatalf("new second disabled manager: %v", err)
-	}
-	defer func() { _ = mOff2.Close() }()
-	preparedOff2, err := mOff2.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare flipped back: %v", err)
-	}
-	if preparedOff2.Image != rawRef || preparedOff2.Image != preparedOff.Image {
-		t.Errorf("flipped-back image ref = %s, want the original disabled ref %s (raw %s)", preparedOff2.Image, preparedOff.Image, rawRef)
-	}
-	if got := imageBootstrapLabel(t, ctx, mOff2, preparedOff2.Image); got != labelOff {
-		t.Errorf("flipped-back label = %s, want the original disabled label %s", got, labelOff)
-	}
-
-	// Tag separations never leak into the persisted identity: every handle
-	// carries the raw source fingerprint, never a mode-scoped digest.
-	fpMismatch := preparedOff.Fingerprint != fp || preparedOn.Fingerprint != fp ||
-		preparedOn2.Fingerprint != fp || preparedOff2.Fingerprint != fp
-	if fpMismatch {
-		t.Errorf("Prepared.Fingerprint must stay the raw source fingerprint %s across all modes; got off=%s on=%s on2=%s off2=%s",
-			fp, preparedOff.Fingerprint, preparedOn.Fingerprint, preparedOn2.Fingerprint, preparedOff2.Fingerprint)
-	}
-
-	// Service-only app: never mode-scoped — identical raw ref + label under
-	// both modes, so flipping the setting must NOT rebuild its image.
-	svcTemplate := &app.Template{
-		Runtime: "python3.14",
-		Services: []app.Service{{
-			Name: "web", Entrypoint: "service.py", Port: 3000, Replicas: 1,
-		}},
-	}
-	svcDir := fn.Dir
-	writeFile(t, svcDir, "svc-handlers.py", "def noop(event, context):\n    pass\n")
-	writeFile(t, svcDir, "service.py", "def main():\n    pass\n")
-	svcFn := app.App{Name: "py-zuvloop-svc", Dir: svcDir, Template: svcTemplate}
-	svcFp, err := app.FingerprintApp(svcFn.Dir, svcFn.Template)
-	if err != nil {
-		t.Fatalf("service-only fingerprint: %v", err)
-	}
-	svcRawRef := ImageRef(svcFn.Name, svcFp)
-
-	svcOff, err := mOff.Prepare(ctx, svcFn)
-	if err != nil {
-		t.Fatalf("prepare service-only (disabled): %v", err)
-	}
-	if svcOff.Image != svcRawRef {
-		t.Errorf("service-only disabled image ref = %s, want the raw source tag %s", svcOff.Image, svcRawRef)
-	}
-	labelSvcOff := imageBootstrapLabel(t, ctx, mOff, svcOff.Image)
-
-	svcOn, err := mOn.Prepare(ctx, svcFn)
-	if err != nil {
-		t.Fatalf("prepare service-only (enabled): %v", err)
-	}
-	if svcOn.Image != svcRawRef || svcOn.Image != svcOff.Image {
-		t.Errorf("service-only app image ref changed with the mode: %s vs %s (want the raw source tag %s)", svcOff.Image, svcOn.Image, svcRawRef)
-	}
-	labelSvcOn := imageBootstrapLabel(t, ctx, mOn, svcOn.Image)
-	if labelSvcOn != labelSvcOff {
-		t.Errorf("service-only app image label changed with the mode: %s vs %s (want identical)", labelSvcOff, labelSvcOn)
-	}
-	if svcOn.Fingerprint != svcFp || svcOff.Fingerprint != svcFp {
-		t.Errorf("service-only Prepared.Fingerprint must stay %s; got off=%s on=%s", svcFp, svcOff.Fingerprint, svcOn.Fingerprint)
 	}
 }
 

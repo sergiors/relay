@@ -7,7 +7,7 @@
 // the production ServiceEndpoints read path reports precisely what
 // ContainerInspect proves — including after a stop, when the daemon clears the
 // live mapping.
-package runtime
+package runtime_test
 
 import (
 	"context"

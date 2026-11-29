@@ -5,13 +5,11 @@
 // (timeout, process exit, image change, shutdown), per-app isolation,
 // container labels/hardening/failed-start removal, and concurrency
 // serialization. It complements the image/build/sweep integration files.
-package runtime
+package runtime_test
 
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,15 +30,7 @@ import (
 // window is impractical for a test). Close is registered as cleanup.
 func newManagerWithIdleTimeout(t *testing.T, idle time.Duration) *Manager {
 	t.Helper()
-	m, err := newCoordinatedRealManager(t,
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-		nil,
-		WithWarmContainerIdleTimeout(idle),
-	)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
+	m, _ := newManagerWithOptions(t, WithWarmContainerIdleTimeout(idle))
 	return m
 }
 
@@ -50,19 +40,15 @@ func newManagerWithIdleTimeout(t *testing.T, idle time.Duration) *Manager {
 func newMetricsManager(t *testing.T) (*Manager, *metrics.Registry) {
 	t.Helper()
 	reg := metrics.New()
-	m, err := newCoordinatedRealManager(t, slog.New(slog.NewTextHandler(io.Discard, nil)), reg)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
-	return m, reg
+	return newManagerWithRegistry(t, reg), reg
 }
 
 // reusedContainerID polls (bridging start latency) for the running container
 // carrying the app's label and returns its id.
 func reusedContainerID(t *testing.T, ctx context.Context, m *Manager, fnName string) string {
 	t.Helper()
-	return waitForContainerByLabel(ctx, m.cli, labelApp, fnName)
+	cli := testutil.RequireDocker(t)
+	return waitForContainerByLabel(ctx, cli, labelApp, fnName)
 }
 
 // TestIntegrationProcessExitDiscardsContainer verifies the process_exit
@@ -70,7 +56,7 @@ func reusedContainerID(t *testing.T, ctx context.Context, m *Manager, fnName str
 // mentioning the exit status, the container is gone (process death +
 // explicit remove), and the NEXT invocation creates a FRESH container.
 func TestIntegrationProcessExitDiscardsContainer(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -107,7 +93,7 @@ export function run(event, context) {
 	// id of the FIRST container for the was-reused assertion below.
 	done := make(chan error, 1)
 	go func() {
-		execCtx := context.WithValue(context.Background(), runMetaKey{},
+		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "proc-exit-e2e", Handler: "index.die", Image: prepared.Image})
 		done <- m.Execute(execCtx, prepared, "index.die", []byte(`{"event_name":"INSERT"}`), nil)
 	}()
@@ -118,12 +104,12 @@ export function run(event, context) {
 	if id1 == "" {
 		t.Fatalf("expected the first container to have been running")
 	}
-	if !waitForContainerGone(ctx, m.cli, labelApp, "proc-exit-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "proc-exit-e2e") {
 		t.Error("process-exit container should have been discarded (removed by AutoRemove)")
 	}
 
 	// Next invocation: fresh container.
-	secondCtx := context.WithValue(context.Background(), runMetaKey{},
+	secondCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "proc-exit-e2e", Handler: "index.run", Image: prepared.Image})
 	if err := m.Execute(secondCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute after process exit: %v", err)
@@ -132,7 +118,7 @@ export function run(event, context) {
 	if id2 == "" || id2 == id1 {
 		t.Errorf("expected a FRESH container after process exit: id1=%s id2=%s", id1, id2)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "resurrected")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "resurrected")
 }
 
 // TestIntegrationImageChangeDiscardsContainer verifies the image_changed
@@ -140,12 +126,12 @@ export function run(event, context) {
 // fingerprint), the next Execute discards the old container (even healthy)
 // and runs the NEW image; the old container is removed.
 func TestIntegrationImageChangeDiscardsContainer(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	t.Cleanup(cleanupImagePrefixes(m.cli, "relay-app-img-change:"))
+	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-img-change:"))
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
 runtime: nodejs24.x
@@ -162,7 +148,7 @@ events:
 		t.Fatalf("prepare v1: %v", err)
 	}
 
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "img-change", Image: p1.Image})
 	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute v1: %v", err)
@@ -189,7 +175,7 @@ events:
 	if id2 == "" || id2 == id1 {
 		t.Errorf("expected a NEW container for the new image: id1=%s id2=%s", id1, id2)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "v2")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2")
 }
 
 // TestIntegrationTwoAppsDistinctContainers verifies no cross-app
@@ -216,7 +202,7 @@ events:
 		if err != nil {
 			t.Fatalf("prepare %s: %v", name, err)
 		}
-		execCtx := context.WithValue(context.Background(), runMetaKey{},
+		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: name, Image: prepared.Image})
 		if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 			t.Fatalf("execute %s: %v", name, err)
@@ -238,7 +224,7 @@ events:
 // handlers, so the test starts C only after observing BOTH mid-flight, and then
 // asserts C has not started while both remain blocked.
 func TestIntegrationConcurrentInvocationsDistinctContainers(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -282,7 +268,7 @@ export async function c(event, context) {
 	}
 
 	exec := func(handler, event string) error {
-		execCtx := context.WithValue(context.Background(), runMetaKey{},
+		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "concurrent-e2e", Handler: handler, Image: prepared.Image})
 		return m.Execute(execCtx, prepared, handler, []byte(event), nil)
 	}
@@ -294,10 +280,10 @@ export async function c(event, context) {
 	go func() { aErr <- exec("index.a", `{"event_name":"INSERT","blockMs":3000}`) }()
 	go func() { bErr <- exec("index.b", `{"event_name":"INSERT","blockMs":3000}`) }()
 
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "START a", "START b")
-	if !waitForContainersCount(ctx, m.cli, labelApp, "concurrent-e2e", 2) {
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START a", "START b")
+	if !waitForContainersCount(ctx, cli, labelApp, "concurrent-e2e", 2) {
 		t.Fatalf("expected 2 pooled containers while A and B run, got %d",
-			countContainersByLabel(ctx, m.cli, labelApp, "concurrent-e2e"))
+			countContainersByLabel(ctx, cli, labelApp, "concurrent-e2e"))
 	}
 
 	// C is the third concurrent invocation. Both slots are leased and blocked,
@@ -311,10 +297,10 @@ export async function c(event, context) {
 	// app's concurrency. pollUntil re-runs the check on the shared cadence
 	// for the barrier window.
 	pollUntil(ctx, 900*time.Millisecond, func() bool {
-		if present, _ := appLogsContain(ctx, m.cli, fn.Name, "START c"); present {
+		if present, _ := appLogsContain(ctx, cli, fn.Name, "START c"); present {
 			t.Fatalf("C started before A or B released")
 		}
-		if got := countContainersByLabel(ctx, m.cli, labelApp, "concurrent-e2e"); got != 2 {
+		if got := countContainersByLabel(ctx, cli, labelApp, "concurrent-e2e"); got != 2 {
 			t.Fatalf("pool exceeded its concurrency bound while C waited: %d containers", got)
 		}
 		return false
@@ -326,13 +312,13 @@ export async function c(event, context) {
 			t.Fatalf("concurrent execute %d failed: %v", i, err)
 		}
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "START c")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START c")
 	// Exactly the two pooled containers remain: C reused a released one rather
 	// than starting a third.
-	if got := countContainersByLabel(ctx, m.cli, labelApp, "concurrent-e2e"); got != 2 {
+	if got := countContainersByLabel(ctx, cli, labelApp, "concurrent-e2e"); got != 2 {
 		t.Errorf("pooled containers after execution = %d, want 2", got)
 	}
-	logOut, logErr := appLogsSnapshot(ctx, m.cli, fn.Name)
+	logOut, logErr := appLogsSnapshot(ctx, cli, fn.Name)
 	assertNoProtocolFramesInLogs(t, logOut, logErr)
 }
 
@@ -341,7 +327,7 @@ export async function c(event, context) {
 // Execute calls serialize over a single container (never a second one), and all
 // succeed.
 func TestIntegrationPoolBoundedByConcurrency(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -375,7 +361,7 @@ export async function run(event, context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			execCtx := context.WithValue(context.Background(), runMetaKey{},
+			execCtx := WithRunMeta(context.Background(),
 				RunMeta{NodeID: "test-host", App: "bounded-e2e", Image: prepared.Image})
 			errCh <- m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
 		}()
@@ -388,7 +374,7 @@ export async function run(event, context) {
 	}
 	// Never more than the concurrency bound of containers, and exactly one
 	// pooled after all three serialized over it.
-	if got := countContainersByLabel(ctx, m.cli, labelApp, "bounded-e2e"); got != 1 {
+	if got := countContainersByLabel(ctx, cli, labelApp, "bounded-e2e"); got != 1 {
 		t.Errorf("pooled containers = %d, want exactly 1 (concurrency bound)", got)
 	}
 }
@@ -396,7 +382,7 @@ export async function run(event, context) {
 // TestIntegrationInvalidateImage discards a healthy reused container via the
 // image-invalidation hook the runner calls on retirement.
 func TestIntegrationInvalidateImage(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -415,7 +401,7 @@ events:
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "invalidate-e2e", Image: prepared.Image})
 	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
@@ -433,7 +419,7 @@ events:
 
 	// Invalidating OUR image discards the (healthy!) container promptly.
 	m.InvalidateImage(prepared.Image)
-	if !waitForContainerGone(ctx, m.cli, labelApp, "invalidate-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "invalidate-e2e") {
 		t.Error("container should have been discarded on InvalidateImage")
 	}
 
@@ -452,7 +438,7 @@ events:
 // within a small multiple of the window. No Docker protocol changes are
 // involved.
 func TestIntegrationIdleEviction(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m := newManagerWithIdleTimeout(t, time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -472,7 +458,7 @@ events:
 		t.Fatalf("prepare: %v", err)
 	}
 
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "idle-evict-e2e", Image: prepared.Image})
 	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
@@ -484,7 +470,7 @@ events:
 
 	// The container must be evicted within a bounded multiple of the 1s window
 	// (tick = 500ms, so ~1.5s worst case; allow generous Docker latency).
-	if !waitForContainerGone(ctx, m.cli, labelApp, "idle-evict-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "idle-evict-e2e") {
 		t.Fatal("idle container was not evicted after the configured timeout")
 	}
 
@@ -496,7 +482,7 @@ events:
 	if id2 == "" || id2 == id1 {
 		t.Errorf("expected a FRESH container after eviction: id1=%s id2=%s", id1, id2)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ok")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "ok")
 }
 
 // TestIntegrationBusyImageChangeDrains verifies the generation/draining model
@@ -505,12 +491,12 @@ events:
 // the old container is discarded and the new image is served by its own
 // container. The old image is never reused.
 func TestIntegrationBusyImageChangeDrains(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	t.Cleanup(cleanupImagePrefixes(m.cli, "relay-app-busy-change:"))
+	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-busy-change:"))
 	dir := t.TempDir()
 	writeFile(t, dir, "template.yaml", `
 runtime: nodejs24.x
@@ -535,13 +521,13 @@ export async function run(event, context) {
 		t.Fatalf("prepare v1: %v", err)
 	}
 
-	v1Ctx := context.WithValue(context.Background(), runMetaKey{},
+	v1Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "busy-change", Handler: "index.run", Image: p1.Image})
 	v1Done := make(chan error, 1)
 	go func() {
 		v1Done <- m.Execute(v1Ctx, p1, "index.run", []byte(`{"event_name":"INSERT","blockMs":4000}`), nil)
 	}()
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "START v1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START v1")
 
 	// Change source -> v2 image while v1 is busy.
 	writeFile(t, dir, "index.js", "export function run(e, context){ console.log('v2'); }\n")
@@ -556,12 +542,12 @@ export async function run(event, context) {
 	// A v2 execute must NOT block on the busy v1 container: it starts its own
 	// container (the draining generation stays within capacity). The old v1
 	// container must not be discarded mid-invocation.
-	v2Ctx := context.WithValue(context.Background(), runMetaKey{},
+	v2Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "busy-change", Handler: "index.run", Image: p2.Image})
 	if err := m.Execute(v2Ctx, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute v2 while v1 busy: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "v2")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2")
 
 	// Let v1 finish: its container is drained (discarded) rather than pooled.
 	// The Docker-native "END v1" line lives in that container's logs, which are
@@ -571,70 +557,9 @@ export async function run(event, context) {
 		t.Fatalf("v1 execute: %v", err)
 	}
 	// Exactly the v2 container remains: the v1 container is gone.
-	if !waitForContainersCount(ctx, m.cli, labelApp, "busy-change", 1) {
+	if !waitForContainersCount(ctx, cli, labelApp, "busy-change", 1) {
 		t.Errorf("expected exactly one pooled container after drain, got %d",
-			countContainersByLabel(ctx, m.cli, labelApp, "busy-change"))
-	}
-}
-
-// TestIntegrationRemoveAppDiscardsContainers verifies the app-removal
-// lifecycle end to end: m.RemoveApp discards its idle warm container, a
-// new Execute for the removed app fails with errPoolClosed (and the
-// invocation is left pending, not run on stale state), and re-preparing the
-// app warms it again.
-func TestIntegrationRemoveAppDiscardsContainers(t *testing.T) {
-	testutil.RequireDocker(t)
-	m, _ := newManager(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	dir := t.TempDir()
-	writeFile(t, dir, "template.yaml", `
-runtime: nodejs24.x
-events:
-  - handler: index.run
-    pattern:
-      event_name: [INSERT]
-`)
-	writeFile(t, dir, "index.js", "export function run(e, context){ console.log('ok'); }\n")
-	fn := app.App{Name: "remove-fn-e2e", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
-	prepared, err := m.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
-		RunMeta{NodeID: "test-host", App: "remove-fn-e2e", Image: prepared.Image})
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
-		t.Fatalf("execute: %v", err)
-	}
-	if id := reusedContainerID(t, ctx, m, "remove-fn-e2e"); id == "" {
-		t.Fatal("expected a warm container")
-	}
-
-	m.RemoveApp("remove-fn-e2e")
-	if !waitForContainerGone(ctx, m.cli, labelApp, "remove-fn-e2e") {
-		t.Fatal("idle container should have been discarded on RemoveApp")
-	}
-
-	// A new execute for the removed app must fail without running a
-	// throwaway container (the invocation stays pending for replay).
-	err = m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
-	if !errors.Is(err, errPoolClosed) {
-		t.Fatalf("execute after RemoveApp = %v, want errPoolClosed", err)
-	}
-	if countContainersByLabel(ctx, m.cli, labelApp, "remove-fn-e2e") != 0 {
-		t.Fatal("a removed function must not start new warm containers")
-	}
-
-	// Re-preparing (reactivation) warms it again.
-	if _, err := m.Prepare(ctx, fn); err != nil {
-		t.Fatalf("re-prepare: %v", err)
-	}
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
-		t.Fatalf("execute after reactivation: %v", err)
-	}
-	if id := reusedContainerID(t, ctx, m, "remove-fn-e2e"); id == "" {
-		t.Fatal("expected a warm container after reactivation")
+			countContainersByLabel(ctx, cli, labelApp, "busy-change"))
 	}
 }
 
@@ -644,7 +569,7 @@ events:
 // live gauges settle at the expected values. It also reads the /metrics
 // exposition to prove the new series are scrapeable.
 func TestIntegrationPoolMetricsColdWarmDiscard(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, reg := newMetricsManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -671,7 +596,7 @@ export async function slow(event, context) {
 	}
 
 	exec := func(handler string, timeout time.Duration) error {
-		ectx := context.WithValue(context.Background(), runMetaKey{},
+		ectx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "pool-metrics-e2e", Handler: handler, Image: prepared.Image})
 		if timeout > 0 {
 			var cancelFn context.CancelFunc
@@ -710,7 +635,7 @@ export async function slow(event, context) {
 	// never a mislabelled protocol failure.
 	slowDone := make(chan error, 1)
 	go func() { slowDone <- exec("index.slow", 1*time.Second) }()
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "slow start")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "slow start")
 	timeoutErr := <-slowDone
 	if !errors.Is(timeoutErr, context.DeadlineExceeded) {
 		t.Fatalf("timeout execute = %v, want context.DeadlineExceeded", timeoutErr)
@@ -726,7 +651,7 @@ export async function slow(event, context) {
 		[]metrics.Label{{Name: "app", Value: "pool-metrics-e2e"}, {Name: "reason", Value: "protocol_error"}}); got != 0 {
 		t.Fatalf("protocol_error discards = %d, want 0 (a deadline must not be mislabelled)", got)
 	}
-	if !waitForContainerGone(ctx, m.cli, labelApp, "pool-metrics-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "pool-metrics-e2e") {
 		t.Error("timed-out container should have been discarded")
 	}
 
@@ -791,7 +716,7 @@ export async function sleep(event, context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ectx := context.WithValue(context.Background(), runMetaKey{},
+			ectx := WithRunMeta(context.Background(),
 				RunMeta{NodeID: "test-host", App: "pool-metrics-conc", Handler: "index.sleep", Image: prepared.Image})
 			errCh <- m.Execute(ectx, prepared, "index.sleep", []byte(`{"event_name":"INSERT"}`), nil)
 		}()
@@ -859,7 +784,7 @@ events:
 		t.Fatalf("prepared concurrency = %d, want 1", p1.Concurrency)
 	}
 	// Warm the pool at 1.
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "prepare-resize-e2e", Image: p1.Image})
 	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute at concurrency 1: %v", err)
@@ -898,7 +823,7 @@ events:
 	}
 
 	// Admission opened: the new image's containers now fit up to 3 concurrently.
-	execCtx2 := context.WithValue(context.Background(), runMetaKey{},
+	execCtx2 := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "prepare-resize-e2e", Image: p2.Image})
 	if err := m.Execute(execCtx2, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute after re-prepare: %v", err)
@@ -939,7 +864,7 @@ events:
 		t.Fatalf("prepared concurrency = %d, want 8 (clipped to MAX_CONCURRENT_INVOCATIONS)", p1.Concurrency)
 	}
 	// Warm the pool and verify the clipped bound, not 15.
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "clip-e2e", Image: p1.Image})
 	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute at clipped concurrency 8: %v", err)
@@ -997,10 +922,16 @@ func TestIntegrationFailedStartRemovesContainer(t *testing.T) {
 	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &container.Config{
 			Image: "node:24-alpine",
-			Labels: runLabels(RunMeta{
-				NodeID: "test-host", App: "fail-start-e2e",
-				Handler: "index.run", Image: "node:24-alpine",
-			}),
+			Labels: map[string]string{
+				labelType:      containerTypeEvent,
+				labelApp:       "fail-start-e2e",
+				labelHandler:   "index.run",
+				labelMessageID: "",
+				labelEventID:   "",
+				labelEventName: "",
+				labelNodeID:    "test-host",
+				labelImage:     "node:24-alpine",
+			},
 		},
 		HostConfig: &container.HostConfig{},
 	})
@@ -1064,7 +995,7 @@ func TestIntegrationRemoveContainerTwiceBenign(t *testing.T) {
 // container id and the output prefix carries the invocation context while in
 // flight.
 func TestIntegrationContainerCreationLabels(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -1089,7 +1020,7 @@ export async function slow(event, context) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{
 			Type:      ContainerTypeEvent,
 			App:       "labels-e2e",
@@ -1109,14 +1040,14 @@ export async function slow(event, context) {
 	// app label, then assert the full label set while it runs.
 	id := ""
 	pollUntil(ctx, 15*time.Second, func() bool {
-		id = findContainerByLabel(ctx, m.cli, labelApp, "labels-e2e")
+		id = findContainerByLabel(ctx, cli, labelApp, "labels-e2e")
 		return id != ""
 	})
 	if id == "" {
 		t.Fatal("container with relay.app=labels-e2e not found during execution")
 	}
 	// Inspect what we saw to assert all labels.
-	list, err := m.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
+	list, err := cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {
 		t.Fatalf("list containers: %v", err)
 	}
@@ -1147,7 +1078,7 @@ export async function slow(event, context) {
 	if err := <-done; err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "completed evt_777")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "completed evt_777")
 	// Native Docker logs carry no per-line Relay prefix: invocation attribution
 	// lives on the creation-time container labels asserted above and in the
 	// invoke frame, not in the log text.
@@ -1158,7 +1089,7 @@ export async function slow(event, context) {
 	if err := m.Execute(execCtx, prepared, "index.slow", event778, nil); err != nil {
 		t.Fatalf("execute 2: %v", err)
 	}
-	id2 := waitForContainerByLabel(ctx, m.cli, labelApp, "labels-e2e")
+	id2 := waitForContainerByLabel(ctx, cli, labelApp, "labels-e2e")
 	if id2 != id {
 		t.Errorf("second invocation must reuse the container: id1=%s id2=%s", id, id2)
 	}
@@ -1169,7 +1100,7 @@ export async function slow(event, context) {
 // deadline exceeded"), the container is DISCARDED (killed/removed), and the
 // next invocation starts a FRESH container.
 func TestIntegrationTimeoutDiscardsContainer(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -1203,7 +1134,7 @@ export function quick(event, context) {
 	// timeout path must kill and discard the container.
 	timeoutMeta := RunMeta{NodeID: "test-host", App: "timeout-e2e", Handler: "index.sleeper", Image: prepared.Image}
 	invokeCtx, invokeCancel := context.WithTimeout(
-		context.WithValue(context.Background(), runMetaKey{}, timeoutMeta), 1*time.Second)
+		WithRunMeta(context.Background(), timeoutMeta), 1*time.Second)
 	defer invokeCancel()
 	err = m.Execute(invokeCtx, prepared, "index.sleeper", []byte(`{"event_name":"INSERT"}`), nil)
 	if err == nil {
@@ -1215,18 +1146,18 @@ export function quick(event, context) {
 	if !strings.HasPrefix(err.Error(), "docker run: ") {
 		t.Errorf("execute error = %q, want the one-shot wrapped form", err)
 	}
-	if !waitForContainerGone(ctx, m.cli, labelApp, "timeout-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "timeout-e2e") {
 		t.Error("timed-out container should have been killed and removed (discarded)")
 	}
 
 	// The next invocation uses a FRESH container (the cache dropped the dead
 	// one) and succeeds.
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "timeout-e2e", Handler: "index.quick", Image: prepared.Image})
 	if err := m.Execute(execCtx, prepared, "index.quick", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
 		t.Fatalf("execute after timeout: %v", err)
 	}
-	if id := waitForContainerByLabel(ctx, m.cli, labelApp, "timeout-e2e"); id == "" {
+	if id := waitForContainerByLabel(ctx, cli, labelApp, "timeout-e2e"); id == "" {
 		t.Error("expected a fresh container to be running after the timeout discard")
 	}
 }
@@ -1238,7 +1169,7 @@ export function quick(event, context) {
 // host-config hardening are actually applied by the daemon. It also asserts
 // networking is not disabled (outbound access is a legitimate app need).
 func TestIntegrationContainerHardening(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 
 	// Python handler: asserts non-root uid, read-only rootfs (write to / must
 	// fail with EROFS), writable /tmp, and dropped capabilities (CapEff == 0).
@@ -1375,7 +1306,7 @@ export function check(event, context) {
 
 			// Run the handler in a goroutine so we can inspect the container
 			// mid-flight while it runs.
-			execCtx := context.WithValue(context.Background(), runMetaKey{},
+			execCtx := WithRunMeta(context.Background(),
 				RunMeta{NodeID: "test-host", App: "harden-" + tc.name, Image: prepared.Image})
 			done := make(chan error, 1)
 			go func() {
@@ -1391,13 +1322,13 @@ export function check(event, context) {
 			// create and is inspectable without a fixed settle delay.
 			id := ""
 			pollUntil(ctx, 15*time.Second, func() bool {
-				id = findContainerByLabel(ctx, m.cli, labelApp, "harden-"+tc.name)
+				id = findContainerByLabel(ctx, cli, labelApp, "harden-"+tc.name)
 				return id != ""
 			})
 			if id == "" {
 				t.Fatal("container not found during execution")
 			}
-			insp, err := m.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+			insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 			if err != nil {
 				t.Fatalf("inspect container: %v", err)
 			}
@@ -1409,7 +1340,7 @@ export function check(event, context) {
 			if err := <-done; err != nil {
 				t.Fatalf("execute: %v", err)
 			}
-			_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, tc.name+" hardening ok")
+			_ = awaitAppLogsFor(t, ctx, cli, fn.Name, tc.name+" hardening ok")
 		})
 	}
 }

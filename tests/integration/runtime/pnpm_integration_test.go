@@ -4,7 +4,7 @@
 // pnpm CLI is present even with no dependencies, a committed
 // pnpm-lock.yaml installs the dependency tree frozen, and a missing or
 // unsupported lock fails Prepare with an actionable error (no npm fallback).
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -123,7 +123,7 @@ func TestIntegrationNodePnpmInstallsDependencyAndExecutes(t *testing.T) {
 		"package.json":   `{"type":"module","dependencies":{"picocolors":"^1.0.0"}}`,
 		"pnpm-lock.yaml": nodePnpmLockPicocolors,
 	})
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
 	prepared, err := m.Prepare(ctx, fn)
 	if err != nil {
@@ -140,7 +140,7 @@ func TestIntegrationNodePnpmInstallsDependencyAndExecutes(t *testing.T) {
 	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED","event_id":"42"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "pnpm dep 42")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 42")
 }
 
 // TestIntegrationNodeMissingPnpmLockFailsPrepare pins the actionable

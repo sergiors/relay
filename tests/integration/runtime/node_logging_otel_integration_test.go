@@ -1,6 +1,6 @@
 //go:build integration
 
-package runtime
+package runtime_test
 
 // Real-manager managed-OTel correlation acceptance for the public packed SDK
 // on BOTH Node runtimes: nodejs24.x and nodejs26.x invocation images driven by
@@ -105,8 +105,8 @@ func missingNodeRuntimeSDKFiles(distDir string) []string {
 // second result reports whether the caller owns the temporary build's removal.
 func requireNodeRuntimeDist(t *testing.T) (distDir string, temporary bool) {
 	t.Helper()
-	// the package's tests run in internal/runtime — two levels below the root
-	root, err := filepath.Abs(filepath.Join("..", ".."))
+	// the tests run from their package directory, three levels below the root
+	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatalf("resolve the repository root: %v", err)
 	}
@@ -350,7 +350,7 @@ func packNodeRuntimeArtifact(t *testing.T, distDir string) string {
 	if err != nil {
 		t.Fatalf("environmental blocker: npm is required to pack the SDK: %v", err)
 	}
-	sourcePkg, err := filepath.Abs(filepath.Join("..", "..", "packages", "node"))
+	sourcePkg, err := filepath.Abs(filepath.Join("..", "..", "..", "packages", "node"))
 	if err != nil {
 		t.Fatalf("resolve packages/node: %v", err)
 	}
@@ -470,29 +470,18 @@ events:
 			// execution network's gateway — the route proof is unchanged
 			collector := newManagerOtlpReceiver(t)
 
-			m, _ := newManager(t)
-			if len(m.networks) == 0 {
-				t.Fatal("the test manager carries no execution network for the collector gateway")
-			}
-			gateway := executionNetworkGateway(t, ctx, cli, m.networks[0])
+			m, _, network := newManagerWithNetwork(t)
+			gateway := executionNetworkGateway(t, ctx, cli, network)
 			endpoint := collector.endpoint(gateway)
 
-			dep := expectedDependencyRef(t, fn)
 			prepared, err := m.Prepare(ctx, fn)
 			if err != nil {
 				t.Fatalf("prepare %s packed-SDK app: %v", tc.spec, err)
 			}
+			dep := dependencyRefFromImage(t, ctx, cli, prepared.Image)
 			if prepared.Dependency != dep {
-				t.Fatalf("dependency = %q, want %q", prepared.Dependency, dep)
-			}
-			// a REAL managed provider identity on the invocation image, with
-			// the production execEnv service default for this app
-			if prepared.otelConfig == "" {
-				t.Fatalf("prepared %s invocation image has no managed provider identity", tc.spec)
-			}
-			if !hasEntry(prepared.execEnv, "OTEL_SERVICE_NAME="+tc.appName) {
-				t.Errorf("execEnv = %v, want the injected service default %q",
-					prepared.execEnv, "OTEL_SERVICE_NAME="+tc.appName)
+				t.Fatalf("dependency = %q, want the image's recorded %q",
+					prepared.Dependency, dep)
 			}
 
 			// the invocation image runs THIS runtime's own interpreter major
@@ -526,6 +515,23 @@ events:
 			span.End()
 			if execErr != nil {
 				t.Fatalf("execute under the worker-created invocation trace: %v", execErr)
+			}
+
+			// The execution-only managed provider environment is present on the
+			// live container: the injected service default is the observable
+			// counterpart of the preparation-time provider identity.
+			id := waitForContainerByLabel(ctx, cli, labelApp, tc.appName)
+			if id == "" {
+				t.Fatalf("execution container for %s not found", tc.appName)
+			}
+			insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+			if err != nil {
+				t.Fatalf("inspect execution container: %v", err)
+			}
+			if insp.Container.Config == nil ||
+				!hasEntry(insp.Container.Config.Env, "OTEL_SERVICE_NAME="+tc.appName) {
+				t.Fatalf("execution Config.Env = %v, want the injected service default %q",
+					insp.Container.Config, "OTEL_SERVICE_NAME="+tc.appName)
 			}
 
 			// the Go side exported the invocation span under the injected ids

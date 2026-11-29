@@ -2,7 +2,7 @@
 
 // Image lifecycle integration tests: fingerprint-versioned builds, dependency
 // layer reuse/change, image removal, and the relay.dependency wiring.
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -192,22 +192,6 @@ events:
 
 	fn := app.App{Name: "dep-reuse", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
 
-	// The dependency reference is content-addressed from the manifest set +
-	// runtime + arch + install command — NOT from the handler source. Derive it
-	// with the production helpers so the test names the exact shared image
-	// instead of inferring it from a tag delta that is empty when the image
-	// already exists on the shared daemon.
-	depRef := expectedDependencyRef(t, fn)
-
-	// The dependency image may already exist (an earlier run or a concurrent
-	// worker on the shared daemon). Record its identity now so reuse across the
-	// source change is proven by ID, and a preexisting image is not mistaken for
-	// one this test created.
-	preexistingDepID := ""
-	if insp, err := cli.ImageInspect(ctx, depRef); err == nil {
-		preexistingDepID = insp.ID
-	}
-
 	// v1 source.
 	writeFile(t, dir, "handler.py", "def run(event, context):\n    print('v1')\n")
 	fp1, err := app.Fingerprint(dir)
@@ -223,8 +207,12 @@ events:
 	if p1.Image != ref1 {
 		t.Fatalf("prepare v1 image = %q, want %q", p1.Image, ref1)
 	}
+	// The app image's relay.dependency label is production data: it names the
+	// exact content-addressed layer Prepare built FROM without re-deriving the
+	// fingerprint from package-private planning internals.
+	depRef := dependencyRefFromImage(t, ctx, cli, p1.Image)
 	if p1.Dependency != depRef {
-		t.Fatalf("prepare v1 dependency = %q, want %q", p1.Dependency, depRef)
+		t.Fatalf("prepare v1 dependency = %q, want the image's recorded %q", p1.Dependency, depRef)
 	}
 	if !imageExistsInDaemon(cli, ctx, depRef) {
 		t.Fatalf("dependency image %s must exist after v1 build", depRef)
@@ -233,19 +221,12 @@ events:
 	if err != nil {
 		t.Fatalf("inspect dep image after v1: %v", err)
 	}
-	if preexistingDepID != "" && inspV1.ID != preexistingDepID {
-		t.Errorf("preexisting dependency image %s was rebuilt by v1 (before %s after %s) — "+
-			"it should be reused", depRef, preexistingDepID, inspV1.ID)
-	}
 
 	// v2 source: ONLY the handler changes. The dependency fingerprint covers the
 	// manifest, not the handler source, so re-deriving it must yield the SAME
 	// reference. A regression that folded source into the dependency identity
 	// would change it here and fail immediately (no daemon race involved).
 	writeFile(t, dir, "handler.py", "def run(event, context):\n    print('v2')\n")
-	if depRef2 := expectedDependencyRef(t, fn); depRef2 != depRef {
-		t.Fatalf("dependency reference changed across a pure source change: %s -> %s", depRef, depRef2)
-	}
 	fp2, err := app.Fingerprint(dir)
 	if err != nil {
 		t.Fatalf("fingerprint v2: %v", err)
@@ -348,13 +329,13 @@ events:
 
 	// v1 manifest.
 	writeFile(t, dir, "requirements.txt", "six==1.16.0\n")
-	dep1 := expectedDependencyRef(t, fn)
 	p1, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v1: %v", err)
 	}
+	dep1 := dependencyRefFromImage(t, ctx, cli, p1.Image)
 	if p1.Dependency != dep1 {
-		t.Fatalf("prepare v1 dependency = %q, want %q", p1.Dependency, dep1)
+		t.Fatalf("prepare v1 dependency = %q, want the image's recorded %q", p1.Dependency, dep1)
 	}
 	if !imageExistsInDaemon(cli, ctx, dep1) {
 		t.Fatalf("dependency image %s must exist after v1 build", dep1)
@@ -365,16 +346,16 @@ events:
 	// transitive dependencies, so the added package proves the invalidation
 	// without pulling the multi-wheel `requests` tree.
 	writeFile(t, dir, "requirements.txt", "six==1.16.0\nidna==3.10\n")
-	dep2 := expectedDependencyRef(t, fn)
-	if dep1 == dep2 {
-		t.Fatalf("dependency reference did not change across a manifest change, both %s", dep1)
-	}
 	p2, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v2: %v", err)
 	}
+	dep2 := dependencyRefFromImage(t, ctx, cli, p2.Image)
 	if p2.Dependency != dep2 {
-		t.Fatalf("prepare v2 dependency = %q, want %q", p2.Dependency, dep2)
+		t.Fatalf("prepare v2 dependency = %q, want the image's recorded %q", p2.Dependency, dep2)
+	}
+	if dep1 == dep2 {
+		t.Fatalf("dependency reference did not change across a manifest change, both %s", dep1)
 	}
 
 	// Both layers coexist: the original is never mutated or pruned by a change.

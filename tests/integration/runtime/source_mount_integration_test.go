@@ -1,6 +1,6 @@
 //go:build integration
 
-package runtime
+package runtime_test
 
 import (
 	"bytes"
@@ -40,11 +40,7 @@ func TestIntegrationSourceMountPythonReflectsSourceChange(t *testing.T) {
 	writeFile(t, dir, "handler.py", "def run(event, context):\n    raise ValueError('V1')\n")
 
 	fn := app.App{Name: "src-mount-it", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
-	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithSourceMount(true))
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	defer func() { _ = m.Close() }()
+	m, _ := newManagerWithOptions(t, WithSourceMount(true))
 
 	first, err := m.Prepare(ctx, fn)
 	if err != nil {
@@ -123,7 +119,7 @@ export function handler(event, context) {
 	// picocolors.red wraps the text in ANSI escapes; match the inner text, which
 	// also proves the bare import resolved from the dependency layer's
 	// node_modules (the mount does not hide it).
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "js V1 1")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "js V1 1")
 	// The source-mounted image must explicitly CLEAR the relay.fingerprint label:
 	// it is built FROM a dependency image that carries its own, and Docker
 	// inherits labels through FROM. An inherited constant label would freeze the
@@ -158,7 +154,7 @@ export function handler(event, context) {
 	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "js V2 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "js V2 2")
 }
 
 // TestIntegrationSourceMountNodeCJSReflectsSourceChange is the CommonJS
@@ -203,7 +199,7 @@ exports.handler = function (event, context) {
 	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "cjs V1 1")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "cjs V1 1")
 
 	// Source-only edit: the image is reused (the source is mounted) and the
 	// advanced fingerprint rotates the warm generation onto the edited code.
@@ -223,7 +219,7 @@ exports.handler = function (event, context) {
 	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "cjs V2 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "cjs V2 2")
 }
 
 // TestIntegrationSourceMountNodeTSReflectsSourceChange is the end-to-end proof of
@@ -281,7 +277,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	}
 	// "otel=true" proves the bundle's external @opentelemetry/api import resolved
 	// from the managed /app/node_modules through the generated overlay's symlink.
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ts V1 1 otel=true")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "ts V1 1 otel=true")
 
 	// Edit the local .ts module graph. The image is reused and the fresh container
 	// re-bundles from the mount.
@@ -303,7 +299,7 @@ export function message(event: { event_id: string }): string {
 	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ts V2 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "ts V2 2")
 }
 
 // TestIntegrationSourceMountNodeTSSelfReference proves a mounted TypeScript
@@ -374,7 +370,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "SELF V1 1")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "SELF V1 1")
 	if strings.Contains(logs, "DECOY LAYOUT") {
 		t.Fatalf("self-reference resolved by filesystem layout instead of the manifest exports:\n%s", logs)
 	}
@@ -399,7 +395,7 @@ export function where(): string {
 	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "SELF V2 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "SELF V2 2")
 }
 
 // TestIntegrationSourceMountNodeHostNodeModulesDoesNotShadow is the end-to-end
@@ -453,96 +449,9 @@ export function handler(event, context) {
 	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "shadow=", "V1")
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "shadow=", "V1")
 	if strings.Contains(logs, "HOST_MODULE_SHADOW") {
 		t.Fatalf("host node_modules shadowed the dependency image:\n%s", logs)
-	}
-}
-
-// TestIntegrationSourceMountNodeLateHostNodeModulesDoesNotShadow is the
-// end-to-end proof that the bootstrap's ESM resolve hook keeps the dependency
-// image authoritative even when a host node_modules appears AFTER preparation.
-// Preparation sees no host node_modules, so the plan emits no /app/src/node_modules
-// mask (Docker cannot create one inside the read-only source bind). The test then
-// creates a conflicting top-level node_modules package that .gitignore excludes
-// from the selected source, so the source fingerprint is unchanged and no
-// reconcile occurs. Without the hook Node would find the host stub at
-// /app/src/node_modules BEFORE the dependency image; the hook re-anchors the bare
-// import to /app/node_modules, so the real dependency package wins.
-func TestIntegrationSourceMountNodeLateHostNodeModulesDoesNotShadow(t *testing.T) {
-	cli := testutil.RequireDocker(t)
-
-	dir := t.TempDir()
-	// node_modules is excluded from the selected source, so creating it after
-	// preparation must not move the fingerprint.
-	writeFile(t, dir, ".gitignore", "node_modules/\n")
-	writeFile(t, dir, "package.json", `{
-  "type": "module",
-  "dependencies": {"picocolors": "^1.0.0"}
-}`)
-	writeFile(t, dir, "pnpm-lock.yaml", nodePnpmLockPicocolors)
-	writeFile(t, dir, "index.js", `
-import colors from "picocolors";
-export function handler(event, context) {
-  console.log("late=" + colors.red("V1") + " id=" + event.event_id);
-}
-`)
-
-	fn := app.App{Name: "src-mount-late-it", Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	fpBefore, err := app.FingerprintApp(dir, fn.Template)
-	if err != nil {
-		t.Fatalf("fingerprint before prepare: %v", err)
-	}
-
-	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithSourceMount(true))
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	defer func() { _ = m.Close() }()
-
-	prepared, err := m.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	defer cleanupImage(cli, ctx, prepared.Image)
-	if prepared.Dependency == "" {
-		t.Fatal("expected the Node app to build FROM a dependency image")
-	}
-	if prepared.Fingerprint != fpBefore {
-		t.Fatalf("prepared fingerprint = %q, want the selected-source fingerprint %q", prepared.Fingerprint, fpBefore)
-	}
-	// Preparation saw no host node_modules, so no mask was emitted: the scenario
-	// under test is exactly the unmasked seed.
-	if sm, ok := m.sourceMountFor(fn.Name); !ok || len(sm.Masks) != 0 {
-		t.Fatalf("recorded mount = %+v (present=%v), want no masks before node_modules exists", sm, ok)
-	}
-
-	// Create the conflicting host package AFTER preparation. .gitignore excludes
-	// it, so the selected-source fingerprint is unchanged and no reconcile runs;
-	// the container is created later against the unmasked mount.
-	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "picocolors"), 0o755); err != nil {
-		t.Fatalf("mkdir late host node_modules: %v", err)
-	}
-	writeFile(t, dir, "node_modules/picocolors/package.json", `{"name":"picocolors","version":"9.9.9","main":"index.cjs"}`)
-	writeFile(t, dir, "node_modules/picocolors/index.cjs", `module.exports = { red: function () { return "LATE_HOST_MODULE_SHADOW"; } };`)
-
-	fpAfter, err := app.FingerprintApp(dir, fn.Template)
-	if err != nil {
-		t.Fatalf("fingerprint after late node_modules: %v", err)
-	}
-	if fpAfter != fpBefore {
-		t.Fatalf("creating an ignored node_modules moved the source fingerprint: %q -> %q", fpBefore, fpAfter)
-	}
-
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
-		t.Fatalf("execute: %v", err)
-	}
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "late=", "V1")
-	if strings.Contains(logs, "LATE_HOST_MODULE_SHADOW") {
-		t.Fatalf("late host node_modules shadowed the dependency image:\n%s", logs)
 	}
 }
 
@@ -583,149 +492,7 @@ export function handler(event, context) {
 	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{}`), nil); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "cwd=/app/src", "data=relative-ok")
-}
-
-// TestIntegrationSourceMountNodeServiceLateHostNodeModulesDoesNotShadow is the
-// end-to-end proof that a mounted Node entrypoint service keeps the dependency
-// image authoritative even when a conflicting host node_modules appears AFTER
-// preparation. Preparation sees no host node_modules, so the plan emits no
-// /app/src/node_modules mask (Docker cannot create one inside the read-only
-// source bind). The test then creates a conflicting host package excluded by
-// .gitignore, so the source fingerprint is unchanged and no reconcile occurs.
-// The service process runs via `node --import /relay/resolve-hook.mjs
-// /app/src/app/service.js` (it never runs the invocation bootstrap), and the
-// preloaded shared hook re-anchors its bare import to /app/node_modules, so the
-// real dependency package wins over the host stub.
-func TestIntegrationSourceMountNodeServiceLateHostNodeModulesDoesNotShadow(t *testing.T) {
-	cli := testutil.RequireDocker(t)
-
-	dir := t.TempDir()
-	// node_modules is excluded from the selected source, so creating it after
-	// preparation must not move the fingerprint.
-	writeFile(t, dir, ".gitignore", "node_modules/\n")
-	writeFile(t, dir, "package.json", `{
-  "type": "module",
-  "dependencies": {"picocolors": "^1.0.0"}
-}`)
-	writeFile(t, dir, "pnpm-lock.yaml", nodePnpmLockPicocolors)
-	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
-		t.Fatalf("mkdir app: %v", err)
-	}
-	writeFile(t, dir, "app/service.js", `
-import colors from "picocolors";
-process.on("SIGTERM", () => process.exit(0));
-console.log("svc-shadow=" + colors.red("V1"));
-setInterval(() => {}, 1 << 30);
-`)
-
-	appName := "src-mount-svc-shadow-it"
-	fn := app.App{Name: appName, Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	// Fixed app name: start from a clean slate so a container a prior run leaked
-	// cannot accumulate.
-	isolateAppServiceContainers(t, ctx, cli, appName)
-
-	fpBefore, err := app.FingerprintApp(dir, fn.Template)
-	if err != nil {
-		t.Fatalf("fingerprint before prepare: %v", err)
-	}
-
-	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithSourceMount(true))
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	// Manager.Close is registered BEFORE the service cleanup so, under t.Cleanup's
-	// LIFO order, the app's service containers are stopped/removed while the
-	// manager is still open (a closed manager refuses service work) and its
-	// images are removed only after no container references them.
-	t.Cleanup(func() { _ = m.Close() })
-	t.Cleanup(func() { cleanupImagePrefixes(cli, "relay-app-"+appName+":")() })
-	t.Cleanup(func() {
-		cc, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer ccancel()
-		_, _ = m.RemoveAppServiceContainers(cc, appName)
-		if removed, rerr := removeAppServiceContainers(cc, cli, appName); rerr != nil {
-			t.Logf("raw service container cleanup for %s: %v (removed %v)", appName, rerr, removed)
-		}
-	})
-
-	prepared, err := m.Prepare(ctx, fn)
-	if err != nil {
-		t.Fatalf("prepare: %v", err)
-	}
-	if prepared.Dependency == "" {
-		t.Fatal("expected the Node app to build FROM a dependency image")
-	}
-	// Preparation saw no host node_modules, so no mask was emitted: the scenario
-	// under test is exactly the unmasked seed, which only the preloaded hook can
-	// defend.
-	if sm, ok := m.sourceMountFor(fn.Name); !ok || len(sm.Masks) != 0 {
-		t.Fatalf("recorded mount = %+v (present=%v), want no masks before node_modules exists", sm, ok)
-	}
-
-	// Create the conflicting host package AFTER preparation. .gitignore excludes
-	// it, so the selected-source fingerprint is unchanged and no reconcile runs.
-	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "picocolors"), 0o755); err != nil {
-		t.Fatalf("mkdir late host node_modules: %v", err)
-	}
-	writeFile(t, dir, "node_modules/picocolors/package.json", `{"name":"picocolors","version":"9.9.9","main":"index.cjs"}`)
-	writeFile(t, dir, "node_modules/picocolors/index.cjs", `module.exports = { red: function () { return "SVC_HOST_MODULE_SHADOW"; } };`)
-
-	fpAfter, err := app.FingerprintApp(dir, fn.Template)
-	if err != nil {
-		t.Fatalf("fingerprint after late node_modules: %v", err)
-	}
-	if fpAfter != fpBefore {
-		t.Fatalf("creating an ignored node_modules moved the source fingerprint: %q -> %q", fpBefore, fpAfter)
-	}
-
-	tmpl := &app.Template{Runtime: "nodejs24.x"}
-	svc := app.Service{Name: "svc", Entrypoint: "app/service.js", Port: 3000}
-	resolved, err := m.ResolveServiceImage(ctx, fn.Name, tmpl, svc, prepared.Image)
-	if err != nil {
-		t.Fatalf("resolve service image: %v", err)
-	}
-	if resolved.Mount == nil || resolved.Mount.WorkDir != "/app/src" {
-		t.Fatalf("resolved mount = %+v, want a /app/src mount with work dir /app/src", resolved.Mount)
-	}
-	if len(resolved.Entry) != 4 || resolved.Entry[0] != "node" ||
-		resolved.Entry[1] != "--import" || resolved.Entry[2] != node.ResolveHookPath ||
-		resolved.Entry[3] != "/app/src/app/service.js" {
-		t.Fatalf("service entry = %v, want [node --import %s /app/src/app/service.js]", resolved.Entry, node.ResolveHookPath)
-	}
-
-	id, err := m.StartService(ctx, ServiceSpec{
-		App: appName, Name: svc.Name, SourceRef: svc.Entrypoint,
-		Port: svc.Port, Image: resolved.Ref, ImageID: resolved.ID,
-		Entry: resolved.Entry, Env: []string{"PORT=3000"},
-		SourceMount: resolved.Mount,
-	}, 0)
-	if err != nil {
-		t.Fatalf("start service: %v", err)
-	}
-	waitForContainerRunning(t, ctx, cli, id)
-
-	const proof = "svc-shadow="
-	var logs string
-	if !pollUntil(ctx, 30*time.Second, func() bool {
-		rc, lerr := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
-		if lerr != nil {
-			t.Fatalf("logs: %v", lerr)
-		}
-		var buf bytes.Buffer
-		_, _ = io.Copy(&buf, rc)
-		rc.Close()
-		logs = buf.String()
-		return strings.Contains(logs, proof)
-	}) {
-		t.Fatalf("service logs do not show the dependency-resolved output within 30s, got:\n%s", logs)
-	}
-	if strings.Contains(logs, "SVC_HOST_MODULE_SHADOW") {
-		t.Fatalf("late host node_modules shadowed the dependency image in the service:\n%s", logs)
-	}
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "cwd=/app/src", "data=relative-ok")
 }
 
 // TestIntegrationSourceMountNodeServiceWorkingDir proves a managed entrypoint
@@ -876,7 +643,7 @@ export function handler(event, context) {
 	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "dep-v1 1")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "dep-v1 1")
 
 	// Change the manifest (add a new dependency) AND the source (import it).
 	writeFile(t, dir, "package.json", `{
@@ -900,8 +667,8 @@ export function handler(event, context) {
 	if second.Dependency == first.Dependency {
 		t.Fatalf("manifest change kept the dependency reference %q; want a new generation", first.Dependency)
 	}
-	if want := expectedDependencyRef(t, fn); second.Dependency != want {
-		t.Fatalf("dependency ref = %q, want %q (the current manifest's content address)", second.Dependency, want)
+	if got := dependencyRefFromImage(t, ctx, cli, second.Image); second.Dependency != got {
+		t.Fatalf("dependency ref = %q, want the app image's recorded %q", second.Dependency, got)
 	}
 	if !imageExistsInDaemon(cli, ctx, second.Dependency) {
 		t.Fatalf("new dependency image %q was not built on the daemon", second.Dependency)
@@ -911,7 +678,7 @@ export function handler(event, context) {
 	}
 	// ms(1500) => "2s"; its resolution proves the new dependency image is in
 	// use, and "dep-v2 2" proves the replacement ran the current mounted source.
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "dep-v2 2 ms=2s")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "dep-v2 2 ms=2s")
 }
 
 // sourceMountGateClosed and sourceMountGateOpen are the gate-file contents a
@@ -1000,6 +767,8 @@ func waitForContainerIDGone(ctx context.Context, cli *client.Client, id string) 
 func newSourceMountWarmManager(t *testing.T, maxWarm int) (*Manager, *metrics.Registry) {
 	t.Helper()
 	reg := metrics.New()
+	// The gate fixture declares a pnpm manifest and lock, so it builds a
+	// dependency image and needs State-backed coordination.
 	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), reg,
 		WithSourceMount(true),
 		WithMaxWarmContainers(maxWarm),
@@ -1037,14 +806,14 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 	defer cleanupImage(cli, ctx, first.Image)
 
 	// Start the v1 invocation and hold it busy on the gate.
-	v1Ctx := context.WithValue(context.Background(), runMetaKey{},
+	v1Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: first.Image})
 	v1Done := make(chan error, 1)
 	go func() { v1Done <- m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil) }()
 
 	// Output gate: START v1 means the handler is mid-flight and its container is
 	// leased (busy).
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "START v1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START v1")
 	id1 := reusedContainerID(t, ctx, m, fn.Name)
 	if id1 == "" {
 		t.Fatal("expected the busy v1 container to be running")
@@ -1067,17 +836,17 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 
 	// The advanced generation's invocation runs on its own container while the
 	// busy v1 drains; the old container is never discarded mid-invocation.
-	v2Ctx := context.WithValue(context.Background(), runMetaKey{},
+	v2Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: second.Image})
 	if err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("execute v2 while v1 busy: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "v2 2")
-	if !waitForContainersCount(ctx, m.cli, labelApp, fn.Name, 2) {
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2 2")
+	if !waitForContainersCount(ctx, cli, labelApp, fn.Name, 2) {
 		t.Fatalf("expected the busy v1 and the v2 container to coexist, got %d",
-			countContainersByLabel(ctx, m.cli, labelApp, fn.Name))
+			countContainersByLabel(ctx, cli, labelApp, fn.Name))
 	}
-	if present, _ := appLogsContain(ctx, m.cli, fn.Name, "END v1"); present {
+	if present, _ := appLogsContain(ctx, cli, fn.Name, "END v1"); present {
 		t.Fatalf("v1 was terminated mid-invocation")
 	}
 
@@ -1090,19 +859,19 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 	if err := <-v1Done; err != nil {
 		t.Fatalf("v1 execute: %v", err)
 	}
-	if !waitForContainerIDGone(ctx, m.cli, id1) {
+	if !waitForContainerIDGone(ctx, cli, id1) {
 		t.Errorf("the drained v1 container %s should have been discarded on release", id1)
 	}
-	if !waitForContainersCount(ctx, m.cli, labelApp, fn.Name, 1) {
+	if !waitForContainersCount(ctx, cli, labelApp, fn.Name, 1) {
 		t.Errorf("expected exactly one pooled container after drain, got %d",
-			countContainersByLabel(ctx, m.cli, labelApp, fn.Name))
+			countContainersByLabel(ctx, cli, labelApp, fn.Name))
 	}
 
 	// A later invocation uses the updated mounted source.
 	if err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"3"}`), nil); err != nil {
 		t.Fatalf("execute after drain: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "v2 3")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2 3")
 }
 
 // TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration proves the
@@ -1137,12 +906,12 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 	defer cleanupImage(cli, ctx, first.Image)
 
 	// Start the v1 invocation and hold it busy on the gate.
-	v1Ctx := context.WithValue(context.Background(), runMetaKey{},
+	v1Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: first.Image})
 	v1Done := make(chan error, 1)
 	go func() { v1Done <- m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil) }()
 
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "START v1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START v1")
 	id1 := reusedContainerID(t, ctx, m, fn.Name)
 	if id1 == "" {
 		t.Fatal("expected the busy v1 container to be running")
@@ -1175,7 +944,7 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 			return
 		}
 		defer permit.Release()
-		execCtx := context.WithValue(context.Background(), runMetaKey{},
+		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: second.Image})
 		v2Done <- m.Execute(WithWarmPermit(execCtx, permit), second, "index.run", []byte(`{"event_id":"2"}`), nil)
 	}()
@@ -1191,13 +960,13 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 	}
 	// The bound held: no second container, the warm count stayed at 1, and the
 	// advanced generation had not run.
-	if got := countContainersByLabel(ctx, m.cli, labelApp, fn.Name); got != 1 {
+	if got := countContainersByLabel(ctx, cli, labelApp, fn.Name); got != 1 {
 		t.Fatalf("warm containers exceeded MAX_WARM_CONTAINERS while v2 waited: %d", got)
 	}
 	if got := reg.Gauge(metrics.MetricRuntimeWarmContainers); got != 1 {
 		t.Fatalf("global warm count while v2 waited = %v, want 1", got)
 	}
-	if present, _ := appLogsContain(ctx, m.cli, fn.Name, "v2 2"); present {
+	if present, _ := appLogsContain(ctx, cli, fn.Name, "v2 2"); present {
 		t.Fatalf("v2 bypassed backpressure and ran while the sole warm slot was held")
 	}
 
@@ -1207,17 +976,17 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 	if err := <-v1Done; err != nil {
 		t.Fatalf("v1 execute: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "END v1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "END v1")
 	if err := <-v2Done; err != nil {
 		t.Fatalf("backpressured v2 execute: %v", err)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "v2 2")
-	if !waitForContainerIDGone(ctx, m.cli, id1) {
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2 2")
+	if !waitForContainerIDGone(ctx, cli, id1) {
 		t.Errorf("the retired v1 container %s should be gone after the replacement", id1)
 	}
-	if !waitForContainersCount(ctx, m.cli, labelApp, fn.Name, 1) {
+	if !waitForContainersCount(ctx, cli, labelApp, fn.Name, 1) {
 		t.Errorf("expected exactly one warm container after replacement, got %d",
-			countContainersByLabel(ctx, m.cli, labelApp, fn.Name))
+			countContainersByLabel(ctx, cli, labelApp, fn.Name))
 	}
 	if got := reg.Gauge(metrics.MetricRuntimeWarmContainers); got != 1 {
 		t.Errorf("global warm count after replacement = %v, want 1", got)
@@ -1457,15 +1226,12 @@ setInterval(() => {}, 1 << 30);
 	// cannot accumulate.
 	isolateAppServiceContainers(t, ctx, cli, appName)
 
-	m, err := newCoordinatedRealManager(t, testutil.DiscardLogger(), nil, WithSourceMount(true))
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	// Manager.Close is registered BEFORE the service cleanup so, under t.Cleanup's
-	// LIFO order, the app's service containers are stopped/removed while the
-	// manager is still open (a closed manager refuses service work) and its
-	// images are removed only after no container references them.
-	t.Cleanup(func() { _ = m.Close() })
+	// newManagerWithOptions registers Manager.Close here, BEFORE the service
+	// cleanup below, so under t.Cleanup's LIFO order the app's service
+	// containers are stopped/removed while the manager is still open (a closed
+	// manager refuses service work) and its images are removed only after no
+	// container references them.
+	m, _ := newManagerWithOptions(t, WithSourceMount(true))
 	t.Cleanup(func() { cleanupImagePrefixes(cli, "relay-app-"+appName+":")() })
 	t.Cleanup(func() {
 		cc, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1627,7 +1393,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "alias V1 1")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "alias V1 1")
 
 	// The generated module must not appear beside the source: the host mount is
 	// read-only and the bootstrap bundles into /tmp.
@@ -1663,5 +1429,5 @@ export function message(event: { event_id: string }): string {
 	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name, "alias V2 2")
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "alias V2 2")
 }

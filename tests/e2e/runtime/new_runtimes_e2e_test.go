@@ -20,14 +20,12 @@
 //   - persistent service containers on the new runtimes: the engine-dispatched
 //     service entrypoint starts, runs the entrypoint source, and the same
 //     prepared image still serves invocations (one image serves both).
-package runtime
+package runtime_test
 
 import (
 	"bytes"
 	"context"
 	"io"
-	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -40,20 +38,6 @@ import (
 	"relay/internal/app"
 	"relay/internal/testutil"
 )
-
-// writeFileIn writes rel into dir, creating nested directories first (a plain
-// os.WriteFile fails on a missing parent, so service fixtures under app/ use
-// this instead of writeFile).
-func writeFileIn(t *testing.T, dir, rel, content string) {
-	t.Helper()
-	abs := filepath.Join(dir, rel)
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", filepath.Dir(abs), err)
-	}
-	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
-		t.Fatalf("write %s: %v", rel, err)
-	}
-}
 
 // TestIntegrationPython315PrepareUvDepsSyncAsyncAndWarmReuse proves the full
 // python3.15 lifecycle: Prepare builds an app image FROM a dependency layer on
@@ -112,14 +96,14 @@ async def ache(event, context):
           % (_calls, reused, ver(), six.__version__))
 `)
 
-	m, _ := newManager(t)
-	depRef := expectedDependencyRef(t, fn)
+	m, _ := newCoordinatedManager(t)
 	prepared, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
+	depRef := dependencyRefFromImage(t, ctx, cli, prepared.Image)
 	if prepared.Dependency != depRef {
-		t.Fatalf("prepare dependency = %q, want the content-addressed %q", prepared.Dependency, depRef)
+		t.Fatalf("prepare dependency = %q, want the image's recorded %q", prepared.Dependency, depRef)
 	}
 	if !imageExistsInDaemon(cli, ctx, depRef) {
 		t.Fatalf("dependency image %s must exist after the build", depRef)
@@ -154,7 +138,7 @@ async def ache(event, context):
 	if err := m.Execute(ctx, prepared, "handler.ache", []byte(`{"status":"COMPLETED","event_id":"a2"}`), nil); err != nil {
 		t.Fatalf("execute async 2: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fn.Name,
+	awaitAppLogsFor(t, ctx, cli, fn.Name,
 		"sync run ver=3.15 six=1.16.0",
 		"async ache call=1 reused=True ver=3.15 six=1.16.0",
 		"async ache call=2 reused=True ver=3.15 six=1.16.0",
@@ -215,13 +199,13 @@ export function tick(event: { event_id: string }, context: unknown): void {
 }
 `)
 
-	m, _ := newManager(t)
+	m, _ := newCoordinatedManager(t)
 
-	jsDep := expectedDependencyRef(t, jsFn)
 	prepared, err := m.Prepare(ctx, jsFn)
 	if err != nil {
 		t.Fatalf("prepare js: %v", err)
 	}
+	jsDep := dependencyRefFromImage(t, ctx, cli, prepared.Image)
 	jsImage, err := cli.ImageInspect(ctx, prepared.Image)
 	if err != nil {
 		t.Fatalf("inspect prepared js image: %v", err)
@@ -254,14 +238,14 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	if err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-0","status":"COMPLETED"}`), nil); err != nil {
 		t.Fatalf("execute js 1: %v", err)
 	}
-	id1 := waitForContainerByLabel(ctx, m.cli, labelApp, jsFn.Name)
+	id1 := waitForContainerByLabel(ctx, cli, labelApp, jsFn.Name)
 	if id1 == "" {
 		t.Fatal("warm execution container not found after the first invocation")
 	}
 	if err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-1","status":"COMPLETED"}`), nil); err != nil {
 		t.Fatalf("execute js 2: %v", err)
 	}
-	id2 := waitForContainerByLabel(ctx, m.cli, labelApp, jsFn.Name)
+	id2 := waitForContainerByLabel(ctx, cli, labelApp, jsFn.Name)
 	if id2 == "" {
 		t.Fatal("warm execution container not found after the second invocation")
 	}
@@ -272,7 +256,7 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	// the interpreter-version proof), so both lines are guaranteed present
 	// before the pid assertion: two identical prefixes would let one line
 	// satisfy both awaits and race the two-pid regex below.
-	logs := awaitAppLogsFor(t, ctx, m.cli, jsFn.Name,
+	logs := awaitAppLogsFor(t, ctx, cli, jsFn.Name,
 		"id=n26-0 ver=v26.",
 		"id=n26-1 ver=v26.",
 	)
@@ -309,7 +293,7 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	if err := m.Execute(ctx, tsPrepared, "index.tick", []byte(`{"event_id":"n26-ts0","status":"COMPLETED"}`), nil); err != nil {
 		t.Fatalf("execute ts: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, tsFn.Name, "ts tick n26 n26-ts0")
+	awaitAppLogsFor(t, ctx, cli, tsFn.Name, "ts tick n26 n26-ts0")
 }
 
 // TestIntegrationPythonRuntimeSwitchIsolatesIdentities proves 3.14<->3.15
@@ -347,18 +331,13 @@ def run(event, context):
 
 	fn14 := mkApp("python3.14")
 	fn15 := mkApp("python3.15")
-	m, _ := newManager(t)
-
-	dep14 := expectedDependencyRef(t, fn14)
-	dep15 := expectedDependencyRef(t, fn15)
-	if dep14 == dep15 {
-		t.Fatalf("dependency references must differ across the runtime switch, both %s", dep14)
-	}
+	m, _ := newCoordinatedManager(t)
 
 	prepared14, err := m.Prepare(ctx, fn14)
 	if err != nil {
 		t.Fatalf("prepare python3.14: %v", err)
 	}
+	dep14 := dependencyRefFromImage(t, ctx, cli, prepared14.Image)
 	if prepared14.Dependency != dep14 {
 		t.Fatalf("python3.14 dependency = %q, want %q", prepared14.Dependency, dep14)
 	}
@@ -366,8 +345,12 @@ def run(event, context):
 	if err != nil {
 		t.Fatalf("prepare python3.15: %v", err)
 	}
+	dep15 := dependencyRefFromImage(t, ctx, cli, prepared15.Image)
 	if prepared15.Dependency != dep15 {
 		t.Fatalf("python3.15 dependency = %q, want %q", prepared15.Dependency, dep15)
+	}
+	if dep14 == dep15 {
+		t.Fatalf("dependency references must differ across the runtime switch, both %s", dep14)
 	}
 
 	if prepared14.Image == prepared15.Image {
@@ -396,11 +379,11 @@ def run(event, context):
 	if err := m.Execute(ctx, prepared14, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-14"}`), nil); err != nil {
 		t.Fatalf("execute python3.14: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fnName, "switch run ver=3.14 six=1.16.0")
+	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=3.14 six=1.16.0")
 	if err := m.Execute(ctx, prepared15, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-15"}`), nil); err != nil {
 		t.Fatalf("execute python3.15: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fnName, "switch run ver=3.15 six=1.16.0")
+	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=3.15 six=1.16.0")
 
 	// Isolation is stable: re-preparing the 3.14 app resolves the SAME image
 	// and dependency identities again (the 3.15 build changed nothing about
@@ -450,18 +433,13 @@ export function run(event, context) {
 
 	fn24 := mkApp("nodejs24.x")
 	fn26 := mkApp("nodejs26.x")
-	m, _ := newManager(t)
-
-	dep24 := expectedDependencyRef(t, fn24)
-	dep26 := expectedDependencyRef(t, fn26)
-	if dep24 == dep26 {
-		t.Fatalf("dependency references must differ across the runtime switch, both %s", dep24)
-	}
+	m, _ := newCoordinatedManager(t)
 
 	prepared24, err := m.Prepare(ctx, fn24)
 	if err != nil {
 		t.Fatalf("prepare nodejs24.x: %v", err)
 	}
+	dep24 := dependencyRefFromImage(t, ctx, cli, prepared24.Image)
 	if prepared24.Dependency != dep24 {
 		t.Fatalf("nodejs24.x dependency = %q, want %q", prepared24.Dependency, dep24)
 	}
@@ -469,8 +447,12 @@ export function run(event, context) {
 	if err != nil {
 		t.Fatalf("prepare nodejs26.x: %v", err)
 	}
+	dep26 := dependencyRefFromImage(t, ctx, cli, prepared26.Image)
 	if prepared26.Dependency != dep26 {
 		t.Fatalf("nodejs26.x dependency = %q, want %q", prepared26.Dependency, dep26)
+	}
+	if dep24 == dep26 {
+		t.Fatalf("dependency references must differ across the runtime switch, both %s", dep24)
 	}
 
 	if prepared24.Image == prepared26.Image {
@@ -498,11 +480,11 @@ export function run(event, context) {
 	if err := m.Execute(ctx, prepared24, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-24"}`), nil); err != nil {
 		t.Fatalf("execute nodejs24.x: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fnName, "switch run ver=v24.")
+	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=v24.")
 	if err := m.Execute(ctx, prepared26, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-26"}`), nil); err != nil {
 		t.Fatalf("execute nodejs26.x: %v", err)
 	}
-	awaitAppLogsFor(t, ctx, m.cli, fnName, "switch run ver=v26.")
+	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=v26.")
 
 	again, err := m.Prepare(ctx, fn24)
 	if err != nil {
@@ -574,7 +556,7 @@ def keep_alive():
 
 keep_alive()
 `)
-		m, _ := newManager(t)
+		m, _ := newCoordinatedManager(t)
 
 		prepared, err := m.Prepare(ctx, fn)
 		if err != nil {
@@ -624,7 +606,7 @@ keep_alive()
 		if err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
 			t.Fatalf("execute on service image: %v", err)
 		}
-		awaitAppLogsFor(t, ctx, m.cli, fn.Name, "hi-15")
+		awaitAppLogsFor(t, ctx, cli, fn.Name, "hi-15")
 
 		// The reconcile stop path removes exactly this service's containers.
 		removed, err := m.RemoveAppServiceContainers(ctx, fn.Name)
@@ -663,7 +645,7 @@ events:
 console.log("svc26 started node=" + process.version);
 setInterval(() => {}, 1 << 30);
 `)
-		m, _ := newManager(t)
+		m, _ := newCoordinatedManager(t)
 
 		prepared, err := m.Prepare(ctx, fn)
 		if err != nil {
@@ -710,7 +692,7 @@ setInterval(() => {}, 1 << 30);
 		if err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
 			t.Fatalf("execute on service image: %v", err)
 		}
-		awaitAppLogsFor(t, ctx, m.cli, fn.Name, "hi-26")
+		awaitAppLogsFor(t, ctx, cli, fn.Name, "hi-26")
 
 		removed, err := m.RemoveAppServiceContainers(ctx, fn.Name)
 		if err != nil {

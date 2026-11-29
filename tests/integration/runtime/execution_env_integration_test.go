@@ -7,7 +7,7 @@
 // frame. Persistent service containers are the deliberate exception (a
 // long-lived process needs its environment at start) and are covered by
 // services_integration_test.go / services_test.go.
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -29,7 +29,7 @@ import (
 // container is inspected WHILE the handler is blocked, so the assertion is
 // against the live container the invocation is actually using.
 func TestIntegrationExecutionConfigEnvExcludesDynamicEnv(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -69,7 +69,7 @@ export async function env(event, context) {
 	// Inject the dynamic env the runner would resolve (template env + resolved
 	// secret) via the request-frame path.
 	extraEnv := []string{"GREETING=" + envValue, "TOKEN=" + secretValue}
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "env-boundary-e2e", Handler: "index.env", Image: prepared.Image})
 	done := make(chan error, 1)
 	go func() {
@@ -77,14 +77,14 @@ export async function env(event, context) {
 	}()
 
 	// Wait for both values to be observed, then inspect the live container.
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "GREETING="+envValue)
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "TOKEN="+secretValue)
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "GREETING="+envValue)
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN="+secretValue)
 
-	id := findContainerByLabel(ctx, m.cli, labelApp, "env-boundary-e2e")
+	id := findContainerByLabel(ctx, cli, labelApp, "env-boundary-e2e")
 	if id == "" {
 		t.Fatal("execution container not found while the handler runs")
 	}
-	insp, err := m.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatalf("inspect %s: %v", id, err)
 	}

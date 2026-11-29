@@ -1,6 +1,6 @@
 //go:build e2e && !relayincontainer
 
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -18,7 +18,7 @@ import (
 // second invocation REUSES the same container id. Manager.Close discards it
 // (reason "shutdown"), the daemon removes it, and no leftover remains.
 func TestIntegrationSuccessfulRunKeepsContainer(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -56,7 +56,7 @@ export function ok(event, context) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "no-remove-e2e", Handler: "index.ok", Image: prepared.Image})
 	event1 := []byte(`{"event_id":"evt_1","event_name":"INSERT"}`)
 	if err := m.Execute(execCtx, prepared, "index.ok", event1, nil); err != nil {
@@ -65,11 +65,11 @@ export function ok(event, context) {
 
 	// The reuse container is still running (Polled by its app label; the
 	// per-invocation labels are empty at creation time by design).
-	id1 := waitForContainerByLabel(ctx, m.cli, labelApp, "no-remove-e2e")
+	id1 := waitForContainerByLabel(ctx, cli, labelApp, "no-remove-e2e")
 	if id1 == "" {
 		t.Fatal("reused execution container not found while healthy")
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ok evt_1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "ok evt_1")
 
 	// The behavioral evidence of reuse is the container-id equality below (and
 	// Close removing it at the end); the id is the real contract, not the log
@@ -81,20 +81,20 @@ export function ok(event, context) {
 	if err := m.Execute(execCtx, prepared, "index.ok", event2, nil); err != nil {
 		t.Fatalf("execute 2: %v", err)
 	}
-	id2 := waitForContainerByLabel(ctx, m.cli, labelApp, "no-remove-e2e")
+	id2 := waitForContainerByLabel(ctx, cli, labelApp, "no-remove-e2e")
 	if id2 != id1 {
 		t.Errorf("second invocation must REUSE the same container: id1=%s id2=%s", id1, id2)
 	}
 	// The reused container's anonymous /tmp volume persisted between
 	// invocations: the marker written by the first invocation is still there.
 	// awaitAppLogsFor fails the test if the readback never appears.
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "ok evt_2", "tmp-seen persisted")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "ok evt_2", "tmp-seen persisted")
 
 	// Close discards (reason "shutdown"); the container must then vanish.
 	if err := m.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if !waitForContainerGone(ctx, m.cli, labelApp, "no-remove-e2e") {
+	if !waitForContainerGone(ctx, cli, labelApp, "no-remove-e2e") {
 		t.Error("container should have been removed on Manager.Close (shutdown)")
 	}
 }
@@ -104,7 +104,7 @@ export function ok(event, context) {
 // Execute error carrying the handler's message, the container is RETAINED, the
 // NEXT invocation succeeds on the SAME container, and Close removes it.
 func TestIntegrationHandlerErrorKeepsContainer(t *testing.T) {
-	testutil.RequireDocker(t)
+	cli := testutil.RequireDocker(t)
 	m, _ := newManager(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -132,7 +132,7 @@ export function ok(event, context) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	execCtx := context.WithValue(context.Background(), runMetaKey{},
+	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "fail-e2e", Handler: "index.fail", Image: prepared.Image})
 	err = m.Execute(execCtx, prepared, "index.fail", []byte(`{"event_name":"INSERT"}`), nil)
 	if err == nil {
@@ -143,28 +143,28 @@ export function ok(event, context) {
 	}
 	// console.error output belongs to the container's NATIVE stderr stream
 	// (Relay never forwards app output), so this asserts the stream contract.
-	_, errStream := awaitAppStreamsFor(t, ctx, m.cli, fn.Name, "boom")
+	_, errStream := awaitAppStreamsFor(t, ctx, cli, fn.Name, "boom")
 	if !strings.Contains(errStream, "boom") {
 		t.Errorf("console.error output must arrive on the native stderr stream, stderr: %q", errStream)
 	}
 	// The container is healthy and RETAINED after a handler error.
-	id1 := waitForContainerByLabel(ctx, m.cli, labelApp, "fail-e2e")
+	id1 := waitForContainerByLabel(ctx, cli, labelApp, "fail-e2e")
 	if id1 == "" {
 		t.Fatal("container should be retained after a handler error")
 	}
 
 	// The next invocation succeeds on the SAME container.
-	okCtx := context.WithValue(context.Background(), runMetaKey{},
+	okCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "fail-e2e", Handler: "index.ok", Image: prepared.Image})
 	if err := m.Execute(okCtx, prepared, "index.ok", []byte(`{"n":1}`), nil); err != nil {
 		t.Fatalf("execute after failure: %v", err)
 	}
-	id2 := waitForContainerByLabel(ctx, m.cli, labelApp, "fail-e2e")
+	id2 := waitForContainerByLabel(ctx, cli, labelApp, "fail-e2e")
 	if id2 != id1 {
 		t.Errorf("post-error invocation must reuse the same container: id1=%s id2=%s", id1, id2)
 	}
-	_ = awaitAppLogsFor(t, ctx, m.cli, fn.Name, "recovered 1")
+	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "recovered 1")
 	// Protocol frames must never appear in native container logs.
-	recOut, recErr := appLogsSnapshot(ctx, m.cli, fn.Name)
+	recOut, recErr := appLogsSnapshot(ctx, cli, fn.Name)
 	assertNoProtocolFramesInLogs(t, recOut, recErr)
 }

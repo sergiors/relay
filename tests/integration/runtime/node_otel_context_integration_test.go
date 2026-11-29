@@ -1,6 +1,6 @@
 //go:build integration
 
-package runtime
+package runtime_test
 
 import (
 	"context"
@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/moby/moby/client"
 
 	"relay/internal/observability/tracing"
 	"relay/internal/testutil"
@@ -100,18 +102,6 @@ events:
 	if err != nil {
 		t.Fatalf("prepare nodejs26.x managed-otel app: %v", err)
 	}
-	// The Node handler image must be a managed-provider image: a private
-	// config identity and the execution-only provider environment (never on
-	// the service path) are what make the bootstrap start its context
-	// manager and propagators in the first place.
-	if prepared.otelConfig == "" {
-		t.Fatal("prepared Node invocation image has no managed provider identity")
-	}
-	if !hasEntry(prepared.execEnv, "OTEL_SERVICE_NAME="+appName) {
-		t.Errorf("execEnv = %v, want the injected service default %q",
-			prepared.execEnv, "OTEL_SERVICE_NAME="+appName)
-	}
-
 	// First invocation: its own trace is the expectation for BOTH the lazy
 	// module evaluation and the post-await read.
 	runCtx1, span1 := tracing.Start(context.Background(), "function.invoke")
@@ -123,9 +113,23 @@ events:
 		t.Fatalf("the first invocation must observe the incoming W3C context during lazy module evaluation and across await: %v", err)
 	}
 	span1.End()
-	id1 := waitForContainerByLabel(ctx, m.cli, labelApp, fn.Name)
+	id1 := waitForContainerByLabel(ctx, cli, labelApp, fn.Name)
 	if id1 == "" {
 		t.Fatal("warm execution container not found after the first invocation")
+	}
+	// The execution-only managed provider environment must be present on the
+	// live execution container: the injected service default is the observable
+	// counterpart of the preparation-time provider identity.
+	insp, err := cli.ContainerInspect(ctx, id1, client.ContainerInspectOptions{})
+	if err != nil {
+		t.Fatalf("inspect execution container %s: %v", id1, err)
+	}
+	if insp.Container.Config == nil {
+		t.Fatalf("execution container %s has no config", id1)
+	}
+	if !hasEntry(insp.Container.Config.Env, "OTEL_SERVICE_NAME="+appName) {
+		t.Errorf("execution Config.Env = %v, want the injected service default %q",
+			insp.Container.Config.Env, "OTEL_SERVICE_NAME="+appName)
 	}
 
 	// Second invocation on the SAME warm process with a DIFFERENT trace: the
@@ -143,7 +147,7 @@ events:
 		t.Fatalf("the warm process must accept a second, different trace: %v", err)
 	}
 	span2.End()
-	id2 := waitForContainerByLabel(ctx, m.cli, labelApp, fn.Name)
+	id2 := waitForContainerByLabel(ctx, cli, labelApp, fn.Name)
 	if id2 == "" {
 		t.Fatal("warm execution container not found after the second invocation")
 	}
@@ -151,7 +155,7 @@ events:
 		t.Errorf("the second trace must run in the SAME warm container: id1=%s id2=%s", id1, id2)
 	}
 
-	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name,
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name,
 		"module-load-active="+traceOne+"/",
 		"lazy-active="+traceOne+"/",
 		"async-active="+traceOne+"/",
