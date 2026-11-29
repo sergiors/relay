@@ -10,7 +10,7 @@
 // the child's native stdout/stderr — never protocol data — and is observed
 // directly on those pipes. The python and node packages may run concurrently
 // under `go test ./...`, so each child gets its OWN reserved port.
-package node
+package node_test
 
 import (
 	"crypto/hmac"
@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -33,6 +32,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"relay/internal/runtime/node"
 )
 
 // Frame caps from the wire contract (payload bytes, excluding the 4-byte
@@ -248,26 +249,13 @@ func writeMountedModule(t *testing.T, root, modPath, src string) {
 // HOT_RELOAD layout; a baked layout keeps the mounted conditional absent.
 func writeRuntimeModules(t *testing.T, root string, mounted bool) {
 	t.Helper()
-	entries, err := fs.ReadDir(runtimeModules, ".")
-	if err != nil {
-		t.Fatalf("read embedded runtime modules: %v", err)
-	}
 	relayDir := filepath.Join(root, "relay")
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".mjs") ||
-			name == resolveHookFile || name == healthcheckFile {
-			continue
-		}
-		content, err := runtimeModules.ReadFile(name)
-		if err != nil {
-			t.Fatalf("read embedded module %s: %v", name, err)
-		}
+	for name, content := range embeddedModuleSources(t) {
 		if err := os.MkdirAll(relayDir, 0o755); err != nil {
 			t.Fatalf("mkdir relay: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(relayDir, name),
-			[]byte(rewriteModuleLayout(string(content), root, mounted)), 0o644); err != nil {
+			[]byte(rewriteModuleLayout(content, root, mounted)), 0o644); err != nil {
 			t.Fatalf("write module %s: %v", name, err)
 		}
 	}
@@ -349,7 +337,7 @@ func rewriteModuleLayout(content, root string, mounted bool) string {
 //	RELAY_TEST_SYSTEM=system-value        (a key Relay never touches)
 func startNode(t *testing.T, root string) *nodeProc {
 	t.Helper()
-	return startNodeScript(t, root, string(Bootstrap))
+	return startNodeScript(t, root, string(node.Bootstrap))
 }
 
 // resolveHookForMounted returns the embedded shared resolve hook rewritten for
@@ -360,7 +348,7 @@ func startNode(t *testing.T, root string) *nodeProc {
 // manifest.
 func resolveHookForMounted(root string) string {
 	hook := strings.Replace(
-		string(ResolveHook),
+		string(node.ResolveHook),
 		`const MOUNT_ROOT = "/app/src";`,
 		fmt.Sprintf(`const MOUNT_ROOT = %s;`, quote(filepath.Join(root, "app", "src"))),
 		1,
@@ -390,7 +378,7 @@ func startNodeMounted(t *testing.T, root string) *nodeProc {
 	if err := os.WriteFile(hookPath, []byte(resolveHookForMounted(root)), 0o644); err != nil {
 		t.Fatalf("write resolve hook: %v", err)
 	}
-	return startNodeScriptArgs(t, root, string(Bootstrap), "--source-mount")
+	return startNodeScriptArgs(t, root, string(node.Bootstrap), "--source-mount")
 }
 
 func startNodeScript(t *testing.T, root, bs string) *nodeProc {
@@ -452,7 +440,7 @@ func startNodeUnauthenticated(t *testing.T, root string) *nodeProc {
 	t.Helper()
 	writeRuntimeModules(t, root, false)
 	bsPath := filepath.Join(root, "relay", "bootstrap.mjs")
-	if err := os.WriteFile(bsPath, []byte(Bootstrap), 0o644); err != nil {
+	if err := os.WriteFile(bsPath, node.Bootstrap, 0o644); err != nil {
 		t.Fatalf("write bootstrap: %v", err)
 	}
 	return spawnNodeProcess(t, bsPath, nil)
@@ -1210,7 +1198,7 @@ exports.handler = function (event, context) {
 		t.Fatalf("write resolve hook: %v", err)
 	}
 	absPath := filepath.Join(root, "app", "src", "local.cjs")
-	p := startNodeScriptArgs(t, root, string(Bootstrap), "--source-mount", absPath)
+	p := startNodeScriptArgs(t, root, string(node.Bootstrap), "--source-mount", absPath)
 	r := p.invoke(t, "index.handler", `{}`, nil)
 	if !r.OK {
 		t.Fatalf("mounted invoke failed: %s", r.Err)

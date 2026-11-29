@@ -1,6 +1,6 @@
 //go:build integration
 
-package node
+package node_test
 
 // End-to-end coverage for Relay's managed Node OpenTelemetry telemetry (see
 // internal/runtime/node/telemetry.mjs) through the REAL embedded bootstrap,
@@ -39,32 +39,67 @@ import (
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+
+	"relay/internal/runtime/node"
 )
+
+// sharedDir is a process-lifetime fixture directory with explicit ownership:
+// the FIRST test that needs it loads it exactly once, every later test only
+// reads the resolved path, and the fixture records whether this test binary
+// OWNS the directory (a temp dir it must delete) or merely BORROWS it (the
+// checkout's own build output, which a test must never remove). TestMain is
+// the single owner that deletes every owned dir after the run.
+type sharedDir struct {
+	once    sync.Once
+	dir     string
+	owned   bool
+	err     error
+	message string
+}
+
+func (s *sharedDir) resolve(t *testing.T, load func() (dir string, owned bool, err error)) string {
+	t.Helper()
+	s.once.Do(func() {
+		s.dir, s.owned, s.err = load()
+	})
+	if s.err != nil {
+		t.Fatalf("environmental blocker: %s: %v", s.message, s.err)
+	}
+	return s.dir
+}
 
 var (
-	otelNodeOnce    sync.Once
-	otelNodeDir     string
-	otelNodeErr     error
-	otelNodeV19Once sync.Once
-	otelNodeV19Dir  string
-	otelNodeV19Err  error
-	otelAppDepsOnce sync.Once
-	otelAppDepsDir  string
-	otelAppDepsErr  error
+	// otelNodeInstall is the shared official package install matching the
+	// staged private manifest; otelAPI19Install the physically separate
+	// api@1.9.0 copy for the registration-boundary tests; otelAppDepsInstall
+	// the application's own OTel tree; nodeRuntimeDist the packaged Node SDK
+	// (borrowed from packages/node when already built, owned when built in
+	// isolation). All four are created at most once, immutable afterwards,
+	// and removed by TestMain when owned — no test shares mutable state with
+	// another beyond this write-once resolution.
+	otelNodeInstall = &sharedDir{
+		message: "node cannot materialize the staged OpenTelemetry set and no installer succeeded",
+	}
+	otelAPI19Install = &sharedDir{
+		message: "node cannot materialize the separate api@1.9.0 package",
+	}
+	otelAppDepsInstall = &sharedDir{
+		message: "node cannot materialize the application's OTel tree",
+	}
+	nodeRuntimeDist = &sharedDir{
+		message: "packages/node/dist is missing and the isolated build failed",
+	}
 )
 
-// TestMain removes the shared materialized OpenTelemetry installs and the
-// isolated Node SDK build (when one was needed) after the package's tests
-// have run.
+// TestMain removes every fixture directory the suite OWNS (the materialized
+// OpenTelemetry installs and the isolated Node SDK build) after the package's
+// tests have run.
 func TestMain(m *testing.M) {
 	code := m.Run()
-	for _, dir := range []string{otelNodeDir, otelNodeV19Dir, otelAppDepsDir} {
-		if dir != "" {
-			_ = os.RemoveAll(dir)
+	for _, fixture := range []*sharedDir{otelNodeInstall, otelAPI19Install, otelAppDepsInstall, nodeRuntimeDist} {
+		if fixture.owned && fixture.dir != "" {
+			_ = os.RemoveAll(fixture.dir)
 		}
-	}
-	if nodeSDKIsTemp && nodeSDKDir != "" {
-		_ = os.RemoveAll(nodeSDKDir)
 	}
 	os.Exit(code)
 }
@@ -75,10 +110,11 @@ func TestMain(m *testing.M) {
 // from the plan.
 func otelNodeInstallSpecs(t *testing.T) []string {
 	t.Helper()
+	manifest, _, _ := otelManifest(t)
 	var doc struct {
 		Dependencies map[string]string `json:"dependencies"`
 	}
-	if err := json.Unmarshal(otelPackageJSON, &doc); err != nil {
+	if err := json.Unmarshal(manifest, &doc); err != nil {
 		t.Fatalf("staged private manifest is not a JSON object: %v", err)
 	}
 	if len(doc.Dependencies) == 0 {
@@ -97,8 +133,9 @@ func otelNodeInstallSpecs(t *testing.T) []string {
 // SDK) can never drift from the coupled release set.
 func lockedOtelVersion(t *testing.T, name string) string {
 	t.Helper()
+	_, lockfile, _ := otelManifest(t)
 	re := regexp.MustCompile(`'` + regexp.QuoteMeta(name) + `@(\d+\.\d+\.\d+)`)
-	if m := re.FindStringSubmatch(string(otelLockfile)); m != nil {
+	if m := re.FindStringSubmatch(string(lockfile)); m != nil {
 		return m[1]
 	}
 	t.Fatalf("the committed OTel lock does not resolve %s; regenerate otel/pnpm-lock.yaml", name)
@@ -184,6 +221,21 @@ func tailProcessOutput(out []byte) string {
 	return s
 }
 
+// installSharedOtel materializes the given install specs into a fresh temp
+// directory and proves every probe import resolves from there. The directory
+// it returns is one this suite OWNS (created here, removed by TestMain).
+func installSharedOtel(pattern string, specs, probeImports []string) (dir string, owned bool, err error) {
+	dir, err = os.MkdirTemp("", pattern)
+	if err != nil {
+		return "", false, err
+	}
+	if err := installOtelPackages(dir, specs, probeImports); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", false, err
+	}
+	return dir, true, nil
+}
+
 // requireOtelNode resolves the shared real-OTel directory, installing the
 // staged private manifest's exact package set once per test run. It FAILS
 // (never skips) when no installer can materialize it.
@@ -192,24 +244,9 @@ func requireOtelNode(t *testing.T) string {
 	requireNode(t)
 	specs := otelNodeInstallSpecs(t)
 	imports := runtimeOtelImports(t)
-	otelNodeOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "relay-otel-node-")
-		if err != nil {
-			otelNodeErr = err
-			return
-		}
-		if err := installOtelPackages(dir, specs, imports); err != nil {
-			_ = os.RemoveAll(dir)
-			otelNodeErr = err
-			return
-		}
-		otelNodeDir = dir
+	return otelNodeInstall.resolve(t, func() (string, bool, error) {
+		return installSharedOtel("relay-otel-node-", specs, imports)
 	})
-	if otelNodeErr != nil {
-		t.Fatalf("environmental blocker: node cannot materialize the staged OpenTelemetry set and no installer succeeded: %v",
-			otelNodeErr)
-	}
-	return otelNodeDir
 }
 
 // requireOtelAPI19 resolves a PHYSICALLY SEPARATE api@1.9.0 install — the
@@ -218,25 +255,10 @@ func requireOtelNode(t *testing.T) string {
 func requireOtelAPI19(t *testing.T) string {
 	t.Helper()
 	requireNode(t)
-	otelNodeV19Once.Do(func() {
-		dir, err := os.MkdirTemp("", "relay-otel-api19-")
-		if err != nil {
-			otelNodeV19Err = err
-			return
-		}
-		if err := installOtelPackages(dir,
-			[]string{"@opentelemetry/api@1.9.0"}, []string{"@opentelemetry/api"}); err != nil {
-			_ = os.RemoveAll(dir)
-			otelNodeV19Err = err
-			return
-		}
-		otelNodeV19Dir = dir
+	return otelAPI19Install.resolve(t, func() (string, bool, error) {
+		return installSharedOtel("relay-otel-api19-",
+			[]string{"@opentelemetry/api@1.9.0"}, []string{"@opentelemetry/api"})
 	})
-	if otelNodeV19Err != nil {
-		t.Fatalf("environmental blocker: node cannot materialize the separate api@1.9.0 package: %v",
-			otelNodeV19Err)
-	}
-	return otelNodeV19Dir
 }
 
 // appOwnedSDKNodeVersion is the application's OWN choice of SDK release for
@@ -256,34 +278,19 @@ func requireOtelAppDeps(t *testing.T) string {
 	t.Helper()
 	requireNode(t)
 	specs := []string{
-		"@opentelemetry/api@" + otelAPIVersion,
+		"@opentelemetry/api@" + otelAPIVersion(t),
 		"@opentelemetry/sdk-node@" + appOwnedSDKNodeVersion,
 		"@opentelemetry/sdk-trace@" + lockedOtelVersion(t, "@opentelemetry/sdk-trace"),
 		"@opentelemetry/context-async-hooks@" + lockedOtelVersion(t, "@opentelemetry/context-async-hooks"),
 	}
-	otelAppDepsOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "relay-otel-appdeps-")
-		if err != nil {
-			otelAppDepsErr = err
-			return
-		}
-		if err := installOtelPackages(dir, specs, []string{
+	return otelAppDepsInstall.resolve(t, func() (string, bool, error) {
+		return installSharedOtel("relay-otel-appdeps-", specs, []string{
 			"@opentelemetry/api",
 			"@opentelemetry/sdk-node",
 			"@opentelemetry/sdk-trace",
 			"@opentelemetry/context-async-hooks",
-		}); err != nil {
-			_ = os.RemoveAll(dir)
-			otelAppDepsErr = err
-			return
-		}
-		otelAppDepsDir = dir
+		})
 	})
-	if otelAppDepsErr != nil {
-		t.Fatalf("environmental blocker: node cannot materialize the application's OTel tree: %v",
-			otelAppDepsErr)
-	}
-	return otelAppDepsDir
 }
 
 // materializeRealOtelModules writes the embedded runtime modules with the
@@ -342,7 +349,7 @@ func startNodeRealOtel(t *testing.T, root string, extraEnv []string) *nodeProc {
 	t.Helper()
 	shared := materializeRealOtelModules(t, root, false)
 	linkManagedAPI(t, root, shared)
-	return startNodeScriptEnv(t, root, string(Bootstrap), extraEnv)
+	return startNodeScriptEnv(t, root, string(node.Bootstrap), extraEnv)
 }
 
 // pinOtelEnv clears every ambient OTEL/RELAY ownership variable so the host's
@@ -1078,10 +1085,10 @@ func TestNodeRuntimeRealOtelProviderOwnership(t *testing.T) {
 		if appAPI == bootstrapAPI {
 			t.Fatalf("fixture precondition: the application's API copy must be physically separate, both resolve to %s", appAPI)
 		}
-		if got := packageVersion(t, appAPI); got != otelAPIVersion {
-			t.Fatalf("the application's API copy is %s, want the pinned %s", got, otelAPIVersion)
+		if got := packageVersion(t, appAPI); got != otelAPIVersion(t) {
+			t.Fatalf("the application's API copy is %s, want the pinned %s", got, otelAPIVersion(t))
 		}
-		p := startNodeScriptEnv(t, root, string(Bootstrap), nil)
+		p := startNodeScriptEnv(t, root, string(node.Bootstrap), nil)
 
 		// Given application ownership with an endpoint Relay must not claim,
 		// when the handler's first lazy module evaluation runs the
@@ -1412,7 +1419,7 @@ func TestNodeRuntimeManagedOtelWithSeparateAPI19AppCopyKeepsServing(t *testing.T
 	// 1.9.0 package.
 	linkManagedAPI(t, root, v19)
 	writeModule(t, root, "index.mjs", api19ManagedHandlerSource)
-	p := startNodeScriptEnv(t, root, string(Bootstrap), nil)
+	p := startNodeScriptEnv(t, root, string(node.Bootstrap), nil)
 
 	r1 := p.invoke(t, "index.work", `{"step":"1"}`,
 		map[string]string{
@@ -1738,8 +1745,8 @@ func TestOtelApiVersionRegistrationBoundary(t *testing.T) {
 	// 1.9 copy is physically separate.
 	api110 := filepath.Join(shared, "node_modules", "@opentelemetry", "api")
 	api19 := filepath.Join(v19, "node_modules", "@opentelemetry", "api")
-	if got := packageVersion(t, api110); got != otelAPIVersion {
-		t.Fatalf("the shared API package is %s, want the engine pin %s", got, otelAPIVersion)
+	if got := packageVersion(t, api110); got != otelAPIVersion(t) {
+		t.Fatalf("the shared API package is %s, want the engine pin %s", got, otelAPIVersion(t))
 	}
 	if got := packageVersion(t, api19); got != "1.9.0" {
 		t.Fatalf("the separate API package is %s, want 1.9.0", got)
@@ -2078,13 +2085,13 @@ func TestNodeRuntimeRealOtelPreRegisteredAppProviderIsNeverReplacedOrShutdown(t 
 	if appAPI == bootstrapAPI {
 		t.Fatalf("fixture precondition: the preload's API copy must be physically separate, both resolve to %s", appAPI)
 	}
-	if got := packageVersion(t, appAPI); got != otelAPIVersion {
-		t.Fatalf("the preload's API copy is %s, want the exact pin %s", got, otelAPIVersion)
+	if got := packageVersion(t, appAPI); got != otelAPIVersion(t) {
+		t.Fatalf("the preload's API copy is %s, want the exact pin %s", got, otelAPIVersion(t))
 	}
 
 	marker := filepath.Join(root, "APP-PROVIDER-SHUTDOWN")
 	preload := filepath.Join(root, "app", "src", "otel-preload.mjs")
-	p := startNodeScriptEnv(t, root, string(Bootstrap), []string{
+	p := startNodeScriptEnv(t, root, string(node.Bootstrap), []string{
 		"NODE_OPTIONS=--import=file://" + filepath.ToSlash(preload),
 		"RELAY_TEST_APP_PROVIDER_MARKER=" + marker,
 	})

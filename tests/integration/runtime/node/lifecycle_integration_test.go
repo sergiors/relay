@@ -10,7 +10,7 @@
 // requestId — deliberately different from the transport correlation id the
 // frames carry — while the result frame still echoes the transport id. See
 // lifecycle.mjs; the Python mirrors live in the python package.
-package node
+package node_test
 
 import (
 	"encoding/json"

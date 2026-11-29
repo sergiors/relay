@@ -1,11 +1,12 @@
 //go:build integration
 
-package python
+package python_test
 
 import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"relay/internal/runtime/python"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,10 +84,7 @@ func startBootstrapContent(t *testing.T, dir string, content []byte) *pyProc {
 // and runs it with the stub double available under PYTHONPATH.
 func startZuvloopBootstrap(t *testing.T, dir string) *pyProc {
 	t.Helper()
-	content, err := bootstrapFor(true)
-	if err != nil {
-		t.Fatalf("enabled bootstrap variant: %v", err)
-	}
+	content := bootstrapVariant(t, true)
 	return startBootstrapContent(t, dir, content)
 }
 
@@ -190,10 +188,7 @@ func TestPythonZuvloopEnabledMissingPackageFailsStartup(t *testing.T) {
 	writeOtelStub(t, dir)
 	writeHandler(t, dir, "handler", "def f(event, context):\n    pass\n")
 
-	content, err := bootstrapFor(true)
-	if err != nil {
-		t.Fatalf("enabled bootstrap variant: %v", err)
-	}
+	content := bootstrapVariant(t, true)
 	writeEmbeddedRuntimeModules(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "bootstrap.py"), content, 0o644); err != nil {
 		t.Fatalf("write bootstrap: %v", err)
@@ -220,10 +215,7 @@ func TestPythonZuvloopEnabledFactoryFailureFailsStartup(t *testing.T) {
 	writeZuvloopStub(t, dir, zuvloopStubFailingSource)
 	writeHandler(t, dir, "handler", "def f(event, context):\n    pass\n")
 
-	content, err := bootstrapFor(true)
-	if err != nil {
-		t.Fatalf("enabled bootstrap variant: %v", err)
-	}
+	content := bootstrapVariant(t, true)
 	writeEmbeddedRuntimeModules(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "bootstrap.py"), content, 0o644); err != nil {
 		t.Fatalf("write bootstrap: %v", err)
@@ -271,7 +263,7 @@ async def async_probe(event, context):
     print("ran-async ok")
 `)
 	// The standard-mode process: the embedded bootstrap as-is.
-	p := startBootstrapContent(t, dir, Bootstrap)
+	p := startBootstrapContent(t, dir, python.Bootstrap)
 
 	probe := p.invoke(t, "handler.probe", `{}`, nil)
 	if !probe.OK {

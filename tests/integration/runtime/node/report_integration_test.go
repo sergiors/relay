@@ -6,7 +6,7 @@
 // stdout contract — one REPORT line after the logical id's END line on
 // success, handled failure, and warm reuse alike. See cgroup-memory.mjs and
 // lifecycle.mjs; the Python mirrors live in the python package.
-package node
+package node_test
 
 import (
 	"bytes"

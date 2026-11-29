@@ -9,7 +9,7 @@
 // frames carry — while the result frame still echoes the transport id. See
 // _relay_lifecycle.py and _relay_server.py; the Node mirrors live in the node
 // package.
-package python
+package python_test
 
 import (
 	"encoding/json"

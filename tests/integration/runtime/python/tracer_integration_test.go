@@ -1,6 +1,6 @@
 //go:build integration
 
-package python
+package python_test
 
 // End-to-end coverage for relay_runtime.tracing's Tracer through the REAL
 // embedded bootstrap, Relay's managed OpenTelemetry provider, the REAL
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
+	"relay/internal/runtime/python"
 )
 
 // requireTracerImport proves python3 can import the tracing facade from the
@@ -112,7 +113,7 @@ func TestPythonRuntimeTracerManagedProviderExportsDecoratedAndManualSpans(t *tes
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", tracerDecoratedHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -221,7 +222,7 @@ func TestPythonRuntimeTracerExceptionStatusStaysPrivate(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", tracerExceptionHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -325,7 +326,7 @@ func TestPythonRuntimeTracerWarmInvocationsDoNotInheritTraces(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", tracerWarmTraceHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -430,7 +431,7 @@ func TestPythonRuntimeTracerLoggerIDsMatchExportedSpan(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", tracerLoggerCorrelationHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -582,7 +583,7 @@ trace.set_tracer_provider(_provider)
 		t.Fatalf("write sitecustomize: %v", err)
 	}
 	writeHandler(t, dir, "handler", tracerAppOwnedHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"RELAY_OTEL_PROVIDER=application",
 		"APP_OTEL_ENDPOINT=" + appOwned.endpoint,

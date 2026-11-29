@@ -1,6 +1,6 @@
 //go:build integration
 
-package python
+package python_test
 
 // Structured application logging through relay_runtime.logging, driven end to
 // end over the authenticated channel. A handler module that imports the SDK
@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"relay/internal/runtime/python"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func structuredLoggingEnv(t *testing.T, dir string) []string {
 func startPythonWithSDK(t *testing.T, dir string) *pyProc {
 	t.Helper()
 	writeOtelStub(t, dir)
-	return startEmbeddedBootstrap(t, dir, Bootstrap, structuredLoggingEnv(t, dir))
+	return startEmbeddedBootstrap(t, dir, python.Bootstrap, structuredLoggingEnv(t, dir))
 }
 
 // jsonRecords parses every single-line JSON object in out; non-JSON stderr
@@ -519,7 +520,7 @@ log = Logger("no-otel-svc", level="INFO")
 def emit(event, context):
     log.info("no-otel-record", extra={"ok": True})
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, structuredLoggingEnv(t, dir))
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, structuredLoggingEnv(t, dir))
 
 	r := p.invokeFrame(t, "handler.emit", `{}`, nil, nil, map[string]any{
 		"requestId":   "req-no-otel",
@@ -563,7 +564,7 @@ log = Logger("trace-svc", level="INFO")
 def emit(event, context):
     log.info("correlation-record")
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		[]string{otelPythonEnv(otelDir, dir, src)})
 
 	r := p.invokeFrame(t, "handler.emit", `{}`, nil, traceCarrier(traceOne, parentOne),
@@ -613,7 +614,7 @@ log = Logger("no-span-svc", level="INFO")
 def emit(event, context):
     log.info("no-span-record")
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		[]string{otelPythonEnv(otelDir, dir, src)})
 
 	// an invocation whose frame carries a VALID W3C trace id but whose
@@ -803,7 +804,7 @@ async def release(event, context):
         log.info("inv2-record", extra={"who": "inv2"})
     _release.set()
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{otelPythonEnv(otelDir, dir, src)})
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{otelPythonEnv(otelDir, dir, src)})
 
 	frame := func(handler, requestID string) map[string]any {
 		return map[string]any{
@@ -910,7 +911,7 @@ def emit(event, context):
         log.info("child-span-record")
         print("child=%032x/%016x" % (span_context.trace_id, span_context.span_id))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",

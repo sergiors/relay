@@ -6,7 +6,7 @@
 // application's own configuration. Records are plain native container logs on
 // the default logging stream, beside the lifecycle lines on stdout. See
 // bootstrap.py; the Node mirror lives in the node package.
-package python
+package python_test
 
 import (
 	"regexp"

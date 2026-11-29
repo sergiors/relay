@@ -1,6 +1,6 @@
 //go:build integration
 
-package python
+package python_test
 
 // End-to-end coverage for the managed process-lifetime OpenTelemetry provider
 // (see internal/runtime/python/_relay_telemetry.py) through the REAL embedded
@@ -34,6 +34,7 @@ import (
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"relay/internal/runtime/python"
 )
 
 // otelPythonProbe is the import that proves the host can run the provider
@@ -42,22 +43,27 @@ const otelPythonProbe = "import opentelemetry.sdk.trace, " +
 	"opentelemetry.exporter.otlp.proto.grpc.trace_exporter, " +
 	"opentelemetry.exporter.otlp.proto.http.trace_exporter"
 
-// otelPythonSpecs (the managed-install set used below) lives in
-// otel_floors_test.go, outside this file's integration build tag, so the
-// floor-sync unit check runs in plain unit tests too.
+// otelPythonSpecs (the managed-install set used below) is parsed from the
+// engine's invocation install command in plan_fixtures_test.go, so the
+// harness installs exactly the set the image installs.
 
 var (
-	otelPythonOnce sync.Once
-	otelPythonDir  string // "" when the system interpreter already suffices
-	otelPythonErr  error
+	// otelPythonInstall is the shared managed OpenTelemetry PYTHONPATH
+	// directory: materialized at most once (empty when the host interpreter
+	// already provides the packages), immutable afterwards, and removed by
+	// TestMain when this suite owns it. No test shares mutable state with
+	// another beyond this write-once resolution.
+	otelPythonInstall = &sharedDir{
+		message: "python3 cannot import the managed OpenTelemetry set and no install succeeded",
+	}
 )
 
 // TestMain removes the shared materialized OTel install after the package's
-// tests have run.
+// tests have run — it is the single owner of that process-lifetime directory.
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if otelPythonDir != "" {
-		_ = os.RemoveAll(otelPythonDir)
+	if otelPythonInstall.owned && otelPythonInstall.dir != "" {
+		_ = os.RemoveAll(otelPythonInstall.dir)
 	}
 	os.Exit(code)
 }
@@ -82,7 +88,8 @@ func pythonProbe(spec, pythonPath string) error {
 // directory with uv (preferred, matching production's installer) or pip.
 // Every attempt's failure is preserved and reported together, so a broken
 // fallback can never mask the primary installer's real error.
-func installOtelPython() (string, error) {
+func installOtelPython(t *testing.T) (string, error) {
+	t.Helper()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		return "", fmt.Errorf("locate python3: %w", err)
@@ -115,7 +122,7 @@ func installOtelPython() (string, error) {
 			return "", err
 		}
 		args := append(append([]string{}, inst.args...), "--target", dir)
-		args = append(args, otelPythonSpecs...)
+		args = append(args, otelPythonSpecs(t)...)
 		out, err := exec.Command(inst.bin, args...).CombinedOutput()
 		if err != nil {
 			failures = append(failures,
@@ -151,17 +158,17 @@ func tailOutput(out []byte) string {
 func requireOtelPython(t *testing.T) string {
 	t.Helper()
 	requirePython(t)
-	otelPythonOnce.Do(func() {
+	return otelPythonInstall.resolve(t, func() (string, bool, error) {
 		if err := pythonProbe(otelPythonProbe, ""); err == nil {
-			return
+			// The host interpreter already provides the set: nothing to own.
+			return "", false, nil
 		}
-		otelPythonDir, otelPythonErr = installOtelPython()
+		dir, err := installOtelPython(t)
+		if err != nil {
+			return "", false, err
+		}
+		return dir, true, nil
 	})
-	if otelPythonErr != nil {
-		t.Fatalf("environmental blocker: python3 cannot import the managed OpenTelemetry set and no install succeeded: %v",
-			otelPythonErr)
-	}
-	return otelPythonDir
 }
 
 // otelPythonEnv builds the child's PYTHONPATH override: the materialized OTel
@@ -433,7 +440,7 @@ func TestPythonManagedProviderExportsHTTPSpans(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_SERVICE_NAME=orders-svc",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -556,7 +563,7 @@ func TestPythonManagedProviderExportsGRPCSpans(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_SERVICE_NAME=grpc-svc",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=grpc",
@@ -598,7 +605,7 @@ func TestPythonManagedProviderDisabledByEnv(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_SDK_DISABLED=true",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -630,7 +637,7 @@ func TestPythonWorkerDisabledOverriddenByAppFrame(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_SDK_DISABLED=true",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -661,7 +668,7 @@ func TestPythonManagedProviderWithoutEndpointStaysDisabled(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
 	})
@@ -688,7 +695,7 @@ func TestPythonApplicationOwnershipOptOutKeepsProviderUnmanaged(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"RELAY_OTEL_PROVIDER=application",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -744,7 +751,7 @@ trace.set_tracer_provider(_provider)
 		t.Fatalf("write sitecustomize: %v", err)
 	}
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"APP_OTEL_ENDPOINT=" + appOwned.endpoint,
 		"OTEL_SERVICE_NAME=relay-managed-svc",
@@ -819,7 +826,7 @@ def inspect(event, context):
     print("propagator=%s" % type(propagator).__name__)
     print("trace=%032x valid=%s" % (ctx.trace_id, ctx.is_valid))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{otelPythonEnv(otelDir, dir)})
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{otelPythonEnv(otelDir, dir)})
 
 	r := p.invokeTrace(t, "handler.inspect", `{}`, nil, traceCarrier(traceOne, parentOne))
 	if !r.OK {
@@ -852,7 +859,7 @@ def work(event, context):
     print("trace=%032x" % ctx.trace_id)
     print("baggage=%s" % sorted(baggage.get_all().items()))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{otelPythonEnv(otelDir, dir)})
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{otelPythonEnv(otelDir, dir)})
 
 	good := traceCarrier(traceOne, parentOne)
 	good["baggage"] = "user=alice"
@@ -902,7 +909,7 @@ def inspect(event, context):
     ctx = trace.get_current_span().get_span_context()
     print("current=%032x valid=%s" % (ctx.trace_id, ctx.is_valid))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{otelPythonEnv(otelDir, dir)})
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{otelPythonEnv(otelDir, dir)})
 
 	r1 := p.invokeTrace(t, "handler.traced", `{}`, nil, traceCarrier(traceOne, parentOne))
 	if r1.OK || !strings.Contains(r1.Err, "traced-boom") {
@@ -952,7 +959,7 @@ def provide_resource():
 def serve(event, context, res=Depends(provide_resource, scope="container")):
     print("served %s" % res)
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir, src),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=" + rec.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -1031,7 +1038,7 @@ func TestPythonProviderShutdownBoundedOnExporterOutage(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_EXPORTER_OTLP_ENDPOINT=http://" + lis.Addr().String(),
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -1090,7 +1097,7 @@ TracerProvider.add_span_processor = _fail_add_span_processor
 		t.Fatalf("write sitecustomize fault injection: %v", err)
 	}
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"OTEL_SERVICE_NAME=partial-svc",
 	})
@@ -1141,7 +1148,7 @@ func TestPythonRelayOtelProviderInvalidValueFailsSafe(t *testing.T) {
 
 	dir := t.TempDir()
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"RELAY_OTEL_PROVIDER=some-other-tool",
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
@@ -1204,7 +1211,7 @@ func TestPythonManagedEndpointCredentialGuard(t *testing.T) {
 			"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",
 			"OTEL_BSP_SCHEDULE_DELAY=50",
 		}, extraEnv...)
-		return startEmbeddedBootstrap(t, dir, Bootstrap, env)
+		return startEmbeddedBootstrap(t, dir, python.Bootstrap, env)
 	}
 
 	// reject asserts the safe-failure shape: the invocation runs, no provider
@@ -1390,7 +1397,7 @@ def make_provider():
 		"[opentelemetry_tracer_provider]\nappowned = testtracer:make_provider\n")
 
 	writeHandler(t, dir, "handler", providerHandlerSource)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap, []string{
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap, []string{
 		otelPythonEnv(otelDir, dir),
 		"APP_OTEL_ENDPOINT=" + appOwned.endpoint,
 		"OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf",

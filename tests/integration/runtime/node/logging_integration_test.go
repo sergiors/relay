@@ -6,7 +6,7 @@
 // with no level filtering. Direct stdout/stderr writes and the lifecycle
 // lines stay plain native output beside them. See bootstrap.mjs and
 // lifecycle.mjs; the Python mirror lives in the python package.
-package node
+package node_test
 
 import (
 	"regexp"

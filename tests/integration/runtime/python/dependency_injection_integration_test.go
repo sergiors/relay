@@ -1,6 +1,6 @@
 //go:build integration
 
-package python
+package python_test
 
 // End-to-end coverage for the Python SDK's dependency injection through the
 // real embedded bootstrap: handler modules import relay_runtime from the
@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"relay/internal/runtime/python"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,7 @@ import (
 func relayRuntimeSrc(t *testing.T) string {
 	t.Helper()
 	src, err := filepath.Abs(
-		filepath.Join("..", "..", "..", "packages", "python", "src"))
+		filepath.Join("..", "..", "..", "..", "packages", "python", "src"))
 	if err != nil {
 		t.Fatalf("resolve relay_runtime source path: %v", err)
 	}
@@ -104,7 +105,7 @@ def serve(event, context, label: Annotated[str, Depends(provide_label)],
 def explode(event, context, value=Depends(bad_provider)):
     print("unreachable")
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		dependencyInjectionEnv(t, dir, src))
 
 	r1 := p.invoke(t, "handler.serve", `{"msg":"one"}`, nil)
@@ -184,7 +185,7 @@ def provide_conn():
 def serve(event, context, conn=Depends(provide_conn, scope="container")):
     print("serve %s %s" % (conn, event["msg"]))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		dependencyInjectionEnv(t, dir, src))
 
 	r1 := p.invoke(t, "handler.serve", `{"msg":"one"}`, nil)
@@ -268,7 +269,7 @@ async def serve(event, context, conn=Depends(provide_conn, scope="container")):
     loop = asyncio.get_running_loop()
     print("serve conn=%s same-loop=%s nth=%d" % (conn, loop is SETUP_LOOP, SERVED))
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		dependencyInjectionEnv(t, dir, src))
 
 	r1 := p.invoke(t, "handler.serve", `{"msg":"one"}`, nil)
@@ -349,7 +350,7 @@ async def provide_conn():
 async def serve(event, context, conn=Depends(provide_conn, scope="container")):
     print("serve %s" % conn)
 `)
-	p := startEmbeddedBootstrap(t, dir, Bootstrap,
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
 		dependencyInjectionEnv(t, dir, src))
 
 	r := p.invoke(t, "handler.serve", `{}`, nil)

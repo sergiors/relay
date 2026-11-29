@@ -7,7 +7,7 @@
 // REPORT line after the logical id's END line on success, handled failure,
 // and warm reuse alike. See _relay_memory.py and _relay_report.py; the Node
 // mirrors live in the node package.
-package python
+package python_test
 
 import (
 	"bytes"

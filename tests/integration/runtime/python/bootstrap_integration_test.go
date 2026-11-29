@@ -1,6 +1,6 @@
 //go:build integration
 
-package python
+package python_test
 
 // Direct-process tests for the Python bootstrap's authenticated, length-
 // prefixed execution channel (see internal/runtime/python/bootstrap.py and
@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"relay/internal/runtime/python"
 	"strconv"
 	"strings"
 	"sync"
@@ -314,7 +315,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 // bind race to another process.
 func startBootstrap(t *testing.T, dir string) *pyProc {
 	t.Helper()
-	return startEmbeddedBootstrap(t, dir, Bootstrap, nil)
+	return startEmbeddedBootstrap(t, dir, python.Bootstrap, nil)
 }
 
 // writeEmbeddedRuntimeModules materializes every embedded Python runtime module
@@ -325,22 +326,9 @@ func startBootstrap(t *testing.T, dir string) *pyProc {
 // like the image always carries.
 func writeEmbeddedRuntimeModules(t *testing.T, dir string) {
 	t.Helper()
-	entries, err := runtimeModules.ReadDir(".")
-	if err != nil {
-		t.Fatalf("read embedded runtime modules: %v", err)
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".py") ||
-			name == "bootstrap.py" || name == healthcheckFile {
-			continue
-		}
-		content, err := runtimeModules.ReadFile(name)
-		if err != nil {
-			t.Fatalf("read embedded module %s: %v", name, err)
-		}
+	for name, content := range embeddedRuntimeModules(t) {
 		source := strings.Replace(
-			string(content),
+			content,
 			`RUNTIME_METADATA_PATH = "/relay/runtime-metadata.json"`,
 			fmt.Sprintf("RUNTIME_METADATA_PATH = %q", filepath.Join(dir, "runtime-metadata.json")),
 			1,
@@ -552,7 +540,7 @@ func startUnauthenticatedPython(t *testing.T, dir string) *pyProc {
 	t.Helper()
 	writeOtelStub(t, dir)
 	writeEmbeddedRuntimeModules(t, dir)
-	if err := os.WriteFile(filepath.Join(dir, "bootstrap.py"), Bootstrap, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "bootstrap.py"), python.Bootstrap, 0o644); err != nil {
 		t.Fatalf("write bootstrap: %v", err)
 	}
 	return spawnProcessEnv(t, dir, nil)

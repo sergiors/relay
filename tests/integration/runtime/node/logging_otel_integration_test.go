@@ -1,6 +1,6 @@
 //go:build integration
 
-package node
+package node_test
 
 // Cross-boundary logging/telemetry acceptance for the Node engine: an actual
 // Go-managed invocation trace is injected as the frame's W3C carrier, the
@@ -27,7 +27,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -57,13 +56,6 @@ export async function nested(event, context) {
 }
 `
 
-var (
-	nodeSDKOnce   sync.Once
-	nodeSDKDir    string
-	nodeSDKErr    error
-	nodeSDKIsTemp bool
-)
-
 // requireNodeRuntimeDist returns a directory holding the packaged SDK layout
 // (package.json + dist): packages/node itself when already built, otherwise
 // an isolated temporary build. FAILS with an environmental message when the
@@ -71,29 +63,18 @@ var (
 func requireNodeRuntimeDist(t *testing.T) string {
 	t.Helper()
 	requireNode(t)
-	root, err := filepath.Abs(filepath.Join("..", "..", ".."))
-	if err != nil {
-		t.Fatalf("resolve the repository root: %v", err)
-	}
-	sourcePkg := filepath.Join(root, "packages", "node")
-	nodeSDKOnce.Do(func() {
+	return nodeRuntimeDist.resolve(t, func() (string, bool, error) {
+		sourcePkg := filepath.Join(repoRoot(t), "packages", "node")
 		if _, statErr := os.Stat(filepath.Join(sourcePkg, "dist", "logging.js")); statErr == nil {
-			nodeSDKDir = sourcePkg
-			return
+			// Borrowed from the checkout: this suite must never delete it.
+			return sourcePkg, false, nil
 		}
 		built, buildErr := buildNodeRuntimeDist(sourcePkg)
 		if buildErr != nil {
-			nodeSDKErr = buildErr
-			return
+			return "", false, buildErr
 		}
-		nodeSDKDir = built
-		nodeSDKIsTemp = true
+		return built, true, nil
 	})
-	if nodeSDKErr != nil {
-		t.Fatalf("environmental blocker: packages/node/dist is missing and the isolated build failed: %v",
-			nodeSDKErr)
-	}
-	return nodeSDKDir
 }
 
 // buildNodeRuntimeDist compiles packages/node in an isolated temporary copy
