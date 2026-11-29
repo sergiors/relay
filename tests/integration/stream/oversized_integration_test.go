@@ -4,10 +4,10 @@
 // Redis server: an oversized message is rejected before decode/match/handler and
 // routed to the durable PostgreSQL DLQ with a bounded diagnostic summary (never
 // the payload), the original is acked only after that write, and a failed write
-// leaves the message pending. It is excluded from the default suite by the
-// integration build tag and REQUIRES Redis at REDIS_TEST_ADDR (default
-// localhost:6379) and PostgreSQL at TEST_DATABASE_URL.
-package stream
+// leaves the message pending across reclaim cycles. It is excluded from the
+// default suite by the integration build tag and REQUIRES Redis at
+// REDIS_TEST_ADDR (default localhost:6379) and PostgreSQL at TEST_DATABASE_URL.
+package stream_test
 
 import (
 	"context"
@@ -16,10 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
+	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -30,7 +29,7 @@ import (
 // oversized payload, and the entry is non-replayable through the read model.
 func TestIntegrationOversizedEventRoutesToDLQImmediately(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, ConsumerConfig{MaxEventBytes: 64})
+	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 64})
 	// A deterministic payload larger than the cap. It is valid JSON, so only the
 	// byte cap can reject it.
 	payload := `{"event_name":"INSERT","blob":"` + strings.Repeat("a", 256) + `"}`
@@ -108,7 +107,7 @@ func TestIntegrationOversizedEventRoutesToDLQImmediately(t *testing.T) {
 func TestIntegrationOversizedCounterIncrementsOnce(t *testing.T) {
 	testutil.RequireRedis(t)
 	m := metrics.New()
-	e := newEnv(t, ConsumerConfig{MaxEventBytes: 32, Metrics: m})
+	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 32, Metrics: m})
 	id := e.xadd(t, `{"blob":"`+strings.Repeat("a", 128)+`"}`)
 	e.start(func(ctx context.Context, msgID string, ev map[string]any) error {
 		return nil
@@ -130,54 +129,47 @@ func TestIntegrationOversizedCounterIncrementsOnce(t *testing.T) {
 }
 
 // TestIntegrationOversizedDLQWriteFailureLeavesPending pins the required
-// DLQ-before-XACK ordering on the oversize path: when the PostgreSQL DLQ insert
-// fails, the original stays pending; once it succeeds the message is acked.
+// DLQ-before-XACK ordering on the oversize path against the live consumer
+// loop: while the PostgreSQL DLQ insert fails, every (re)delivery of the
+// oversized message stays pending with zero rows; once the store recovers, a
+// redelivery writes the row once and only then acks the source. The failing
+// seam is the exported DLQStore config (a decorator over the production
+// store), so no private consumer state is touched.
 func TestIntegrationOversizedDLQWriteFailureLeavesPending(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, ConsumerConfig{MaxEventBytes: 32})
+	outage := &failSaveDLQStore{Store: testutil.NewState(t)}
+	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 32, DLQStore: outage})
 	id := e.xadd(t, `{"blob":"`+strings.Repeat("a", 128)+`"}`)
 
-	// Read the message into the PEL so XAck has an entry to remove.
-	msgs, err := e.client.XReadGroup(context.Background(), &redis.XReadGroupArgs{
-		Group:    e.group,
-		Consumer: e.consumer.consumer,
-		Streams:  []string{e.stream, ">"},
-		Count:    1,
-		Block:    time.Second,
-	}).Result()
-	if err != nil {
-		t.Fatalf("xreadgroup: %v", err)
-	}
-	if len(msgs) != 1 || len(msgs[0].Messages) != 1 {
-		t.Fatalf("expected one message in PEL, got %+v", msgs)
-	}
-	msg := msgs[0].Messages[0]
-
-	// Force the DLQ insert to fail with an injected store wrapper.
-	failing := &failingSaveDLQStore{err: context.DeadlineExceeded}
-	failing.Store = e.dlqStore
-	e.consumer.dlqStore = failing
-	e.consumer.processMessage(context.Background(), msg, 1, func(context.Context, string, map[string]any) error {
+	var handlerRan atomic.Bool
+	e.start(func(ctx context.Context, msgID string, ev map[string]any) error {
+		handlerRan.Store(true) // must not be reached: oversize routes to DLQ pre-handler
 		return nil
 	})
-	if _, ok := e.pending()[id]; !ok {
-		t.Fatalf("oversized message %s must stay pending when the DLQ write fails", id)
-	}
-	if got := len(e.dlqFor(id)); got != 0 {
-		t.Fatalf("DLQ rows after failed save = %d, want 0", got)
-	}
 
-	// Let the DLQ write succeed and re-process.
-	failing.ok.Store(true)
-	e.consumer.processMessage(context.Background(), msg, 1, func(context.Context, string, map[string]any) error {
-		return nil
+	// Read the message into the PEL (proven delivered), then hold the invariant
+	// across reclaim cycles while the DLQ write fails: pending, zero rows.
+	e.waitDelivered(t, id)
+	waitSustained(t, "oversized message pending with zero rows while the DLQ write fails",
+		600*time.Millisecond, func() bool {
+			_, stillPending := e.pending()[id]
+			return stillPending && len(e.dlqFor(id)) == 0
+		})
+
+	// The store recovers: a redelivery commits the row and only then ACKs.
+	outage.allow()
+	testutil.WaitFor(t, 8*time.Second, "oversized message acked after the DLQ write succeeds", func() bool {
+		_, ok := e.pending()[id]
+		return !ok && len(e.dlqFor(id)) == 1
 	})
-	if _, ok := e.pending()[id]; ok {
-		t.Fatalf("oversized message %s should be acked after a successful DLQ write", id)
+	e.stop(t)
+
+	if handlerRan.Load() {
+		t.Fatal("handler should not be invoked for an oversized message")
 	}
 	m, ok := e.dlqEntry(id)
 	if !ok {
-		t.Fatalf("expected DLQ entry after the successful write")
+		t.Fatal("expected DLQ entry after the successful write")
 	}
 	if !strings.Contains(m.Event, "event_oversized") {
 		t.Fatalf("DLQ event = %q, want the bounded oversize summary", m.Event)

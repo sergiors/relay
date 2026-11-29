@@ -233,6 +233,20 @@ func requireFencingToken(t *testing.T, name string, fencingToken FencingToken) F
 // fencing guard's stale/absent-row path without colliding with a real token.
 func absentFencingToken() FencingToken { return FencingToken(1 << 62) }
 
+// pendingOcc builds a deterministic pending record with the given id. Shared
+// by the remaining package-local outbox tests (the black-box outbox suite in
+// tests/integration/state carries its own copy).
+func pendingOcc(id string, due time.Time) PendingOccurrence {
+	return PendingOccurrence{
+		ID:          id,
+		App:         "app-" + id,
+		Schedule:    "sched-" + id,
+		Handler:     "jobs." + id,
+		ScheduledAt: time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC),
+		NextAttempt: due,
+	}
+}
+
 // testSyncBuffer is a mutex-protected log buffer for tests whose logger is
 // written by background goroutines while the test goroutine asserts on it. It
 // mirrors testutil.SyncBuffer; the state package's own tests cannot import

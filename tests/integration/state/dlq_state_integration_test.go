@@ -1,6 +1,13 @@
 //go:build integration
 
-package state
+// This file pins the durable DLQ row operations through the exported State
+// API against schema-isolated PostgreSQL: byte-exact JSONB round-trips,
+// idempotent concurrent persistence, whole-delivery settlement, stable
+// reconciliation pagination (including corrupt-payload rows), and the
+// settled-only delete/retention boundary. Raw row inspection and corruption
+// staging run through an independent connection on the same schema-pinned
+// database (openRawDB).
+package state_test
 
 import (
 	"context"
@@ -56,8 +63,6 @@ func TestDLQEntrySaveAndGetRoundTripsLosslessly(t *testing.T) {
 
 	at := time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC)
 	deliveryID := dlq.NewDeliveryID("events-test", "relay-test", "1760000000000-0")
-	// Event and Reason carry NUL and invalid UTF-8: identity metadata stays
-	// plain, while payload bytes survive only through the lossless encoding.
 	// Event, Reason, and the broker diagnostic identity fields carry bytes no
 	// JSONB text can hold directly: NUL and invalid UTF-8 must round-trip
 	// byte-for-byte, so the private JSON representation base64-encodes them.
@@ -319,7 +324,9 @@ func TestDLQMarkSettledCoversWholeDeliveryOnlyAndIsMonotonic(t *testing.T) {
 
 func TestDLQListUnsettledReturnsStableOrderAndPreservesCorruptRows(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 
 	// Three distinct deliveries, plus a settled delivery that must not appear.
 	deliveries := []struct{ group, msg string }{
@@ -378,7 +385,7 @@ func TestDLQListUnsettledReturnsStableOrderAndPreservesCorruptRows(t *testing.T)
 	// answered with a guessed identity nor deleted: its delivery is skipped
 	// (preserved unsettled) while the remaining deliveries still reconcile.
 	target := all[0].DeliveryID
-	if _, err := c.db.ExecContext(ctx, `UPDATE dlq SET data = '{"event": 1}' WHERE delivery_id = $1`, target); err != nil {
+	if _, err := raw.ExecContext(ctx, `UPDATE dlq SET data = '{"event": 1}' WHERE delivery_id = $1`, target); err != nil {
 		t.Fatalf("corrupt payload: %v", err)
 	}
 	refs, err = c.ListUnsettledDLQDeliveries(ctx, "", 10)
@@ -402,14 +409,16 @@ func TestDLQListUnsettledReturnsStableOrderAndPreservesCorruptRows(t *testing.T)
 	}
 	// The corrupt row is preserved, not deleted, and still unsettled.
 	var n int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dlq WHERE delivery_id = $1 AND settled_at_ms IS NULL`, target).Scan(&n); err != nil || n != 1 {
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM dlq WHERE delivery_id = $1 AND settled_at_ms IS NULL`, target).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("corrupt row preserved = (%d,%v), want 1 unsettled", n, err)
 	}
 }
 
 func TestDLQDeleteOnlySettledAndPrunePreservesUnsettled(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 
 	deliveryOld := dlq.NewDeliveryID("events-test", "relay-test", "1-0")
 	deliveryFresh := dlq.NewDeliveryID("events-test", "relay-test", "2-0")
@@ -488,7 +497,7 @@ func TestDLQDeleteOnlySettledAndPrunePreservesUnsettled(t *testing.T) {
 		t.Fatalf("prune 10: %v", err)
 	}
 	var depth int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dlq`).Scan(&depth); err != nil {
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM dlq`).Scan(&depth); err != nil {
 		t.Fatalf("count rows: %v", err)
 	}
 	if depth != 1 {
@@ -547,7 +556,7 @@ func TestDLQListUnsettledPaginationIsStrictAfterCursor(t *testing.T) {
 				t.Fatalf("unknown delivery %s returned", r.DeliveryID)
 			}
 			if r.Source != byID[r.DeliveryID].Source || r.SourceMessageID != byID[r.DeliveryID].SourceMessageID {
-				t.Fatalf("ref identity = %+v, want the stored source identity", r)
+				t.Fatalf("ref = %+v, want the stored source identity", r)
 			}
 			seen[r.DeliveryID] = true
 			ordered = append(ordered, r.DeliveryID)

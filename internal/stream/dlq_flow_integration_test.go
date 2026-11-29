@@ -1,21 +1,13 @@
 //go:build integration
 
-// This file drives the PostgreSQL durable-DLQ contract through the REAL
-// routeToDLQ/processMessage flow against a real Redis server and a real
-// PostgreSQL: the stable identity/uniqueness seam, the claim-validation seam,
-// and the persist-BEFORE-ack ordering are exercised on the real transports
-// rather than seeded.
-//
-//   - The source XACK that follows a genuinely-persisted DLQ row is forced to
-//     fail deterministically, and a redelivery completes the message without a
-//     second row (row + delivery unsettled until the ACK succeeds).
-//   - A placeholder (malformed message) behaves identically.
-//   - PostgreSQL unavailability leaves the source pending and the exhausted
-//     handler un-executed on the redelivery (the invocation state still fences
-//     a re-run); once PostgreSQL returns the redelivery resumes with no
-//     duplicate and the ACK lands.
-//   - The delivery is settled as soon as the ACK is confirmed, and stays
-//     unsettled exactly while the source remains recoverable.
+// This file keeps the package-local half of the PostgreSQL durable-DLQ
+// transport seam: the source XACK that follows a genuinely-persisted DLQ row
+// is forced to fail deterministically through the private invocation-state
+// store hook (a seam with no exported equivalent), and a redelivery completes
+// the message without a second row — row and delivery unsettled exactly while
+// the source ACK has not resolved; a placeholder (malformed message) behaves
+// identically. The black-box success-path and PostgreSQL-outage flows run
+// through the live consumer in tests/integration/stream.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
 // at REDIS_TEST_ADDR (default localhost:6379) and PostgreSQL at
@@ -235,39 +227,6 @@ func TestIntegrationDLQPersistedBeforeACKSettledAfterACK(t *testing.T) {
 	}
 }
 
-// TestIntegrationDLQSuccessPathSettlesDelivery pins the ACK-success leg with a
-// healthy transport: a genuinely exhausted delivery routes its row to
-// PostgreSQL, the ACK succeeds, and the delivery is settled in the same
-// operation — no reconciliation needed.
-func TestIntegrationDLQSuccessPathSettlesDelivery(t *testing.T) {
-	testutil.RequireRedis(t)
-	e := newEnv(t, ConsumerConfig{})
-	id := e.xadd(t, `{"a":1}`)
-	msg := e.readOneIntoPEL(t)
-
-	e.consumer.processMessage(context.Background(), msg, 1, exhaustion())
-
-	entries := e.dlqFor(id)
-	if len(entries) != 1 {
-		t.Fatalf("DLQ rows = %d, want 1", len(entries))
-	}
-	if _, ok := e.pending()[id]; ok {
-		t.Fatalf("message %s should be acked after the DLQ route", id)
-	}
-	if entry := entries[0]; entry.SettledAt == "" {
-		t.Fatalf("a confirmed ACK must settle the delivery: %+v", entry)
-	}
-	// Settlement reconciliation sees no work: the only delivery is already
-	// settled.
-	refs, err := e.dlqStore.ListUnsettledDLQDeliveries(context.Background(), "", 10)
-	if err != nil {
-		t.Fatalf("list unsettled: %v", err)
-	}
-	if len(refs) != 0 {
-		t.Fatalf("unsettled deliveries after ACK = %+v, want none", refs)
-	}
-}
-
 // TestIntegrationDLQPlaceholderPersistedBeforeACK mirrors the failed-ACK
 // contract for the malformed-message path: the placeholder row (NoHandler
 // identity) is committed before the ACK; the forced ACK failure leaves it
@@ -343,68 +302,6 @@ func TestIntegrationDLQPlaceholderPersistedBeforeACK(t *testing.T) {
 	}
 	if receipt, err := inspect.HGet(context.Background(), key, ackReceiptField).Result(); err != nil || receipt != "1" {
 		t.Fatalf("placeholder ACK receipt = (%q, %v), want \"1\"", receipt, err)
-	}
-}
-
-// TestIntegrationDLQPostgresUnavailableLeavesPendingAndNoReexecution pins the
-// PostgreSQL-unavailable branch end to end: with the store unreachable, the
-// exhausted handler's row cannot be committed, so the source stays pending (no
-// ACK, no counter-met DLQ), the handler is not re-executed on the redelivery
-// (the exhausted marker in Redis fences it: TryStart refuses), and once
-// PostgreSQL is available again the SAME delivery resumes: the row is written
-// once, the message is ACKed, and the delivery is settled.
-func TestIntegrationDLQPostgresUnavailableLeavesPendingAndNoReexecution(t *testing.T) {
-	testutil.RequireRedis(t)
-	// Two handles on one isolated schema: the first is closed to take
-	// PostgreSQL "down"; the second stands in for the recovered server.
-	dsn := testutil.NewStateDSN(t)
-	outage := testutil.OpenState(t, dsn)
-	e := newEnv(t, ConsumerConfig{DLQStore: outage})
-	id := e.xadd(t, `{"a":1}`)
-	msg := e.readOneIntoPEL(t)
-
-	// Take PostgreSQL down: the closed pool is a deterministic transport
-	// failure for every DLQ operation.
-	e.consumer.dlqStore = outage
-	if err := outage.Close(); err != nil {
-		t.Fatalf("close state handle: %v", err)
-	}
-	e.consumer.processMessage(context.Background(), msg, 1, exhaustion())
-
-	if _, ok := e.pending()[id]; !ok {
-		t.Fatalf("message %s must stay pending while PostgreSQL is unavailable", id)
-	}
-
-	// The redelivery must not re-execute the exhausted handler: the invocation's
-	// exhausted marker in Redis is terminal, so the runner's claim is refused
-	// and the exhaustion is re-reported without a new execution.
-	p := NewInvocationState(context.Background(), e.consumer.invStateStore, e.stream, e.group, id, e.consumer.log)
-	if started, claim, _, err := p.TryStart("fn/h", time.Hour); err != nil || started {
-		t.Fatalf("TryStart redelivery = (started=%v claim=%+v err=%v), want a refused exhausted claim",
-			started, claim, err)
-	}
-
-	// PostgreSQL returns: a healthy handle (same schema) stands in, the pending
-	// entry is redelivered, and the delivery completes: the row is committed
-	// once, ACKed, and settled.
-	recovered := testutil.OpenState(t, dsn)
-	e.consumer.dlqStore = recovered
-	e.dlqStore = recovered
-	redelivered := e.readPendingForEnv(t, id)
-	e.consumer.processMessage(context.Background(), redelivered, 2, exhaustion())
-
-	entries := e.dlqFor(id)
-	if got := len(entries); got != 1 {
-		t.Fatalf("DLQ rows after recovery = %d, want 1 (no duplicate, nothing lost)", got)
-	}
-	if entries[0].HandlerAttempts != 1 {
-		t.Fatalf("recorded HandlerAttempts = %d, want the exhausted attempt 1", entries[0].HandlerAttempts)
-	}
-	if _, ok := e.pending()[id]; ok {
-		t.Fatalf("message %s should be acked after the recovered write", id)
-	}
-	if entries[0].SettledAt == "" {
-		t.Fatalf("delivery should be settled after the recovered ACK")
 	}
 }
 

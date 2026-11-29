@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,27 @@ import (
 	"relay/internal/stream"
 	"relay/internal/testutil"
 )
+
+// failSaveDLQStore decorates a dlq.Store and fails SaveDLQEntry while it is
+// failing (a deterministic PostgreSQL transport failure at the exact persist
+// step of the persist-before-ACK ordering), delegating every other operation
+// to the inner store so read assertions stay genuine. allow() models the
+// server returning. The flip is an atomic bool: Save runs on the consumer's
+// goroutine while the test flips it. It is the exported-DLQStore seam
+// equivalent of the package-local suite's private consumer-store swap.
+type failSaveDLQStore struct {
+	dlq.Store
+	ok atomic.Bool
+}
+
+func (s *failSaveDLQStore) SaveDLQEntry(ctx context.Context, entry dlq.Entry) (bool, error) {
+	if !s.ok.Load() {
+		return false, context.DeadlineExceeded
+	}
+	return s.Store.SaveDLQEntry(ctx, entry)
+}
+
+func (s *failSaveDLQStore) allow() { s.ok.Store(true) }
 
 // testEnv is a self-contained event-path integration harness: a real consumer
 // on a unixnano-unique stream/group, with the production PostgreSQL DLQ store

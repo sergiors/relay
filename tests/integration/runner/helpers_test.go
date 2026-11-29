@@ -24,6 +24,7 @@ import (
 	"relay/internal/observability/metrics"
 	"relay/internal/runner"
 	"relay/internal/runtime"
+	"relay/internal/schedule"
 	"relay/internal/state"
 	"relay/internal/stream"
 	"relay/internal/testutil"
@@ -252,6 +253,25 @@ func newEventEnvWith(t *testing.T, maxBufferedEvents int, m *metrics.Registry) *
 // newEventEnvWithDLQ lets a caller decorate the DLQ store the consumer is wired
 // with (e.g. a fail-injecting wrapper). decorate may be nil.
 func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store) *eventEnv {
+	return newEventEnvConfigured(t, maxBufferedEvents, m, decorate, nil)
+}
+
+// newScheduleEventEnv builds the event-path harness with r wired as the
+// consumer's ScheduleRunner — the production schedule-dispatch wiring the
+// worker performs (the stream package cannot import runner, so the real-runner
+// schedule aggregate lives in this suite) — on its own unique stream/group.
+// Publish occurrences with the returned env's xaddSchedule.
+func newScheduleEventEnv(t *testing.T, r *runner.Runner) *eventEnv {
+	t.Helper()
+	return newEventEnvConfigured(t, 0, nil, nil, func(cfg *stream.ConsumerConfig) {
+		cfg.ScheduleRunner = r.InvokeOccurrence
+	})
+}
+
+// newEventEnvConfigured is newEventEnvWithDLQ with a config mutation applied
+// after the harness defaults and before the consumer is built. mutate may be
+// nil.
+func newEventEnvConfigured(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store, mutate func(*stream.ConsumerConfig)) *eventEnv {
 	t.Helper()
 	cli := testutil.RequireRedis(t)
 	cctx, cancel := context.WithCancel(context.Background())
@@ -265,7 +285,7 @@ func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry
 	if decorate != nil {
 		dlqStore = decorate(pg)
 	}
-	c := stream.NewConsumer(stream.ConsumerConfig{
+	cfg := stream.ConsumerConfig{
 		Client:            cli,
 		Stream:            streamName,
 		Group:             groupName,
@@ -277,7 +297,11 @@ func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry
 		MaxBufferedEvents: maxBufferedEvents,
 		Metrics:           m,
 		DLQStore:          dlqStore,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	c := stream.NewConsumer(cfg)
 	if err := c.EnsureGroup(cctx); err != nil {
 		cancel()
 		t.Fatalf("ensure group: %v", err)
@@ -349,6 +373,25 @@ func (e *eventEnv) xadd(event string) string {
 	}).Result()
 	if err != nil {
 		e.t.Fatalf("xadd: %v", err)
+	}
+	return id
+}
+
+// xaddSchedule writes a schedule occurrence to this env's stream in the exact
+// transport shape the publisher writes (the envelope JSON as the only field,
+// `value`) and returns its ID.
+func (e *eventEnv) xaddSchedule(occ schedule.Occurrence) string {
+	e.t.Helper()
+	value, err := occ.Envelope()
+	if err != nil {
+		e.t.Fatalf("schedule envelope: %v", err)
+	}
+	id, err := e.client.XAdd(context.Background(), &redis.XAddArgs{
+		Stream: e.stream,
+		Values: map[string]any{"value": string(value)},
+	}).Result()
+	if err != nil {
+		e.t.Fatalf("xadd schedule: %v", err)
 	}
 	return id
 }

@@ -1,12 +1,21 @@
 //go:build integration
 
 // These tests drive the full schedule-occurrence path against real Redis end to
-// end: a real stream.Consumer is wired with a ScheduleRunner that dispatches to
-// runner.InvokeOccurrence, whose path executes the fake executor and drives the
-// invocation-state lifecycle (running/complete/backoff/exhausted) as the stream
-// ACKs, leaves pending, and clears the invocation-state key. They live in the
-// runner package (rather than the stream package) because
-// the stream package cannot import the runner (an import cycle).
+// end (the package-local remainder): a real stream.Consumer is wired with a
+// ScheduleRunner that dispatches to runner.InvokeOccurrence, whose path
+// executes the fake executor as the stream ACKs, leaves pending, and manages
+// the invocation-state key. They live in the runner package (rather than the
+// stream package) because the stream package cannot import the runner (an
+// import cycle).
+//
+// The admission-descriptor and legacy/pinned-marker cases stay here because
+// they pin the PRIVATE schedule admission descriptor wire format (base64
+// descriptor values under the reserved __schedule field). The three aggregate
+// cases whose guarantees are stated purely in exported terms — the
+// backoff/running/ACK lifecycle, per-occurrence state isolation, and the
+// unavailable-app pending contract — live in the black-box suite at
+// tests/integration/runner, which wires r.InvokeOccurrence through the
+// exported ScheduleRunner seam.
 package runner
 
 import (
@@ -387,114 +396,6 @@ func (e *scheduleEnv) eventually(what string, pred func() bool) {
 
 // --- tests ---
 
-// TestIntegrationScheduleInvocationStateLifecycle drives a schedule message whose
-// first execution fails and the second succeeds. It asserts the lifecycle
-// deterministically: the failure records a next_attempt_at marker at attempt 1;
-// the redelivery's running marker is made observable by blocking the executor
-// inside the second attempt; and once released, the message is ACKed and its
-// invocation-state key cleared (the clear only runs after a successful ACK).
-func TestIntegrationScheduleInvocationStateLifecycle(t *testing.T) {
-	release := make(chan struct{})
-	exec := &stateAwareExecutor{fail: 1, releaseCall: release}
-	r := registerScheduleFn(t, exec, 1)
-	e := newScheduleEnv(t, r)
-	o := scheduleOcc(time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC))
-	id := e.xadd(o)
-	e.start()
-
-	// Delivery 1 fails (attempt 1); the failure is recorded as a next_attempt_at
-	// marker carrying attempt number 1.
-	e.eventually("failure recorded (next_attempt_at marker at attempt 1)", func() bool {
-		v, err := e.stateField(id)
-		return err == nil && strings.HasPrefix(v, "next_attempt_at:") && markerAttempt(v) == 1
-	})
-
-	// Force eligibility by removing the backoff marker so a reclaim redelivers
-	// now (the real backoff is 1m+; we bypass it deterministically).
-	if err := e.hdelState(id); err != nil {
-		t.Fatalf("hdel: %v", err)
-	}
-
-	// Delivery 2 starts: the second execution blocks inside the executor, so a
-	// persisted running marker is observable in Redis BEFORE the attempt
-	// completes or the message is acked. (Note: HDEL above reset the Redis
-	// store's attempt counter, so the marker is `running:<deadline>:1:<token>`,
-	// not attempt 2 — the exhaustion decision is what matters, and it is pinned
-	// by the unit tests; here we assert the marker's `running:` shape.)
-	e.eventually("running marker persisted while attempt in flight", func() bool {
-		v, err := e.stateField(id)
-		return err == nil && strings.HasPrefix(v, "running:")
-	})
-	// The message is still pending while the running attempt is protected.
-	if _, ok := e.pending(id); !ok {
-		t.Fatalf("message must be pending while the running attempt is in flight")
-	}
-
-	// Release the second attempt: it succeeds, the message is ACKed (gone from
-	// the PEL), and the invocation-state key is terminal-retained after the ACK.
-	close(release)
-	e.eventually("schedule message acked and invocation-state key terminal-retained", func() bool {
-		if _, ok := e.pending(id); ok {
-			return false
-		}
-		return e.isRetained(id)
-	})
-
-	if got := exec.count(); got != 2 {
-		t.Fatalf("executor calls = %d, want 2 (fail once, retry succeeds after reclaim)", got)
-	}
-}
-
-// TestIntegrationScheduleOccurrencesDoNotShareState publishes TWO schedule
-// occurrences of the same app/handler at different seconds (→ distinct
-// msgIDs → distinct invocation-state keys) and verifies each occurrence keeps
-// its own lifecycle state: each failing occurrence records an independent
-// next_attempt_at marker under its own key, and neither's marker (or lifecycle)
-// leaks into the other's hash.
-func TestIntegrationScheduleOccurrencesDoNotShareState(t *testing.T) {
-	exec := &stateAwareExecutor{fail: 1000} // always fails → never ACKs, backoff markers persist
-	r := registerScheduleFn(t, exec, 100)
-	e := newScheduleEnv(t, r)
-	// Two occurrences, one minute apart → different msgIDs and different keys.
-	o1 := scheduleOcc(time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC))
-	o2 := scheduleOcc(time.Date(2026, 8, 1, 10, 1, 0, 0, time.UTC))
-	id1 := e.xadd(o1)
-	id2 := e.xadd(o2)
-	e.start()
-
-	if id1 == id2 {
-		t.Fatalf("occurrences share a msgID (%s); cannot test isolation", id1)
-	}
-
-	// Both occurrences see their first delivery fail: each records its OWN
-	// next_attempt_at marker under its own (distinct) invocation-state key.
-	e.eventually("occurrence 1 failure recorded under its own key", func() bool {
-		v, err := e.stateField(id1)
-		return err == nil && strings.HasPrefix(v, "next_attempt_at:")
-	})
-	e.eventually("occurrence 2 failure recorded under its own key", func() bool {
-		v, err := e.stateField(id2)
-		return err == nil && strings.HasPrefix(v, "next_attempt_at:")
-	})
-
-	// The two hashes must be physically distinct keys, so neither lifecycle can
-	// leak into the other.
-	if e.invocationKey(id1) == e.invocationKey(id2) {
-		t.Fatalf("occurrences resolved to the same invocation-state key")
-	}
-
-	// Each occurrence is pending (never acked, never DLQ'd) with its own marker —
-	// the two states coexist independently under separate keys.
-	for _, id := range []string{id1, id2} {
-		if _, ok := e.pending(id); !ok {
-			t.Fatalf("occurrence %s must be pending (independent failure state)", id)
-		}
-		if v, _ := e.stateField(id); !strings.HasPrefix(v, "next_attempt_at:") {
-			t.Fatalf("occurrence %s field = %q, want its own next_attempt_at marker", id, v)
-		}
-	}
-}
-
 // TestIntegrationScheduleExhaustionRoutesToDLQ proves the real-runner exhaustion
 // path: a schedule whose template Retries is 0 exhausts after a single failing
 // attempt (InvokeHandler marks it terminal and returns ErrInvocationExhausted),
@@ -730,43 +631,6 @@ func TestIntegrationScheduleObsoleteScheduleHandlerRemoved(t *testing.T) {
 	})
 	if got := exec.count(); got != 0 {
 		t.Fatalf("executor calls = %d, want 0 (removed handler must not execute)", got)
-	}
-}
-
-// TestIntegrationScheduleUnavailableStaysPending is regression #3: an app
-// still REGISTERED but temporarily unavailable (NewUnavailable) must leave the
-// occurrence PENDING across reclaim cycles — never ACKed, never DLQ'd. It is a
-// temporary condition, not an obsolete removal.
-func TestIntegrationScheduleUnavailableStaysPending(t *testing.T) {
-	r := NewWithMetrics(
-		[]*PreparedApp{NewUnavailable(app.App{Name: scheduleFnName, Template: &app.Template{Runtime: "nodejs24.x"}})},
-		testutil.DiscardLogger(), nil)
-	e := newScheduleEnv(t, r)
-	o := scheduleOcc(time.Date(2026, 8, 3, 14, 0, 0, 0, time.UTC))
-	id := e.xadd(o)
-	e.start()
-
-	// The message is delivered into the PEL and stays pending (unavailable =
-	// retryable) across the reclaim grace window, never ACKed and never DLQ'd.
-	e.eventually("unavailable schedule message delivered into PEL", func() bool {
-		_, ok := e.pending(id)
-		return ok
-	})
-	deadline := time.Now().Add(1200 * time.Millisecond)
-	wasPending := true
-	for time.Now().Before(deadline) {
-		_, ok := e.pending(id)
-		if !ok {
-			wasPending = false
-			break
-		}
-		if e.inDlq(id) {
-			t.Fatalf("unavailable schedule message must not be DLQ'd")
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !wasPending {
-		t.Fatalf("message must stay pending (never acked) while the function is temporarily unavailable")
 	}
 }
 

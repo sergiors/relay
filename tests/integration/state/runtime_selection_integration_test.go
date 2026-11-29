@@ -1,36 +1,42 @@
 //go:build integration
 
-package state
+// Runtime image selection state — the startup-only runtime base-image pin
+// table. A missing row means UNPINNED: the worker keeps its historical
+// configured base-image behavior. These tests pin the read/compare-and-swap
+// contract the worker's startup read and a future writer rely on against real
+// PostgreSQL, including the schema's own CHECK/PK enforcement and durability
+// across State close/reopen, all through the exported API.
+//
+// The package-local suite injected State's private clock for exact SelectedAt
+// assertions; these black-box tests instead bracket the process clock around
+// each write — SelectedAt is rendered from State's clock read on the test
+// goroutine inside the call, so monotonic reads taken immediately before and
+// after bound it exactly — or pin a sentinel timestamp through an independent
+// connection (openRawDB) before a swap so a rewrite is observable. The
+// database-wide advisory locks are addressed through a mirrored key mapping,
+// the same self-pinning pattern the dependency-image suite uses.
+package state_test
 
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"relay/internal/state"
 )
 
-// Runtime image selection state — the startup-only runtime base-image pin table.
-// A missing row means UNPINNED: the worker keeps its historical
-// configured base-image behavior. These tests pin the read/compare-and-swap
-// contract the worker's startup read and a future writer rely on against real
-// PostgreSQL, including the schema's own CHECK/PK enforcement and durability
-// across State close/reopen.
-
-// openSelectionState is an ownerless handle on a fresh isolated schema with the
-// clock pinned so SelectedAt assertions are deterministic. The clock is the
-// single timestamp source every State write uses, as in production.
-func openSelectionState(t *testing.T) *State {
+// openSelectionState is an ownerless handle on a fresh isolated schema.
+func openSelectionState(t *testing.T) *state.State {
 	t.Helper()
-	st := openTestState(t)
-	base := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	st.nowFn = func() time.Time { return base }
-	return st
+	return openTestState(t)
 }
 
-func selectionFixture(runtimeID, digest string) RuntimeImageSelection {
-	return RuntimeImageSelection{
+func selectionFixture(runtimeID, digest string) state.RuntimeImageSelection {
+	return state.RuntimeImageSelection{
 		RuntimeID:   runtimeID,
 		SourceImage: "python:3.14-slim",
 		Digest:      digest,
@@ -46,6 +52,44 @@ func validRuntimeDigest(seed byte) string {
 		d += string(hexChars[int((seed+byte(i))%16)])
 	}
 	return d
+}
+
+// requireSelectedAtWithin fails unless SelectedAt (RFC3339, second precision)
+// falls inside the [lo, hi] window the test bracketed around the write call.
+// The rendered value is floored to its second, so lo is floored too: the stored
+// instant is produced by State's clock on this goroutine inside the call under
+// test, and the monotonic reads bracket it exactly.
+func requireSelectedAtWithin(t *testing.T, selectedAt string, lo, hi time.Time) {
+	t.Helper()
+	got, err := time.Parse(time.RFC3339, selectedAt)
+	if err != nil {
+		t.Fatalf("SelectedAt %q: %v", selectedAt, err)
+	}
+	floor, ceiling := lo.UTC().Truncate(time.Second), hi.UTC()
+	if got.Before(floor) || got.After(ceiling) {
+		t.Fatalf("SelectedAt = %v, want within [%v,%v]", got, floor, ceiling)
+	}
+}
+
+// runtimeSelectionLockNamespace mirrors the production high-order advisory-lock
+// key of the per-runtime selection locks: 3 partitions selections from app=1,
+// dependency-image=2, and the schema-init single-bigint lock (see the mirrored
+// namespace-2 constant the dependency-image suite already carries). The probe
+// tests self-pin this mapping: with a wrong namespace or key they observe no
+// lock (or the wrong one) and fail closed.
+const runtimeSelectionLockNamespace int32 = 3
+
+// runtimeSelectionKeyFor replicates the production per-runtime advisory-key
+// mapping (FNV-1a 32 over the runtime ID, the low-order half of the two-int
+// form) so the test can address the exact pg_locks row / try-lock target from
+// an independent connection. It must match state's selection lock key
+// byte-for-byte or the test would probe a non-existent lock — the pg_locks wait
+// observation pins that: with a wrong key the CAS waiter never appears and the
+// test fails closed at its timeout.
+func runtimeSelectionKeyFor(runtimeID string) int32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(runtimeID))
+	return int32(h.Sum32())
 }
 
 // An unpinned runtime is a MISSING row: the startup read on a fresh database is
@@ -66,25 +110,26 @@ func TestReadRuntimeImageSelectionsEmptyMeansUnpinned(t *testing.T) {
 }
 
 // A compare-and-swap against expected generation 0 inserts the FIRST row at
-// generation 1 and stamps the injected clock's instant as SelectedAt.
+// generation 1 and stamps State's clock instant as SelectedAt (bracketed by
+// monotonic reads taken immediately around the call).
 func TestCASInsertsGenerationOneIntoUnpinnedRuntime(t *testing.T) {
 	st := openSelectionState(t)
-	st.nowFn = func() time.Time { return time.Date(2026, 11, 6, 12, 30, 0, 0, time.UTC) }
 
-	// When: the runtime is unpinned and a writer selects a pin (expected 0 = absent).
+	// When: the runtime is unpinned and a writer selects a pin (expected 0 =
+	// absent).
+	before := time.Now()
 	got, err := st.CompareAndSwapRuntimeImageSelection(context.Background(),
 		selectionFixture("python3.14", validRuntimeDigest(1)), 0)
+	after := time.Now()
 
-	// Then: the write wins at generation 1 with the injected clock's timestamp.
+	// Then: the write wins at generation 1 with the write-time timestamp.
 	if err != nil {
 		t.Fatalf("insert at expected generation 0: %v", err)
 	}
 	if got.Generation != 1 {
 		t.Fatalf("returned generation = %d, want 1 (first selection)", got.Generation)
 	}
-	if got.SelectedAt != "2026-11-06T12:30:00Z" {
-		t.Fatalf("SelectedAt = %q, want the injected clock's RFC3339 instant", got.SelectedAt)
-	}
+	requireSelectedAtWithin(t, got.SelectedAt, before, after)
 	if got.RuntimeID != "python3.14" || got.SourceImage != "python:3.14-slim" {
 		t.Fatalf("returned identity = %+v, want the written selection", got)
 	}
@@ -117,7 +162,7 @@ func TestCASAtExpectedZeroConflictsWhenRuntimeAlreadyPinned(t *testing.T) {
 		selectionFixture("python3.14", validRuntimeDigest(2)), 0)
 
 	// Then: the swap conflicts and the original pin is untouched.
-	if !errors.Is(err, ErrRuntimeImageSelectionConflict) {
+	if !errors.Is(err, state.ErrRuntimeImageSelectionConflict) {
 		t.Fatalf("second insert at expected 0 = (%+v, %v), want ErrRuntimeImageSelectionConflict", got, err)
 	}
 	rows, err := st.ReadRuntimeImageSelections(context.Background())
@@ -130,18 +175,29 @@ func TestCASAtExpectedZeroConflictsWhenRuntimeAlreadyPinned(t *testing.T) {
 }
 
 // A positive expected generation updates the row only when it still matches,
-// advancing generation by one and replacing source/digest/selected_at in place.
+// advancing generation by one and replacing source/digest/selected_at in place
+// — the sentinel selection timestamp staged through the independent connection
+// must be rewritten to the swap's own write instant.
 func TestCASUpdatesExpectedGenerationAndAdvancesByOne(t *testing.T) {
-	st := openSelectionState(t)
+	dsn := newTestDSN(t)
+	st := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	if _, err := st.CompareAndSwapRuntimeImageSelection(context.Background(),
 		selectionFixture("python3.14", validRuntimeDigest(1)), 0); err != nil {
 		t.Fatalf("fixture insert: %v", err)
 	}
-	st.nowFn = func() time.Time { return time.Date(2026, 11, 6, 13, 45, 0, 0, time.UTC) }
+	const sentinel = "2000-01-01T00:00:00Z"
+	if _, err := raw.ExecContext(context.Background(),
+		`UPDATE runtime_image_selections SET selected_at = $1 WHERE runtime_id = 'python3.14'`,
+		sentinel); err != nil {
+		t.Fatalf("stage sentinel timestamp: %v", err)
+	}
 
 	// When: the writer swaps the current generation 1 to a new pin.
+	before := time.Now()
 	got, err := st.CompareAndSwapRuntimeImageSelection(context.Background(),
-		RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.15-slim", Digest: validRuntimeDigest(9)}, 1)
+		state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.15-slim", Digest: validRuntimeDigest(9)}, 1)
+	after := time.Now()
 
 	// Then: the row advances to generation 2 and carries the new values.
 	if err != nil {
@@ -157,9 +213,9 @@ func TestCASUpdatesExpectedGenerationAndAdvancesByOne(t *testing.T) {
 	if rows[0] != got {
 		t.Fatalf("persisted row = %+v, want %+v", rows[0], got)
 	}
-	if rows[0].SelectedAt != "2026-11-06T13:45:00Z" {
-		t.Fatalf("SelectedAt after update = %q, want the new write instant", rows[0].SelectedAt)
-	}
+	// The sentinel proves selected_at was rewritten by THIS swap, to an
+	// instant bracketed by the monotonic reads around the call.
+	requireSelectedAtWithin(t, rows[0].SelectedAt, before, after)
 }
 
 // A stale writer whose expected generation no longer matches loses the swap
@@ -181,7 +237,7 @@ func TestCASWithStaleGenerationConflictsWithoutMutatingRow(t *testing.T) {
 		selectionFixture("python3.14", validRuntimeDigest(3)), 1)
 
 	// Then: the swap conflicts and the generation-2 row is unchanged.
-	if !errors.Is(err, ErrRuntimeImageSelectionConflict) {
+	if !errors.Is(err, state.ErrRuntimeImageSelectionConflict) {
 		t.Fatalf("stale swap = (%+v, %v), want ErrRuntimeImageSelectionConflict", got, err)
 	}
 	rows, err := st.ReadRuntimeImageSelections(context.Background())
@@ -202,17 +258,17 @@ func TestCASRejectsInvalidSelectionShapeWithoutPersisting(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		selection RuntimeImageSelection
+		selection state.RuntimeImageSelection
 		expected  int64
 	}{
-		{"empty runtime ID", RuntimeImageSelection{SourceImage: "python:3.14-slim", Digest: valid}, 0},
-		{"empty source image", RuntimeImageSelection{RuntimeID: "python3.14", Digest: valid}, 0},
-		{"digest without sha256: prefix", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid[len("sha256:"):]}, 0},
-		{"short digest", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: "sha256:abcd"}, 0},
-		{"uppercase digest", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: "sha256:" + strings.ToUpper(valid[len("sha256:"):])}, 0},
-		{"non-hex digest", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid[:len(valid)-1] + "g"}, 0},
-		{"empty digest", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim"}, 0},
-		{"negative expected generation", RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid}, -1},
+		{"empty runtime ID", state.RuntimeImageSelection{SourceImage: "python:3.14-slim", Digest: valid}, 0},
+		{"empty source image", state.RuntimeImageSelection{RuntimeID: "python3.14", Digest: valid}, 0},
+		{"digest without sha256: prefix", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid[len("sha256:"):]}, 0},
+		{"short digest", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: "sha256:abcd"}, 0},
+		{"uppercase digest", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: "sha256:" + strings.ToUpper(valid[len("sha256:"):])}, 0},
+		{"non-hex digest", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid[:len(valid)-1] + "g"}, 0},
+		{"empty digest", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim"}, 0},
+		{"negative expected generation", state.RuntimeImageSelection{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: valid}, -1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -220,7 +276,7 @@ func TestCASRejectsInvalidSelectionShapeWithoutPersisting(t *testing.T) {
 			if err == nil {
 				t.Fatalf("accepted invalid selection: %+v", got)
 			}
-			if errors.Is(err, ErrRuntimeImageSelectionConflict) {
+			if errors.Is(err, state.ErrRuntimeImageSelectionConflict) {
 				t.Fatalf("a shape rejection must not be reported as a swap conflict: %v", err)
 			}
 		})
@@ -236,9 +292,11 @@ func TestCASRejectsInvalidSelectionShapeWithoutPersisting(t *testing.T) {
 // The table itself is the last line of defense: its CHECK constraints reject a
 // digest outside the persisted index-digest shape and a non-positive
 // generation, and the runtime_id primary key rejects a second row for one
-// runtime.
+// runtime. The violating DML runs through the independent connection.
 func TestRuntimeImageSelectionsTableEnforcesShape(t *testing.T) {
-	st := openSelectionState(t)
+	dsn := newTestDSN(t)
+	st := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	if _, err := st.CompareAndSwapRuntimeImageSelection(context.Background(),
 		selectionFixture("python3.14", validRuntimeDigest(5)), 0); err != nil {
 		t.Fatalf("fixture insert: %v", err)
@@ -260,7 +318,7 @@ func TestRuntimeImageSelectionsTableEnforcesShape(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := st.db.Exec(tc.dml); err == nil {
+			if _, err := raw.Exec(tc.dml); err == nil {
 				t.Fatal("the table accepted a row violating its constraints")
 			}
 		})
@@ -273,9 +331,8 @@ func TestRuntimeImageSelectionsTableEnforcesShape(t *testing.T) {
 func TestRuntimeImageSelectionsReadSurvivesCloseAndReopen(t *testing.T) {
 	dsn := newTestDSN(t)
 	st := testOpenOrFail(t, dsn)
-	st.nowFn = func() time.Time { return time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC) }
 	// Insert deliberately out of runtime-ID order: the read must sort.
-	for _, sel := range []RuntimeImageSelection{
+	for _, sel := range []state.RuntimeImageSelection{
 		{RuntimeID: "python3.14", SourceImage: "python:3.14-slim", Digest: validRuntimeDigest(1)},
 		{RuntimeID: "nodejs24.x", SourceImage: "node:24-alpine", Digest: validRuntimeDigest(2)},
 	} {
@@ -333,7 +390,7 @@ func TestConcurrentCASAllowsExactlyOneWinnerPerGeneration(t *testing.T) {
 				case err == nil:
 					wins++
 					generation = got.Generation
-				case errors.Is(err, ErrRuntimeImageSelectionConflict):
+				case errors.Is(err, state.ErrRuntimeImageSelectionConflict):
 					conflicts++
 				default:
 					t.Errorf("unexpected database failure: %v", err)
@@ -406,7 +463,7 @@ func TestWithRuntimeImageSelectionLockReportsAbsentAndCurrentSelection(t *testin
 	st := openSelectionState(t)
 	ctx := context.Background()
 	called := false
-	if err := st.WithRuntimeImageSelectionLock(ctx, "python3.14", func(_ context.Context, current *RuntimeImageSelection) error {
+	if err := st.WithRuntimeImageSelectionLock(ctx, "python3.14", func(_ context.Context, current *state.RuntimeImageSelection) error {
 		called = true
 		if current != nil {
 			t.Fatalf("absent runtime selection = %+v, want nil", current)
@@ -425,7 +482,7 @@ func TestWithRuntimeImageSelectionLockReportsAbsentAndCurrentSelection(t *testin
 		t.Fatalf("insert selection: %v", err)
 	}
 	called = false
-	if err := st.WithRuntimeImageSelectionLock(ctx, "python3.14", func(_ context.Context, current *RuntimeImageSelection) error {
+	if err := st.WithRuntimeImageSelectionLock(ctx, "python3.14", func(_ context.Context, current *state.RuntimeImageSelection) error {
 		called = true
 		if current == nil || *current != written {
 			t.Fatalf("locked selection = %+v, want persisted row %+v", current, written)
@@ -445,14 +502,16 @@ func TestWithRuntimeImageSelectionLockReportsAbsentAndCurrentSelection(t *testin
 // publication callback lets it insert generation 1.
 //
 // The runtime ID is unique per test-binary run. PostgreSQL advisory locks are
-// database-wide — newTestDSN's per-test schemas do NOT namespace them — so a
-// fixed ID like "python3.14" makes concurrent test binaries (this package's
-// suite, internal/cli's e2e) contend on one shared key: their waiters would
-// pollute this test's pg_locks observation and foreign holders (including
-// another copy of this test) could delay it. With a run-unique ID, the only
-// possible waiter on the observed key is this test's own CAS.
+// database-wide: the per-test schemas do NOT namespace them — so a fixed ID
+// like "python3.14" makes concurrent test binaries contend on one shared key:
+// their waiters would pollute this test's pg_locks observation and foreign
+// holders (including another copy of this test) could delay it. With a
+// run-unique ID, the only possible waiter on the observed key is this test's
+// own CAS.
 func TestRuntimeImageSelectionLockFencesCASForAbsentRow(t *testing.T) {
-	st := openSelectionState(t)
+	dsn := newTestDSN(t)
+	st := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	ctx := context.Background()
 	runtimeID := "fence-absent-python3.14-" + randHex(t)
 	callbackEntered := make(chan struct{})
@@ -464,7 +523,7 @@ func TestRuntimeImageSelectionLockFencesCASForAbsentRow(t *testing.T) {
 	publicationDone := make(chan error, 1)
 	go func() {
 		publicationDone <- st.WithRuntimeImageSelectionLock(ctx, runtimeID,
-			func(_ context.Context, current *RuntimeImageSelection) error {
+			func(_ context.Context, current *state.RuntimeImageSelection) error {
 				if current != nil {
 					return errors.New("expected absent selection")
 				}
@@ -490,7 +549,7 @@ func TestRuntimeImageSelectionLockFencesCASForAbsentRow(t *testing.T) {
 	// the hot loop hammered the shared database and kept pool connections
 	// churning, which could starve the CAS of its connection before it ever
 	// reached the advisory lock — the waiter then never appeared at all.
-	key := uint32(runtimeSelectionLockKey(runtimeID))
+	key := uint32(runtimeSelectionKeyFor(runtimeID))
 	pollCtx, cancelPoll := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelPoll()
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -503,7 +562,9 @@ func TestRuntimeImageSelectionLockFencesCASForAbsentRow(t *testing.T) {
 			<-casDone
 			t.Fatal("CAS never waited on the publication's advisory lock")
 		case <-ticker.C:
-			err := st.db.QueryRowContext(pollCtx, `
+			// classid 3 is runtimeSelectionLockNamespace (the same literal the
+			// package-local suite pinned); objid is the mirrored key.
+			err := raw.QueryRowContext(pollCtx, `
 				SELECT EXISTS (
 					SELECT 1 FROM pg_locks
 					WHERE locktype = 'advisory' AND NOT granted
@@ -544,14 +605,16 @@ func TestRuntimeImageSelectionLockFencesCASForAbsentRow(t *testing.T) {
 // therefore block another handle's CAS for the same runtime ID (which is also
 // why concurrent tests must use run-unique IDs), rows stay schema-local, and
 // the lock must free the moment the publication callback returns. The held
-// check uses pg_try_advisory_xact_lock — acquire-or-fail instantly, no waiter,
-// no polling, no sleep.
+// check uses pg_try_advisory_xact_lock on an independent connection —
+// acquire-or-fail instantly, no waiter, no polling, no sleep.
 func TestRuntimeImageSelectionLockIsGlobalAcrossHandles(t *testing.T) {
-	st := openSelectionState(t)
+	dsn := newTestDSN(t)
+	st := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	other := openSelectionState(t) // a second schema on the SAME database
 	ctx := context.Background()
 	runtimeID := "global-python3.14-" + randHex(t)
-	key := uint32(runtimeSelectionLockKey(runtimeID))
+	key := runtimeSelectionKeyFor(runtimeID)
 
 	callbackEntered := make(chan struct{})
 	releaseCallback := make(chan struct{})
@@ -561,7 +624,7 @@ func TestRuntimeImageSelectionLockIsGlobalAcrossHandles(t *testing.T) {
 	publicationDone := make(chan error, 1)
 	go func() {
 		publicationDone <- st.WithRuntimeImageSelectionLock(ctx, runtimeID,
-			func(_ context.Context, current *RuntimeImageSelection) error {
+			func(_ context.Context, current *state.RuntimeImageSelection) error {
 				if current != nil {
 					return errors.New("expected absent selection")
 				}
@@ -573,11 +636,11 @@ func TestRuntimeImageSelectionLockIsGlobalAcrossHandles(t *testing.T) {
 	<-callbackEntered
 
 	// While the publication callback is open, the transaction advisory lock is
-	// held database-wide: an independent handle's instant try-acquire fails.
+	// held database-wide: an independent connection's instant try-acquire fails.
 	var acquired bool
-	if err := other.db.QueryRowContext(ctx,
+	if err := raw.QueryRowContext(ctx,
 		`SELECT pg_try_advisory_xact_lock($1, $2)`,
-		runtimeSelectionLockNamespace, int32(key)).Scan(&acquired); err != nil {
+		runtimeSelectionLockNamespace, key).Scan(&acquired); err != nil {
 		t.Fatalf("try-acquire while publication holds the lock: %v", err)
 	}
 	if acquired {
@@ -589,8 +652,8 @@ func TestRuntimeImageSelectionLockIsGlobalAcrossHandles(t *testing.T) {
 		t.Fatalf("publication lock callback: %v", err)
 	}
 
-	// And: the free lock is acquirable by the other handle — its CAS for the
-	// same runtime ID inserts generation 1 in ITS schema while the original
+	// And: the free lock is acquirable — the other handle's CAS for the same
+	// runtime ID inserts generation 1 in ITS schema while the original
 	// handle still sees no row (locks are shared, rows are schema-local).
 	if _, err := other.CompareAndSwapRuntimeImageSelection(ctx,
 		selectionFixture(runtimeID, validRuntimeDigest(13)), 0); err != nil {
@@ -605,19 +668,25 @@ func TestRuntimeImageSelectionLockIsGlobalAcrossHandles(t *testing.T) {
 	}
 }
 
-// The database schema init is idempotent: re-running it on an existing database
-// does not disturb the runtime_image_selections table (no error, rows kept).
+// The database schema init is idempotent: running it again on an existing
+// database does not disturb the runtime_image_selections table (no error, rows
+// kept). Black-box, the re-init goes through the public production path: a
+// second Open on the same database re-runs the idempotent initialization with
+// the rows present.
 func TestRuntimeImageSelectionsSchemaInitIsIdempotentWithRows(t *testing.T) {
 	dsn := newTestDSN(t)
 	st := testOpenOrFail(t, dsn)
-	st.nowFn = func() time.Time { return time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC) }
 	if _, err := st.CompareAndSwapRuntimeImageSelection(context.Background(),
 		selectionFixture("python3.15", validRuntimeDigest(8)), 0); err != nil {
 		t.Fatalf("fixture insert: %v", err)
 	}
-	if err := st.initSchema(context.Background()); err != nil {
-		t.Fatalf("idempotent initSchema: %v", err)
+
+	// When: a second handle opens the same database (schema init re-runs).
+	if _, err := testOpen(t, dsn); err != nil {
+		t.Fatalf("idempotent re-open: %v", err)
 	}
+
+	// Then: the row survived the re-initialization.
 	rows, err := st.ReadRuntimeImageSelections(context.Background())
 	if err != nil {
 		t.Fatalf("read after re-init: %v", err)

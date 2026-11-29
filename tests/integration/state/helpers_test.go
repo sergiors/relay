@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -192,6 +193,63 @@ events:
       event_name: [MODIFY]
     timeout: 20s
 `
+
+// tableExists reports whether table is present in the schema db is pinned to.
+func tableExists(t *testing.T, db *sql.DB, table string) bool {
+	t.Helper()
+	var n int
+	err := db.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`, table).Scan(&n)
+	if err != nil {
+		t.Fatalf("check table %s: %v", table, err)
+	}
+	return n > 0
+}
+
+// tableColumnSet returns the set of column names of table using a zero-row
+// SELECT through an independent connection, so tests can pin the current
+// schema shape without a production schema-introspection helper.
+func tableColumnSet(t *testing.T, db *sql.DB, table string) map[string]bool {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(), "SELECT * FROM "+table+" LIMIT 0")
+	if err != nil {
+		t.Fatalf("read %s columns: %v", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("columns of %s: %v", table, err)
+	}
+	set := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		set[col] = true
+	}
+	return set
+}
+
+// captureStateLogger opens a state handle on a fresh isolated schema whose
+// debug log output lands in a testutil.SyncBuffer, for tests that assert no
+// lock/serialize error surfaced under concurrency.
+func captureStateLogger(t *testing.T) (*state.State, *testutil.SyncBuffer) {
+	t.Helper()
+	st := openTestStateOn(t, newTestDSN(t))
+	buf := &testutil.SyncBuffer{}
+	st.SetLogger(slog.New(slog.NewTextHandler(buf, nil)))
+	return st, buf
+}
+
+// assertNoBusy fails the test if the captured log contains any lock/serialize
+// error: PostgreSQL's "deadlock detected" or "could not serialize access due to
+// concurrent update" must never surface from Relay's short writes.
+func assertNoBusy(t *testing.T, buf *testutil.SyncBuffer) {
+	t.Helper()
+	s := buf.String()
+	for _, bad := range []string{"could not serialize", "deadlock detected"} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("lock/serialize error %q surfaced under concurrency:\n%s", bad, s)
+		}
+	}
+}
 
 // statusEvent is one observer notification.
 type statusEvent struct {

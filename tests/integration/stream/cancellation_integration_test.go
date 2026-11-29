@@ -5,9 +5,10 @@
 // must not be ACKed or dead-lettered, a pre-claim cancellation must not spend a
 // handler attempt, and a post-claim cancellation must leave a recoverable
 // running marker (not a retry or exhaustion) so a later delivery completes the
-// invocation. It requires Redis at REDIS_TEST_ADDR (default localhost:6379),
-// matching the other stream integration tests.
-package stream
+// invocation. Everything is observed through the exported Consumer/Invocation
+// state API and an independent Redis view of the real server (REDIS_TEST_ADDR,
+// default localhost:6379).
+package stream_test
 
 import (
 	"context"
@@ -17,8 +18,16 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/testutil"
+	"relay/internal/stream"
 )
+
+// invocationStateKey mirrors the invocation-state hash key layout
+// ("relay:invocation:<stream>:<group>:<msg>") the harness cleanup already owns
+// in cleanupEnvRedisKeys; the tests need the key to observe the running marker
+// directly on the real server.
+func invocationStateKey(streamName, group, msgID string) string {
+	return "relay:invocation:" + streamName + ":" + group + ":" + msgID
+}
 
 // TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds pins the
 // stream-layer half of F-003: a handler whose delivery is canceled by the worker
@@ -28,11 +37,10 @@ import (
 // it. The message is proven DELIVERED (in the PEL) before shutdown, so the
 // assertion distinguishes it from a still-unread stream entry.
 func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testing.T) {
-	testutil.RequireRedis(t)
 	prefix := fmt.Sprintf("cancel-%d", time.Now().UnixNano())
 	streamName, groupName := prefix+"-stream", prefix+"-group"
 
-	envA := newEnv(t, ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-A"})
+	envA := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-A"})
 	id := envA.xadd(t, `{"cancel":1}`)
 
 	entered := make(chan struct{})
@@ -44,7 +52,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 		// Model the runner's canceled execution: wait for lifecycle cancellation,
 		// then leave the message pending without a retry/exhaustion transition.
 		<-ctx.Done()
-		return ErrInvocationNotEligible
+		return stream.ErrInvocationNotEligible
 	})
 
 	<-entered
@@ -64,7 +72,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 
 	// A fresh consumer in the same group reclaims the now-idle pending message
 	// and completes it.
-	envB := newEnv(t, ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-B"})
+	envB := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-B"})
 	acked := make(chan struct{})
 	envB.start(func(ctx context.Context, msgID string, _ map[string]any) error {
 		if msgID != id {
@@ -89,13 +97,14 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 // leaves the running marker present and PERSISTENT while the message is pending.
 // A later reclaim, once the deadline elapses, claims attempt 2 and completes the
 // invocation — proving the shutdown changed no persisted retry/exhaustion state
-// and lost nothing.
+// and lost nothing. The "running:" marker prefix is the production claim
+// grammar read verbatim off the real hash: the recoverability contract IS that
+// shape (a non-terminal claim), so the test pins it against the server.
 func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
-	testutil.RequireRedis(t)
 	prefix := fmt.Sprintf("claimcancel-%d", time.Now().UnixNano())
 	streamName, groupName := prefix+"-stream", prefix+"-group"
 
-	envA := newEnv(t, ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-A"})
+	envA := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-A"})
 	id := envA.xadd(t, `{"cancel":2}`)
 	key := invocationStateKey(streamName, groupName, id)
 
@@ -104,20 +113,20 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if msgID != id {
 			return nil
 		}
-		p, ok := InvocationStateFrom(ctx)
+		p, ok := stream.InvocationStateFrom(ctx)
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
 		started, claim, _, err := p.TryStart("fn/h", 400*time.Millisecond)
 		if err != nil || !started {
-			return ErrInvocationNotEligible
+			return stream.ErrInvocationNotEligible
 		}
 		_ = claim
 		close(claimed)
 		// Post-claim lifecycle cancellation: the runner's disposition is the
 		// not-eligible signal with NO RecordFailure / MarkExhausted.
 		<-ctx.Done()
-		return ErrInvocationNotEligible
+		return stream.ErrInvocationNotEligible
 	})
 
 	<-claimed
@@ -149,7 +158,7 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 	}
 
 	// A fresh consumer reclaims after the deadline: attempt 2 runs and completes.
-	envB := newEnv(t, ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-B"})
+	envB := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-B"})
 	var (
 		mu       sync.Mutex
 		attempts []int
@@ -159,7 +168,7 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if msgID != id {
 			return nil
 		}
-		p, ok := InvocationStateFrom(ctx)
+		p, ok := stream.InvocationStateFrom(ctx)
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
@@ -170,10 +179,10 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if !started {
 			// Still protected by the 400ms running deadline: stay pending and
 			// let a later reclaim retry.
-			return ErrInvocationNotEligible
+			return stream.ErrInvocationNotEligible
 		}
 		if !p.MarkComplete("fn/h", claim) {
-			return ErrInvocationNotEligible
+			return stream.ErrInvocationNotEligible
 		}
 		mu.Lock()
 		attempts = append(attempts, claim.Attempt)

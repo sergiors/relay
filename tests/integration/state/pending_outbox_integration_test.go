@@ -1,25 +1,53 @@
 //go:build integration
 
-package state
+// This file pins the durable schedule-publication outbox contract through the
+// exported State API on schema-isolated PostgreSQL: idempotent persistence,
+// lease claims with fencing tokens, corrupt-payload retention, the exact
+// retention-deadline semantics, bounded expiration cleanup, crash/reopen
+// durability, and the read-only outbox aggregate. Where the package-local
+// suite injected the State clock (a private seam), the black-box tests instead
+// bracket the process clock around the call under test — the State clock is
+// read on the test goroutine inside the call, so same-goroutine monotonic
+// reads taken immediately before and after bracket it exactly — or stage the
+// retention deadline through an independent connection on the same schema.
+// The observable guarantees are unchanged.
+package state_test
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"relay/internal/state"
+	"relay/internal/testutil"
 )
 
 // pendingOcc builds a deterministic pending record with the given id.
-func pendingOcc(id string, due time.Time) PendingOccurrence {
-	return PendingOccurrence{
+func pendingOcc(id string, due time.Time) state.PendingOccurrence {
+	return state.PendingOccurrence{
 		ID:          id,
 		App:         "app-" + id,
 		Schedule:    "sched-" + id,
 		Handler:     "jobs." + id,
 		ScheduledAt: time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC),
 		NextAttempt: due,
+	}
+}
+
+// stagePendingExpiry pins a row's retention deadline directly through the
+// independent schema connection, so boundary tests choose the deadline
+// deterministically instead of injecting the State clock (no exported seam
+// exposes it).
+func stagePendingExpiry(t *testing.T, db *sql.DB, id string, expires time.Time) {
+	t.Helper()
+	if _, err := db.ExecContext(context.Background(),
+		`UPDATE schedule_pending SET expires_at_ms = $1 WHERE id = $2`,
+		expires.UnixMilli(), id); err != nil {
+		t.Fatalf("stage expiry of %s: %v", id, err)
 	}
 }
 
@@ -120,16 +148,16 @@ func TestPendingOccurrenceClaimRespectsDueAndLease(t *testing.T) {
 }
 
 // TestNextPendingDue pins the wake computation: the earliest MAX(next, lease)
-// across rows, and ok=false on an empty outbox.
+// across rows, and ok=false on an empty outbox. The reference instant is the
+// caller's argument (NextPendingDue reads no clock of its own).
 func TestNextPendingDue(t *testing.T) {
 	ctx := context.Background()
 	c := openTestState(t)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	c.nowFn = func() time.Time { return now }
 	if _, ok, err := c.NextPendingDue(ctx, now); err != nil || ok {
 		t.Fatalf("empty NextPendingDue = (ok %v, err %v), want (false,nil)", ok, err)
 	}
-	for _, p := range []PendingOccurrence{
+	for _, p := range []state.PendingOccurrence{
 		pendingOcc("a", now.Add(10*time.Minute)),
 		pendingOcc("b", now.Add(2*time.Minute)),
 		pendingOcc("c", now.Add(5*time.Minute)),
@@ -152,19 +180,21 @@ func TestNextPendingDue(t *testing.T) {
 // after its retention deadline must yield the deadline as its wake instant, so
 // the worker wakes at expiry and removes the row promptly instead of sleeping
 // past the exact 7-day limit. At the deadline the row is excluded from the
-// wake computation and the bounded cleanup deletes it.
+// wake computation and the bounded cleanup deletes it. All reference instants
+// are caller arguments or staged columns, so no clock injection is needed.
 func TestNextPendingDueReturnsExpiryWhenBackoffOutlivesRetention(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	c.nowFn = func() time.Time { return now }
 	if _, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now.Add(-time.Minute))); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	// The retention deadline expires shortly; the retry is rescheduled well past
 	// it (a backoff that would outlive retention).
 	expiry := now.Add(2 * time.Minute)
-	if _, err := c.db.ExecContext(ctx,
+	if _, err := raw.ExecContext(ctx,
 		`UPDATE schedule_pending SET expires_at_ms = $1, next_attempt_ms = $2 WHERE id = 'a'`,
 		expiry.UnixMilli(), now.Add(30*time.Minute).UnixMilli()); err != nil {
 		t.Fatalf("stage row: %v", err)
@@ -189,7 +219,7 @@ func TestNextPendingDueReturnsExpiryWhenBackoffOutlivesRetention(t *testing.T) {
 		t.Fatalf("ExpirePendingOccurrences = (%d,%v), want (1,nil)", n, err)
 	}
 	var remaining int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_pending WHERE id = 'a'`).Scan(&remaining); err != nil {
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_pending WHERE id = 'a'`).Scan(&remaining); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if remaining != 0 {
@@ -203,7 +233,7 @@ func TestNextPendingDueReturnsExpiryWhenBackoffOutlivesRetention(t *testing.T) {
 // surfaces.
 func TestPendingOccurrenceConcurrentClaimsAreDisjoint(t *testing.T) {
 	ctx := context.Background()
-	c, buf := captureLogger(t)
+	c, buf := captureStateLogger(t)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
 
 	const n = 40
@@ -264,7 +294,7 @@ func TestPendingOccurrenceConcurrentClaimsAreDisjoint(t *testing.T) {
 
 // TestPendingOccurrenceSurvivesReopen pins the crash/reopen contract: a record
 // persisted before Close is still claimable and retriable after reopening the
-// same file.
+// same schema-pinned database.
 func TestPendingOccurrenceSurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := newTestDSN(t)
@@ -304,11 +334,14 @@ func TestPendingOccurrenceSurvivesReopen(t *testing.T) {
 // due index), that the outbox is its own table, and that no execution/history
 // table is introduced: the state DB stays a view, not an execution source.
 func TestPendingOccurrenceSchemaAndNoHistoryTable(t *testing.T) {
-	c := openTestState(t)
-	if !tableExists(t, c, "schedule_pending") {
+	dsn := newTestDSN(t)
+	// The handle's Open initializes the schema this test inspects.
+	openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
+	if !tableExists(t, raw, "schedule_pending") {
 		t.Fatal("schedule_pending table must exist")
 	}
-	cols := tableColumnSet(t, c, "schedule_pending")
+	cols := tableColumnSet(t, raw, "schedule_pending")
 	for _, want := range []string{"id", "data", "attempts", "next_attempt_ms", "lease_until_ms", "expires_at_ms", "claim_token"} {
 		if !cols[want] {
 			t.Errorf("schedule_pending missing column %q: %v", want, cols)
@@ -325,7 +358,7 @@ func TestPendingOccurrenceSchemaAndNoHistoryTable(t *testing.T) {
 	}
 	// The due index lives in pg_indexes (not a table).
 	var idx int
-	if err := c.db.QueryRowContext(context.Background(),
+	if err := raw.QueryRowContext(context.Background(),
 		`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'schedule_pending_due'`).Scan(&idx); err != nil {
 		t.Fatalf("check index: %v", err)
 	}
@@ -333,7 +366,7 @@ func TestPendingOccurrenceSchemaAndNoHistoryTable(t *testing.T) {
 		t.Error("schedule_pending_due index must exist")
 	}
 	for _, table := range []string{"schedule_history", "schedule_outbox_events", "executions"} {
-		if tableExists(t, c, table) {
+		if tableExists(t, raw, table) {
 			t.Fatalf("unexpected history/execution table %q must not exist", table)
 		}
 	}
@@ -344,7 +377,9 @@ func TestPendingOccurrenceSchemaAndNoHistoryTable(t *testing.T) {
 // columns) and that it is valid JSON rendering back the exact occurrence.
 func TestPendingOccurrenceDataColumnHoldsIntent(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	o := pendingOcc("a", time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC))
 	if _, err := c.SavePendingOccurrence(ctx, o); err != nil {
 		t.Fatalf("save: %v", err)
@@ -353,9 +388,12 @@ func TestPendingOccurrenceDataColumnHoldsIntent(t *testing.T) {
 		payload string
 		typ     string
 	)
-	if err := c.db.QueryRowContext(ctx,
+	if err := raw.QueryRowContext(ctx,
 		`SELECT data::text, jsonb_typeof(data) FROM schedule_pending WHERE id = $1`, o.ID).Scan(&payload, &typ); err != nil {
 		t.Fatalf("read data: %v", err)
+	}
+	if typ != "object" {
+		t.Fatalf("jsonb_typeof(data) = %q, want object", typ)
 	}
 	for _, want := range []string{`"app": "app-a"`, `"schedule": "sched-a"`, `"handler": "jobs.a"`, `"scheduled_at": "2026-07-01T08:00:00Z"`} {
 		if !strings.Contains(payload, want) {
@@ -371,21 +409,23 @@ func TestPendingOccurrenceDataColumnHoldsIntent(t *testing.T) {
 // sibling in the same batch is returned normally.
 func TestPendingOccurrenceCorruptPayloadRetained(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
 
 	// One valid record and two corrupt ones, all due now.
 	if _, err := c.SavePendingOccurrence(ctx, pendingOcc("good", now.Add(-time.Minute))); err != nil {
 		t.Fatalf("save good: %v", err)
 	}
-	if _, err := c.db.ExecContext(ctx,
+	if _, err := raw.ExecContext(ctx,
 		`INSERT INTO schedule_pending (id, data, attempts, next_attempt_ms, lease_until_ms, expires_at_ms)
-		 VALUES ('garbage', $1, 0, 0, 0, $2)`, `"not-json"`, now.Add(PendingRetention).UnixMilli()); err != nil {
+		 VALUES ('garbage', $1, 0, 0, 0, $2)`, `"not-json"`, now.Add(state.PendingRetention).UnixMilli()); err != nil {
 		t.Fatalf("insert garbage: %v", err)
 	}
-	if _, err := c.db.ExecContext(ctx,
+	if _, err := raw.ExecContext(ctx,
 		`INSERT INTO schedule_pending (id, data, attempts, next_attempt_ms, lease_until_ms, expires_at_ms)
-		 VALUES ('incomplete', $1, 0, 0, 0, $2)`, `{"app":"x"}`, now.Add(PendingRetention).UnixMilli()); err != nil {
+		 VALUES ('incomplete', $1, 0, 0, 0, $2)`, `{"app":"x"}`, now.Add(state.PendingRetention).UnixMilli()); err != nil {
 		t.Fatalf("insert incomplete: %v", err)
 	}
 
@@ -396,7 +436,7 @@ func TestPendingOccurrenceCorruptPayloadRetained(t *testing.T) {
 	if len(claimed) != 3 {
 		t.Fatalf("claimed = %d, want 3 (valid + two corrupt surfaced)", len(claimed))
 	}
-	byID := map[string]PendingOccurrence{}
+	byID := map[string]state.PendingOccurrence{}
 	for _, p := range claimed {
 		byID[p.ID] = p
 	}
@@ -418,7 +458,7 @@ func TestPendingOccurrenceCorruptPayloadRetained(t *testing.T) {
 	}
 	// The corrupt rows are retained (still present).
 	var n int
-	if err := c.db.QueryRowContext(ctx,
+	if err := raw.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schedule_pending WHERE id IN ('garbage','incomplete')`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
@@ -433,11 +473,13 @@ func TestPendingOccurrenceCorruptPayloadRetained(t *testing.T) {
 // so a decode failure never mutates or deletes the durable row.
 func TestPendingOccurrenceCorruptPayloadNeverDeletedByReschedule(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	if _, err := c.db.ExecContext(ctx,
+	if _, err := raw.ExecContext(ctx,
 		`INSERT INTO schedule_pending (id, data, attempts, next_attempt_ms, lease_until_ms, expires_at_ms)
-		 VALUES ('bad', $1, 3, 0, 0, $2)`, `"corrupt"`, now.Add(PendingRetention).UnixMilli()); err != nil {
+		 VALUES ('bad', $1, 3, 0, 0, $2)`, `"corrupt"`, now.Add(state.PendingRetention).UnixMilli()); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 	// A claim surfaces it with DecodeErr and does not reset its attempts.
@@ -453,7 +495,7 @@ func TestPendingOccurrenceCorruptPayloadNeverDeletedByReschedule(t *testing.T) {
 		t.Fatalf("reschedule: %v", err)
 	}
 	var attempts int
-	if err := c.db.QueryRowContext(ctx,
+	if err := raw.QueryRowContext(ctx,
 		`SELECT attempts FROM schedule_pending WHERE id = 'bad'`).Scan(&attempts); err != nil {
 		t.Fatalf("read attempts: %v", err)
 	}
@@ -472,7 +514,7 @@ func TestPendingOccurrenceWriteErrorIsNonFatal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	c.SetLogger(slog.New(slog.NewTextHandler(&testSyncBuffer{}, nil)))
+	c.SetLogger(testutil.DiscardLogger())
 	if err := c.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -485,7 +527,7 @@ func TestPendingOccurrenceWriteErrorIsNonFatal(t *testing.T) {
 }
 
 // ids extracts the IDs of claimed records for readable failures.
-func ids(ps []PendingOccurrence) string {
+func ids(ps []state.PendingOccurrence) string {
 	parts := make([]string, len(ps))
 	for i, p := range ps {
 		parts[i] = p.ID
@@ -493,12 +535,12 @@ func ids(ps []PendingOccurrence) string {
 	return strings.Join(parts, ",")
 }
 
-// TestPendingOccurrenceConcurrentPersistIsUnique is requirement E's deterministic
-// state test: multiple goroutines concurrently persist the SAME occurrence ID,
-// split across TWO separately opened State handles to the same database file (so
-// the uniqueness is enforced by the DB primary key across handles, not by a
-// single in-process pool). A start barrier releases all writers at once, and the
-// test asserts:
+// TestPendingOccurrenceConcurrentPersistIsUnique is the deterministic state
+// test for unique persistence: multiple goroutines concurrently persist the
+// SAME occurrence ID, split across TWO separately opened State handles to the
+// same schema-pinned database (so the uniqueness is enforced by the DB primary
+// key across handles, not by a single in-process pool). A start barrier
+// releases all writers at once, and the test asserts:
 //   - every SavePendingOccurrence returns no error;
 //   - exactly ONE call reports inserted=true;
 //   - exactly one row exists, carrying the complete immutable intent;
@@ -511,8 +553,8 @@ func TestPendingOccurrenceConcurrentPersistIsUnique(t *testing.T) {
 	path := newTestDSN(t)
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
 
-	// Two independent handles to the SAME file, modeling two processes/retriers
-	// racing the same occurrence.
+	// Two independent handles to the SAME database, modeling two
+	// processes/retriers racing the same occurrence.
 	c1, err := testOpen(t, path)
 	if err != nil {
 		t.Fatalf("open c1: %v", err)
@@ -523,9 +565,11 @@ func TestPendingOccurrenceConcurrentPersistIsUnique(t *testing.T) {
 		t.Fatalf("open c2: %v", err)
 	}
 	defer c2.Close()
-	buf := &testSyncBuffer{}
-	c1.SetLogger(slog.New(slog.NewTextHandler(buf, nil)))
-	c2.SetLogger(slog.New(slog.NewTextHandler(buf, nil)))
+	raw := openRawDB(t, path)
+	buf := &testutil.SyncBuffer{}
+	logger := slog.New(slog.NewTextHandler(buf, nil))
+	c1.SetLogger(logger)
+	c2.SetLogger(logger)
 
 	const writers = 16
 	// The occurrence persisted by every writer is identical: the same ID with
@@ -573,7 +617,7 @@ func TestPendingOccurrenceConcurrentPersistIsUnique(t *testing.T) {
 
 	// Exactly one row exists and carries the complete, immutable intent.
 	var rows int
-	if err := c1.db.QueryRowContext(ctx,
+	if err := raw.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM schedule_pending WHERE id = $1`, occ.ID).Scan(&rows); err != nil {
 		t.Fatalf("count rows: %v", err)
 	}
@@ -606,73 +650,78 @@ func TestPendingOccurrenceConcurrentPersistIsUnique(t *testing.T) {
 }
 
 // TestPendingOccurrenceExpiryExactAndNotRefreshed pins the retention contract:
-// the first insert stamps expires_at_ms = now + PendingRetention, a re-save of
-// the same ID does NOT refresh it, and a reschedule does NOT change it.
+// the first insert stamps expires_at_ms = now + PendingRetention (bracketed
+// exactly by monotonic reads taken immediately around the call — the State
+// clock is read inside Save on this goroutine), a re-save of the same ID does
+// NOT refresh it, and a reschedule does NOT change it. The latter two compare
+// the exact stored millisecond value, so ANY refresh — even one measured on a
+// barely-advanced clock — fails the assertion.
 func TestPendingOccurrenceExpiryExactAndNotRefreshed(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	c := openTestState(t)
-	c.nowFn = func() time.Time { return now }
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 
-	if _, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now)); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	wantExpiry := now.Add(PendingRetention)
-
-	var stored int64
-	if err := c.db.QueryRowContext(ctx,
-		`SELECT expires_at_ms FROM schedule_pending WHERE id = 'a'`).Scan(&stored); err != nil {
-		t.Fatalf("read expiry: %v", err)
-	}
-	if stored != wantExpiry.UnixMilli() {
-		t.Fatalf("expires_at_ms = %d, want %d (first insert + 7d)", stored, wantExpiry.UnixMilli())
+	readExpiry := func() int64 {
+		t.Helper()
+		var stored int64
+		if err := raw.QueryRowContext(ctx,
+			`SELECT expires_at_ms FROM schedule_pending WHERE id = 'a'`).Scan(&stored); err != nil {
+			t.Fatalf("read expiry: %v", err)
+		}
+		return stored
 	}
 
-	// Re-saving under a LATER clock must not extend the deadline: the row exists,
-	// so ON CONFLICT DO NOTHING leaves expires_at_ms untouched.
-	c.nowFn = func() time.Time { return now.Add(3 * 24 * time.Hour) }
-	inserted, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now))
-	if err != nil || inserted {
+	before := time.Now()
+	if inserted, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now)); err != nil || !inserted {
+		t.Fatalf("save = (%v,%v), want (true,nil)", inserted, err)
+	}
+	after := time.Now()
+	stored := readExpiry()
+	lo, hi := before.Add(state.PendingRetention).UnixMilli(), after.Add(state.PendingRetention).UnixMilli()
+	if stored < lo || stored > hi {
+		t.Fatalf("expires_at_ms = %d, want within [%d,%d] (first insert + 7d)", stored, lo, hi)
+	}
+
+	// Re-saving the same ID must not extend the deadline: the row exists, so
+	// the idempotent insert leaves expires_at_ms untouched.
+	if inserted, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now)); err != nil || inserted {
 		t.Fatalf("re-save = (%v,%v), want (false,nil)", inserted, err)
 	}
-	if err := c.db.QueryRowContext(ctx,
-		`SELECT expires_at_ms FROM schedule_pending WHERE id = 'a'`).Scan(&stored); err != nil {
-		t.Fatalf("read expiry: %v", err)
-	}
-	if stored != wantExpiry.UnixMilli() {
-		t.Fatalf("expires_at_ms after re-save = %d, want %d (never refreshed)", stored, wantExpiry.UnixMilli())
+	if got := readExpiry(); got != stored {
+		t.Fatalf("expires_at_ms after re-save = %d, want %d (never refreshed)", got, stored)
 	}
 
 	// A reschedule (the failure path) advances attempts/next_attempt only.
 	if err := c.ReschedulePendingOccurrence(ctx, "a", 0, now.Add(time.Minute)); err != nil {
 		t.Fatalf("reschedule: %v", err)
 	}
-	if err := c.db.QueryRowContext(ctx,
-		`SELECT expires_at_ms FROM schedule_pending WHERE id = 'a'`).Scan(&stored); err != nil {
-		t.Fatalf("read expiry: %v", err)
-	}
-	if stored != wantExpiry.UnixMilli() {
-		t.Fatalf("expires_at_ms after reschedule = %d, want %d (reschedule never changes expiry)", stored, wantExpiry.UnixMilli())
+	if got := readExpiry(); got != stored {
+		t.Fatalf("expires_at_ms after reschedule = %d, want %d (reschedule never changes expiry)", got, stored)
 	}
 }
 
 // TestPendingOccurrenceExpiryBoundaryAndClaimExclusion pins the expiry boundary:
 // a record is expired once now >= expires_at_ms (so at exactly the deadline it is
 // expired, and one millisecond before it is not), and an expired record is never
-// claimed. A fresh record is used per boundary so a prior claim's lease cannot
-// mask the expiry decision.
+// claimed. A fresh record is staged per boundary so a prior claim's lease cannot
+// mask the expiry decision. The deadline is staged through the independent
+// connection and every comparison uses the caller's reference instant.
 func TestPendingOccurrenceExpiryBoundaryAndClaimExclusion(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	c := openTestState(t)
-	c.nowFn = func() time.Time { return now }
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
+	expiry := now.Add(state.PendingRetention)
 	save := func() {
 		t.Helper()
 		if _, err := c.SavePendingOccurrence(ctx, pendingOcc("a", now.Add(-time.Minute))); err != nil {
 			t.Fatalf("save: %v", err)
 		}
+		stagePendingExpiry(t, raw, "a", expiry)
 	}
-	expiry := now.Add(PendingRetention)
 
 	// One millisecond before the deadline the record is claimable.
 	save()
@@ -706,7 +755,9 @@ func TestPendingOccurrenceExpiryBoundaryAndClaimExclusion(t *testing.T) {
 func TestExpirePendingOccurrencesBoundedAndExcludesLive(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	// Three already-expired rows and one live row. The expired rows are inserted
 	// with an explicit already-past expiry.
 	for _, id := range []string{"e1", "e2", "e3"} {
@@ -719,7 +770,7 @@ func TestExpirePendingOccurrencesBoundedAndExcludesLive(t *testing.T) {
 		t.Fatalf("save live: %v", err)
 	}
 	// Force the three to be already expired (the insert stamped +7d).
-	if _, err := c.db.ExecContext(ctx,
+	if _, err := raw.ExecContext(ctx,
 		`UPDATE schedule_pending SET expires_at_ms = $1 WHERE id IN ('e1','e2','e3')`,
 		now.Add(-time.Millisecond).UnixMilli()); err != nil {
 		t.Fatalf("expire rows: %v", err)
@@ -747,7 +798,7 @@ func TestExpirePendingOccurrencesBoundedAndExcludesLive(t *testing.T) {
 		t.Fatalf("third expire = %d, want 0 (only live remains)", n)
 	}
 	var live int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_pending WHERE id = 'live'`).Scan(&live); err != nil {
+	if err := raw.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_pending WHERE id = 'live'`).Scan(&live); err != nil {
 		t.Fatalf("count live: %v", err)
 	}
 	if live != 1 {
@@ -757,8 +808,10 @@ func TestExpirePendingOccurrencesBoundedAndExcludesLive(t *testing.T) {
 
 // TestPendingOccurrenceExpirySurvivesReopen pins the crash/restart contract: a
 // record inside its retention window is still claimable after reopening the same
-// file, and its deadline is preserved; a record whose deadline passed while the
-// process was down is excluded from claims and removed by cleanup after reopen.
+// schema-pinned database, and its deadline is preserved; a record whose deadline
+// passed while the process was down is excluded from claims and removed by
+// cleanup after reopen. Both deadlines are staged explicitly so the test never
+// depends on the wall clock.
 func TestPendingOccurrenceExpirySurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := newTestDSN(t)
@@ -768,20 +821,17 @@ func TestPendingOccurrenceExpirySurvivesReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	c1.nowFn = func() time.Time { return now }
+	raw := openRawDB(t, path)
 	if _, err := c1.SavePendingOccurrence(ctx, pendingOcc("inside", now.Add(-time.Minute))); err != nil {
 		t.Fatalf("save inside: %v", err)
 	}
 	if _, err := c1.SavePendingOccurrence(ctx, pendingOcc("outside", now.Add(-time.Minute))); err != nil {
 		t.Fatalf("save outside: %v", err)
 	}
-	// "outside" expires just after the restart instant; "inside" stays live for
-	// the whole 7-day window.
-	if _, err := c1.db.ExecContext(ctx,
-		`UPDATE schedule_pending SET expires_at_ms = $1 WHERE id = 'outside'`,
-		now.Add(2*time.Hour).UnixMilli()); err != nil {
-		t.Fatalf("set outside expiry: %v", err)
-	}
+	// "inside" stays live for the whole 7-day window; "outside" expires just
+	// after the restart instant.
+	stagePendingExpiry(t, raw, "inside", now.Add(state.PendingRetention))
+	stagePendingExpiry(t, raw, "outside", now.Add(2*time.Hour))
 	if err := c1.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -821,10 +871,16 @@ func TestPendingOccurrenceExpirySurvivesReopen(t *testing.T) {
 // and the age is derived from the OLDEST row's first-insert instant (its
 // retention deadline minus the retention window), never from its scheduled
 // instant or retry deadline; resolving the oldest row advances the age to the
-// next oldest.
+// next oldest. The retention deadlines staged here encode exactly the
+// first-insert instants the package-local suite stamped with its injected
+// clock, and each age assertion brackets the aggregate's internal clock read
+// (a monotonic read on this goroutine taken immediately before and after the
+// call), so the derivation is pinned without a private clock seam.
 func TestPendingOutboxStatsDepthAndOldestAge(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	base := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
 
 	stats, err := c.PendingOutboxStats(ctx)
@@ -839,25 +895,32 @@ func TestPendingOutboxStatsDepthAndOldestAge(t *testing.T) {
 	// instant to prove the age is NOT derived from scheduled_at.
 	a := pendingOcc("a", base)
 	a.ScheduledAt = base.Add(-10 * 24 * time.Hour)
-	c.nowFn = func() time.Time { return base }
 	if _, err := c.SavePendingOccurrence(ctx, a); err != nil {
 		t.Fatalf("save a: %v", err)
 	}
-	c.nowFn = func() time.Time { return base.Add(time.Hour) }
 	if _, err := c.SavePendingOccurrence(ctx, pendingOcc("b", base)); err != nil {
 		t.Fatalf("save b: %v", err)
 	}
+	// Encode the first-insert instants: a at base, b one hour later — exactly
+	// what the injected clock stamped in the package-local suite.
+	stagePendingExpiry(t, raw, "a", base.Add(state.PendingRetention))
+	stagePendingExpiry(t, raw, "b", base.Add(time.Hour).Add(state.PendingRetention))
 
-	c.nowFn = func() time.Time { return base.Add(2 * time.Hour) }
+	before := time.Now()
 	stats, err = c.PendingOutboxStats(ctx)
 	if err != nil {
 		t.Fatalf("stats: %v", err)
 	}
+	after := time.Now()
 	if stats.Depth != 2 {
 		t.Fatalf("depth = %d, want 2", stats.Depth)
 	}
-	if stats.OldestAge != 2*time.Hour {
-		t.Fatalf("oldest age = %v, want 2h (from a's insert instant, not scheduled_at)", stats.OldestAge)
+	// OldestAge = (aggregate's clock read) − base; the read happens inside the
+	// call on this goroutine, so the monotonic bracket is exact. A scheduled_at
+	// derivation would be a full 10 days larger — far outside the bracket.
+	if lo, hi := before.Sub(base), after.Sub(base); stats.OldestAge < lo || stats.OldestAge > hi {
+		t.Fatalf("oldest age = %v, want within [%v,%v] (from a's insert instant, not scheduled_at)",
+			stats.OldestAge, lo, hi)
 	}
 
 	// Resolving the oldest record lowers the depth and advances the age to b's
@@ -865,19 +928,26 @@ func TestPendingOutboxStatsDepthAndOldestAge(t *testing.T) {
 	if err := c.DeletePendingOccurrence(ctx, "a"); err != nil {
 		t.Fatalf("delete a: %v", err)
 	}
+	before = time.Now()
 	stats, err = c.PendingOutboxStats(ctx)
 	if err != nil {
 		t.Fatalf("stats after resolve: %v", err)
 	}
-	if stats.Depth != 1 || stats.OldestAge != time.Hour {
-		t.Fatalf("stats after resolve = %+v, want depth 1 age 1h", stats)
+	after = time.Now()
+	if stats.Depth != 1 {
+		t.Fatalf("depth after resolve = %d, want 1", stats.Depth)
+	}
+	next := base.Add(time.Hour)
+	if lo, hi := before.Sub(next), after.Sub(next); stats.OldestAge < lo || stats.OldestAge > hi {
+		t.Fatalf("oldest age after resolve = %v, want within [%v,%v] (b's insert instant)",
+			stats.OldestAge, lo, hi)
 	}
 }
 
 // TestPendingOutboxStatsErrorIsNonFatalAndNonMutating pins the read-only
 // contract: a closed DB surfaces an error (never a panic) and the failed
 // aggregate query leaves the outbox rows untouched, verified by reopening the
-// same database.
+// same schema-pinned database.
 func TestPendingOutboxStatsErrorIsNonFatalAndNonMutating(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)
@@ -886,7 +956,6 @@ func TestPendingOutboxStatsErrorIsNonFatalAndNonMutating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	c.nowFn = func() time.Time { return base }
 	if _, err := c.SavePendingOccurrence(ctx, pendingOcc("a", base)); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -904,7 +973,6 @@ func TestPendingOutboxStatsErrorIsNonFatalAndNonMutating(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer c2.Close()
-	c2.nowFn = func() time.Time { return base }
 	stats, err := c2.PendingOutboxStats(ctx)
 	if err != nil {
 		t.Fatalf("stats after reopen: %v", err)

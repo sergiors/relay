@@ -6,17 +6,22 @@
 // claimant's row, admin removal and retention preserve an active claim, and
 // lease expiry (test-time short leases, never the 10m production value) is the
 // recovery path. Real PostgreSQL is required so the row-lock serialization and
-// the database-time lease comparison are exercised, not simulated.
-package state
+// the database-time lease comparison are exercised, not simulated. Raw row
+// inspection and the external locking transaction run through an independent
+// connection on the same schema-pinned database (openRawDB); every admission
+// decision itself goes through the exported State API.
+package state_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"relay/internal/dlq"
+	"relay/internal/state"
 )
 
 // shortLease is the test-time lease used where the tests must observe expiry
@@ -25,7 +30,7 @@ const shortLease = 40 * time.Millisecond
 
 // claimFixture persists one settled, replayable entry and returns it: exactly
 // the fixture state `relay dlq replay`'s claim requires.
-func claimFixture(t *testing.T, c *State, msgID, invocation string) dlq.Entry {
+func claimFixture(t *testing.T, c *state.State, msgID, invocation string) dlq.Entry {
 	t.Helper()
 	ctx := context.Background()
 	deliveryID := dlq.NewDeliveryID("events-test", "relay-test", msgID)
@@ -39,12 +44,12 @@ func claimFixture(t *testing.T, c *State, msgID, invocation string) dlq.Entry {
 	return entry
 }
 
-// claimRowOf reads one entry's raw replay-claim columns, so tests observe the
-// row's fencing state independent of any API wrapping: the unclaimed lease is 0
-// and the unclaimed token stays 0.
-func claimRowOf(t *testing.T, c *State, id string) (token, leaseUntilMs int64) {
+// claimRowOf reads one entry's raw replay-claim columns through the
+// independent connection, so tests observe the row's fencing state independent
+// of any API wrapping: the unclaimed lease is 0 and the unclaimed token stays 0.
+func claimRowOf(t *testing.T, db *sql.DB, id string) (token, leaseUntilMs int64) {
 	t.Helper()
-	err := c.db.QueryRowContext(context.Background(),
+	err := db.QueryRowContext(context.Background(),
 		`SELECT replay_claim_token, replay_lease_until_ms FROM dlq WHERE id = $1`, id).
 		Scan(&token, &leaseUntilMs)
 	if err != nil {
@@ -56,10 +61,10 @@ func claimRowOf(t *testing.T, c *State, id string) (token, leaseUntilMs int64) {
 // dbNowMillisInt reads the database's current time in milliseconds, so tests
 // compare lease stamps on the SAME clock the store claims on (never the test
 // process's clock).
-func dbNowMillisInt(t *testing.T, c *State) int64 {
+func dbNowMillisInt(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
 	var ms int64
-	if err := c.db.QueryRowContext(context.Background(),
+	if err := db.QueryRowContext(context.Background(),
 		`SELECT (EXTRACT(EPOCH FROM now()) * 1000)::bigint`).Scan(&ms); err != nil {
 		t.Fatalf("read database now: %v", err)
 	}
@@ -68,11 +73,13 @@ func dbNowMillisInt(t *testing.T, c *State) int64 {
 
 // TestDLQReplayClaimAdmitsExactlyOneConcurrentClaimant races many concurrent
 // claimants against real PostgreSQL: exactly one claim wins (with the entry in
-// hand and token 1) and every other claimant is refused without mutating the
-// row — two concurrent replays can never both be admitted.
+// the hand and token 1) and every other claimant is refused without mutating
+// the row — two concurrent replays can never both be admitted.
 func TestDLQReplayClaimAdmitsExactlyOneConcurrentClaimant(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-race-1", "fn/index.run")
 
 	const claimants = 8
@@ -125,8 +132,8 @@ func TestDLQReplayClaimAdmitsExactlyOneConcurrentClaimant(t *testing.T) {
 	if winner.claim.Entry.SettledAt == "" {
 		t.Fatal("the claimed entry must be the settled row")
 	}
-	token, leaseUntilMs := claimRowOf(t, c, entry.ID)
-	if token != 1 || leaseUntilMs <= dbNowMillisInt(t, c) {
+	token, leaseUntilMs := claimRowOf(t, raw, entry.ID)
+	if token != 1 || leaseUntilMs <= dbNowMillisInt(t, raw) {
 		t.Fatalf("row after the race: token=%d lease=%d, want the winner's unexpired claim", token, leaseUntilMs)
 	}
 	if want := time.UnixMilli(leaseUntilMs).UTC(); !winner.claim.LeaseUntil.Equal(want) {
@@ -140,7 +147,9 @@ func TestDLQReplayClaimAdmitsExactlyOneConcurrentClaimant(t *testing.T) {
 // columns and its payload) exactly as the active claimant's claim left it.
 func TestDLQReplayClaimRefusesSecondClaimantWhileLeaseHeld(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-second-1", "fn/index.run")
 
 	claim, err := c.ClaimDLQReplay(ctx, entry.ID, dlq.ReplayLease)
@@ -153,7 +162,7 @@ func TestDLQReplayClaimRefusesSecondClaimantWhileLeaseHeld(t *testing.T) {
 		t.Fatalf("second claim err = %v / claim %+v, want ErrReplayInProgress", err, second)
 	}
 	// The refused attempt mutated nothing.
-	token, leaseUntilMs := claimRowOf(t, c, entry.ID)
+	token, leaseUntilMs := claimRowOf(t, raw, entry.ID)
 	if token != claim.Token || leaseUntilMs != claim.LeaseUntil.UnixMilli() {
 		t.Fatalf("refused claim changed the row: token=%d lease=%d, want %d/%d",
 			token, leaseUntilMs, claim.Token, claim.LeaseUntil.UnixMilli())
@@ -261,14 +270,16 @@ func waitForLeaseExpiry(t *testing.T, leaseUntil time.Time) {
 // claim's LeaseUntil equals that exact row value.
 func TestDLQReplayClaimStampsTenMinuteProductionLeaseInDatabaseTime(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-ten-minutes-1", "fn/index.run")
 
 	claim, err := c.ClaimDLQReplay(ctx, entry.ID, dlq.ReplayLease)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
-	token, leaseUntilMs := claimRowOf(t, c, entry.ID)
+	token, leaseUntilMs := claimRowOf(t, raw, entry.ID)
 	if token != claim.Token {
 		t.Fatalf("row token = %d, want the returned claim token %d", token, claim.Token)
 	}
@@ -276,7 +287,7 @@ func TestDLQReplayClaimStampsTenMinuteProductionLeaseInDatabaseTime(t *testing.T
 		t.Fatalf("LeaseUntil = %v (%dms), want the row's %v (%dms)",
 			claim.LeaseUntil, claim.LeaseUntil.UnixMilli(), time.UnixMilli(leaseUntilMs), leaseUntilMs)
 	}
-	remaining := time.Duration(leaseUntilMs-dbNowMillisInt(t, c)) * time.Millisecond
+	remaining := time.Duration(leaseUntilMs-dbNowMillisInt(t, raw)) * time.Millisecond
 	if remaining < dlq.ReplayLease-15*time.Second || remaining > dlq.ReplayLease+15*time.Second {
 		t.Fatalf("stamped lease = %v remaining, want roughly the production %v (±15s)", remaining, dlq.ReplayLease)
 	}
@@ -288,7 +299,9 @@ func TestDLQReplayClaimStampsTenMinuteProductionLeaseInDatabaseTime(t *testing.T
 // a stale token's release is a no-op that leaves the active claim intact.
 func TestDLQReplayReleaseFreesEntryImmediatelyAndFencesStaleToken(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-release-1", "fn/index.run")
 
 	claim, err := c.ClaimDLQReplay(ctx, entry.ID, dlq.ReplayLease)
@@ -300,7 +313,7 @@ func TestDLQReplayReleaseFreesEntryImmediatelyAndFencesStaleToken(t *testing.T) 
 	if err := c.ReleaseDLQReplay(ctx, entry.ID, 999); err != nil {
 		t.Fatalf("stale release err = %v, want nil (a no-op)", err)
 	}
-	beforeToken, beforeLease := claimRowOf(t, c, entry.ID)
+	beforeToken, beforeLease := claimRowOf(t, raw, entry.ID)
 	if beforeToken != claim.Token || beforeLease != claim.LeaseUntil.UnixMilli() {
 		t.Fatalf("stale release changed the row: %d/%d", beforeToken, beforeLease)
 	}
@@ -313,7 +326,7 @@ func TestDLQReplayReleaseFreesEntryImmediatelyAndFencesStaleToken(t *testing.T) 
 	if err := c.ReleaseDLQReplay(ctx, entry.ID, claim.Token); err != nil {
 		t.Fatalf("current release: %v", err)
 	}
-	releaseToken, releaseLease := claimRowOf(t, c, entry.ID)
+	releaseToken, releaseLease := claimRowOf(t, raw, entry.ID)
 	if releaseToken != claim.Token || releaseLease != 0 {
 		t.Fatalf("released row = token %d lease %d, want token %d lease 0", releaseToken, releaseLease, claim.Token)
 	}
@@ -336,7 +349,9 @@ func TestDLQReplayReleaseFreesEntryImmediatelyAndFencesStaleToken(t *testing.T) 
 // stays held), while the newer claimant's own delete removes the row.
 func TestDLQReplayStaleClaimantCannotReleaseOrDeleteNewerClaim(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-stale-1", "fn/index.run")
 
 	// Given: claimant A's lease expired while its handler was still running,
@@ -368,7 +383,7 @@ func TestDLQReplayStaleClaimantCannotReleaseOrDeleteNewerClaim(t *testing.T) {
 	if _, ok, err := c.GetDLQEntry(ctx, entry.ID); err != nil || !ok {
 		t.Fatalf("a stale delete must retain the entry: (ok=%v, err=%v)", ok, err)
 	}
-	keeperToken, keeperLease := claimRowOf(t, c, entry.ID)
+	keeperToken, keeperLease := claimRowOf(t, raw, entry.ID)
 	if keeperToken != fresh.Token || keeperLease != fresh.LeaseUntil.UnixMilli() {
 		t.Fatalf("refused delete changed the row: %d/%d, want %d/%d",
 			keeperToken, keeperLease, fresh.Token, fresh.LeaseUntil.UnixMilli())
@@ -523,9 +538,11 @@ func TestDLQPruneSkipsEntriesWithActiveReplayClaim(t *testing.T) {
 // the row's first claim (token 1).
 func TestDLQSchemaFreshDatabaseHasReplayColumns(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 
-	rows, err := c.db.QueryContext(ctx, `
+	rows, err := raw.QueryContext(ctx, `
 		SELECT column_name, is_nullable, column_default
 		FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name = 'dlq'
@@ -584,7 +601,7 @@ func TestDLQSchemaFreshDatabaseHasReplayColumns(t *testing.T) {
 	// The defaults apply through the API: a newly persisted entry is unclaimed,
 	// so the very first admission claims it at token 1 with a stamped lease.
 	entry := claimFixture(t, c, "claim-schema-fresh-1", "fn/index.run")
-	token, leaseUntilMs := claimRowOf(t, c, entry.ID)
+	token, leaseUntilMs := claimRowOf(t, raw, entry.ID)
 	if token != 0 || leaseUntilMs != 0 {
 		t.Fatalf("fresh row claim state = %d/%d, want the unclaimed defaults 0/0", token, leaseUntilMs)
 	}
@@ -595,17 +612,20 @@ func TestDLQSchemaFreshDatabaseHasReplayColumns(t *testing.T) {
 }
 
 // TestDLQReplayClaimSerializedByRowLock proves the SQL-level fence underneath
-// admission: an independent transaction holding the row's SELECT ... FOR UPDATE
-// lock holds ClaimDLQReplay open, and only that transaction's commit lets the
-// claim complete — so a racing claim can never read-or-write the fencing
-// columns mid-transaction of another claimant.
+// admission: an independent transaction — on its own connection to the same
+// schema-pinned database — holding the row's SELECT ... FOR UPDATE lock holds
+// ClaimDLQReplay open, and only that transaction's commit lets the claim
+// complete — so a racing claim can never read-or-write the fencing columns
+// mid-transaction of another claimant.
 func TestDLQReplayClaimSerializedByRowLock(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-serialized-1", "fn/index.run")
 
 	// Given: another transaction locks the row.
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := raw.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("begin external transaction: %v", err)
 	}
@@ -646,7 +666,7 @@ func TestDLQReplayClaimSerializedByRowLock(t *testing.T) {
 		if res.claim.Token != 1 {
 			t.Fatalf("token = %d, want the row's first claim 1", res.claim.Token)
 		}
-		if token, leaseUntilMs := claimRowOf(t, c, entry.ID); token != 1 || leaseUntilMs == 0 {
+		if token, leaseUntilMs := claimRowOf(t, raw, entry.ID); token != 1 || leaseUntilMs == 0 {
 			t.Fatalf("row claim state = %d/%d, want token 1 with a stamped lease", token, leaseUntilMs)
 		}
 	case <-time.After(5 * time.Second):
