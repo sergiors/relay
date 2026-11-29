@@ -10,10 +10,61 @@ package stream
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
+	"relay/internal/schedule"
 	"relay/internal/testutil"
 )
+
+// schOcc returns a schedule occurrence used by the schedule integration tests.
+func schOcc() schedule.Occurrence {
+	return schedule.Occurrence{
+		App:         "courses",
+		Schedule:    "cleanup",
+		Handler:     "jobs.cleanup.handler",
+		ScheduledAt: time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC),
+	}
+}
+
+// scriptedRunner records each schedule invocation it receives and fails the
+// first N calls with a configurable retryable error.
+type scriptedRunner struct {
+	mu      sync.Mutex
+	calls   []scheduleOccCall
+	failErr error
+}
+
+type scheduleOccCall struct {
+	fn       string
+	schedule string
+	handler  string
+	payload  []byte
+}
+
+func (r *scriptedRunner) Run(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, scheduleOccCall{fn: occ.App, schedule: occ.Schedule, handler: occ.Handler, payload: append([]byte(nil), payload...)})
+	failErr := r.failErr
+	r.mu.Unlock()
+	return failErr
+}
+
+func (r *scriptedRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
+func (r *scriptedRunner) last() scheduleOccCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.calls) == 0 {
+		return scheduleOccCall{}
+	}
+	return r.calls[len(r.calls)-1]
+}
 
 // failingMigrationStore narrows the seam to exactly one method: the real
 // invocationStore built by newEnv handles every other call, but

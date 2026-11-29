@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -916,24 +915,6 @@ func (p *fakeInvocationState) RecordTrace(invocation, lineage string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.traces[invocation] = lineage
-}
-
-// failDLQStore decorates a dlq.Store and fails every SaveDLQEntry with err
-// until ok is set, so a DLQ persistence failure (e.g. an unavailable
-// PostgreSQL) is deterministic while every other operation still reaches the
-// real store. The flip is an atomic bool: SaveDLQEntry runs on the consumer's
-// goroutine while the test flips it.
-type failDLQStore struct {
-	dlq.Store
-	err error
-	ok  atomic.Bool
-}
-
-func (f *failDLQStore) SaveDLQEntry(ctx context.Context, entry dlq.Entry) (bool, error) {
-	if !f.ok.Load() {
-		return false, f.err
-	}
-	return f.Store.SaveDLQEntry(ctx, entry)
 }
 
 // eventEnv is a self-contained event-path integration harness: a real consumer

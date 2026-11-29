@@ -3,9 +3,13 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"relay/internal/state"
 )
 
 // TestHumanAge pins Go-duration formatting, including zero rendered as "0s".
@@ -128,5 +132,90 @@ func TestStatsResetAllSkipsNodeID(t *testing.T) {
 	_, _, err := runCLIWithDeps(t, testDeps(t), "", "stats", "reset", "--all")
 	if !errors.Is(err, errUnexpectedStateAccess) {
 		t.Fatalf("stats reset --all: err = %v, want the fixture's state-access error (NODE_ID must not be consulted)", err)
+	}
+}
+
+// renderStatsOutput renders a persisted snapshot through the `stats` action's
+// renderer (the same path the command's read-then-render step renders, minus
+// the database).
+func renderStatsOutput(t *testing.T, stats state.Stats) string {
+	t.Helper()
+	var w bytes.Buffer
+	if err := renderStats(&w, stats); err != nil {
+		t.Fatalf("render stats: %v", err)
+	}
+	return w.String()
+}
+
+// renderStats renders the recorded snapshot with tab-aligned labels, Go-duration
+// age formatting, and a relative Updated timestamp.
+func TestPrintStats(t *testing.T) {
+	// The persisted row the former database fixture recorded (the write stamps
+	// updated_at at record time, so the row carries a just-recorded instant).
+	stats := state.Stats{
+		EventsReceivedTotal:     153000,
+		EventsMatchedTotal:      152934,
+		EventsUnmatchedTotal:    66,
+		HandlerSuccessTotal:     152801,
+		HandlerFailureTotal:     133,
+		RetryTotal:              82,
+		DLQTotal:                4,
+		PendingEntries:          17,
+		OldestPendingAgeSeconds: 134,
+		PendingObservedAtUnixMs: 1767225600000,
+		UpdatedAt:               time.Now().UTC().Format(time.RFC3339),
+	}
+	out := renderStatsOutput(t, stats)
+
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 lines, got %d:\n%s", len(lines), out)
+	}
+
+	// "Oldest pending age:" and "Events unmatched:" are among the longest
+	// labels, so tabwriter pads values to a common column; assert the exact
+	// aligned rows.
+	wants := []string{
+		"Events received:     153000",
+		"Events matched:      152934",
+		"Events unmatched:    66",
+		"Handler successes:   152801",
+		"Handler failures:    133",
+		"Message reclaims:    82",
+		"DLQ entries:         4",
+		"Pending entries:     17",
+		"Oldest pending age:  2m14s",
+	}
+	for i, want := range wants {
+		if lines[i] != want {
+			t.Errorf("row %d want %q, got %q", i, want, lines[i])
+		}
+	}
+	// Updated is a just-recorded row, so it is "just now".
+	if !strings.Contains(lines[9], "Updated:") || !strings.Contains(lines[9], "ago") {
+		t.Errorf("row 9 want Updated + relative age, got %q", lines[9])
+	}
+}
+
+// A fresh state DB has no stats row; renderStats renders all zeros, "0s" age,
+// and "never" for Updated. The command-level twin (a fresh database exits 0
+// and renders the same zeros through `relay stats`) lives in
+// tests/e2e/cli/state_read_failures_e2e_test.go's
+// TestStatsCommandZeroRowRendersZeros.
+func TestPrintStatsEmptyDB(t *testing.T) {
+	out := renderStatsOutput(t, state.Stats{})
+	for _, want := range []string{
+		"Events received:     0",
+		"Handler successes:   0",
+		"Handler failures:    0",
+		"Message reclaims:    0",
+		"DLQ entries:         0",
+		"Pending entries:     0",
+		"Oldest pending age:  0s",
+		"Updated:             never",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q\n%s", want, out)
+		}
 	}
 }

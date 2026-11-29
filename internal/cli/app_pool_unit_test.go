@@ -59,8 +59,8 @@ func (f *recordingPoolSnapshotter) recorded() []string {
 // fresh /tmp path (to stay inside the Unix socket sun_path limit) backed by the
 // supplied snapshotter. The CLI's socket fallback is thereby exercised through
 // the real wire protocol with no Docker, no runtime.Manager, and no database,
-// so these resolution tests stay in the infrastructure-independent unit run
-// (mirroring the integration helper startTestSocketServer). It returns the
+// so these resolution tests stay in the infrastructure-independent default
+// suite. It returns the
 // bound path.
 func startUnitSocketServer(t *testing.T, snap worker.PoolSnapshotter) string {
 	t.Helper()
@@ -337,5 +337,308 @@ func TestPoolProviderClosuresDoNotCrossContaminate(t *testing.T) {
 		if strings.Contains(out, "Warm acquires: 700") || strings.Contains(out, "Cold starts: 300") {
 			t.Errorf("live source counter leaked into the rendered section:\n%s", out)
 		}
+	}
+}
+
+// --- reclassified renderer tests (formerly the runtime-pool E2E file) ---
+// They drive the same resolution chain appInspect uses (persisted stats struct
+// + renderAppDetail, then renderAppPoolForTest with the provider/socket
+// sources) without a database: the socket path comes from the unit suite's
+// startUnitSocketServer, and the persisted inputs are plain structs.
+
+// TestAppInspectRuntimePoolSection verifies that when a live pool provider is
+// wired into the command's pool source, inspect renders the compact Runtime
+// pool section with the live gauges (capacity and container counts) from that
+// provider, while the cumulative acquire/discard counters STILL come from the
+// persisted stats row — the provider's own counter fields are ignored. A live
+// socket holding deliberately different gauges proves both the provider's
+// precedence over the socket AND that the counters come only from the persisted
+// row; it fails if the renderer ever prefers the socket or the live counters.
+func TestAppInspectRuntimePoolSection(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 7,
+		ColdStartsTotal:   3,
+		DiscardedTotal:    2,
+	}
+
+	// The socket holds different gauges (and serves a different pool state) so
+	// any renderer regression that consults the socket before — or instead of —
+	// the injected provider renders 40/20 instead of 4/2.
+	sockPath := startUnitSocketServer(t, fakePoolSnapshotter{pools: map[string]runtime.PoolSnapshot{
+		"user-events-python": {App: "user-events-python", Capacity: 40, Containers: 20, Busy: 10, Idle: 10},
+	}})
+
+	// Deliberately different gauges and counters than the socket and the
+	// persisted stats: the CLI must take the gauges from here and the counters
+	// from the persisted row.
+	provider := PoolSnapshotProvider(func(name string) (runtime.PoolSnapshot, bool) {
+		if name != "user-events-python" {
+			return runtime.PoolSnapshot{}, false
+		}
+		return runtime.PoolSnapshot{
+			App:          name,
+			Capacity:     4,
+			Containers:   2,
+			Busy:         1,
+			Idle:         1,
+			Starting:     0,
+			WarmAcquires: 700,
+			ColdStarts:   300,
+			Discarded:    200,
+		}, true
+	})
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", stats, provider, sockPath)
+	out := normWS(w.String())
+	for _, want := range []string{
+		"Runtime pool:",
+		"Capacity:",
+		"Containers:",
+		"Busy:",
+		"Idle:",
+		"Warm acquires:",
+		"Cold starts:",
+		"Discarded:",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("inspect output missing %q\n%s", want, out)
+		}
+	}
+	// Live gauges come from the provider; cumulative counters come from the
+	// persisted stats row.
+	for _, row := range []string{
+		"Capacity: 4",
+		"Containers: 2",
+		"Busy: 1",
+		"Idle: 1",
+		"Warm acquires: 7",
+		"Cold starts: 3",
+		"Discarded: 2",
+	} {
+		if !strings.Contains(out, row) {
+			t.Errorf("inspect output missing value row %q\n%s", row, out)
+		}
+	}
+	// Starting is zero, so the transient row is omitted.
+	if strings.Contains(out, "Starting:") {
+		t.Errorf("Starting row must be omitted when zero:\n%s", out)
+	}
+}
+
+// unusedSocketPath returns a path under a fresh temp directory with nothing
+// listening — the standalone-CLI dial failure shape.
+func unusedSocketPath(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "relay-cli-sock-")
+	if err != nil {
+		t.Fatalf("tmp socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "unused.sock")
+}
+
+// TestAppInspectRuntimePoolPersistedCountersWithoutProvider verifies the
+// standalone inspect process (no provider wired, no worker socket) renders the
+// Runtime pool section from the persisted cumulative counters while marking the
+// live gauges explicitly unavailable — never inventing stale live state.
+func TestAppInspectRuntimePoolPersistedCountersWithoutProvider(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 7,
+		ColdStartsTotal:   3,
+		DiscardedTotal:    2,
+	}
+	// The provider stays unwired (nil) and no worker socket is served, so
+	// neither live source resolves a pool.
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", stats, nil, unusedSocketPath(t))
+	out := normWS(w.String())
+	if !strings.Contains(out, "Runtime pool:") {
+		t.Fatalf("standalone inspect must render the Runtime pool section from persisted counters:\n%s", out)
+	}
+	// The persisted cumulative counters are rendered exactly.
+	for _, row := range []string{
+		"Warm acquires: 7",
+		"Cold starts: 3",
+		"Discarded: 2",
+	} {
+		if !strings.Contains(out, row) {
+			t.Errorf("inspect output missing persisted counter row %q\n%s", row, out)
+		}
+	}
+	// The live gauges are explicitly unavailable, never a guessed/stale number.
+	for _, row := range []string{
+		"Capacity: unknown",
+		"Containers: unknown",
+		"Busy: unknown",
+		"Idle: unknown",
+	} {
+		if !strings.Contains(out, row) {
+			t.Errorf("inspect output missing unavailable gauge row %q\n%s", row, out)
+		}
+	}
+}
+
+// TestAppInspectRuntimePoolProviderUnknownApp verifies a provider that
+// reports not-found still renders the persisted-counter shape (the state record
+// exists, only the live pool is unreachable).
+func TestAppInspectRuntimePoolProviderUnknownApp(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 4,
+	}
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	// The provider is wired but reports no live pool for the app.
+	renderAppPoolForTest(t, &w, "user-events-python", stats, noPoolProvider, unusedSocketPath(t))
+	out := normWS(w.String())
+	if !strings.Contains(out, "Runtime pool:") || !strings.Contains(out, "Warm acquires: 4") {
+		t.Fatalf("not-found provider must still render persisted counters:\n%s", out)
+	}
+	if !strings.Contains(out, "Capacity: unknown") {
+		t.Fatalf("not-found provider must mark live gauges unavailable:\n%s", out)
+	}
+}
+
+// TestAppInspectSocketLiveGauges verifies the standalone CLI path: with the
+// in-process provider unwired (nil) and a worker socket answering, inspect
+// renders the live gauges from the socket while the cumulative counters still
+// come from the persisted stats row.
+func TestAppInspectSocketLiveGauges(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 11,
+		ColdStartsTotal:   4,
+		DiscardedTotal:    1,
+	}
+	// The provider stays unwired (nil): the standalone CLI resolves the gauges
+	// from the socket.
+	sockPath := startUnitSocketServer(t, fakePoolSnapshotter{pools: map[string]runtime.PoolSnapshot{
+		"user-events-python": {App: "user-events-python", Capacity: 4, Containers: 2, Busy: 1, Idle: 1},
+	}})
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", stats, nil, sockPath)
+	out := normWS(w.String())
+	for _, row := range []string{
+		"Capacity: 4",
+		"Containers: 2",
+		"Busy: 1",
+		"Idle: 1",
+		// Cumulative counters remain the persisted values, not the socket's.
+		"Warm acquires: 11",
+		"Cold starts: 4",
+		"Discarded: 1",
+	} {
+		if !strings.Contains(out, row) {
+			t.Errorf("socket-backed inspect missing %q\n%s", row, out)
+		}
+	}
+	if strings.Contains(out, "unknown") {
+		t.Errorf("socket-backed inspect must not render unknown gauges:\n%s", out)
+	}
+	if strings.Contains(out, "Starting:") {
+		t.Errorf("Starting must be omitted when zero:\n%s", out)
+	}
+}
+
+// TestAppInspectSocketKnownZeros verifies a live pool whose gauges are all
+// valid zeros renders 0 (not unknown), pinning that "known" is keyed on the
+// query succeeding rather than on non-zero values.
+func TestAppInspectSocketKnownZeros(t *testing.T) {
+	detail := readyPythonDetail(t)
+	// The provider stays unwired (nil): the socket is the only live source.
+	// An all-zero pool is a valid live reading: the app exists in the
+	// worker's pool map with zero gauges.
+	sockPath := startUnitSocketServer(t, fakePoolSnapshotter{pools: map[string]runtime.PoolSnapshot{
+		"user-events-python": {App: "user-events-python"},
+	}})
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, state.AppStats{}); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", state.AppStats{}, nil, sockPath)
+	out := normWS(w.String())
+	for _, row := range []string{
+		"Capacity: 0",
+		"Containers: 0",
+		"Busy: 0",
+		"Idle: 0",
+	} {
+		if !strings.Contains(out, row) {
+			t.Errorf("known-zero inspect missing %q\n%s", row, out)
+		}
+	}
+	if strings.Contains(out, "unknown") {
+		t.Errorf("known-zero live gauges must render 0, not unknown:\n%s", out)
+	}
+}
+
+// TestAppInspectSocketUnknownApp verifies the worker's
+// unknown-app answer renders the persisted-counter/unknown-gauge shape
+// rather than an error, exactly like an unreachable socket.
+func TestAppInspectSocketUnknownApp(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 5,
+	}
+	// The provider stays unwired (nil), and the socket is live but serves a
+	// DIFFERENT app, so the query answers unknown_app.
+	sockPath := startUnitSocketServer(t, fakePoolSnapshotter{pools: map[string]runtime.PoolSnapshot{
+		"other": {App: "other", Capacity: 1},
+	}})
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", stats, nil, sockPath)
+	out := normWS(w.String())
+	if !strings.Contains(out, "Warm acquires: 5") || !strings.Contains(out, "Capacity: unknown") {
+		t.Fatalf("unknown-function answer must render persisted counters and unknown gauges:\n%s", out)
+	}
+}
+
+// TestAppInspectSocketUnavailable verifies an unreachable socket (the
+// standalone case with no worker running) renders unknown live gauges and the
+// persisted counters.
+func TestAppInspectSocketUnavailable(t *testing.T) {
+	detail := readyPythonDetail(t)
+	stats := state.AppStats{
+		App:               "user-events-python",
+		WarmAcquiresTotal: 6,
+	}
+	// The provider stays unwired (nil) and no socket server is started: the
+	// dial fails.
+
+	var w bytes.Buffer
+	if err := renderAppDetail(&w, detail, stats); err != nil {
+		t.Fatalf("render app detail: %v", err)
+	}
+	renderAppPoolForTest(t, &w, "user-events-python", stats, nil, unusedSocketPath(t))
+	out := normWS(w.String())
+	if !strings.Contains(out, "Warm acquires: 6") || !strings.Contains(out, "Capacity: unknown") {
+		t.Fatalf("unavailable socket must render persisted counters and unknown gauges:\n%s", out)
 	}
 }
