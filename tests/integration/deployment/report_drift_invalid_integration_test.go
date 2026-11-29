@@ -1,6 +1,6 @@
 //go:build integration
 
-package deployment
+package deployment_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/deployment"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
@@ -35,11 +36,11 @@ func (noopBuildBuilder) Execute(
 // TestInvalidIdentityDriftPreservesFailedRowAcrossRestart pins the crash/restart
 // hole end to end through the REAL callback chain (Reconciler DeploymentProgress
 // → Coordinator.ReportApp, DeploymentDrift → Coordinator.ReportDrift): a local
-// invalid identity drift on a desired-invalid app requests the restore (Kick)
-// but leaves the persisted Failed row with its T0 materialized identity
-// untouched, while valid and local-only drift keep writing Drifted. Deleting the
-// app directory and restarting then still reconstructs the desired-invalid
-// authorization from the preserved row.
+// invalid identity drift on a desired-invalid app requests the restore (a
+// consumed Kick → fresh attempt claim) but leaves the persisted Failed row with
+// its T0 materialized identity untouched, while valid and local-only drift keep
+// writing Drifted. Deleting the app directory and restarting then still
+// reconstructs the desired-invalid authorization from the preserved row.
 func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	fnFP, fnTID := writeCoordinatorApp(t, env.cfg.AppsDir, "fn")
@@ -61,7 +62,10 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 	)
 	ctx := context.Background()
 
-	c := New(env.cfg)
+	env.cfg.PollInterval = time.Hour
+	env.cfg.RetryInterval = time.Hour
+	env.cfg.DriftInterval = time.Hour
+	c := deployment.New(env.cfg)
 	snapshot, err := c.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
@@ -72,13 +76,19 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 			snapshot)
 	}
 
-	kicked := func(what string) {
+	// The loop consumes each requested kick as a fresh attempt claim: the
+	// shared revision equals the applied one and every periodic cadence is an
+	// hour away, so a claim below proves the drift seam requested (and the
+	// loop consumed) exactly that re-materialization.
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	runCtx, runCancel := context.WithCancel(ctx)
+	done := c.Start(runCtx, nil, nil)
+	attemptClaimed := func(above state.DeploymentNodeProgress, what string) {
 		t.Helper()
-		select {
-		case <-c.kick:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s: no Kick requested", what)
-		}
+		waitDeploymentNode(t, env, what, func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > above.Incarnation
+		})
 	}
 
 	// The real reconciler reports the local invalid identity drift (T1 != T0)
@@ -109,9 +119,22 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 			t.Error("reconciler did not stop after cancellation")
 		}
 	})
+	t.Cleanup(func() {
+		runCancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("coordinator loop did not stop after cancellation")
+		}
+	})
 
 	rec.Enqueue("bad")
-	kicked("invalid identity drift")
+	// The kick consumed above is requested only AFTER ReportApp's guard
+	// decision, so the persisted row is exact once the claim appears.
+	afterBad := waitDeploymentNode(t, env, "invalid identity drift attempt",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
 
 	// The persisted row keeps the Failed phase, the materialization
 	// diagnostic, and the T0 identity — no empty-fingerprint Drifted overwrite.
@@ -131,13 +154,13 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 	}
 
 	// Valid-app drift reporting is unchanged: content drift still writes a
-	// Drifted row (with the authorized fingerprint) and Kicks.
+	// Drifted row (with the authorized fingerprint) and requests the restore.
 	if err := os.WriteFile(filepath.Join(env.cfg.AppsDir, "fn", "index.js"),
 		[]byte("export function hi(e, context){ /* local edit */ }\n"), 0o644); err != nil {
 		t.Fatalf("edit fn: %v", err)
 	}
 	rec.Enqueue("fn")
-	kicked("valid-app drift")
+	attemptClaimed(afterBad, "valid-app drift attempt")
 	fnRow := findAppRow(t, env, 1, "fn")
 	if fnRow.Phase != state.DeploymentAppDrifted ||
 		fnRow.Error != "materialized content changed locally" {
@@ -147,9 +170,11 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 		t.Fatalf("fn row fingerprint = %q, want the authorized fingerprint kept", fnFP)
 	}
 
-	// Local-only drift reporting is unchanged: the diagnostic is persisted.
+	// Local-only drift reporting is unchanged: the diagnostic is persisted and
+	// the restore is requested.
+	afterFn := readDeploymentNode(t, env)
 	c.ReportDrift("local-only", "not part of the deployment")
-	kicked("local-only drift")
+	attemptClaimed(afterFn, "local-only drift attempt")
 	localRow := findAppRow(t, env, 1, "local-only")
 	if localRow.Phase != state.DeploymentAppDrifted ||
 		localRow.Error != "not part of the deployment" {
@@ -162,7 +187,7 @@ func TestInvalidIdentityDriftPreservesFailedRowAcrossRestart(t *testing.T) {
 	if err := os.RemoveAll(badDir); err != nil {
 		t.Fatalf("remove bad: %v", err)
 	}
-	restarted := New(env.cfg)
+	restarted := deployment.New(env.cfg)
 	recovered, err := restarted.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup after restart: %v", err)
@@ -200,7 +225,7 @@ func TestReportAppSkipsStaleDriftedOverwriteForDesiredInvalid(t *testing.T) {
 	)
 	ctx := context.Background()
 
-	c := New(env.cfg)
+	c := deployment.New(env.cfg)
 	snapshot, err := c.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
@@ -218,7 +243,7 @@ func TestReportAppSkipsStaleDriftedOverwriteForDesiredInvalid(t *testing.T) {
 	row := findAppRow(t, env, 1, "bad")
 	if row.Phase != state.DeploymentAppFailed {
 		t.Fatalf("bad row = %+v, want the Failed phase preserved (an empty-fingerprint "+
-			"Drifted row would be dropped by loadApplied after restart)", row)
+			"Drifted row would be dropped by reconstruction after restart)", row)
 	}
 	if row.Error != "template invalid" {
 		t.Fatalf("bad row error = %q, want the materialization diagnostic preserved, "+
@@ -255,33 +280,14 @@ func TestReportAppSkipsStaleDriftedOverwriteForDesiredInvalid(t *testing.T) {
 	}
 }
 
-// findAppRow returns the persisted progress row for name at generation.
-func findAppRow(
-	t *testing.T, env *coordinatorEnv, generation int64, name string,
-) state.DeploymentAppProgress {
-	t.Helper()
-	rows, err := env.st.ReadDeploymentAppProgress(
-		context.Background(), env.cfg.NodeID, generation)
-	if err != nil {
-		t.Fatalf("ReadDeploymentAppProgress: %v", err)
-	}
-	for _, row := range rows {
-		if row.App == name {
-			return row
-		}
-	}
-	t.Fatalf("no progress row for %q at generation %d (rows = %+v)", name, generation, rows)
-	return state.DeploymentAppProgress{}
-}
-
 // TestReportDriftPreservesDesiredInvalidFailureDiagnostic pins the restart-safe
 // drift reporting contract for a desired-invalid app: when the applied snapshot
 // already holds the app in Invalid, ReportDrift must NOT overwrite the
-// persisted Failed row with an empty-fingerprint Drifted row (loadApplied drops
-// such a row on restart, silently losing the desired-invalid authorization) —
-// the Failed diagnostic stays intact while the kick still requests
-// re-materialization. Valid-app and local-only drift reporting keep their
-// previous Drifted-row behavior, and a restart reconstructs Invalid and
+// persisted Failed row with an empty-fingerprint Drifted row (reconstruction
+// drops such a row on restart, silently losing the desired-invalid
+// authorization) — the Failed diagnostic stays intact while the kick still
+// requests re-materialization. Valid-app and local-only drift reporting keep
+// their previous Drifted-row behavior, and a restart reconstructs Invalid and
 // InvalidTemplates from the preserved row.
 func TestReportDriftPreservesDesiredInvalidFailureDiagnostic(t *testing.T) {
 	env := newCoordinatorEnv(t)
@@ -294,7 +300,10 @@ func TestReportDriftPreservesDesiredInvalidFailureDiagnostic(t *testing.T) {
 	)
 	ctx := context.Background()
 
-	c := New(env.cfg)
+	env.cfg.PollInterval = time.Hour
+	env.cfg.RetryInterval = time.Hour
+	env.cfg.DriftInterval = time.Hour
+	c := deployment.New(env.cfg)
 	snapshot, err := c.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
@@ -305,28 +314,42 @@ func TestReportDriftPreservesDesiredInvalidFailureDiagnostic(t *testing.T) {
 			snapshot)
 	}
 
-	kicked := func(what string) {
-		t.Helper()
+	// With every periodic cadence an hour away, a fresh attempt claim can only
+	// come from a consumed kick — ReportDrift's requested re-materialization.
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	runCtx, runCancel := context.WithCancel(ctx)
+	done := c.Start(runCtx, nil, nil)
+	t.Cleanup(func() {
+		runCancel()
 		select {
-		case <-c.kick:
-		default:
-			t.Fatalf("%s: ReportDrift did not request re-materialization", what)
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("coordinator loop did not stop after cancellation")
 		}
+	})
+	attemptClaimed := func(above state.DeploymentNodeProgress, what string) {
+		t.Helper()
+		waitDeploymentNode(t, env, what, func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > above.Incarnation
+		})
 	}
 
 	// The reconciler's re-verification request for the desired-invalid app:
-	// Kick fires, but the persisted Failed row must survive untouched.
+	// the restore is requested (consumed below), but the persisted Failed row
+	// must survive untouched — ReportDrift records nothing for a name the
+	// applied snapshot classifies desired-invalid.
 	c.ReportDrift("bad", "unverifiable local content")
-	kicked("desired-invalid drift report")
+	attemptClaimed(baseline, "desired-invalid drift attempt")
 
 	badRow := findAppRow(t, env, 1, "bad")
 	if badRow.Phase != state.DeploymentAppFailed {
 		t.Fatalf("bad row = %+v, want the Failed phase preserved (an empty-fingerprint "+
-			"Drifted row would be dropped by loadApplied after restart)", badRow)
+			"Drifted row would be dropped by reconstruction after restart)", badRow)
 	}
 	if !strings.Contains(badRow.Error, "template invalid") {
-		t.Fatalf("bad row error = %q, want the materialization diagnostic preserved",
-			badRow.Error)
+		t.Fatalf("bad row error = %q, want the materialization diagnostic preserved, "+
+			"not the drift reason", badRow.Error)
 	}
 	if badRow.Fingerprint != "" {
 		t.Fatalf("bad row fingerprint = %q, want empty (invalid materializations "+
@@ -337,8 +360,9 @@ func TestReportDriftPreservesDesiredInvalidFailureDiagnostic(t *testing.T) {
 	}
 
 	// A valid authorized app keeps the previous behavior: Drifted with reason.
+	afterBad := readDeploymentNode(t, env)
 	c.ReportDrift("fn", "content drifted")
-	kicked("valid-app drift report")
+	attemptClaimed(afterBad, "valid-app drift attempt")
 	fnRow := findAppRow(t, env, 1, "fn")
 	if fnRow.Phase != state.DeploymentAppDrifted || fnRow.Error != "content drifted" {
 		t.Fatalf("fn row = %+v, want phase drifted with the reason", fnRow)
@@ -349,17 +373,18 @@ func TestReportDriftPreservesDesiredInvalidFailureDiagnostic(t *testing.T) {
 
 	// A local-only app keeps the previous behavior: an explicit Drifted
 	// diagnostic is recorded even without an authorized fingerprint.
+	afterFn := readDeploymentNode(t, env)
 	c.ReportDrift("local-only", "not part of the deployment")
-	kicked("local-only drift report")
+	attemptClaimed(afterFn, "local-only drift attempt")
 	localRow := findAppRow(t, env, 1, "local-only")
 	if localRow.Phase != state.DeploymentAppDrifted ||
 		localRow.Error != "not part of the deployment" {
 		t.Fatalf("local-only row = %+v, want the drift diagnostic written", localRow)
 	}
 
-	// Restart: loadApplied reconstructs the desired-invalid authorization from
+	// Restart: reconstruction restores the desired-invalid authorization from
 	// the preserved Failed row instead of losing it.
-	restarted := New(env.cfg)
+	restarted := deployment.New(env.cfg)
 	recovered, err := restarted.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup after restart: %v", err)

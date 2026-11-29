@@ -357,12 +357,6 @@ func (b *barrierBuilder) preparesCount() int {
 	return b.prepares
 }
 
-func (b *barrierBuilder) executesCount() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.executes
-}
-
 func (b *barrierBuilder) Prepare(ctx context.Context, fn app.App) (*runtime.Prepared, error) {
 	b.mu.Lock()
 	b.prepares++

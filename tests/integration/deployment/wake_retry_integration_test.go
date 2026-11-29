@@ -1,16 +1,16 @@
 //go:build integration
 
-package deployment
+package deployment_test
 
 import (
 	"context"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/deployment"
 	"relay/internal/state"
 	"relay/internal/testutil"
 )
@@ -21,43 +21,13 @@ import (
 // tests count attempts without a real remote repository: an unreadable local
 // source makes every attempt fail fast right after the claim.
 
-// readDeploymentNode returns the node's current progress row.
-func readDeploymentNode(t *testing.T, env *coordinatorEnv) state.DeploymentNodeProgress {
-	t.Helper()
-	node, found, err := env.st.ReadDeploymentNode(context.Background(), env.cfg.NodeID)
-	if err != nil || !found {
-		t.Fatalf("ReadDeploymentNode = (%+v, %v, %v), want the seeded row", node, found, err)
-	}
-	return node
-}
-
-// waitDeploymentNode waits until the node-progress row satisfies pred. Each
-// materialization attempt claims a fresh incarnation, so an incarnation
-// increase is exactly one new attempt.
-func waitDeploymentNode(
-	t *testing.T, env *coordinatorEnv, what string,
-	pred func(state.DeploymentNodeProgress) bool,
-) state.DeploymentNodeProgress {
-	t.Helper()
-	var latest state.DeploymentNodeProgress
-	testutil.WaitFor(t, 5*time.Second, what, func() bool {
-		node, found, err := env.st.ReadDeploymentNode(context.Background(), env.cfg.NodeID)
-		if err != nil || !found {
-			return false
-		}
-		latest = node
-		return pred(node)
-	})
-	return latest
-}
-
 // TestNormalWakeOnlyChecksUnchangedGeneration pins the split between the
 // database-hint path and drift repair: a non-forcing pass (what Wake and every
-// delivered notification run) re-reads the desired row but performs NO
-// materialization attempt when the shared revision equals the applied one,
-// while a forced pass (Kick/ReportDrift) rematerializes the unchanged
-// generation and records the failure as retryable work for the short retry
-// cadence.
+// delivered notification run, and what the loop's first pass is) re-reads the
+// desired row but performs NO materialization attempt when the shared revision
+// equals the applied one and arms no retry work — while a forced pass
+// (Kick/ReportDrift) rematerializes the unchanged generation, records the
+// failure as retryable work, and is re-driven on the short retry cadence.
 func TestNormalWakeOnlyChecksUnchangedGeneration(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	if err := os.WriteFile(env.cfg.GitConfigPath, []byte("{not json"), 0o600); err != nil {
@@ -66,7 +36,10 @@ func TestNormalWakeOnlyChecksUnchangedGeneration(t *testing.T) {
 	seedAppliedNode(t, env.st, env.cfg.NodeID, env.cfg.InstanceID, 1, commitOne)
 	ctx := context.Background()
 
-	c := New(env.cfg)
+	env.cfg.PollInterval = time.Hour
+	env.cfg.RetryInterval = 40 * time.Millisecond
+	env.cfg.DriftInterval = time.Hour
+	c := deployment.New(env.cfg)
 	snapshot, err := c.ObserveStartup(ctx)
 	if err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
@@ -77,45 +50,53 @@ func TestNormalWakeOnlyChecksUnchangedGeneration(t *testing.T) {
 	}
 	// The shared revision now equals the applied state; nothing is pending.
 	publishDesired(t, env.st, commitOne, "main")
-	if c.retryPending() {
-		t.Fatal("precondition: no retryable work after a clean startup observation")
-	}
-	before := readDeploymentNode(t, env)
+	baseline := readDeploymentNode(t, env)
 
-	// When the wake path only checks: unchanged generation AND commit means
-	// no claim, no attempt, no log.
-	c.syncOnce(ctx, func(string) {}, false)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := c.Start(runCtx, nil, nil)
+
+	// Non-forcing passes only check: the loop's first pass runs immediately
+	// and every 40ms retry tick follows, but with no failure recorded none of
+	// them may claim or report anything — an unchanged generation must not
+	// rematerialize and a clean startup arms no retry cadence. (The window
+	// spans many retry ticks: an ungated ticker would claim within one.)
+	select {
+	case <-time.After(400 * time.Millisecond):
+	}
 	after := readDeploymentNode(t, env)
-	if after.Incarnation != before.Incarnation || after.Phase != before.Phase {
+	if after.Incarnation != baseline.Incarnation || after.Phase != baseline.Phase {
 		t.Fatalf("normal pass moved node progress %+v -> %+v; "+
-			"an unchanged generation must not rematerialize", before, after)
+			"an unchanged generation must not rematerialize", baseline, after)
 	}
-	if strings.Contains(env.log.String(), "materialization failed") {
-		t.Fatalf("normal pass attempted materialization:\n%s", env.log.String())
-	}
-	if c.retryPending() {
-		t.Fatal("a successful check must not arm the retry cadence")
+	if n := logOccurrences(env.log, "materialization failed"); n != 0 {
+		t.Fatalf("normal passes attempted materialization %d times:\n%s",
+			n, env.log.String())
 	}
 
 	// The forced drift path DOES rematerialize the unchanged generation...
-	c.syncOnce(ctx, func(string) {}, true)
-	forced := readDeploymentNode(t, env)
-	if forced.Incarnation <= before.Incarnation {
-		t.Fatalf("forced pass incarnation = %d, want a fresh claim above %d",
-			forced.Incarnation, before.Incarnation)
-	}
-	if !strings.Contains(env.log.String(),
-		"materialization failed; retaining active generation") {
-		t.Fatalf("forced pass did not attempt (and report) materialization:\n%s",
-			env.log.String())
-	}
+	c.Kick()
+	forced := waitDeploymentNode(t, env, "forced pass claim",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
+	waitLog(t, env, "materialization failed; retaining active generation")
 	if forced.Phase != state.DeploymentNodeFailed || forced.AppliedGeneration != 1 {
 		t.Fatalf("forced node = %+v, want a failed attempt that keeps generation 1 applied",
 			forced)
 	}
-	// ...and arms the short retry cadence as pending work.
-	if !c.retryPending() {
-		t.Fatal("a failed forced attempt must be retryable work")
+	// ...and arms the short retry cadence: the next claims below can only
+	// come from retry ticks re-driving that failure while poll and drift stay
+	// an hour away.
+	waitDeploymentNode(t, env, "retry cadence re-driving the forced failure",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > forced.Incarnation
+		})
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not stop after cancellation")
 	}
 }
 
@@ -136,7 +117,7 @@ func TestWakeDrivesConvergenceWithoutPollOrRetry(t *testing.T) {
 	cfg.PollInterval = time.Hour
 	cfg.RetryInterval = time.Hour
 	cfg.DriftInterval = time.Hour
-	c := New(cfg)
+	c := deployment.New(cfg)
 	if _, err := c.ObserveStartup(ctx); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
@@ -190,7 +171,7 @@ func TestRetryTickerRunsNoPassWithoutPendingWork(t *testing.T) {
 	cfg.PollInterval = time.Hour
 	cfg.RetryInterval = 40 * time.Millisecond
 	cfg.DriftInterval = time.Hour
-	c := New(cfg)
+	c := deployment.New(cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := c.Start(ctx, nil, nil)
@@ -243,7 +224,7 @@ func TestFailedMaterializationRetriesOnShortCadence(t *testing.T) {
 	cfg.PollInterval = time.Hour
 	cfg.RetryInterval = 40 * time.Millisecond
 	cfg.DriftInterval = time.Hour
-	c := New(cfg)
+	c := deployment.New(cfg)
 	ctx := context.Background()
 
 	snapshot, err := c.ObserveStartup(ctx) // the startup attempt fails -> retry armed
@@ -258,15 +239,14 @@ func TestFailedMaterializationRetriesOnShortCadence(t *testing.T) {
 	runCtx, cancel := context.WithCancel(ctx)
 	done := c.Start(runCtx, nil, nil)
 	// The immediate pass retries the pending failure...
-	waitDeploymentNode(t, env, "startup retry pass", func(n state.DeploymentNodeProgress) bool {
+	first := waitDeploymentNode(t, env, "startup retry pass", func(n state.DeploymentNodeProgress) bool {
 		return n.Incarnation > baseline.Incarnation
 	})
 	// ...and the short ticker keeps re-driving it far faster than the
 	// hour-away fallback poll ever could.
-	afterFirst := readDeploymentNode(t, env)
 	waitDeploymentNode(t, env, "short-cadence retry pass",
 		func(n state.DeploymentNodeProgress) bool {
-			return n.Incarnation > afterFirst.Incarnation
+			return n.Incarnation > first.Incarnation
 		})
 
 	cancel()
@@ -279,23 +259,38 @@ func TestFailedMaterializationRetriesOnShortCadence(t *testing.T) {
 
 // TestFailedDesiredReadIsPendingRetryWork pins the other retryable state: a
 // failed desired-state read arms the short retry cadence instead of silently
-// waiting for the fallback poll. (Any later successful read clears it —
-// pinned by TestNormalWakeOnlyChecksUnchangedGeneration.)
+// waiting for the fallback poll — observed as the failing read being reported
+// once by the loop's first pass and again by a retry tick. (Any later
+// successful read clears it — pinned by TestNormalWakeOnlyChecksUnchangedGeneration.)
 func TestFailedDesiredReadIsPendingRetryWork(t *testing.T) {
 	env := newCoordinatorEnv(t)
-	c := New(env.cfg)
-	ctx := context.Background()
+	cfg := env.cfg
+	cfg.PollInterval = time.Hour
+	cfg.RetryInterval = 40 * time.Millisecond
+	cfg.DriftInterval = time.Hour
+	c := deployment.New(cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := c.Start(ctx, nil, nil)
 
-	// Closing the handle makes every desired-row read fail.
+	// Closing the handle makes every desired-row read fail: the loop's first
+	// pass reports it once...
 	if err := env.st.Close(); err != nil {
 		t.Fatalf("close state: %v", err)
 	}
-	c.syncOnce(ctx, func(string) {}, false)
-	if !strings.Contains(env.log.String(), "read desired revision failed") {
-		t.Fatalf("failed read was not reported:\n%s", env.log.String())
-	}
-	if !c.retryPending() {
-		t.Fatal("a failed desired-state read must be pending retry work")
+	waitLog(t, env, "read desired revision failed")
+	// ...and only an armed retry cadence can produce the further report: poll
+	// and drift are an hour away, and an idle coordinator has nothing else to
+	// re-run the failing read.
+	testutil.WaitFor(t, 5*time.Second, "failed desired read re-driven by the retry cadence",
+		func() bool {
+			return logOccurrences(env.log, "read desired revision failed") >= 2
+		})
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not exit after cancellation")
 	}
 }
 
@@ -303,7 +298,9 @@ func TestFailedDesiredReadIsPendingRetryWork(t *testing.T) {
 // end: while the loop goroutine is busy inside one pass (the drift backstop
 // held in its /apps load), wakes queue rather than block or vanish, and the
 // queued pass converges a revision published during that activity — with poll
-// and retry an hour away, that queued wake is the only possible trigger.
+// and retry an hour away, that queued wake is the only possible trigger. (The
+// one-signal coalescing itself is pinned by the package-local kick-channel
+// test; here only "queued, not lost" is observable.)
 func TestWakeQueuedDuringActiveSyncIsNotLost(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	if err := os.WriteFile(env.cfg.GitConfigPath, []byte("{not json"), 0o600); err != nil {
@@ -328,7 +325,7 @@ func TestWakeQueuedDuringActiveSyncIsNotLost(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	c := New(cfg)
+	c := deployment.New(cfg)
 	if _, err := c.ObserveStartup(ctx); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
@@ -344,17 +341,15 @@ func TestWakeQueuedDuringActiveSyncIsNotLost(t *testing.T) {
 		t.Fatal("drift backstop never reached its /apps load")
 	}
 	// While that pass is active, a new revision is published and hinted.
+	// Wake never blocks and never duplicates the pending signal.
 	publishDesired(t, env.st, commitTwo, "main")
 	c.Wake()
-	c.Wake() // coalesces: never blocks, never duplicates the pending signal
-	if pending := len(c.kick); pending != 1 {
-		t.Fatalf("pending wake signals during an active pass = %d, want 1 (queued, not lost)",
-			pending)
-	}
+	c.Wake()
 	close(releaseGate)
 
-	// Poll and retry are an hour away: only the queued wake can run the pass
-	// that claims the published revision.
+	// Poll and retry are an hour away and the drift check of the released
+	// pass sees a matching (empty) tree: only the queued wake can run the
+	// pass that claims the published revision.
 	waitDeploymentNode(t, env, "wake queued during an active pass",
 		func(n state.DeploymentNodeProgress) bool {
 			return n.Incarnation > baseline.Incarnation

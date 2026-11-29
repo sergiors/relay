@@ -1,18 +1,18 @@
 //go:build integration
 
-package deployment
+package deployment_test
 
 import (
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/deployment"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
@@ -20,93 +20,137 @@ import (
 	"relay/internal/testutil"
 )
 
-// expectDriftKick observes one coordinator's kick channel without blocking.
-func expectDriftKick(t *testing.T, c *Coordinator, want bool, what string) {
+// ledgerWindows returns a channel that receives the window boundary of every
+// verification-ledger query the drift backstop makes (exactly one per check),
+// plus a send helper that never blocks the coordinator loop.
+func ledgerWindows() (windows <-chan time.Time, observe func(time.Time)) {
+	ch := make(chan time.Time, 32)
+	return ch, func(since time.Time) {
+		select {
+		case ch <- since:
+		default:
+		}
+	}
+}
+
+// awaitLedgerWindow waits for the next verification-ledger window query.
+func awaitLedgerWindow(t *testing.T, windows <-chan time.Time) time.Time {
 	t.Helper()
 	select {
-	case <-c.kick:
-		if !want {
-			t.Fatalf("%s: checkDrift unexpectedly requested rematerialization", what)
+	case since := <-windows:
+		return since
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drift backstop never queried the verification ledger")
+	}
+	return time.Time{}
+}
+
+// gatedLedger installs a verification-ledger verdict that PARKS the
+// coordinator loop inside its second window query until the returned release
+// func runs: the test receives both windows, then reads the claim row knowing
+// check 1 is fully complete and check 2 has produced no verdict yet — so any
+// claim visible at that moment came from check 1 alone. Later queries pass
+// straight through. release is registered with t.Cleanup the moment the gate
+// exists, so any failure path unblocks the parked loop; callers register their
+// context cancel right after creating it, and because cleanup runs LIFO the
+// loop is cancelled before the barrier is released — no stuck goroutine, no
+// 30-second park. The bound inside the wait is only a last-resort guard for a
+// cleanup that somehow never runs.
+func gatedLedger(
+	t *testing.T,
+	c *deployment.Coordinator,
+	verdict func(time.Time) map[string]struct{},
+) (windows <-chan time.Time, release func()) {
+	t.Helper()
+	wch := make(chan time.Time, 8)
+	gate := make(chan struct{})
+	var released sync.Once
+	queries := 0
+	release = func() { released.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	c.SetVerificationLedger(func(since time.Time) map[string]struct{} {
+		queries++
+		select {
+		case wch <- since:
+		default:
 		}
-	default:
-		if want {
-			t.Fatalf("%s: checkDrift did not request rematerialization", what)
+		if queries == 2 {
+			select {
+			case <-gate:
+			case <-time.After(30 * time.Second):
+			}
 		}
-	}
+		return verdict(since)
+	})
+	return wch, release
 }
 
-// loadAppsSeam fixes the loader's view of /apps: what the real loader would
-// return for the tree under test, without a filesystem race between the seam
-// and the check.
-func loadAppsSeam(
-	apps []app.App, issues []app.LoadIssue,
-) func(string) ([]app.App, []app.LoadIssue, error) {
-	return func(string) ([]app.App, []app.LoadIssue, error) {
-		return apps, issues, nil
-	}
-}
-
-// coordinatorAppFor builds the app.App the loader would return for a valid
-// app directory under appsDir, carrying the raw-template identity of the
-// exact bytes it parsed (as the real loader does).
-func coordinatorAppFor(t *testing.T, appsDir, name string) app.App {
+// expectDriftClaimed starts the coordinator loop (shared revision equal to the
+// applied one, every periodic cadence an hour except the drift backstop the
+// caller configured) and waits until a drift check requests re-materialization,
+// observed as the loop claiming a fresh materialization attempt. Only a forced
+// drift pass can claim while the fast path holds, so the claim is exactly the
+// backstop's verdict.
+func expectDriftClaimed(t *testing.T, env *coordinatorEnv, c *deployment.Coordinator) {
 	t.Helper()
-	tmpl, err := app.ParseTemplate([]byte(coordinatorTemplate))
-	if err != nil {
-		t.Fatalf("parse template: %v", err)
-	}
-	return app.App{
-		Name: name, Dir: filepath.Join(appsDir, name), Template: tmpl,
-		TemplateIdentity: app.TemplateIdentity([]byte(coordinatorTemplate)),
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := c.Start(ctx, nil, nil)
+	waitDeploymentNode(t, env, "drift-triggered re-materialization attempt",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not stop after cancellation")
 	}
 }
 
-// newDriftAuditEnv seeds an authoritative generation-1 authorization with a
-// healthy authorized "fn" and, when badRow is non-nil, a desired-invalid "bad"
-// row (the failed-empty-fingerprint class) built from the current tree.
-func newDriftAuditEnv(
-	t *testing.T, badRow func(appsDir string) seededApp,
-) (*coordinatorEnv, app.App) {
+// expectNoDriftClaim runs the coordinator's drift backstop against the fixed
+// loader view through several completed checks and fails if any of them
+// requests re-materialization. The ledger callback doubles as the check
+// barrier: the receipt of the FOURTH window query proves three checks ran to
+// completion (the loop is serial), and any claim they requested would already
+// have been consumed and claimed before that receipt — plus one extra
+// interval as a failure bound for an in-flight claim.
+func expectNoDriftClaim(
+	t *testing.T,
+	env *coordinatorEnv,
+	c *deployment.Coordinator,
+	verdict func(time.Time) map[string]struct{},
+) {
 	t.Helper()
-	env := newCoordinatorEnv(t)
-	fnFP, fnTID := writeCoordinatorApp(t, env.cfg.AppsDir, "fn")
-	rows := []seededApp{{
-		name: "fn", fingerprint: fnFP, templateID: fnTID,
-		phase: state.DeploymentAppPending,
-	}}
-	if badRow != nil {
-		rows = append(rows, badRow(env.cfg.AppsDir))
+	windows, observe := ledgerWindows()
+	c.SetVerificationLedger(func(since time.Time) map[string]struct{} {
+		observe(since)
+		if verdict != nil {
+			return verdict(since)
+		}
+		return nil
+	})
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := c.Start(ctx, nil, nil)
+	for i := 0; i < 4; i++ {
+		awaitLedgerWindow(t, windows)
 	}
-	seedAppliedNode(t, env.st, env.cfg.NodeID, env.cfg.InstanceID, 1, commitOne, rows...)
-	return env, coordinatorAppFor(t, env.cfg.AppsDir, "fn")
-}
-
-// invalidBadRow is the persisted shape of a desired-but-unloadable app: a
-// failed phase, no content fingerprint, and the materialized template identity.
-func invalidBadRow(templateID string) seededApp {
-	return seededApp{
-		name: "bad", fingerprint: "", templateID: templateID,
-		phase: state.DeploymentAppFailed, errMessage: "template invalid",
+	select {
+	case <-time.After(150 * time.Millisecond):
 	}
-}
-
-// writeInvalidBad materializes "bad" with an unloadable template and returns
-// the identity its bytes hash to — the value the authorization records.
-func writeInvalidBad(t *testing.T, appsDir string) string {
-	t.Helper()
-	dir := filepath.Join(appsDir, "bad")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir bad: %v", err)
+	if after := readDeploymentNode(t, env); after.Incarnation != baseline.Incarnation {
+		t.Fatalf("drift backstop claimed an attempt (incarnation %d -> %d) where the "+
+			"check must request nothing", baseline.Incarnation, after.Incarnation)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"),
-		[]byte("runtime: python9.9\n"), 0o644); err != nil {
-		t.Fatalf("write invalid template: %v", err)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not stop after cancellation")
 	}
-	src, err := app.ReadTemplateSource(appsDir, "bad")
-	if err != nil {
-		t.Fatalf("template source bad: %v", err)
-	}
-	return src.Identity
 }
 
 // TestDriftCheckTrustedVerificationIsSkippedOnceThenHashed pins the recency
@@ -114,28 +158,26 @@ func writeInvalidBad(t *testing.T, appsDir string) string {
 // by exactly ONE check (the window whose previous-check boundary contains it),
 // so a verification made just before a missed edit defers the coordinator's
 // hash to the next drift tick — the edit is still detected, bounded by one
-// extra tick (about two intervals from the verification) — while the window
-// itself advances monotonically so the same verification can never be
-// re-trusted.
+// extra tick — while the window itself advances monotonically so the same
+// verification can never be re-trusted.
 func TestDriftCheckTrustedVerificationIsSkippedOnceThenHashed(t *testing.T) {
 	env, fn := newDriftAuditEnv(t, nil)
-	ctx := context.Background()
 	fnDir := filepath.Join(env.cfg.AppsDir, "fn")
 
 	cfg := env.cfg
 	cfg.LoadApps = loadAppsSeam([]app.App{fn}, nil)
-
-	var sinceLog []time.Time
+	cfg.PollInterval = time.Hour
+	cfg.RetryInterval = time.Hour
+	cfg.DriftInterval = 100 * time.Millisecond
 	builtAt := time.Now()
-	c := New(cfg)
-	if _, err := c.ObserveStartup(ctx); err != nil {
+	c := deployment.New(cfg)
+	if _, err := c.ObserveStartup(context.Background()); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
-	// The ledger models the reconciler's contract: an entry counts only when it
-	// was recorded at or after the window boundary the check asks for.
-	var verifiedAt time.Time
-	c.SetVerificationLedger(func(since time.Time) map[string]struct{} {
-		sinceLog = append(sinceLog, since)
+	// The ledger models the reconciler's contract: an entry counts only when
+	// it was recorded at or after the window boundary the check asks for.
+	verifiedAt := time.Now()
+	windows, release := gatedLedger(t, c, func(since time.Time) map[string]struct{} {
 		if verifiedAt.IsZero() || verifiedAt.Before(since) {
 			return nil
 		}
@@ -143,34 +185,56 @@ func TestDriftCheckTrustedVerificationIsSkippedOnceThenHashed(t *testing.T) {
 	})
 
 	// The reconciler verifies fn's content, then an edit lands immediately
-	// after — the missed-edit window the cutoff can skip.
-	verifiedAt = time.Now()
+	// after — the missed-edit window the cutoff can skip. The ledger parks the
+	// loop inside check 2's window query: at the second receive, check 1 is
+	// complete and check 2 has requested nothing yet, so the claim row observes
+	// exactly check 1's verdict.
 	if err := os.WriteFile(filepath.Join(fnDir, "index.js"),
 		[]byte("export function hi(e, context){ /* missed edit */ }\n"), 0o644); err != nil {
 		t.Fatalf("edit app: %v", err)
 	}
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := c.Start(ctx, nil, nil)
 
 	// Check 1: its window reaches back to construction, so it trusts the fresh
-	// verification and must NOT hash the (already drifted) bytes.
-	c.checkDrift(ctx)
-	expectDriftKick(t, c, false, "first check trusting a fresh verification")
+	// verification and must NOT hash the (already drifted) bytes. The ledger
+	// parks the loop inside check 2's query, so at the second receive check 1 is
+	// complete and check 2 has requested nothing: the claim row observes check
+	// 1's verdict alone.
+	firstWindow := awaitLedgerWindow(t, windows)
+	secondWindow := awaitLedgerWindow(t, windows)
+	if node := readDeploymentNode(t, env); node.Incarnation != baseline.Incarnation {
+		t.Fatalf("first check claimed an attempt (incarnation %d -> %d) while "+
+			"trusting a fresh verification", baseline.Incarnation, node.Incarnation)
+	}
 
-	// Check 2: the window now starts at check 1, which is after the
+	// Check 2 (released): the window now starts at check 1, which is after the
 	// verification. The entry no longer counts, the bytes are hashed, and the
 	// edit is detected — exactly one tick late, never silently.
-	c.checkDrift(ctx)
-	expectDriftKick(t, c, true, "next check after the window advanced")
+	release()
+	waitDeploymentNode(t, env, "edit detected by the next drift check",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
 
-	if len(sinceLog) != 2 {
-		t.Fatalf("ledger windows = %d, want one query per check", len(sinceLog))
-	}
-	if sinceLog[0].Before(builtAt) || sinceLog[0].After(time.Now()) {
+	if firstWindow.Before(builtAt) || firstWindow.After(time.Now()) {
 		t.Fatalf("first window since = %v, want the construction boundary in [%v, %v]",
-			sinceLog[0], builtAt, time.Now())
+			firstWindow, builtAt, time.Now())
 	}
-	if sinceLog[1].Before(sinceLog[0]) {
+	if secondWindow.Before(firstWindow) {
 		t.Fatalf("second window since = %v, want a boundary no earlier than the "+
-			"first (%v): a verification must never be re-trusted", sinceLog[1], sinceLog[0])
+			"first (%v): a verification must never be re-trusted", secondWindow,
+			firstWindow)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not stop after cancellation")
 	}
 }
 
@@ -179,7 +243,9 @@ func TestDriftCheckTrustedVerificationIsSkippedOnceThenHashed(t *testing.T) {
 // are never hashed a second time — even when their bytes now differ, because
 // the reconciler's own drift report already requested restoration — while an
 // authorized app outside the ledger IS hashed and detected, no matter how many
-// other apps the ledger covers.
+// other apps the ledger covers. The ledger's verdict changes with its query
+// index (covering both apps on the first check, only "fn" afterwards), so each
+// check's scope is fixed before the check runs.
 func TestDriftCheckHashesOnlyAppsOutsideTheLedger(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	fnFP, fnTID := writeCoordinatorApp(t, env.cfg.AppsDir, "fn")
@@ -190,14 +256,16 @@ func TestDriftCheckHashesOnlyAppsOutsideTheLedger(t *testing.T) {
 		seededApp{name: "extra", fingerprint: extraFP, templateID: extraTID,
 			phase: state.DeploymentAppPending},
 	)
-	ctx := context.Background()
 	fnApp := coordinatorAppFor(t, env.cfg.AppsDir, "fn")
 	extraApp := coordinatorAppFor(t, env.cfg.AppsDir, "extra")
 
 	cfg := env.cfg
 	cfg.LoadApps = loadAppsSeam([]app.App{fnApp, extraApp}, nil)
-	c := New(cfg)
-	if _, err := c.ObserveStartup(ctx); err != nil {
+	cfg.PollInterval = time.Hour
+	cfg.RetryInterval = time.Hour
+	cfg.DriftInterval = 100 * time.Millisecond
+	c := deployment.New(cfg)
+	if _, err := c.ObserveStartup(context.Background()); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
 
@@ -209,19 +277,49 @@ func TestDriftCheckHashesOnlyAppsOutsideTheLedger(t *testing.T) {
 		}
 	}
 
-	// Ledger covers both within the window: no source hash, no kick — the
-	// reconciler's own drift report is the requested restore, and re-hashing
-	// here would duplicate that work.
-	covered := map[string]struct{}{"fn": {}, "extra": {}}
-	c.SetVerificationLedger(func(time.Time) map[string]struct{} { return covered })
-	c.checkDrift(ctx)
-	expectDriftKick(t, c, false, "steady state with every app verified")
+	// Ledger covers both within the window on check 1: no source hash, no
+	// claim — the reconciler's own drift report is the requested restore, and
+	// re-hashing here would duplicate that work. From check 2 on, "fn" alone
+	// is covered: only "extra" is hashed, and its drift is detected despite
+	// the other skip.
+	// The ledger's verdict runs on the serial loop, so a plain counter fixes
+	// each check's scope before the check starts: check 1 covers both apps,
+	// later checks cover "fn" alone. The loop parks inside check 2's query, so
+	// at the second receive check 1 is complete and check 2 has requested
+	// nothing.
+	covered := 0
+	windows, release := gatedLedger(t, c, func(time.Time) map[string]struct{} {
+		covered++
+		if covered == 1 {
+			return map[string]struct{}{"fn": {}, "extra": {}}
+		}
+		return map[string]struct{}{"fn": {}}
+	})
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := c.Start(ctx, nil, nil)
 
-	// One app falls out of the ledger (stale or never verified): only that app
-	// is hashed, and its drift is detected despite the other skip.
-	covered = map[string]struct{}{"fn": {}}
-	c.checkDrift(ctx)
-	expectDriftKick(t, c, true, "unverified app hashed despite a partially covered ledger")
+	awaitLedgerWindow(t, windows) // check 1 started with both apps covered
+	awaitLedgerWindow(t, windows) // check 1 is complete; check 2 is parked pre-verdict
+	if node := readDeploymentNode(t, env); node.Incarnation != baseline.Incarnation {
+		t.Fatalf("steady-state check claimed an attempt (incarnation %d -> %d): a "+
+			"fully verified set must not be re-hashed", baseline.Incarnation,
+			node.Incarnation)
+	}
+	release()
+	waitDeploymentNode(t, env, "unverified app hashed despite a partially covered ledger",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not stop after cancellation")
+	}
 }
 
 // TestDriftCheckInvalidAndLocalOnlyIssueMatrix pins the loader-issue half of
@@ -229,24 +327,35 @@ func TestDriftCheckHashesOnlyAppsOutsideTheLedger(t *testing.T) {
 // desired-invalid app is drift, deterministic identity changes on a
 // desired-invalid app are drift, while an unchanged or identity-less
 // (transient) desired-invalid issue stays with the reconciler's retry, and a
-// local-only unloadable entry is unauthorized content.
+// local-only unloadable entry is unauthorized content. Each subtest fixes the
+// loader's view and drives the real backstop ticks: positive verdicts are
+// observed as a claimed re-materialization attempt, negative verdicts as
+// several completed checks claiming nothing.
 func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 	ctx := context.Background()
+
+	// badIdentity is the loader view of the fixture's "bad" app directory.
+	badIdentity := func(t *testing.T, env *coordinatorEnv) app.App {
+		t.Helper()
+		return coordinatorAppFor(t, env.cfg.AppsDir, "bad")
+	}
 
 	t.Run("missing desired-invalid app is drift", func(t *testing.T) {
 		env, fn := newDriftAuditEnv(t, func(appsDir string) seededApp {
 			return invalidBadRow(writeInvalidBad(t, appsDir))
 		})
-		// The loader no longer sees bad at all: its directory vanished from the
-		// materialized tree, and only the authorization still names it.
+		// The loader no longer sees bad at all: its directory vanished from
+		// the materialized tree, and only the authorization still names it.
 		cfg := env.cfg
 		cfg.LoadApps = loadAppsSeam([]app.App{fn}, nil)
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, true, "missing desired-invalid app")
+		expectDriftClaimed(t, env, c)
 	})
 
 	t.Run("changed invalid identity is drift", func(t *testing.T) {
@@ -267,12 +376,14 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			Name: "bad", Err: errors.New("runtime python9.1 is unknown"),
 			Identity: changed.Identity,
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, true, "deterministically changed invalid identity")
+		expectDriftClaimed(t, env, c)
 	})
 
 	t.Run("unchanged invalid identity stays with the reconciler", func(t *testing.T) {
@@ -288,12 +399,14 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			Name: "bad", Err: errors.New("runtime python9.9 is unknown"),
 			Identity: recorded.Identity,
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, false, "unchanged desired-invalid issue")
+		expectNoDriftClaim(t, env, c, nil)
 	})
 
 	t.Run("transient empty-identity issue on a desired-invalid stays with the reconciler",
@@ -301,19 +414,21 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			env, fn := newDriftAuditEnv(t, func(appsDir string) seededApp {
 				return invalidBadRow(writeInvalidBad(t, appsDir))
 			})
+			// An empty local identity says nothing about the bytes: even had
+			// the deterministic bytes changed, a read failure must not request
+			// a restore from evidence it never observed.
 			cfg := env.cfg
-			// An empty local identity says nothing about the bytes: even had the
-			// deterministic bytes changed, a read failure must not request a
-			// restore from evidence it never observed.
 			cfg.LoadApps = loadAppsSeam([]app.App{fn}, []app.LoadIssue{{
 				Name: "bad", Err: errors.New("permission denied"), Identity: "",
 			}})
-			c := New(cfg)
+			cfg.PollInterval = time.Hour
+			cfg.RetryInterval = time.Hour
+			cfg.DriftInterval = 50 * time.Millisecond
+			c := deployment.New(cfg)
 			if _, err := c.ObserveStartup(ctx); err != nil {
 				t.Fatalf("ObserveStartup: %v", err)
 			}
-			c.checkDrift(ctx)
-			expectDriftKick(t, c, false, "identity-less desired-invalid issue")
+			expectNoDriftClaim(t, env, c, nil)
 		})
 
 	t.Run("unverifiable invalid identity requests re-authorization", func(t *testing.T) {
@@ -330,20 +445,22 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 		if local.Identity == "" {
 			t.Fatal("precondition: the local invalid bytes must hash to an identity")
 		}
+		// The loader deterministically hashes local invalid bytes, but there
+		// is nothing recorded to compare against: unverifiable local invalid
+		// content must request re-authorization of the exact shared SHA.
 		cfg := env.cfg
-		// The loader deterministically hashes local invalid bytes, but there is
-		// nothing recorded to compare against: unverifiable local invalid content
-		// must request re-authorization of the exact shared SHA.
 		cfg.LoadApps = loadAppsSeam([]app.App{fn}, []app.LoadIssue{{
 			Name: "bad", Err: errors.New("runtime python9.9 is unknown"),
 			Identity: local.Identity,
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, true, "unverifiable desired-invalid identity")
+		expectDriftClaimed(t, env, c)
 	})
 
 	t.Run("empty issue identity with nothing recorded stays transient", func(t *testing.T) {
@@ -351,35 +468,39 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			writeInvalidBad(t, appsDir)
 			return invalidBadRow("")
 		})
+		// A read failure produces no identity at all: with nothing recorded
+		// and nothing observed, there is no evidence about the bytes either
+		// way, so the transient stays with the reconciler's retry.
 		cfg := env.cfg
-		// A read failure produces no identity at all: with nothing recorded and
-		// nothing observed, there is no evidence about the bytes either way, so
-		// the transient stays with the reconciler's retry.
 		cfg.LoadApps = loadAppsSeam([]app.App{fn}, []app.LoadIssue{{
 			Name: "bad", Err: errors.New("permission denied"), Identity: "",
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, false, "identity-less issue with no recorded identity")
+		expectNoDriftClaim(t, env, c, nil)
 	})
 
 	t.Run("transient empty-identity issue on an authorized app is drift", func(t *testing.T) {
 		env, _ := newDriftAuditEnv(t, nil)
-		cfg := env.cfg
 		// The name audit never needs content evidence: an authorized app the
 		// loader cannot read at all is drift regardless of identity.
+		cfg := env.cfg
 		cfg.LoadApps = loadAppsSeam(nil, []app.LoadIssue{{
 			Name: "fn", Err: errors.New("permission denied"), Identity: "",
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, true, "unreadable authorized app")
+		expectDriftClaimed(t, env, c)
 	})
 
 	t.Run("local-only unloadable addition is drift", func(t *testing.T) {
@@ -401,12 +522,14 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			Name: "junk", Err: errors.New("runtime python9.9 is unknown"),
 			Identity: junk.Identity,
 		}})
-		c := New(cfg)
+		cfg.PollInterval = time.Hour
+		cfg.RetryInterval = time.Hour
+		cfg.DriftInterval = 50 * time.Millisecond
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
-		c.checkDrift(ctx)
-		expectDriftKick(t, c, true, "local-only unloadable addition")
+		expectDriftClaimed(t, env, c)
 	})
 
 	t.Run("desired-invalid that becomes loadable with changed bytes is drift",
@@ -414,9 +537,9 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			env, fn := newDriftAuditEnv(t, func(appsDir string) seededApp {
 				return invalidBadRow(writeInvalidBad(t, appsDir))
 			})
-			// bad is corrected locally: it now parses, so the loader returns it
-			// as an app whose template identity no longer matches the recorded
-			// materialized invalid identity.
+			// bad is corrected locally: it now parses, so the loader returns
+			// it as an app whose template identity no longer matches the
+			// recorded materialized invalid identity.
 			if err := os.RemoveAll(filepath.Join(env.cfg.AppsDir, "bad")); err != nil {
 				t.Fatalf("remove bad: %v", err)
 			}
@@ -424,12 +547,14 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			badApp := coordinatorAppFor(t, env.cfg.AppsDir, "bad")
 			cfg := env.cfg
 			cfg.LoadApps = loadAppsSeam([]app.App{fn, badApp}, nil)
-			c := New(cfg)
+			cfg.PollInterval = time.Hour
+			cfg.RetryInterval = time.Hour
+			cfg.DriftInterval = 50 * time.Millisecond
+			c := deployment.New(cfg)
 			if _, err := c.ObserveStartup(ctx); err != nil {
 				t.Fatalf("ObserveStartup: %v", err)
 			}
-			c.checkDrift(ctx)
-			expectDriftKick(t, c, true, "loadable desired-invalid with changed bytes")
+			expectDriftClaimed(t, env, c)
 		})
 
 	t.Run("desired-invalid that becomes fingerprintable requests re-authorization",
@@ -439,15 +564,17 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 				// No recorded materialized identity: the row carries none.
 				return invalidBadRow("")
 			})
-			badApp := coordinatorAppFor(t, env.cfg.AppsDir, "bad")
+			badApp := badIdentity(t, env)
 			cfg := env.cfg
 			cfg.LoadApps = loadAppsSeam([]app.App{fn, badApp}, nil)
-			c := New(cfg)
+			cfg.PollInterval = time.Hour
+			cfg.RetryInterval = time.Hour
+			cfg.DriftInterval = 50 * time.Millisecond
+			c := deployment.New(cfg)
 			if _, err := c.ObserveStartup(ctx); err != nil {
 				t.Fatalf("ObserveStartup: %v", err)
 			}
-			c.checkDrift(ctx)
-			expectDriftKick(t, c, true, "now-fingerprintable desired-invalid app")
+			expectDriftClaimed(t, env, c)
 		})
 
 	t.Run("loadable desired-invalid with matching identity stays with the reconciler",
@@ -463,20 +590,21 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Chmod(index, 0o644) })
 
-			badApp := coordinatorAppFor(t, env.cfg.AppsDir, "bad")
+			badApp := badIdentity(t, env)
 			cfg := env.cfg
 			cfg.LoadApps = loadAppsSeam([]app.App{fn, badApp}, nil)
-			c := New(cfg)
+			cfg.PollInterval = time.Hour
+			cfg.RetryInterval = time.Hour
+			cfg.DriftInterval = 50 * time.Millisecond
+			c := deployment.New(cfg)
 			if _, err := c.ObserveStartup(ctx); err != nil {
 				t.Fatalf("ObserveStartup: %v", err)
 			}
-			// The local template identity matches the recorded materialized one:
-			// a restore would be a no-op, so the failing source fingerprint (and
-			// the retry it needs) stays with the reconciler — even though this
-			// backstop window has not verified the app itself.
-			c.checkDrift(ctx)
-			expectDriftKick(t, c, false,
-				"loadable desired-invalid with a matching identity")
+			// The local template identity matches the recorded materialized
+			// one: a restore would be a no-op, so the failing source
+			// fingerprint (and the retry it needs) stays with the reconciler —
+			// even though this backstop window has not verified the app itself.
+			expectNoDriftClaim(t, env, c, nil)
 		})
 
 	t.Run("loadable desired-invalid verified this window stays with the reconciler",
@@ -485,36 +613,24 @@ func TestDriftCheckInvalidAndLocalOnlyIssueMatrix(t *testing.T) {
 				_, tid := writeCoordinatorApp(t, appsDir, "bad")
 				return invalidBadRow(tid)
 			})
-			badApp := coordinatorAppFor(t, env.cfg.AppsDir, "bad")
+			badApp := badIdentity(t, env)
 			cfg := env.cfg
 			cfg.LoadApps = loadAppsSeam([]app.App{fn, badApp}, nil)
-			c := New(cfg)
+			cfg.PollInterval = time.Hour
+			cfg.RetryInterval = time.Hour
+			cfg.DriftInterval = 50 * time.Millisecond
+			c := deployment.New(cfg)
 			if _, err := c.ObserveStartup(ctx); err != nil {
 				t.Fatalf("ObserveStartup: %v", err)
 			}
-			// The reconciler read this app under the current authorization since
-			// the previous check: it either reported the changed identity as drift
-			// or already requested re-authorization, so the backstop must not
-			// duplicate that verdict with a second hash.
-			c.SetVerificationLedger(func(time.Time) map[string]struct{} {
+			// The reconciler read this app under the current authorization
+			// since the previous check: it either reported the changed identity
+			// as drift or already requested re-authorization, so the backstop
+			// must not duplicate that verdict with a second hash.
+			expectNoDriftClaim(t, env, c, func(time.Time) map[string]struct{} {
 				return map[string]struct{}{"bad": {}}
 			})
-			c.checkDrift(ctx)
-			expectDriftKick(t, c, false,
-				"loadable desired-invalid verified within the window")
 		})
-}
-
-// skipWithoutPosixPermissions guards permission-based failure injection: it
-// only defines behavior where read permission is enforced.
-func skipWithoutPosixPermissions(t *testing.T) {
-	t.Helper()
-	if goruntime.GOOS == "windows" {
-		t.Skip("permission-based failure injection is not portable on Windows")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("running as uid 0: read permission is not enforced")
-	}
 }
 
 // blockingBuildBuilder holds the first preparation until release closes.
@@ -543,8 +659,9 @@ func (b *blockingBuildBuilder) Execute(
 // reconciler's verification ledger, a build holds the reconciler's serial pump
 // with a drifted app queued behind it, and the independent check — running on
 // the coordinator loop, never through the pump — still hashes that queued
-// (unverified) app from the ledger's point of view and requests restoration,
-// while the blocked build's own already-verified content is not re-hashed.
+// (unverified) app from the ledger's point of view and requests restoration
+// (observed as a claimed attempt), while the blocked build's own
+// already-verified content is not re-hashed.
 func TestIndependentDriftCheckHashesQueuedAppWhilePumpBlocked(t *testing.T) {
 	env := newCoordinatorEnv(t)
 	blockedFP, blockedTID := writeCoordinatorApp(t, env.cfg.AppsDir, "01-blocked")
@@ -607,15 +724,35 @@ func TestIndependentDriftCheckHashesQueuedAppWhilePumpBlocked(t *testing.T) {
 	}
 
 	// The coordinator sees the tree with the exact production wiring.
-	c := New(env.cfg)
+	env.cfg.PollInterval = time.Hour
+	env.cfg.RetryInterval = time.Hour
+	env.cfg.DriftInterval = 50 * time.Millisecond
+	c := deployment.New(env.cfg)
 	if _, err := c.ObserveStartup(ctx); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
 	c.SetVerificationLedger(rec.VerifiedSince)
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := c.Start(runCtx, nil, nil)
+	t.Cleanup(func() {
+		runCancel()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Error("coordinator loop did not stop after cancellation")
+		}
+	})
 
-	c.checkDrift(ctx)
-	expectDriftKick(t, c, true,
-		"independent check hashing the queued app while the pump is blocked")
+	// The independent check hashes the queued app from the ledger's point of
+	// view and requests restoration; with poll and retry an hour away, the
+	// claimed attempt can only come from that request traveling outside the
+	// blocked pump.
+	waitDeploymentNode(t, env, "independent check hashing the queued app while the pump is blocked",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
 
 	// The pump is still blocked: the detection above never traveled through it.
 	if _, ok := rec.VerifiedSince(time.Time{})["zzz-queued"]; ok {

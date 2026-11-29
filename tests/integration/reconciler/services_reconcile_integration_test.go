@@ -1,11 +1,12 @@
 //go:build integration
 
 // This file drives the service reconciler end to end through the reconciler's
-// unexported reconcileApp against a real Docker daemon: it creates a temp
-// app dir with a services template, builds/reconciles 2 replicas, scales to
-// 1, then removes the dir and asserts 0 containers + the image is removed. It
-// mirrors reconciler_integration_test.go's dockerManagerAdapter pattern.
-package reconciler
+// exported Start/Enqueue lifecycle against a real Docker daemon: it creates a
+// temp app dir with a services template, builds/reconciles 2 replicas, scales to
+// 1, then removes the dir and asserts 0 containers + the image is removed. The
+// third test exercises node-scoped ShutdownCleanup directly against the daemon
+// under the worker's production shutdown ordering, without any reconciler.
+package reconciler_test
 
 import (
 	"context"
@@ -23,8 +24,9 @@ import (
 	"github.com/moby/moby/client"
 
 	"relay/internal/app"
-	"relay/internal/runner"
+	"relay/internal/reconciler"
 	"relay/internal/runtime"
+	"relay/internal/state"
 	"relay/internal/testutil"
 )
 
@@ -39,212 +41,41 @@ const serviceTestNodeID = "test-host"
 // Manager close. It is generous for a real daemon but never unbounded.
 const serviceTestCleanupTimeout = 30 * time.Second
 
-// TestServicesReconcileIntegration reconciles an app's services end to end.
-func TestServicesReconcileIntegration(t *testing.T) {
-	cli := testutil.RequireDocker(t)
+// testReconcileTimeout is the normal-operation budget the service tests pass to
+// Reconcile. It mirrors the worker's 30s reconcileTimeout so the tests exercise
+// the same per-operation bounding production does, without hard-coding the value
+// into the tests' semantics.
+const testReconcileTimeout = 30 * time.Second
 
-	root := t.TempDir()
-	var buf strings.Builder
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	// The name is derived from the test name + a nanosecond stamp so concurrent
-	// runs on one daemon do not collide on app, container, or image names;
-	// testutil.UniqueName keeps it within app.ValidName's 63-char cap even
-	// for a long test name. It is also the ownership scope of cleanup.
-	name := testutil.UniqueName(t, "svc-rec")
-	m, err := runtime.NewManager(logger, nil, serviceTestNodeID)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	// Register cleanup before any app directory or container exists, so a
-	// partial setup still tears down whatever this test started. The helper
-	// closes the Manager last, after its own Docker cleanup, so the Manager
-	// APIs remain usable for the entire cleanup.
-	registerServiceTestCleanup(t, m, cli, name, serviceTestNodeID)
+// Relay Docker label keys the service-container cleanup filters on. They mirror
+// the unexported constants in internal/runtime/labels.go: this package cannot
+// import them, and the strict label set is the ownership contract, so the
+// literals are pinned by the ownership assertion below.
+const (
+	testLabelType   = "relay.type"
+	testLabelApp    = "relay.app"
+	testLabelNodeID = "relay.node_id"
+)
 
-	// Manager is both the reconcile Builder and the services Docker seam.
-	adapter := dockerManagerAdapter{m}
-
-	// Write a node app dir that declares one service (port 3000).
-	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
+// serviceContainerOwnedBy reports whether labels identify a service container
+// belonging to app on the given manager/node identity. Ownership is strict and
+// label-derived: relay.type must be exactly the Relay service type (the
+// Relay-owned service population), and both relay.app and relay.node_id must
+// match. A container with a foreign or missing type, another app, or another
+// node's identity is never selected, so cleanup cannot stop or remove an
+// unrelated container.
+func serviceContainerOwnedBy(labels map[string]string, app, nodeID string) bool {
+	if app == "" || nodeID == "" {
+		return false
 	}
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(serviceReconcileTemplate(3000, 2)), 0o644); err != nil {
-		t.Fatalf("write template: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){}\n"), 0o644); err != nil {
-		t.Fatalf("write index: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
-		t.Fatalf("mkdir app: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app", "service.js"), []byte("process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1 << 30);\n"), 0o644); err != nil {
-		t.Fatalf("write service: %v", err)
-	}
-
-	reg := &runner.Registry{}
-	reg.Set(nil)
-
-	// Wire the reconciler's UpdateServices/RemoveServices hooks to the services
-	// reconciler, so discovery/update converge service containers and removal
-	// stops them (before the images would be retired by the worker's removal
-	// hook, which this test does not wire).
-	svcCtrl := NewServiceReconciler(m, nil, logger, testReconcileTimeout)
-	rec := New(
-		Config{
-			Root:     root,
-			Debounce: 20 * time.Millisecond,
-			Interval: time.Hour,
-			UpdateServices: func(fnName string, tmpl *app.Template, image string) {
-				ctx := context.Background()
-				svcCtrl.ApplyResult(ctx, fnName, tmpl, image, nil, nil)
-			},
-			RemoveServices: func(fnName string, _ func()) {
-				svcCtrl.Remove(context.Background(), fnName)
-			},
-		},
-		reg,
-		adapter,
-		logger,
-	)
-
-	// a) Discover + prepare; reconcile starts 2 running service replicas.
-	rec.reconcileApp(name)
-	if pf := reg.GetByName(name); pf == nil || pf.Prepared() == nil {
-		t.Fatal("function should be discovered and prepared")
-	}
-	assertServiceCounts(t, m, name, 2)
-
-	// b) Scale down: edit template replicas 2 -> 1, re-reconcile.
-	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(serviceReconcileTemplate(3000, 1)), 0o644); err != nil {
-		t.Fatalf("write scaled template: %v", err)
-	}
-	rec.reconcileApp(name)
-	assertServiceCounts(t, m, name, 1)
-
-	// c) Remove the dir; reconcile drops the app and the RemoveServices
-	// hook stops+removes its service containers. The images would then be
-	// retired by the worker's RemoveApp hook (not wired here), so this test
-	// asserts the container side converges to zero.
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatalf("remove dir: %v", err)
-	}
-	rec.reconcileApp(name)
-	if reg.GetByName(name) != nil {
-		t.Fatal("function should be removed from the registry")
-	}
-	assertServiceCounts(t, m, name, 0)
+	return labels[testLabelType] == runtime.ContainerTypeService &&
+		labels[testLabelApp] == app &&
+		labels[testLabelNodeID] == nodeID
 }
 
 // serviceReconcileTemplate renders a nodejs24.x template declaring one service.
 func serviceReconcileTemplate(port, replicas int) string {
 	return "runtime: nodejs24.x\nevents:\n  - handler: index.hi\n    pattern:\n      event_name: [INSERT]\nservices:\n  - name: app-service\n    entrypoint: app/service.js\n    port: 3000\n    replicas: " + strconv.Itoa(replicas) + "\n"
-}
-
-// TestServicesReconcileEnvChangeReplacesContainer proves against a real daemon
-// that a template `env` change replaces the persistent service container (the
-// running container's Config.Env would otherwise stay stale forever, since the
-// entrypoint image reference is unchanged): the container id changes and the
-// replacement's Config.Env carries the new value and the matching relay.environment.
-func TestServicesReconcileEnvChangeReplacesContainer(t *testing.T) {
-	cli := testutil.RequireDocker(t)
-
-	root := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	name := testutil.UniqueName(t, "svc-env")
-	m, err := runtime.NewManager(logger, nil, serviceTestNodeID)
-	if err != nil {
-		t.Fatalf("new manager: %v", err)
-	}
-	// Register cleanup before any app directory or container exists, so a
-	// partial setup or an early t.Fatalf still tears down whatever started. The
-	// helper selects only this unique app's containers on this manager identity,
-	// removes only its label-classified app images, and closes the Manager last
-	// so its APIs stay usable throughout cleanup.
-	registerServiceTestCleanup(t, m, cli, name, serviceTestNodeID)
-
-	dir := filepath.Join(root, name)
-	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	writeTemplate := func(version string) {
-		tmpl := "runtime: nodejs24.x\nenv:\n  APP_VERSION: " + version + "\nservices:\n  - name: app-service\n    entrypoint: app/service.js\n    port: 3000\n    replicas: 1\n"
-		if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(tmpl), 0o644); err != nil {
-			t.Fatalf("write template: %v", err)
-		}
-	}
-	writeTemplate("v1")
-	if err := os.WriteFile(filepath.Join(dir, "app", "service.js"), []byte("process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1 << 30);\n"), 0o644); err != nil {
-		t.Fatalf("write service: %v", err)
-	}
-
-	reg := &runner.Registry{}
-	reg.Set(nil)
-	svcCtrl := NewServiceReconciler(m, nil, logger, testReconcileTimeout)
-
-	// apply builds/prepares the app (through the adapter) and converges its
-	// service containers, so each pass observes the current template's env.
-	rec := New(
-		Config{
-			Root: root, Debounce: 20 * time.Millisecond, Interval: time.Hour,
-			UpdateServices: func(fnName string, tmpl *app.Template, image string) {
-				ctx := context.Background()
-				svcCtrl.ApplyResult(ctx, fnName, tmpl, image, nil, nil)
-			},
-			RemoveServices: func(fnName string, _ func()) {
-				svcCtrl.Remove(context.Background(), fnName)
-			},
-		},
-		reg, dockerManagerAdapter{m}, logger,
-	)
-
-	rec.reconcileApp(name)
-	assertServiceCounts(t, m, name, 1)
-
-	// Find the running container and capture its id + env.
-	findContainer := func() (id string, env []string, environmentFingerprint string) {
-		t.Helper()
-		list, err := m.ServiceContainerList(context.Background())
-		if err != nil {
-			t.Fatalf("list: %v", err)
-		}
-		for _, c := range list {
-			if c.App != name || c.State != container.StateRunning {
-				continue
-			}
-			insp, err := cli.ContainerInspect(context.Background(), c.ID, client.ContainerInspectOptions{})
-			if err != nil {
-				t.Fatalf("inspect: %v", err)
-			}
-			var e []string
-			if insp.Container.Config != nil {
-				e = insp.Container.Config.Env
-			}
-			return c.ID, e, c.EnvironmentFingerprint
-		}
-		t.Fatal("no running container found")
-		return "", nil, ""
-	}
-	firstID, firstEnv, firstFingerprint := findContainer()
-	if !containsEnv(firstEnv, "APP_VERSION=v1") {
-		t.Fatalf("first container env = %v, want APP_VERSION=v1", firstEnv)
-	}
-
-	// Change only the template env value; re-reconcile.
-	writeTemplate("v2")
-	rec.reconcileApp(name)
-	assertServiceCounts(t, m, name, 1)
-
-	secondID, secondEnv, secondFingerprint := findContainer()
-	if secondID == firstID {
-		t.Fatalf("container was not replaced on an env change (same id %s); env=%v", secondID, secondEnv)
-	}
-	if !containsEnv(secondEnv, "APP_VERSION=v2") {
-		t.Fatalf("replacement env = %v, want APP_VERSION=v2", secondEnv)
-	}
-	if secondFingerprint == firstFingerprint || secondFingerprint == "" {
-		t.Fatalf("relay.environment unchanged across an env change (%q); want a new non-empty fingerprint", secondFingerprint)
-	}
 }
 
 // containsEnv reports whether env carries the exact "K=V" entry.
@@ -367,8 +198,8 @@ func registerServiceTestCleanup(t *testing.T, m *runtime.Manager, cli *client.Cl
 		}
 		if len(survivors) > 0 {
 			ids := make([]string, 0, len(survivors))
-			for _, ct := range survivors {
-				ids = append(ids, ct.ID)
+			for _, id := range survivors {
+				ids = append(ids, id.ID)
 			}
 			t.Errorf("cleanup: %d service container(s) for app %q survived cleanup: %v", len(survivors), name, ids)
 		}
@@ -389,6 +220,189 @@ func registerServiceTestCleanup(t *testing.T, m *runtime.Manager, cli *client.Cl
 			}
 		}
 	})
+}
+
+// serviceReconcileFixture wires a reconciler whose service hooks drive the real
+// ServiceReconciler against the manager.
+func serviceReconcileFixture(
+	t *testing.T, root string, m *runtime.Manager, logger *slog.Logger,
+) (*fixture, *reconciler.ServiceReconciler) {
+	t.Helper()
+	svcCtrl := reconciler.NewServiceReconciler(m, nil, logger, testReconcileTimeout)
+	f := newBareFixtureLogged(t, nil, root, dockerManagerAdapter{m}, nil,
+		func(cfg *reconciler.Config, _ *state.State) {
+			cfg.Debounce = 20 * time.Millisecond
+			cfg.UpdateServices = func(fnName string, tmpl *app.Template, image string) {
+				ctx := context.Background()
+				svcCtrl.ApplyResult(ctx, fnName, tmpl, image, nil, nil)
+			}
+			cfg.RemoveServices = func(fnName string, _ func()) {
+				svcCtrl.Remove(context.Background(), fnName)
+			}
+		}, logger)
+	return f, svcCtrl
+}
+
+// TestServicesReconcileIntegration reconciles an app's services end to end.
+func TestServicesReconcileIntegration(t *testing.T) {
+	cli := testutil.RequireDocker(t)
+
+	root := t.TempDir()
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("operational log:\n%s", buf.String())
+		}
+	})
+	// The name is derived from the test name + a nanosecond stamp so concurrent
+	// runs on one daemon do not collide on app, container, or image names;
+	// testutil.UniqueName keeps it within app.ValidName's 63-char cap even
+	// for a long test name. It is also the ownership scope of cleanup.
+	name := testutil.UniqueName(t, "svc-rec")
+	m, err := runtime.NewManager(logger, nil, serviceTestNodeID)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	// Register cleanup before any app directory or container exists, so a
+	// partial setup still tears down whatever this test started.
+	registerServiceTestCleanup(t, m, cli, name, serviceTestNodeID)
+
+	// Write a node app dir that declares one service (port 3000).
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(serviceReconcileTemplate(3000, 2)), 0o644); err != nil {
+		t.Fatalf("write template: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){}\n"), 0o644); err != nil {
+		t.Fatalf("write index: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatalf("mkdir app: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "app", "service.js"), []byte("process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1 << 30);\n"), 0o644); err != nil {
+		t.Fatalf("write service: %v", err)
+	}
+
+	f, _ := serviceReconcileFixture(t, root, m, logger)
+	f.fenceBudget = 5 * time.Minute
+	f.start(t)
+
+	// a) Discover + prepare; reconcile starts 2 running service replicas.
+	f.enqueueFence(t, name)
+	if pf := f.reg.GetByName(name); pf == nil || pf.Prepared() == nil {
+		t.Fatal("function should be discovered and prepared")
+	}
+	assertServiceCounts(t, m, name, 2)
+
+	// b) Scale down: edit template replicas 2 -> 1, re-reconcile.
+	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(serviceReconcileTemplate(3000, 1)), 0o644); err != nil {
+		t.Fatalf("write scaled template: %v", err)
+	}
+	f.fence(t, name)
+	assertServiceCounts(t, m, name, 1)
+
+	// c) Remove the dir; reconcile drops the app and the RemoveServices
+	// hook stops+removes its service containers. The images would then be
+	// retired by the worker's RemoveApp hook (not wired here), so this test
+	// asserts the container side converges to zero.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove dir: %v", err)
+	}
+	f.fence(t, name)
+	if f.reg.GetByName(name) != nil {
+		t.Fatal("function should be removed from the registry")
+	}
+	assertServiceCounts(t, m, name, 0)
+}
+
+// TestServicesReconcileEnvChangeReplacesContainer proves against a real daemon
+// that a template `env` change replaces the persistent service container (the
+// running container's Config.Env would otherwise stay stale forever, since the
+// entrypoint image reference is unchanged): the container id changes and the
+// replacement's Config.Env carries the new value and the matching
+// relay.environment.
+func TestServicesReconcileEnvChangeReplacesContainer(t *testing.T) {
+	cli := testutil.RequireDocker(t)
+
+	root := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	name := testutil.UniqueName(t, "svc-env")
+	m, err := runtime.NewManager(logger, nil, serviceTestNodeID)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	// Register cleanup before any app directory or container exists, so a
+	// partial setup or an early t.Fatalf still tears down whatever started.
+	registerServiceTestCleanup(t, m, cli, name, serviceTestNodeID)
+
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeTemplate := func(version string) {
+		tmpl := "runtime: nodejs24.x\nenv:\n  APP_VERSION: " + version + "\nservices:\n  - name: app-service\n    entrypoint: app/service.js\n    port: 3000\n    replicas: 1\n"
+		if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte(tmpl), 0o644); err != nil {
+			t.Fatalf("write template: %v", err)
+		}
+	}
+	writeTemplate("v1")
+	if err := os.WriteFile(filepath.Join(dir, "app", "service.js"), []byte("process.on('SIGTERM', () => process.exit(0));\nsetInterval(() => {}, 1 << 30);\n"), 0o644); err != nil {
+		t.Fatalf("write service: %v", err)
+	}
+
+	f, _ := serviceReconcileFixture(t, root, m, logger)
+	f.fenceBudget = 5 * time.Minute
+	f.start(t)
+	f.enqueueFence(t, name)
+	assertServiceCounts(t, m, name, 1)
+
+	// Find the running container and capture its id + env.
+	findContainer := func() (id string, env []string, environmentFingerprint string) {
+		t.Helper()
+		list, err := m.ServiceContainerList(context.Background())
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		for _, c := range list {
+			if c.App != name || c.State != container.StateRunning {
+				continue
+			}
+			insp, err := cli.ContainerInspect(context.Background(), c.ID, client.ContainerInspectOptions{})
+			if err != nil {
+				t.Fatalf("inspect: %v", err)
+			}
+			var e []string
+			if insp.Container.Config != nil {
+				e = insp.Container.Config.Env
+			}
+			return c.ID, e, c.EnvironmentFingerprint
+		}
+		t.Fatal("no running container found")
+		return "", nil, ""
+	}
+	firstID, firstEnv, firstFingerprint := findContainer()
+	if !containsEnv(firstEnv, "APP_VERSION=v1") {
+		t.Fatalf("first container env = %v, want APP_VERSION=v1", firstEnv)
+	}
+
+	// Change only the template env value; re-reconcile.
+	writeTemplate("v2")
+	f.fence(t, name)
+	assertServiceCounts(t, m, name, 1)
+
+	secondID, secondEnv, secondFingerprint := findContainer()
+	if secondID == firstID {
+		t.Fatalf("container was not replaced on an env change (same id %s); env=%v", secondID, secondEnv)
+	}
+	if !containsEnv(secondEnv, "APP_VERSION=v2") {
+		t.Fatalf("replacement env = %v, want APP_VERSION=v2", secondEnv)
+	}
+	if secondFingerprint == firstFingerprint || secondFingerprint == "" {
+		t.Fatalf("relay.environment unchanged across an env change (%q); want a new non-empty fingerprint", secondFingerprint)
+	}
 }
 
 // TestIntegrationShutdownCleanupNodeScoped proves graceful-shutdown cleanup
@@ -436,8 +450,7 @@ func TestIntegrationShutdownCleanupNodeScoped(t *testing.T) {
 	// long-lived sleep under the shared node:24-alpine image). Unrelated
 	// non-Relay containers cannot appear in ServiceContainerList structurally
 	// (the strict relay.type=service filter), so nodeID preservation is the
-	// complete scoping assertion; a plain no-label container sub-assertion is
-	// omitted because no relay-labeled start path exists for one.
+	// complete scoping assertion.
 	fn1, fn2 := fmt.Sprintf("int-sc-a-%d", stamp), fmt.Sprintf("int-sc-b-%d", stamp)
 	// A stop-responsive long-lived process: a plain `sleep 600` as PID 1 ignores
 	// SIGTERM, so each StopServiceContainers would pay the daemon's full 10s
@@ -488,7 +501,7 @@ func TestIntegrationShutdownCleanupNodeScoped(t *testing.T) {
 	// the ordered teardown steps.
 	cancelLifecycle1()
 
-	svcW1 := NewServiceReconciler(m1, nil, logger, testReconcileTimeout)
+	svcW1 := reconciler.NewServiceReconciler(m1, nil, logger, testReconcileTimeout)
 	n, err := svcW1.ShutdownCleanup(context.Background(), w1host)
 	if err != nil {
 		t.Fatalf("shutdown cleanup w1: %v", err)
@@ -518,7 +531,7 @@ func TestIntegrationShutdownCleanupNodeScoped(t *testing.T) {
 	testutil.WaitFor(t, 10*time.Second, "w1 container removed by shutdown cleanup", func() bool {
 		return len(findByNodeID(w1host)) == 0
 	})
-	if got := findByNodeID(w2host); len(got) != 1 || got[0] != id2 {
-		t.Fatalf("w2's container must survive ShutdownCleanup of w1, got %v", got)
+	if ids := findByNodeID(w2host); len(ids) != 1 || ids[0] != id2 {
+		t.Fatalf("w2's container must survive ShutdownCleanup of w1, got %v", ids)
 	}
 }

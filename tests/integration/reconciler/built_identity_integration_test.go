@@ -1,6 +1,6 @@
 //go:build integration
 
-package reconciler
+package reconciler_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"relay/internal/app"
+	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/source"
@@ -21,7 +22,8 @@ import (
 // from its one immutable source snapshot. It implements the optional
 // selectionPreparer seam so the reconciler takes the same handoff path
 // production uses. It lets a reconciler test observe genuinely distinct built
-// generations across source edits without a Docker daemon.
+// generations across source edits without a Docker daemon. Fence-app calls are
+// excluded so exact counts stay scoped to the app under test.
 type diskIdentityBuilder struct {
 	selectionCalls int
 	built          []string
@@ -37,7 +39,9 @@ func (b *diskIdentityBuilder) PrepareWithFingerprintAndSelection(
 	_ string,
 	_ *source.Selection,
 ) (*runtime.Prepared, error) {
-	b.selectionCalls++
+	if !isFenceApp(fn.Name) {
+		b.selectionCalls++
+	}
 	return b.build(fn)
 }
 
@@ -46,7 +50,9 @@ func (b *diskIdentityBuilder) build(fn app.App) (*runtime.Prepared, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.built = append(b.built, fp)
+	if !isFenceApp(fn.Name) {
+		b.built = append(b.built, fp)
+	}
 	return &runtime.Prepared{
 		Name:        fn.Name,
 		Image:       runtime.ImageRef(fn.Name, fp),
@@ -93,14 +99,19 @@ func TestReconcileRealBuiltGenerationsTrackSourceAndConverge(t *testing.T) {
 
 	b := &diskIdentityBuilder{}
 	var retired []string
-	r, reg, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn},
-		func(cfg *Config, _ *state.State) {
-			cfg.Retire = func(_ string, oldImage string) { retired = append(retired, oldImage) }
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn},
+		func(cfg *reconciler.Config, _ *state.State) {
+			cfg.Retire = func(name string, oldImage string) {
+				if name == "gen" {
+					retired = append(retired, oldImage)
+				}
+			}
 		})
 
 	// Generation A is unchanged from the seeded state: the reconcile must skip,
 	// so no build is issued.
-	r.reconcileApp("gen")
+	f.start(t)
+	f.fence(t, "gen")
 	if b.selectionCalls != 0 {
 		t.Fatalf("selection-aware Prepare calls = %d, want 0 for an unchanged generation A", b.selectionCalls)
 	}
@@ -117,14 +128,14 @@ func TestReconcileRealBuiltGenerationsTrackSourceAndConverge(t *testing.T) {
 		t.Fatal("test setup: the edit must change the fingerprint")
 	}
 
-	r.reconcileApp("gen")
+	f.fence(t, "gen")
 	if b.selectionCalls != 1 {
 		t.Fatalf("selection-aware Prepare calls = %d, want 1 after the edit to B", b.selectionCalls)
 	}
 	if b.built[0] != genB {
 		t.Fatalf("builder built %q, want the live digest %q", b.built[0], genB)
 	}
-	detailB, ok := st.GetApp("gen")
+	detailB, ok := f.st.GetApp("gen")
 	if !ok {
 		t.Fatal("expected a gen row")
 	}
@@ -134,13 +145,13 @@ func TestReconcileRealBuiltGenerationsTrackSourceAndConverge(t *testing.T) {
 	if detailB.DesiredFingerprint != genB {
 		t.Fatalf("desired fingerprint = %q, want built B %q", detailB.DesiredFingerprint, genB)
 	}
-	if pf := reg.GetByName("gen"); pf == nil || pf.Prepared() == nil || pf.Prepared().Image != runtime.ImageRef("gen", genB) {
+	if pf := f.reg.GetByName("gen"); pf == nil || pf.Prepared() == nil || pf.Prepared().Image != runtime.ImageRef("gen", genB) {
 		t.Fatalf("registry must serve the B image, got %+v", pf)
 	}
 
 	// Re-reconcile with no further change: the recorded built identity equals the
 	// live digest, so this must SKIP. A stale/mislabeled record would rebuild.
-	r.reconcileApp("gen")
+	f.fence(t, "gen")
 	if b.selectionCalls != 1 {
 		t.Fatalf("selection-aware Prepare calls = %d after B, want 1 (B must converge to a skip)", b.selectionCalls)
 	}
@@ -157,21 +168,21 @@ func TestReconcileRealBuiltGenerationsTrackSourceAndConverge(t *testing.T) {
 		t.Fatalf("test setup: C must be distinct from A and B (A=%s B=%s C=%s)", genA, genB, genC)
 	}
 
-	r.reconcileApp("gen")
+	f.fence(t, "gen")
 	if b.selectionCalls != 2 {
 		t.Fatalf("selection-aware Prepare calls = %d, want 2 after the edit to C", b.selectionCalls)
 	}
 	if b.built[1] != genC {
 		t.Fatalf("builder built %q, want the live digest %q", b.built[1], genC)
 	}
-	detailC, ok := st.GetApp("gen")
+	detailC, ok := f.st.GetApp("gen")
 	if !ok {
 		t.Fatal("expected a gen row after C")
 	}
 	if detailC.Fingerprint != genC {
 		t.Fatalf("persisted active fingerprint = %q, want built C %q", detailC.Fingerprint, genC)
 	}
-	if pf := reg.GetByName("gen"); pf == nil || pf.Prepared() == nil || pf.Prepared().Image != runtime.ImageRef("gen", genC) {
+	if pf := f.reg.GetByName("gen"); pf == nil || pf.Prepared() == nil || pf.Prepared().Image != runtime.ImageRef("gen", genC) {
 		t.Fatalf("registry must serve the C image, got %+v", pf)
 	}
 

@@ -2,15 +2,16 @@
 
 // This file exercises the reconciler's hot-reload flow end to end against a
 // real Docker daemon: discover -> change & rebuild -> broken template retained
-// -> fix -> remove.
+// -> fix -> remove. Reconciles run through the exported Start/Enqueue lifecycle
+// with the probe/marker fence; every assertion reads the registry, the
+// container logs, or the operational log buffer.
 //
-// This file is excluded from the default suite by the integration build tag.
 // Running it (`go test -tags=integration ./...`) REQUIRES a reachable Docker
 // daemon; a missing dependency fails the affected tests rather than skipping
 // them. Start Docker, or point DOCKER_HOST at a running daemon. The daemon is
 // located via client.FromEnv, so DOCKER_HOST, the local socket, and a socket
 // proxy are all respected.
-package reconciler
+package reconciler_test
 
 import (
 	"bytes"
@@ -28,9 +29,10 @@ import (
 	"github.com/moby/moby/client"
 
 	"relay/internal/app"
-	"relay/internal/runner"
+	"relay/internal/reconciler"
 	"relay/internal/runtime"
 	"relay/internal/source"
+	"relay/internal/state"
 	"relay/internal/testutil"
 )
 
@@ -156,7 +158,7 @@ func (a dockerManagerAdapter) SetAppResources(name string, limits app.ResourceLi
 }
 
 // writeFn writes a node app directory: template + handler.
-func writeNodeFn(t *testing.T, root, name, output string) {
+func writeFn(t *testing.T, root, name, output string) {
 	t.Helper()
 	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -191,9 +193,13 @@ func runHandlerWith(
 	}
 }
 
+func templateWithInsert() string {
+	return "runtime: nodejs24.x\nevents:\n  - handler: index.hi\n    pattern:\n      event_name: [INSERT]\n"
+}
+
 // TestReconcilerReloadIntegration drives the full live-reload flow against a real
 // Docker daemon: discover -> change & rebuild -> broken template retained ->
-// fix -> remove. It mirrors the compose verification from the task.
+// fix -> remove.
 func TestReconcilerReloadIntegration(t *testing.T) {
 	testutil.RequireDocker(t)
 
@@ -212,8 +218,13 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	// Relay-operational logger. App stdout/stderr are the container's NATIVE
 	// Docker logs — Relay never forwards them — so the handler-output
 	// assertions below read those logs (see awaitReconcilerAppLogs), not from
-	// this operational log buffer (which the secret-leak assertions read).
+	// this operational log buffer.
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("operational log:\n%s", buf.String())
+		}
+	})
 	// The worker-global NETWORKS set is optional application connectivity;
 	// this test owns a dedicated one as the operator would. The execution
 	// channel instead runs over the manager's internal control network,
@@ -270,22 +281,16 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	adapter := dockerManagerAdapter{m}
 
 	// a) Discover a brand-new app via reconcile.
-	writeNodeFn(t, root, name, "hello-v1")
-	reg := &runner.Registry{}
-	reg.Set(nil)
-	r := New(
-		Config{
-			Root:     root,
-			Debounce: 20 * time.Millisecond,
-			Interval: time.Hour,
-		},
-		reg,
-		adapter,
-		logger,
-	)
-	r.reconcileApp(name)
+	writeFn(t, root, name, "hello-v1")
+	f := newBareFixtureLogged(t, nil, root, adapter, nil,
+		func(cfg *reconciler.Config, _ *state.State) {
+			cfg.Debounce = 20 * time.Millisecond
+		}, logger)
+	f.fenceBudget = 5 * time.Minute
+	f.start(t)
+	f.enqueueFence(t, name)
 
-	if pf := reg.GetByName(name); pf == nil || pf.Prepared() == nil {
+	if pf := f.reg.GetByName(name); pf == nil || pf.Prepared() == nil {
 		t.Fatal("function should be discovered and prepared")
 	}
 	// Execute the freshly built image for v1.
@@ -294,11 +299,11 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	_ = awaitReconcilerAppLogs(t, ctx, cleanupCli, name, "hello-v1", 1)
 
 	// b) Change source; unchanged template. Fingerprint changes -> rebuild.
-	writeNodeFn(t, root, name, "hello-v2")
-	r.reconcileApp(name)
+	writeFn(t, root, name, "hello-v2")
+	f.fence(t, name)
 	runHandlerWith(t, m, fn, "index.hi", `{"event_name":"INSERT"}`)
 	_ = awaitReconcilerAppLogs(t, ctx, cleanupCli, name, "hello-v2", 1)
-	if pf := reg.GetByName(name); pf == nil || pf.Prepared() == nil {
+	if pf := f.reg.GetByName(name); pf == nil || pf.Prepared() == nil {
 		t.Fatal("function must stay prepared after reload")
 	}
 
@@ -307,7 +312,7 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	if err := os.WriteFile(tmplPath, []byte("runtime: python9.9\n"), 0o644); err != nil {
 		t.Fatalf("write broken template: %v", err)
 	}
-	r.reconcileApp(name)
+	f.fence(t, name)
 	// Old image still runs (v2) because the running snapshot is unchanged.
 	// Execute the RETAINED prepared v2 snapshot from the registry rather than
 	// calling Prepare against the deliberately broken source, so the stage
@@ -315,7 +320,7 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	// logged hello-v2 in stage (b): the count>=2 requirement proves THIS stage
 	// re-executed the old version rather than satisfying the assertion from
 	// stale logs.
-	pf := reg.GetByName(name)
+	pf := f.reg.GetByName(name)
 	if pf == nil || pf.Prepared() == nil {
 		t.Fatal("broken template must not drop the active version")
 	}
@@ -326,8 +331,8 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	_ = awaitReconcilerAppLogs(t, ctx, cleanupCli, name, "hello-v2", 2)
 
 	// d) Fix template -> rebuild succeeds.
-	writeNodeFn(t, root, name, "hello-v3")
-	r.reconcileApp(name)
+	writeFn(t, root, name, "hello-v3")
+	f.fence(t, name)
 	runHandlerWith(t, m, fn, "index.hi", `{"event_name":"INSERT"}`)
 	_ = awaitReconcilerAppLogs(t, ctx, cleanupCli, name, "hello-v3", 1)
 
@@ -335,12 +340,8 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
 		t.Fatalf("remove function dir: %v", err)
 	}
-	r.reconcileApp(name)
-	if reg.GetByName(name) != nil {
+	f.fence(t, name)
+	if f.reg.GetByName(name) != nil {
 		t.Fatal("function should be removed from the registry when its dir vanishes")
 	}
-}
-
-func templateWithInsert() string {
-	return "runtime: nodejs24.x\nevents:\n  - handler: index.hi\n    pattern:\n      event_name: [INSERT]\n"
 }

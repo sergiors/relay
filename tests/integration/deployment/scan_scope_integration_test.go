@@ -1,6 +1,6 @@
 //go:build integration
 
-package deployment
+package deployment_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/deployment"
 	"relay/internal/state"
 	"relay/internal/testutil"
 )
@@ -37,16 +38,19 @@ func TestConvergencePassesNeverScanAppsTree(t *testing.T) {
 		seedAppliedNode(t, env.st, env.cfg.NodeID, env.cfg.InstanceID, 1, commitOne)
 		ctx := context.Background()
 
-		c := New(cfg)
+		c := deployment.New(cfg)
 		if _, err := c.ObserveStartup(ctx); err != nil {
 			t.Fatalf("ObserveStartup: %v", err)
 		}
 		// Desired equals applied (generation AND commit), so every pass takes
-		// the unchanged-generation fast path.
+		// the unchanged-generation fast path. A clean startup observed no
+		// failure, so nothing can arm retryable work either.
 		publishDesired(t, env.st, commitOne, "main")
 		baseline := readDeploymentNode(t, env)
-		if c.retryPending() {
-			t.Fatal("precondition: no retryable work after a clean startup")
+		if n := logOccurrences(env.log, "materialization failed") +
+			logOccurrences(env.log, "read desired revision failed"); n != 0 {
+			t.Fatalf("startup failures = %d, want 0 after a clean observation:\n%s",
+				n, env.log.String())
 		}
 
 		runCtx, cancel := context.WithCancel(ctx)
@@ -70,15 +74,13 @@ func TestConvergencePassesNeverScanAppsTree(t *testing.T) {
 		}
 
 		// Prove the loop actually processed wake passes during the window: a
-		// failed desired read arms the retry state, which only a live pass can
-		// do — and that pass still performs no scan.
+		// failed desired read is reported by exactly the pass that would have
+		// armed the retry state — and that pass still performs no scan.
 		if err := env.st.Close(); err != nil {
 			t.Fatalf("close state: %v", err)
 		}
 		c.Wake()
-		testutil.WaitFor(t, 5*time.Second, "wake processed by the live loop", func() bool {
-			return c.retryPending()
-		})
+		waitLog(t, env, "read desired revision failed")
 		if n := loadCalls.Load(); n != 0 {
 			t.Fatalf("LoadApps calls after failed desired reads = %d, want 0", n)
 		}
@@ -104,7 +106,7 @@ func TestConvergencePassesNeverScanAppsTree(t *testing.T) {
 		}
 		seedAppliedNode(t, env.st, env.cfg.NodeID, env.cfg.InstanceID, 1, commitOne)
 
-		c := New(cfg)
+		c := deployment.New(cfg)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		if _, err := c.ObserveStartup(ctx); err != nil {
@@ -142,66 +144,98 @@ func TestCheckDriftSkipsAppsVerifiedByReconciler(t *testing.T) {
 		seededApp{name: "fn", fingerprint: fingerprint, templateID: templateID,
 			phase: state.DeploymentAppPending})
 	builtAt := time.Now()
-	c := New(env.cfg)
+
+	cfg := env.cfg
+	cfg.PollInterval = time.Hour
+	cfg.RetryInterval = time.Hour
+	cfg.DriftInterval = 100 * time.Millisecond
+	c := deployment.New(cfg)
 	ctx := context.Background()
 	if _, err := c.ObserveStartup(ctx); err != nil {
 		t.Fatalf("ObserveStartup: %v", err)
 	}
 
-	var lastSince time.Time
-	c.SetVerificationLedger(func(since time.Time) map[string]struct{} {
-		lastSince = since
-		return map[string]struct{}{"fn": {}}
+	// The ledger models the reconciler's contract: an entry counts only when
+	// it was recorded at or after the window boundary the check asks for — the
+	// same freshness cutoff the coordinator applies to its own previous check.
+	// The gate parks the loop inside check 2's query so the no-claim assertion
+	// below observes check 1's verdict alone.
+	verifiedAt := time.Now()
+	var forceCover atomic.Bool
+	windows, release := gatedLedger(t, c, func(since time.Time) map[string]struct{} {
+		if forceCover.Load() {
+			return map[string]struct{}{"fn": {}}
+		}
+		if !verifiedAt.Before(since) {
+			return map[string]struct{}{"fn": {}}
+		}
+		return nil
 	})
 
-	// A local edit lands, but the reconciler already verified "fn" within the
-	// interval: the backstop must not hash the same bytes to re-reach that
-	// verdict.
+	// A local edit lands, but the reconciler already verified "fn" just before
+	// it: check 1's window reaches back to construction, so it trusts the fresh
+	// verification and must not hash the drifted bytes. Check 2's window starts
+	// at check 1 — after the verification — so nothing is trusted anymore and
+	// the edit is detected: exactly one tick late, never silently.
 	indexPath := filepath.Join(env.cfg.AppsDir, "fn", "index.js")
 	if err := os.WriteFile(indexPath,
 		[]byte("export function hi(e, context){ /* drifted */ }\n"), 0o644); err != nil {
 		t.Fatalf("edit app: %v", err)
 	}
-	c.checkDrift(ctx)
-	select {
-	case <-c.kick:
-		t.Fatal("checkDrift re-hashed an app the reconciler verified within the " +
-			"drift interval")
-	default:
-	}
-	// The ledger window is the previous-check boundary (sliding): the first
-	// check's window reaches back to construction, so everything verified since
-	// then is trusted by exactly this one check.
-	now := time.Now()
-	if lastSince.Before(builtAt) || lastSince.After(now) {
+	publishDesired(t, env.st, commitOne, "main")
+	baseline := readDeploymentNode(t, env)
+	runCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	done := c.Start(runCtx, nil, nil)
+
+	firstWindow := awaitLedgerWindow(t, windows)
+	if firstWindow.Before(builtAt) || firstWindow.After(time.Now()) {
 		t.Fatalf("first ledger window since = %v, want the construction boundary "+
-			"in [%v, %v]", lastSince, builtAt, now)
+			"in [%v, %v]", firstWindow, builtAt, time.Now())
 	}
+	secondWindow := awaitLedgerWindow(t, windows) // check 1 is now complete;
+	// check 2 is parked pre-verdict, so only check 1 could have claimed.
+	if node := readDeploymentNode(t, env); node.Incarnation != baseline.Incarnation {
+		t.Fatalf("check trusted a fresh verification yet claimed an attempt "+
+			"(incarnation %d -> %d)", baseline.Incarnation, node.Incarnation)
+	}
+	if secondWindow.Before(firstWindow) {
+		t.Fatalf("second window since = %v, want a boundary no earlier than the "+
+			"first (%v): a verification must never be re-trusted", secondWindow,
+			firstWindow)
+	}
+	release()
+	waitDeploymentNode(t, env, "edit hashed outside the verification window",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > baseline.Incarnation
+		})
 
-	// Outside the verification window the backstop hashes again and detects
-	// the edit.
-	c.SetVerificationLedger(func(time.Time) map[string]struct{} { return nil })
-	c.checkDrift(ctx)
+	cancel()
 	select {
-	case <-c.kick:
-	default:
-		t.Fatal("checkDrift missed a locally edited app outside the verification " +
-			"window")
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not exit after cancellation")
 	}
 
-	// The name audit never trusts the ledger: a missing authorized app is drift
-	// even when the reconciler verified it moments ago.
+	// The name audit never trusts the ledger: a missing authorized app is
+	// drift even when the ledger marks it verified. The loop is stopped, so
+	// the removal and the covering verdict land atomically between checks.
 	if err := os.RemoveAll(filepath.Join(env.cfg.AppsDir, "fn")); err != nil {
 		t.Fatalf("remove app: %v", err)
 	}
-	c.SetVerificationLedger(func(time.Time) map[string]struct{} {
-		return map[string]struct{}{"fn": {}}
-	})
-	c.checkDrift(ctx)
+	forceCover.Store(true)
+	afterRemoval := readDeploymentNode(t, env)
+	runCtx2, cancel2 := context.WithCancel(ctx)
+	t.Cleanup(cancel2)
+	done2 := c.Start(runCtx2, nil, nil)
+	waitDeploymentNode(t, env, "missing authorized app detected despite the ledger",
+		func(n state.DeploymentNodeProgress) bool {
+			return n.Incarnation > afterRemoval.Incarnation
+		})
+	cancel2()
 	select {
-	case <-c.kick:
-	default:
-		t.Fatal("checkDrift ignored a missing authorized app because the ledger " +
-			"marked it verified")
+	case <-done2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("coordinator loop did not exit after cancellation")
 	}
 }

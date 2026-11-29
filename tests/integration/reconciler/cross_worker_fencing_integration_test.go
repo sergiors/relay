@@ -1,12 +1,11 @@
 //go:build integration
 
-package reconciler
+package reconciler_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/state"
@@ -29,14 +29,16 @@ type crossWorkerServiceCompletion struct {
 	onComplete       func(error)
 }
 
-// crossWorkerFixture stands in for two workers reconciling the same /apps
-// entry against one PostgreSQL database. Each worker has its own Reconciler
-// (and therefore its own local generation map), registry, and state handle,
-// exactly as two concurrent processes sharing one state database would.
+// crossWorkerFixture stands in for two workers reconciling the same app NAME
+// against one PostgreSQL database. Each worker has its own Reconciler (and
+// therefore its own local indexes), registry, state handle, and apps root
+// exactly as two processes sharing one state database but (for isolation in
+// this fixture) separate filesystem views would; the F-02 guarantee under test
+// is the PostgreSQL fencing, not the shared mount.
 type crossWorkerFixture struct {
 	fn         app.App
-	older      *Reconciler
-	newer      *Reconciler
+	older      *fixture
+	newer      *fixture
 	olderCalls []crossWorkerServiceCompletion
 	newerCalls []crossWorkerServiceCompletion
 	olderDB    *state.State
@@ -46,43 +48,49 @@ type crossWorkerFixture struct {
 func newCrossWorkerFixture(t *testing.T, name string) *crossWorkerFixture {
 	t.Helper()
 
-	root := t.TempDir()
-	dir := writeServicesDir(t, root, name)
-	tmpl := mustParse(servicesTemplate)
-	fn := app.App{Name: name, Dir: dir, Template: tmpl}
-
 	// Two handles onto ONE schema model two workers sharing PostgreSQL. The
-	// schema is created by NewStateDSN and dropped on cleanup. Ownerless handles
-	// are sufficient: app rows are shared by name and do not depend on the
-	// per-node stats ownership.
+	// schema is created by NewStateDSN and dropped on cleanup.
 	dsn := testutil.NewStateDSN(t)
 	olderDB := testutil.OpenState(t, dsn)
 	newerDB := testutil.OpenState(t, dsn)
-	if _, err := olderDB.RecordDiscovered(context.Background(), fn); err != nil {
-		t.Errorf("state write error: %v", err)
-	}
+
+	olderRoot := t.TempDir()
+	newerRoot := t.TempDir()
+	olderDir := writeServicesDir(t, olderRoot, name)
+	newerDir := writeServicesDir(t, newerRoot, name)
+	tmpl := mustParse(servicesTemplate)
 
 	f := &crossWorkerFixture{
-		fn:      fn,
+		fn:      app.App{Name: name, Dir: newerDir, Template: tmpl},
 		olderDB: olderDB,
 		newerDB: newerDB,
 	}
-	f.older = newCrossWorkerReconciler(
-		t, root, fn, olderDB, "img-"+name+"-older", &f.olderCalls)
-	f.newer = newCrossWorkerReconciler(
-		t, root, fn, newerDB, "img-"+name+"-newer", &f.newerCalls)
 
-	// Both workers start from the same seeded fingerprint. The older worker sees
-	// a change and begins its local generation first; its service completion is
-	// captured and deliberately left pending.
-	writeServiceSource(t, dir, "older-generation")
-	f.older.reconcileApp(name)
+	// The shared persisted row is created once, as one worker's startup would.
+	if _, err := olderDB.RecordDiscovered(context.Background(), f.fn); err != nil {
+		t.Errorf("state write error: %v", err)
+	}
+
+	f.older = newCrossWorkerReconciler(t, olderRoot, olderDir, tmpl, olderDB,
+		"img-"+name+"-older", &f.olderCalls)
+	f.newer = newCrossWorkerReconciler(t, newerRoot, newerDir, tmpl, newerDB,
+		"img-"+name+"-newer", &f.newerCalls)
+
+	// Both workers start from the same seeded fingerprint; their source edits
+	// predate their watchers, so every reconcile below is driven explicitly.
+	writeServiceSource(t, olderDir, "older-generation")
+	writeServiceSource(t, newerDir, "newer-generation")
+
+	// The older worker sees its change first and begins its local generation;
+	// its service completion is captured and deliberately left pending.
+	f.older.start(t)
+	f.older.enqueueFence(t, name)
 
 	// The newer worker then observes a still-newer desired generation and
 	// prepares it independently. Its callback is also captured, so the test can
 	// persist the newer outcome before the older one completes.
-	writeServiceSource(t, dir, "newer-generation")
-	f.newer.reconcileApp(name)
+	f.newer.start(t)
+	f.newer.enqueueFence(t, name)
 
 	// The older worker is deliberately not reconciled again, so its local
 	// generation guard still considers its captured generation current.
@@ -100,42 +108,33 @@ func newCrossWorkerFixture(t *testing.T, name string) *crossWorkerFixture {
 
 func newCrossWorkerReconciler(
 	t *testing.T,
-	root string,
-	fn app.App,
+	root, dir string,
+	tmpl *app.Template,
 	st *state.State,
 	image string,
 	completions *[]crossWorkerServiceCompletion,
-) *Reconciler {
+) *fixture {
 	t.Helper()
-
-	reg := &runner.Registry{}
-	reg.Set([]*runner.PreparedApp{
-		runner.NewPrepared(
-			fn,
-			&runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name + "-initial"},
-			&fakeBuilder{},
-		),
-	})
-	r := New(Config{
-		Root:     root,
-		Debounce: 10 * time.Millisecond,
-		Interval: time.Hour,
-		State:    st,
-		UpdateServicesWithStatus: func(
-			_ string,
-			_ *app.Template,
-			_ string,
-			onReconcileStart func(),
-			onComplete func(error),
-		) {
-			*completions = append(*completions, crossWorkerServiceCompletion{
-				onReconcileStart: onReconcileStart,
-				onComplete:       onComplete,
-			})
-		},
-	}, reg, &fixedImageBuilder{image: image}, testutil.DiscardLogger())
-	seedCurrent(r, fn)
-	return r
+	fn := app.App{Name: filepath.Base(dir), Dir: dir, Template: tmpl}
+	pf := runner.NewPrepared(fn,
+		&runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name + "-initial"},
+		&fakeBuilder{})
+	return newBareFixture(t, st, root, &fixedImageBuilder{image: image},
+		[]*runner.PreparedApp{pf},
+		func(cfg *reconciler.Config, _ *state.State) {
+			cfg.UpdateServicesWithStatus = func(
+				_ string,
+				_ *app.Template,
+				_ string,
+				onReconcileStart func(),
+				onComplete func(error),
+			) {
+				*completions = append(*completions, crossWorkerServiceCompletion{
+					onReconcileStart: onReconcileStart,
+					onComplete:       onComplete,
+				})
+			}
+		})
 }
 
 // writeServiceSource changes the app's source content so the next reconcile
@@ -182,8 +181,6 @@ func assertAppStateUnchanged(
 func TestCrossWorkerStaleFencingTokenCannotOverwriteNewerState(t *testing.T) {
 	t.Run("stale success cannot overwrite newer success", func(t *testing.T) {
 		f := newCrossWorkerFixture(t, "shared")
-		var logs testutil.SyncBuffer
-		f.older.log = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 		// The newer worker's current generation completes successfully and is
 		// persisted first.
@@ -201,8 +198,8 @@ func TestCrossWorkerStaleFencingTokenCannotOverwriteNewerState(t *testing.T) {
 		f.olderCalls[0].onComplete(nil)
 
 		assertAppStateUnchanged(t, f.olderDB, f.fn.Name, newer)
-		if strings.Contains(logs.String(), `"msg":"App: ready"`) {
-			t.Fatalf("stale fenced completion logged ready:\n%s", logs.String())
+		if strings.Contains(f.older.log.String(), `msg="App: ready"`) {
+			t.Fatalf("stale fenced completion logged ready:\n%s", f.older.log.String())
 		}
 	})
 
@@ -244,12 +241,23 @@ func TestCrossWorkerStaleFencingTokenCannotOverwriteNewerState(t *testing.T) {
 		f := newCrossWorkerFixture(t, "shared")
 
 		// The newer worker observes the removal and deletes the persisted row.
+		// The deletion is itself the write barrier: remove() drops the registry
+		// entry before it records the row deletion, so both are settled once the
+		// row is gone.
 		if err := os.RemoveAll(f.fn.Dir); err != nil {
 			t.Fatalf("remove app dir: %v", err)
 		}
-		f.newer.reconcileApp(f.fn.Name)
+		f.newer.enqueueFence(t, f.fn.Name)
+		testutil.WaitFor(t, 5*time.Second, "removal to delete the persisted row",
+			func() bool {
+				_, ok := f.newerDB.GetApp(f.fn.Name)
+				return !ok
+			})
 		if _, ok := f.newerDB.GetApp(f.fn.Name); ok {
 			t.Fatal("precondition: newer worker removal must delete the state row")
+		}
+		if f.newer.reg.GetByName(f.fn.Name) != nil {
+			t.Fatal("precondition: newer worker removal must drop the registry entry")
 		}
 
 		// The older generation's guarded success must not recreate it.

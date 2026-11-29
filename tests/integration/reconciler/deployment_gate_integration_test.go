@@ -1,6 +1,6 @@
 //go:build integration
 
-package reconciler
+package reconciler_test
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/source"
@@ -45,6 +46,8 @@ func publishDesiredForTest(t *testing.T, st *state.State, commit string) state.D
 // advancingBuilder prepares the app AND makes a newer shared revision durable
 // mid-preparation: every Prepare call publishes the next deployment generation
 // before returning, exactly modeling a webhook landing while the build runs.
+// Fence-app calls are excluded so the publish count stays scoped to the app
+// under test.
 type advancingBuilder struct {
 	st        *state.State
 	image     string
@@ -63,7 +66,9 @@ func (b *advancingBuilder) Prepare(
 func (b *advancingBuilder) PrepareWithFingerprintAndSelection(
 	ctx context.Context, fn app.App, _ string, _ *source.Selection,
 ) (*runtime.Prepared, error) {
-	b.publishes++
+	if !isFenceApp(fn.Name) {
+		b.publishes++
+	}
 	if _, err := b.st.PublishDeploymentDesired(ctx, state.DeploymentPublishRequest{
 		Desired: state.DeploymentDesired{
 			Commit:     deploymentCommitB,
@@ -97,12 +102,32 @@ func (b *advancingBuilder) PublishPrepared(
 	return publish()
 }
 
+// fenceFingerprint and fenceIdentity compute the cluster-authorization entries
+// the fence apps need so they pass the deployment gate to the fingerprint seam.
+func fenceFingerprint(t *testing.T, root, name string) string {
+	t.Helper()
+	fp, err := app.FingerprintApp(filepath.Join(root, name), mustParse(template))
+	if err != nil {
+		t.Fatalf("fingerprint %s: %v", name, err)
+	}
+	return fp
+}
+
+func fenceIdentity(t *testing.T, root, name string) string {
+	t.Helper()
+	src, err := app.ReadTemplateSource(root, name)
+	if err != nil {
+		t.Fatalf("template source %s: %v", name, err)
+	}
+	return src.Identity
+}
+
 // seedAuthorizedTree edits the app to NEW materialized content and installs
 // the matching cluster authorization for generation, returning the new
 // fingerprint. The reconciler's skip key still holds the ORIGINAL startup
 // fingerprint, so the next pass sees a genuinely new authorized generation.
 func seedAuthorizedTree(
-	t *testing.T, r *Reconciler, root, name string, generation int64,
+	t *testing.T, r *reconciler.Reconciler, root, name string, generation int64,
 ) string {
 	t.Helper()
 	dir := filepath.Join(root, name)
@@ -118,9 +143,25 @@ func seedAuthorizedTree(
 	if err != nil {
 		t.Fatalf("template source: %v", err)
 	}
-	r.SetDeploymentAuthorization(generation,
-		map[string]string{name: fp},
-		map[string]string{name: src.Identity}, nil)
+	// The fence apps are always part of the cluster authorization: in
+	// cluster mode an app outside the authorized set returns before the
+	// fingerprint seam, which would disable the fence.
+	ids := map[string]string{name: src.Identity}
+	fps := map[string]string{name: fp}
+	for _, fenceName := range []string{probeName, markerName} {
+		fenceDir := filepath.Join(root, fenceName)
+		fenceFP, err := app.FingerprintApp(fenceDir, mustParse(template))
+		if err != nil {
+			t.Fatalf("fingerprint %s: %v", fenceName, err)
+		}
+		fenceSrc, err := app.ReadTemplateSource(root, fenceName)
+		if err != nil {
+			t.Fatalf("template source %s: %v", fenceName, err)
+		}
+		fps[fenceName] = fenceFP
+		ids[fenceName] = fenceSrc.Identity
+	}
+	r.SetDeploymentAuthorization(generation, fps, ids, nil)
 	return fp
 }
 
@@ -134,38 +175,42 @@ func TestStalePreparationCannotPublishAfterNewGeneration(t *testing.T) {
 	dir := writeFnDir(t, root, "gated")
 
 	fn := initialFn("gated", dir)
-	b := &advancingBuilder{st: nil, image: "img-gated-g2"}
-	var progress *[]deploymentEvent
-	r, reg, st := newTestStateReconciler(t, root, b,
-		[]*runner.PreparedApp{fn}, func(cfg *Config, _ *state.State) {
-			progress, _ = deploymentRecorder(cfg)
+	b := &advancingBuilder{image: "img-gated-g2"}
+	var rec *deploymentRecorder
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn},
+		func(cfg *reconciler.Config, st *state.State) {
+			rec = newDeploymentRecorder(cfg)
+			b.st = st
 		})
-	b.st = st
-	shutdownSkeletonReconciler(t, r)
 
 	// Generation 1 is the shared desired revision and the authorization this
 	// pass reconciles under.
-	publishDesiredForTest(t, st, deploymentCommitA)
-	authorizedFP := seedAuthorizedTree(t, r, root, "gated", 1)
+	publishDesiredForTest(t, f.st, deploymentCommitA)
+	authorizedFP := seedAuthorizedTree(t, f.r, root, "gated", 1)
 
-	r.reconcileApp("gated")
+	f.start(t)
+	f.enqueueFence(t, "gated")
+	rec.awaitProgress(t, deploymentEvent{
+		name: "gated", phase: state.DeploymentAppActivating,
+		detail: "deployment generation changed during preparation",
+	})
 
 	if b.publishes != 1 {
 		t.Fatalf("prepare calls = %d, want 1 (the stale attempt still builds)", b.publishes)
 	}
-	got := reg.GetByName("gated")
+	got := f.reg.GetByName("gated")
 	if got == nil || got.Prepared() == nil || got.Prepared().Image != "img-gated" {
 		t.Fatalf("registry = %+v, want the previous img-gated generation still serving", got)
 	}
-	if !containsEvent(*progress, deploymentEvent{
+	if !containsEvent(rec.progressEvents(), deploymentEvent{
 		name: "gated", phase: state.DeploymentAppActivating,
 		detail: "deployment generation changed during preparation",
 	}) {
-		t.Fatalf("progress = %+v, want the stale-generation report", *progress)
+		t.Fatalf("progress = %+v, want the stale-generation report", rec.progressEvents())
 	}
 	// The stale pass must not have published an active generation: the row
 	// shows the desired fingerprint it prepared but no completed success.
-	detail, ok := st.GetApp("gated")
+	detail, ok := f.st.GetApp("gated")
 	if !ok {
 		t.Fatal("app row disappeared")
 	}
@@ -173,8 +218,8 @@ func TestStalePreparationCannotPublishAfterNewGeneration(t *testing.T) {
 		t.Fatalf("app row = %+v, want no active publication from the stale pass", detail)
 	}
 	if detail.DesiredFingerprint != authorizedFP {
-		t.Fatalf("desired fingerprint = %q, want the prepared %q",
-			detail.DesiredFingerprint, authorizedFP)
+		t.Fatalf("app row = %+v, want the prepared %q",
+			detail, authorizedFP)
 	}
 }
 
@@ -192,17 +237,17 @@ func TestDesiredInvalidTemplateIsFailedNotDrift(t *testing.T) {
 
 	fn := initialFn("gated", dir)
 	b := &fakeBuilder{}
-	var progress, drifts *[]deploymentEvent
-	r, reg, st := newTestStateReconciler(t, root, b,
-		[]*runner.PreparedApp{fn}, func(cfg *Config, _ *state.State) {
-			progress, drifts = deploymentRecorder(cfg)
+	var rec *deploymentRecorder
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn},
+		func(cfg *reconciler.Config, _ *state.State) {
+			rec = newDeploymentRecorder(cfg)
 		})
 
 	// A usable active generation serves before the invalid materialization
 	// arrives, so "retains the active generation" is observable.
-	fencingToken := recordSuccess(t, st, "gated", "img-gated", "fp-active",
+	fencingToken := recordSuccess(t, f.st, "gated", "img-gated", "fp-active",
 		time.Now(), fn.App())
-	r.SeedFencingToken("gated", fencingToken)
+	f.r.SeedFencingToken("gated", fencingToken)
 
 	// The materialized revision carries an invalid template for "gated"; its
 	// exact bytes are the identity the deployment recorded at materialization.
@@ -214,25 +259,24 @@ func TestDesiredInvalidTemplateIsFailedNotDrift(t *testing.T) {
 	if err != nil {
 		t.Fatalf("template source: %v", err)
 	}
-	r.SetDeploymentAuthorizationWithInvalid(1,
-		map[string]string{}, map[string]string{"gated": src.Identity},
+	f.r.SetDeploymentAuthorizationWithInvalid(1,
+		map[string]string{probeName: fenceFingerprint(t, root, probeName),
+			markerName: fenceFingerprint(t, root, markerName)},
+		map[string]string{probeName: fenceIdentity(t, root, probeName),
+			markerName: fenceIdentity(t, root, markerName)},
 		map[string]string{"gated": "runtime python9.9 is unknown"},
 		map[string]string{"gated": src.Identity},
 		nil)
 
-	r.reconcileApp("gated")
+	f.start(t)
+	f.enqueueFence(t, "gated")
+	rec.awaitProgress(t, deploymentEvent{name: "gated", phase: state.DeploymentAppFailed})
 
-	if len(*drifts) != 0 {
+	if len(rec.driftEvents()) != 0 {
 		t.Fatalf("drift reports = %+v, want none (a desired invalid app is not drift)",
-			*drifts)
+			rec.driftEvents())
 	}
-	if !containsEvent(*progress, deploymentEvent{
-		name: "gated", phase: state.DeploymentAppFailed,
-	}) {
-		t.Fatalf("progress = %+v, want a failed phase for the desired invalid app",
-			*progress)
-	}
-	if got := reg.GetByName("gated"); got != fn || got.Prepared() == nil ||
+	if got := f.reg.GetByName("gated"); got != fn || got.Prepared() == nil ||
 		got.Prepared().Image != "img-gated" {
 		t.Fatalf("registry = %+v, want the original active generation still serving", got)
 	}
@@ -240,7 +284,7 @@ func TestDesiredInvalidTemplateIsFailedNotDrift(t *testing.T) {
 		t.Fatalf("prepare calls = %d, want 0 (an invalid desired app never builds)",
 			b.prepares())
 	}
-	detail, ok := st.GetApp("gated")
+	detail, ok := f.st.GetApp("gated")
 	if !ok {
 		t.Fatal("app row disappeared")
 	}
@@ -256,9 +300,9 @@ func TestDesiredInvalidTemplateIsFailedNotDrift(t *testing.T) {
 
 	// A repeat pass recognizes the persisted invalid identity: still no drift,
 	// still no build.
-	r.reconcileApp("gated")
-	if len(*drifts) != 0 {
-		t.Fatalf("drift reports after a repeat pass = %+v, want none", *drifts)
+	f.enqueueFence(t, "gated")
+	if len(rec.driftEvents()) != 0 {
+		t.Fatalf("drift reports after a repeat pass = %+v, want none", rec.driftEvents())
 	}
 	if b.prepares() != 0 {
 		t.Fatalf("prepare calls after a repeat pass = %d, want 0", b.prepares())
@@ -276,39 +320,32 @@ func TestAuthorizedGenerationActivates(t *testing.T) {
 
 	fn := initialFn("gated", dir)
 	b := &fixedImageBuilder{image: "img-gated-g2"}
-	var progress *[]deploymentEvent
-	r, reg, st := newTestStateReconciler(t, root, b,
-		[]*runner.PreparedApp{fn}, func(cfg *Config, _ *state.State) {
-			progress, _ = deploymentRecorder(cfg)
+	var rec *deploymentRecorder
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn},
+		func(cfg *reconciler.Config, _ *state.State) {
+			rec = newDeploymentRecorder(cfg)
 		})
 
 	// Generation 2 is durable AND installed as the authorization; the skip key
 	// still holds the ORIGINAL startup fingerprint, so this is a new generation.
-	publishDesiredForTest(t, st, deploymentCommitA)
-	publishDesiredForTest(t, st, deploymentCommitB)
-	desired, found, err := st.ReadDeploymentDesired(context.Background())
+	publishDesiredForTest(t, f.st, deploymentCommitA)
+	publishDesiredForTest(t, f.st, deploymentCommitB)
+	desired, found, err := f.st.ReadDeploymentDesired(context.Background())
 	if err != nil || !found || desired.Generation != 2 {
 		t.Fatalf("precondition: desired = (%+v, %v, %v), want generation 2", desired, found, err)
 	}
-	authorizedFP := seedAuthorizedTree(t, r, root, "gated", 2)
+	authorizedFP := seedAuthorizedTree(t, f.r, root, "gated", 2)
 
-	r.reconcileApp("gated")
+	f.start(t)
+	f.enqueueFence(t, "gated")
+	rec.awaitProgress(t, deploymentEvent{name: "gated", phase: state.DeploymentAppActivating})
+	rec.awaitProgress(t, deploymentEvent{name: "gated", phase: state.DeploymentAppActive})
 
-	got := reg.GetByName("gated")
+	got := f.reg.GetByName("gated")
 	if got == nil || got.Prepared() == nil || got.Prepared().Image != "img-gated-g2" {
 		t.Fatalf("registry = %+v, want the new img-gated-g2 generation published", got)
 	}
-	if !containsEvent(*progress, deploymentEvent{
-		name: "gated", phase: state.DeploymentAppActivating,
-	}) {
-		t.Fatalf("progress = %+v, want an activating phase", *progress)
-	}
-	if !containsEvent(*progress, deploymentEvent{
-		name: "gated", phase: state.DeploymentAppActive,
-	}) {
-		t.Fatalf("progress = %+v, want an active phase after success", *progress)
-	}
-	detail, ok := st.GetApp("gated")
+	detail, ok := f.st.GetApp("gated")
 	if !ok {
 		t.Fatal("app row disappeared")
 	}

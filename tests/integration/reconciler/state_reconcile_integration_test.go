@@ -1,6 +1,6 @@
 //go:build integration
 
-package reconciler
+package reconciler_test
 
 import (
 	"os"
@@ -17,14 +17,15 @@ func TestReconcileStateDiscoverSuccess(t *testing.T) {
 	writeFnDir(t, root, "brand-new")
 
 	b := &fakeBuilder{}
-	r, reg, st := newTestStateReconciler(t, root, b, nil, nil)
+	f := newFixture(t, root, b, nil, nil)
+	f.start(t)
 
-	r.reconcileApp("brand-new")
+	f.fence(t, "brand-new")
 
-	if pf := reg.GetByName("brand-new"); pf == nil || pf.Prepared() == nil {
+	if pf := f.reg.GetByName("brand-new"); pf == nil || pf.Prepared() == nil {
 		t.Fatal("expected brand-new registered and prepared")
 	}
-	detail, ok := st.GetApp("brand-new")
+	detail, ok := f.st.GetApp("brand-new")
 	if !ok {
 		t.Fatal("expected state row for brand-new")
 	}
@@ -46,27 +47,24 @@ func TestReconcileStateFailureKeepsActiveAndMarksFailed(t *testing.T) {
 
 	fn := initialFn("flaky", dir)
 	b := &fakeBuilder{}
-	r, _, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
 
-	// Change so a rebuild is attempted, then make it fail.
+	// Change so a rebuild is attempted on the first pass.
 	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){ console.log('v2'); }\n"), 0o644); err != nil {
 		t.Fatalf("write v2: %v", err)
 	}
-	// Seed an active version first (mirrors the startup success path).
-	func() {
-		b.fail = false
-		r.reconcileApp("flaky") // success -> ready row
-	}()
-	before, _ := st.GetApp("flaky")
+	f.start(t)
+	f.fence(t, "flaky") // success -> ready row
+	before, _ := f.st.GetApp("flaky")
 
 	// Change content again so the next pass attempts a rebuild, then fail it.
 	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){ console.log('v3'); }\n"), 0o644); err != nil {
 		t.Fatalf("write v3: %v", err)
 	}
-	b.fail = true
-	r.reconcileApp("flaky") // fails -> retained + failed
+	b.setFail(true)
+	f.fence(t, "flaky") // fails -> retained + failed
 
-	detail, ok := st.GetApp("flaky")
+	detail, ok := f.st.GetApp("flaky")
 	if !ok {
 		t.Fatal("expected row")
 	}
@@ -91,11 +89,12 @@ func TestReconcileStateUnchangedDoesNotRecordOutcome(t *testing.T) {
 
 	fn := initialFn("stable", dir)
 	b := &fakeBuilder{}
-	r, _, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f.start(t)
 
-	r.reconcileApp("stable") // unchanged -> skip
+	f.fence(t, "stable") // unchanged -> skip
 
-	detail, ok := st.GetApp("stable")
+	detail, ok := f.st.GetApp("stable")
 	if !ok {
 		t.Fatal("expected row")
 	}
@@ -114,14 +113,15 @@ func TestReconcileStateRemoved(t *testing.T) {
 
 	fn := initialFn("tobe-removed", dir)
 	b := &fakeBuilder{}
-	r, _, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
 
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("removeall: %v", err)
 	}
-	r.reconcileApp("tobe-removed")
+	f.start(t)
+	f.fence(t, "tobe-removed")
 
-	if _, ok := st.GetApp("tobe-removed"); ok {
+	if _, ok := f.st.GetApp("tobe-removed"); ok {
 		t.Fatal("state row should be removed")
 	}
 }
@@ -136,14 +136,15 @@ func TestReconcileStateInvalidTemplateRecordsFailureWithoutActiveGeneration(t *t
 
 	fn := initialFn("guarded", dir)
 	b := &fakeBuilder{}
-	r, reg, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
 
 	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte("runtime: python9.9\n"), 0o644); err != nil {
 		t.Fatalf("write broken template: %v", err)
 	}
-	r.reconcileApp("guarded")
+	f.start(t)
+	f.fence(t, "guarded")
 
-	detail, ok := st.GetApp("guarded")
+	detail, ok := f.st.GetApp("guarded")
 	if !ok {
 		t.Fatal("row should exist from initial seeding")
 	}
@@ -163,7 +164,7 @@ func TestReconcileStateInvalidTemplateRecordsFailureWithoutActiveGeneration(t *t
 	}
 	// The runtime registry is untouched: an invalid template never removes or
 	// replaces a previously-loaded version.
-	if pf := reg.GetByName("guarded"); pf == nil || pf.Prepared() == nil {
+	if pf := f.reg.GetByName("guarded"); pf == nil || pf.Prepared() == nil {
 		t.Fatal("invalid template must not modify the live registry")
 	}
 }
@@ -180,17 +181,17 @@ func TestReconcileStateRemovalCleansAllTables(t *testing.T) {
 	victim := initialFn("victim", victimDir)
 	bystander := initialFn("bystander", bystanderDir)
 	b := &fakeBuilder{}
-	r, _, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{victim, bystander}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{victim, bystander}, nil)
 
 	// Simulate prior activity: per-app counters for both and a cumulative
 	// global row.
-	st.RecordAppStats(state.AppStats{App: "victim", EventsMatchedTotal: 5, HandlerSuccessTotal: 3})
-	st.RecordAppStats(state.AppStats{App: "bystander", EventsMatchedTotal: 7, HandlerSuccessTotal: 4})
+	f.st.RecordAppStats(state.AppStats{App: "victim", EventsMatchedTotal: 5, HandlerSuccessTotal: 3})
+	f.st.RecordAppStats(state.AppStats{App: "bystander", EventsMatchedTotal: 7, HandlerSuccessTotal: 4})
 	wantGlobal := state.Stats{EventsMatchedTotal: 12, HandlerSuccessTotal: 7}
-	st.RecordStats(wantGlobal)
+	f.st.RecordStats(wantGlobal)
 
 	// Capture bystander's handler count before the removal for the untouched check.
-	bystanderBefore, ok := st.GetApp("bystander")
+	bystanderBefore, ok := f.st.GetApp("bystander")
 	if !ok {
 		t.Fatal("expected bystander row before removal")
 	}
@@ -199,21 +200,22 @@ func TestReconcileStateRemovalCleansAllTables(t *testing.T) {
 	if err := os.RemoveAll(victimDir); err != nil {
 		t.Fatalf("removeall victim: %v", err)
 	}
-	r.reconcileApp("victim")
+	f.start(t)
+	f.fence(t, "victim")
 
 	// Victim's apps row and app_stats are gone.
-	if _, ok := st.GetApp("victim"); ok {
+	if _, ok := f.st.GetApp("victim"); ok {
 		t.Fatal("victim functions row must be removed")
 	}
-	if _, ok := st.AppStats("victim"); ok {
+	if _, ok := f.st.AppStats("victim"); ok {
 		t.Fatal("victim app_stats must be removed")
 	}
 
 	// Handlers must not be resurrected: re-create the dir, reconcile, and the
 	// detail must carry only the fresh template's handlers (no stale ones).
 	writeFnDir(t, root, "victim")
-	r.reconcileApp("victim")
-	detail, ok := st.GetApp("victim")
+	f.fence(t, "victim")
+	detail, ok := f.st.GetApp("victim")
 	if !ok {
 		t.Fatal("expected victim re-discovered after re-creating dir")
 	}
@@ -222,14 +224,14 @@ func TestReconcileStateRemovalCleansAllTables(t *testing.T) {
 	}
 
 	// Bystander untouched: row, app_stats, and handler count unchanged.
-	if _, ok := st.GetApp("bystander"); !ok {
+	if _, ok := f.st.GetApp("bystander"); !ok {
 		t.Fatal("bystander functions row must survive")
 	}
-	bs, ok := st.AppStats("bystander")
+	bs, ok := f.st.AppStats("bystander")
 	if !ok || bs.EventsMatchedTotal != 7 || bs.HandlerSuccessTotal != 4 {
 		t.Fatalf("bystander app_stats = %+v, ok=%v; want events 7 success 4", bs, ok)
 	}
-	bystanderAfter, ok := st.GetApp("bystander")
+	bystanderAfter, ok := f.st.GetApp("bystander")
 	if !ok {
 		t.Fatal("expected bystander row after removal")
 	}
@@ -238,7 +240,7 @@ func TestReconcileStateRemovalCleansAllTables(t *testing.T) {
 	}
 
 	// Global stats row unchanged.
-	gs, ok := st.Stats()
+	gs, ok := f.st.Stats()
 	if !ok {
 		t.Fatal("expected global stats row")
 	}
@@ -257,18 +259,18 @@ func TestReconcileStateFailedBuildDoesNotRemoveStats(t *testing.T) {
 
 	fn := initialFn("flaky", dir)
 	b := &fakeBuilder{}
-	r, _, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
 
 	// Change content so a rebuild is attempted, then seed an active version and
 	// per-app stats, as production would after activity.
 	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){ console.log('v2'); }\n"), 0o644); err != nil {
 		t.Fatalf("write v2: %v", err)
 	}
-	b.fail = false
-	r.reconcileApp("flaky") // success -> ready row
-	st.RecordAppStats(state.AppStats{App: "flaky", EventsMatchedTotal: 5, HandlerSuccessTotal: 3})
+	f.start(t)
+	f.fence(t, "flaky") // success -> ready row
+	f.st.RecordAppStats(state.AppStats{App: "flaky", EventsMatchedTotal: 5, HandlerSuccessTotal: 3})
 
-	before, ok := st.AppStats("flaky")
+	before, ok := f.st.AppStats("flaky")
 	if !ok {
 		t.Fatal("expected flaky stats before failed rebuild")
 	}
@@ -277,12 +279,12 @@ func TestReconcileStateFailedBuildDoesNotRemoveStats(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){ console.log('v3'); }\n"), 0o644); err != nil {
 		t.Fatalf("write v3: %v", err)
 	}
-	b.fail = true
-	r.reconcileApp("flaky") // fails -> retained + failed
+	b.setFail(true)
+	f.fence(t, "flaky") // fails -> retained + failed
 
 	// App row still exists, degraded (prior image retained), marked failed
 	// (not removed).
-	detail, ok := st.GetApp("flaky")
+	detail, ok := f.st.GetApp("flaky")
 	if !ok {
 		t.Fatal("flaky row must survive a failed rebuild")
 	}
@@ -294,7 +296,7 @@ func TestReconcileStateFailedBuildDoesNotRemoveStats(t *testing.T) {
 	}
 
 	// app_stats row still exists with identical counters and updated_at.
-	after, ok := st.AppStats("flaky")
+	after, ok := f.st.AppStats("flaky")
 	if !ok {
 		t.Fatal("flaky app_stats must survive a failed rebuild")
 	}
@@ -313,29 +315,29 @@ func TestReconcileStateInvalidTemplateDoesNotRemove(t *testing.T) {
 
 	fn := initialFn("guarded", dir)
 	b := &fakeBuilder{}
-	r, reg, st := newTestStateReconciler(t, root, b, []*runner.PreparedApp{fn}, nil)
+	f := newFixture(t, root, b, []*runner.PreparedApp{fn}, nil)
 
 	// Change content so a rebuild is attempted, then seed an active version and
 	// per-app stats.
 	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("export function hi(e, context){ console.log('v2'); }\n"), 0o644); err != nil {
 		t.Fatalf("write v2: %v", err)
 	}
-	b.fail = false
-	r.reconcileApp("guarded") // success -> ready row
-	st.RecordAppStats(state.AppStats{App: "guarded", EventsMatchedTotal: 9, HandlerSuccessTotal: 6})
-	before, ok := st.AppStats("guarded")
+	f.start(t)
+	f.fence(t, "guarded") // success -> ready row
+	f.st.RecordAppStats(state.AppStats{App: "guarded", EventsMatchedTotal: 9, HandlerSuccessTotal: 6})
+	before, ok := f.st.AppStats("guarded")
 	if !ok {
 		t.Fatal("expected guarded stats before invalid template")
 	}
-	active, _ := st.GetApp("guarded")
+	active, _ := f.st.GetApp("guarded")
 
 	// Break the template; reconcile must retain the previous version, not remove.
 	if err := os.WriteFile(filepath.Join(dir, "template.yaml"), []byte("runtime: python9.9\n"), 0o644); err != nil {
 		t.Fatalf("write broken template: %v", err)
 	}
-	r.reconcileApp("guarded")
+	f.fence(t, "guarded")
 
-	detail, ok := st.GetApp("guarded")
+	detail, ok := f.st.GetApp("guarded")
 	if !ok {
 		t.Fatal("guarded row must survive an invalid template")
 	}
@@ -347,11 +349,11 @@ func TestReconcileStateInvalidTemplateDoesNotRemove(t *testing.T) {
 			detail.Image, detail.Fingerprint, active.Image, active.Fingerprint)
 	}
 	// The runtime registry keeps serving the previous version.
-	if pf := reg.GetByName("guarded"); pf == nil || pf.Prepared() == nil {
+	if pf := f.reg.GetByName("guarded"); pf == nil || pf.Prepared() == nil {
 		t.Fatal("invalid template must not remove or replace the live registry entry")
 	}
 
-	after, ok := st.AppStats("guarded")
+	after, ok := f.st.AppStats("guarded")
 	if !ok {
 		t.Fatal("guarded app_stats must survive an invalid template")
 	}

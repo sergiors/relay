@@ -3,11 +3,11 @@
 // This file closes the gap between the reconciler's discovery/build window and
 // the real event path. The unit tests in pending_test.go verify the registry's
 // pending state and the runner's pending matching separately; the runner's
-// integration test (internal/runner/event_lifecycle_integration_test.go)
-// manually calls Registry.SetPending. This test instead drives the ACTUAL
-// Reconciler.reconcileApp against a real Redis consumer/PEL using the SAME
-// runner.Registry that runner.Handle matches against, so the discovery/build
-// event-loss window is proven end to end:
+// integration test (tests/integration/runner) manually calls
+// Registry.SetPending. This test instead drives the ACTUAL reconciler through
+// its exported Start/Enqueue lifecycle against a real Redis consumer/PEL using
+// the SAME runner.Registry that runner.Handle matches against, so the
+// discovery/build event-loss window is proven end to end:
 //
 //  1. A brand-new valid app on disk with no registry entry installs its desired
 //     rules as PENDING and blocks in its first Prepare.
@@ -20,27 +20,28 @@
 //     handler exactly once and ACKs the message (no DLQ).
 //
 // It requires real Redis (like the stream/runner integration suites) but no
-// Docker: the builder is a test double. It is excluded from the default suite by
-// the integration build tag.
-package reconciler
+// Docker: the builder is a test double.
+package reconciler_test
 
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/dlq"
+	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
 // discoveryLossEnv is a minimal, isolated Redis stream/group harness for the
-// discovery/build loss-window test. It mirrors the runner package's eventEnv but
-// lives here so the reconciler can drive its own reconcileApp.
+// discovery/build loss-window test.
 type discoveryLossEnv struct {
 	t        *testing.T
 	cli      *redis.Client
@@ -204,7 +205,10 @@ func (e *discoveryLossEnv) hasAttemptState(id, invocation string) bool {
 
 // TestReconcileDiscoveryBuildLossWindowIntegration pins the discovery/build
 // event-loss window end to end with a real Redis consumer/PEL and the actual
-// Reconciler.reconcileApp sharing the runner's registry.
+// reconciler sharing the runner's registry. The builder's Prepare gate is the
+// in-flight barrier (the pending rules must be visible BEFORE the blocked
+// build), the failure log line is the completion barrier for the failed pass,
+// and the registry swap is the completion barrier for the successful one.
 func TestReconcileDiscoveryBuildLossWindowIntegration(t *testing.T) {
 	const appName = "loss-window"
 	const handler = "handler.created"
@@ -223,20 +227,40 @@ func TestReconcileDiscoveryBuildLossWindowIntegration(t *testing.T) {
 	// delivery path Handle matches against), exactly as the worker wires them.
 	runWorker := runner.NewWithMetrics(nil, testutil.DiscardLogger(), nil)
 	reg := runWorker.Registry()
-	rec := New(
-		Config{Root: root, Debounce: 10 * time.Millisecond, Interval: time.Hour},
+	logs := &testutil.SyncBuffer{}
+	rec := reconciler.New(
+		reconciler.Config{Root: root, Debounce: 10 * time.Millisecond, Interval: time.Hour},
 		reg,
 		b,
-		testutil.DiscardLogger(),
+		slog.New(slog.NewTextHandler(logs, nil)),
 	)
 
 	e := newDiscoveryLossEnv(t)
 	e.start(runWorker.Handle)
 
-	// 1. Start reconcileApp and wait for the builder gate: this proves the
-	//    desired rules were installed as pending BEFORE the (blocked) build.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := rec.PrepareWatch(ctx); err != nil {
+		t.Fatalf("prepare watch: %v", err)
+	}
+	startDone := make(chan struct{})
+	go func() {
+		defer close(startDone)
+		_ = rec.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-startDone:
+		case <-time.After(5 * time.Second):
+			t.Error("reconciler did not stop after cancellation")
+		}
+	})
+
+	// 1. Arm the gate, then enqueue: the reconcile installs the desired rules
+	//    as pending BEFORE (and while) the first Prepare is blocked.
 	entered, release := b.arm()
-	recDone := runReconcile(rec, appName)
+	rec.Enqueue(appName)
 	waitGate(t, entered)
 	if !reg.HasPending(appName) {
 		t.Fatal("brand-new app must be exposed as pending before its build completes")
@@ -268,9 +292,14 @@ func TestReconcileDiscoveryBuildLossWindowIntegration(t *testing.T) {
 	}
 
 	// 3. Release the first build so it FAILS. Pending must be retained, the event
-	//    must stay pending, and still no attempt/execution/DLQ may appear.
+	//    must stay pending, and still no attempt/execution/DLQ may appear. The
+	//    terminal failure log is the completion barrier for the failed pass.
 	close(release)
-	waitDone(t, recDone)
+	mark := len(logs.String())
+	testutil.WaitFor(t, 5*time.Second, "failed first build to report", func() bool {
+		s := logs.String()
+		return len(s) >= mark && strings.Contains(s[mark:], "App: deployment failed")
+	})
 	if !reg.HasPending(appName) {
 		t.Fatal("a failed first build must retain the pending desired rules")
 	}
@@ -291,12 +320,15 @@ func TestReconcileDiscoveryBuildLossWindowIntegration(t *testing.T) {
 	}
 
 	// 4. Retry the build (now succeeding): the atomic Replace installs the active
-	//    generation and clears pending in one locked step.
+	//    generation and clears pending in one locked step. The registry swap is
+	//    the completion barrier.
 	b.setFail(false)
-	rec.reconcileApp(appName)
-	if pf := reg.GetByName(appName); pf == nil || pf.Prepared() == nil {
-		t.Fatal("app must be published active after the successful build")
-	}
+	rec.Enqueue(appName)
+	testutil.WaitFor(t, 5*time.Second, "app published active after the successful build",
+		func() bool {
+			pf := reg.GetByName(appName)
+			return pf != nil && pf.Prepared() != nil
+		})
 	if reg.HasPending(appName) {
 		t.Fatal("a successful build must clear the pending entry")
 	}

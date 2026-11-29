@@ -10,80 +10,14 @@ import (
 	"testing"
 
 	"relay/internal/runner"
-	"relay/internal/state"
 	"relay/internal/testutil"
 )
 
-// TestReconcileAppIgnoresStagingDir pins the defensive guard: even if a
-// staging name reaches reconcileApp directly (a stale timer or a direct
-// caller), it is inert — no prepare, no runtime registry entry, and no state row
-// (neither a discovery nor an invalid desired definition). This is what stops a
-// live sync's transient ".sync-*" directory from recording degraded/unavailable
-// state.
-func TestReconcileAppIgnoresStagingDir(t *testing.T) {
-	root := t.TempDir()
-	writeStageDir(t, root, ".sync-123456")
-
-	var logs testutil.SyncBuffer
-	b := &fakeBuilder{}
-	r, reg, st := newTestStateReconcilerLogging(t, root, b, nil, &logs)
-
-	r.reconcileApp(".sync-123456")
-
-	if b.prepares() != 0 {
-		t.Fatalf("prepares = %d, want 0 for a staging directory", b.prepares())
-	}
-	if reg.GetByName(".sync-123456") != nil {
-		t.Fatal("a staging directory must never enter the runtime registry")
-	}
-	if _, ok := st.GetApp(".sync-123456"); ok {
-		t.Fatal("a staging directory must never get a state row (not even invalid)")
-	}
-	if logs := logs.String(); strings.Contains(logs, ".sync-") {
-		t.Fatalf("a staging directory must not be logged, logs = %q", logs)
-	}
-}
-
-// TestReconcileAllIgnoresStagingDirKeepsNeighborAndInvalid pins the periodic
-// backstop: while a staging directory exists, reconcileAll dispatches the valid
-// neighbor (which rebuilds) and a genuinely invalid user directory (which still
-// records its invalid desired state), but never the staging directory — no
-// registry entry, no state row, no warning.
-func TestReconcileAllIgnoresStagingDirKeepsNeighborAndInvalid(t *testing.T) {
-	root := t.TempDir()
-	writeStageDir(t, root, ".sync-abc")
-	writeFnDir(t, root, "valid")
-	// A genuinely invalid user directory (bad template): must still be recorded.
-	badDir := writeFnDir(t, root, "bad-user")
-	if err := os.WriteFile(filepath.Join(badDir, "template.yaml"), []byte("runtime: python9.9\n"), 0o644); err != nil {
-		t.Fatalf("break bad-user template: %v", err)
-	}
-
-	var logs testutil.SyncBuffer
-	b := &fakeBuilder{}
-	r, reg, st := newTestStateReconcilerLogging(t, root, b, nil, &logs)
-
-	launchSkeletonPump(t, r)
-	r.reconcileAll()
-	waitForPrepare(t, b, 1)
-
-	if pf := reg.GetByName("valid"); pf == nil || pf.Prepared() == nil {
-		t.Fatal("the valid neighbor must still be discovered by the periodic pass")
-	}
-	if reg.GetByName(".sync-abc") != nil {
-		t.Fatal("the staging directory must never be dispatched into the registry")
-	}
-	if _, ok := st.GetApp(".sync-abc"); ok {
-		t.Fatal("the staging directory must never get a state row")
-	}
-	// The genuinely invalid user directory keeps its invalid desired state.
-	if got, ok := st.GetApp("bad-user"); !ok || got.Status != state.StatusUnavailable {
-		t.Fatalf("bad-user = %+v ok=%v, want unavailable (invalid user behavior preserved)", got, ok)
-	}
-	if logs := logs.String(); strings.Contains(logs, ".sync-") {
-		t.Fatalf("a staging directory must not be logged, logs = %q", logs)
-	}
-}
+// The reconcile-level and periodic staging guards live in
+// tests/integration/reconciler; this watcher-level residual stays package-local
+// because it asserts the private watch map (r.watches): that staging
+// directories — and their descendants — are never installed into the watcher at
+// all, a resource-level guarantee with no exported watcher introspection.
 
 // TestWatcherIgnoresStagingDirEvents pins the live watcher path end to end with a
 // real fsnotify watcher: creating and populating a staging directory directly
