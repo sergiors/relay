@@ -659,10 +659,9 @@ func TestLoadDiscoveryAddr(t *testing.T) {
 // TestLoadRoutingHostOverride pins the optional ROUTING_HOST_OVERRIDE value:
 // empty when unset (no override, prior behavior) and passed through verbatim
 // when set — including a whitespace-only value, which the routing layer treats
-// as "no override" (routing.HostOverrideConfigured). Validation is the routing
-// layer's concern, so config does not reject a non-hostname here — it is
-// hostname-dumb passthrough. There is NO alias: this value loads only from
-// ROUTING_HOST_OVERRIDE.
+// as "no override". The value is only active when HOT_RELOAD is also enabled;
+// config is a hostname-dumb passthrough and validates neither value. There is
+// NO alias: this value loads only from ROUTING_HOST_OVERRIDE.
 func TestLoadRoutingHostOverride(t *testing.T) {
 	setRequiredEnv(t)
 	cfg := mustLoad(t)

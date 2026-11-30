@@ -15,6 +15,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 
 	"relay/internal/app"
+	"relay/internal/routing"
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
@@ -502,24 +503,25 @@ func serviceResources() string {
 // derives its own per-operation bounds from the explicit timeout.
 func reconcile(t *testing.T, d Docker, fn string, tmpl *app.Template, image string) (bool, error) {
 	t.Helper()
-	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, nil, nil, nil, "", testutil.DiscardLogger())
+	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, nil, nil, nil, routing.HostOverride{}, testutil.DiscardLogger())
 }
 
 // reconcileNetworks runs Reconcile with an explicit worker-global network set,
 // for the global-network tests.
 func reconcileNetworks(t *testing.T, d Docker, fn string, tmpl *app.Template, image string, networks []string) (bool, error) {
 	t.Helper()
-	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, nil, networks, nil, "", testutil.DiscardLogger())
+	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, nil, networks, nil, routing.HostOverride{}, testutil.DiscardLogger())
 }
 
-// reconcileOverride runs Reconcile with an explicit worker-wide host override
-// (the ROUTING_HOST_OVERRIDE value) for the routing tests.
+// reconcileOverride runs Reconcile with an explicit HOT_RELOAD-active routing
+// override for the routing tests.
 func reconcileOverride(t *testing.T, d Docker, fn string, tmpl *app.Template,
 	image string, hostOverride string,
 ) (bool, error) {
 	t.Helper()
 	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl,
-		image, nil, nil, nil, hostOverride, testutil.DiscardLogger())
+		image, nil, nil, nil, routing.NewHostOverride(hostOverride, true),
+		testutil.DiscardLogger())
 }
 
 func TestReconcileInitialCreation(t *testing.T) {
@@ -1069,7 +1071,7 @@ func TestBuildEnvMissingProviderErrors(t *testing.T) {
 // env/secret staleness tests.
 func reconcileEnv(t *testing.T, d Docker, fn string, tmpl *app.Template, image string, preparedEnv []string, secrets SecretResolver) (bool, error) {
 	t.Helper()
-	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, preparedEnv, nil, secrets, "", testutil.DiscardLogger())
+	return Reconcile(context.Background(), testReconcileTimeout, d, fn, tmpl, image, preparedEnv, nil, secrets, routing.HostOverride{}, testutil.DiscardLogger())
 }
 
 // TestReconcileEnvChangeReplacesContainer: changing a template env value on an

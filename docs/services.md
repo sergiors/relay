@@ -384,11 +384,14 @@ host and path, every route at that key is omitted and Relay logs the conflict.
 
 The endpoint has no authentication and exposes internal topology. Bind it to a
 private address or restrict access at the network boundary, and configure the
-proxy to poll it. `ROUTING_HOST_OVERRIDE` sets one exact hostname for every
-routed service instead of each service's declared `host`; unset or
-whitespace-only keeps the declared hosts. The override is not a domain suffix:
-services on different declared hosts share the override hostname, so give them
-distinct `path` values or run separate deployments.
+proxy to poll it. With `HOT_RELOAD`, `ROUTING_HOST_OVERRIDE` replaces the
+registrable domain of every routed service's `host` while preserving its leading
+subdomain labels: `api.example.com` becomes `api.localhost` under the development
+value `localhost`. Hosts with no registrable domain, such as IP addresses or
+single-label names, are unchanged. Unset or whitespace-only keeps the declared
+hosts, and the setting is ignored entirely when `HOT_RELOAD` is false. Services
+whose declared hosts have the same leading labels can still collide, so give
+them distinct `path` values or run separate deployments.
 
 See [Configuration](configuration.md#service-routing) for the provider setup and
 [Host publication](#host-publication-optional) for backend reachability.

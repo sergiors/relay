@@ -3,12 +3,15 @@
 package reconciler
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
 
 	"relay/internal/app"
+	"relay/internal/routing"
+	"relay/internal/testutil"
 )
 
 // lastStartedFor returns the most recently started fakeContainer for fn/entry.
@@ -144,6 +147,61 @@ func TestReconcileHostOverrideInvalidRefused(t *testing.T) {
 	}
 	if got := f.runningCount("fn", "service.js"); got != 1 {
 		t.Fatalf("running = %d, want 1 (nothing replaced)", got)
+	}
+}
+
+// With HOT_RELOAD disabled every override value is ignored: even a value that
+// would be rejected while active must not fail or block reconciliation.
+func TestReconcileHostOverrideIgnoredWithoutHotReload(t *testing.T) {
+	f := newFakeDocker()
+	tmpl := serviceTemplate("nodejs24.x", app.Service{
+		Name: "service.js", Entrypoint: "service.js", Port: 80, Replicas: 1,
+		Host: "service.test",
+	})
+
+	if _, err := Reconcile(context.Background(), testReconcileTimeout, f, "fn",
+		tmpl, "img-1", nil, nil, nil,
+		routing.NewHostOverride("-bad", false), testutil.DiscardLogger()); err != nil {
+		t.Fatalf("reconcile with an inactive override: %v", err)
+	}
+	if c := f.lastStartedFor("fn", "service.js"); c == nil {
+		t.Fatal("no started container; an inactive override must not block routing")
+	}
+}
+
+// Every pass resolves the effective host from the DECLARED template host: a
+// converged container under an active override stays a no-op across repeated
+// passes, and the template never carries an already-rewritten host that a
+// later pass could transform a second time.
+func TestReconcileHostOverrideResolvesFromDeclaredTemplateHost(t *testing.T) {
+	f := newFakeDocker()
+	tmpl := serviceTemplate("nodejs24.x", app.Service{
+		Name: "service.js", Entrypoint: "service.js", Port: 80, Replicas: 1,
+		Host: "api.issuer.example.com",
+	})
+
+	if _, err := reconcileOverride(t, f, "fn", tmpl, "img-1", "portal.test"); err != nil {
+		t.Fatalf("reconcile start: %v", err)
+	}
+	first := f.lastStartedFor("fn", "service.js")
+	if first == nil {
+		t.Fatal("no started container")
+	}
+
+	changed, err := reconcileOverride(t, f, "fn", tmpl, "img-1", "portal.test")
+	if err != nil {
+		t.Fatalf("reconcile second pass: %v", err)
+	}
+	if changed {
+		t.Fatal("a repeated pass under the same override must be a no-op")
+	}
+	second := f.lastStartedFor("fn", "service.js")
+	if second == nil || second.id != first.id {
+		t.Fatalf("container replaced: first=%v second=%v", first, second)
+	}
+	if got := tmpl.Services[0].Host; got != "api.issuer.example.com" {
+		t.Fatalf("template host = %q, want the declared host preserved so every "+
+			"pass rewrites from the original and never transforms twice", got)
 	}
 }
 

@@ -20,6 +20,8 @@ services:
 
       DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
 
+      # Development only: HOT_RELOAD replaces each declared host's registrable
+      # domain with "localhost" (api.example.com -> api.localhost).
       ROUTING_HOST_OVERRIDE: localhost
       SERVICE_BIND_ADDR: 172.28.0.1
       SERVICE_ADVERTISE_ADDR: 172.28.0.1

@@ -429,17 +429,20 @@ func TestServiceEndpointSyncDropsUnroutedAndDuplicateCandidates(t *testing.T) {
 	}
 }
 
-// Given a configured ROUTING_HOST_OVERRIDE, when the publisher syncs, then the
-// stored registry endpoint Host is the EFFECTIVE host — the exact override.
+// Given a HOT_RELOAD-active ROUTING_HOST_OVERRIDE, when the publisher syncs,
+// then the stored registry endpoint Host is the EFFECTIVE host: the declared
+// host's registrable domain is replaced while its leading labels are preserved.
 // Flipping the override later changes the published route against the SAME
 // apps registry; nothing is rebuilt.
 func TestServiceEndpointEffectiveHostUnderOverride(t *testing.T) {
 	declared := "issuer.example.com"
 	override := "portal.internal.test"
-	effective := routing.EffectiveHost(declared, override)
-	if effective != override {
-		t.Fatalf("fixture: EffectiveHost(%q, %q) = %q, want the exact override",
-			declared, override, effective)
+	effective := "issuer.portal.internal.test"
+	if got, err := routing.NewHostOverride(override, true).EffectiveHost(declared); err != nil {
+		t.Fatalf("fixture: EffectiveHost(%q, %q) error = %v", declared, override, err)
+	} else if got != effective {
+		t.Fatalf("fixture: EffectiveHost(%q, %q) = %q, want %q",
+			declared, override, got, effective)
 	}
 
 	apps := &runner.Registry{}
@@ -458,7 +461,7 @@ func TestServiceEndpointEffectiveHostUnderOverride(t *testing.T) {
 	lease := testNodeLease()
 	publisher := newServiceEndpointFixture(t, store, source,
 		&staticLeaseSource{lease: &lease}, apps, testutil.DiscardLogger())
-	publisher.hostOverride = override
+	publisher.hostOverride = routing.NewHostOverride(override, true)
 
 	publisher.syncOnce()
 
@@ -471,16 +474,16 @@ func TestServiceEndpointEffectiveHostUnderOverride(t *testing.T) {
 		t.Fatalf("published batch = %v, want only [ctr-effective]", ids)
 	}
 	endpoint := batch[0]
-	if endpoint.Host != override {
+	if endpoint.Host != effective {
 		t.Fatalf("published Host = %q, want the EFFECTIVE host %q "+
-			"(declared was %q)", endpoint.Host, override, declared)
+			"(declared was %q)", endpoint.Host, effective, declared)
 	}
 	if endpoint.Path != "/v2" || endpoint.Service != "web" ||
 		endpoint.App != "issuer" {
 		t.Fatalf("published endpoint = %+v, want the template's route identity", endpoint)
 	}
 
-	publisher.hostOverride = ""
+	publisher.hostOverride = routing.HostOverride{}
 	source.set([]runtime.RegistryServiceEndpoint{
 		registryCandidate("issuer", "web", "ctr-declared", 0, nil),
 	}, nil)
@@ -495,6 +498,164 @@ func TestServiceEndpointEffectiveHostUnderOverride(t *testing.T) {
 		flipped[0].Host != declared {
 		t.Fatalf("flipped batch = %+v, want the declared host %q",
 			flipped, declared)
+	}
+}
+
+// Given a previously published snapshot, when an active routing override
+// cannot resolve a valid effective host, then discovery publishes NOTHING and
+// keeps the previous snapshot instead of advertising an invalid route.
+func TestServiceEndpointInvalidOverrideKeepsPreviousSnapshot(t *testing.T) {
+	source := &fakeServiceEndpointSource{endpoints: []runtime.RegistryServiceEndpoint{
+		registryCandidate("alpha", "web", "ctr-web", 0, nil),
+	}}
+	store := newFakeServiceEndpointStore()
+	lease := testNodeLease()
+	publisher := newServiceEndpointFixture(t, store, source,
+		&staticLeaseSource{lease: &lease}, registryRoutedApps(),
+		testutil.DiscardLogger())
+
+	publisher.syncOnce()
+	if store.publishCount() != 1 {
+		t.Fatalf("publishes after the first sync = %d, want 1",
+			store.publishCount())
+	}
+
+	publisher.hostOverride = routing.NewHostOverride("-bad", true)
+	publisher.syncOnce()
+
+	if store.publishCount() != 1 {
+		t.Fatalf("publishes after an invalid override = %d, want the previous "+
+			"snapshot kept with no new publish", store.publishCount())
+	}
+	_, batch := store.lastPublish()
+	if len(batch) != 1 || batch[0].Host != "api.example.com" {
+		t.Fatalf("kept batch = %+v, want the previous declared-host route", batch)
+	}
+}
+
+// Given an active override and two routed services with different declared
+// hosts (one carrying nested labels), when the publisher syncs repeatedly, then
+// each service publishes its OWN effective host — leading labels preserved,
+// declared paths unchanged — and the second sync resolves from the declared
+// template hosts again instead of compounding the rewrite. The templates
+// themselves keep their declared hosts.
+func TestServiceEndpointDistinctEffectiveHostsPerService(t *testing.T) {
+	tmpl := &app.Template{
+		Runtime: "nodejs24.x",
+		Services: []app.Service{
+			{Name: "web", Entrypoint: "service.js",
+				Host: "api.issuer.example.com", Path: "/v2", Port: 8080, Replicas: 1},
+			{Name: "admin", Entrypoint: "service.js",
+				Host: "admin.example.com", Path: "/admin", Port: 8081, Replicas: 1},
+		},
+	}
+	apps := &runner.Registry{}
+	apps.Set([]*runner.PreparedApp{
+		runner.NewUnavailable(app.App{Name: "alpha", Template: tmpl}),
+	})
+	source := &fakeServiceEndpointSource{endpoints: []runtime.RegistryServiceEndpoint{
+		registryCandidate("alpha", "web", "ctr-web", 0, nil),
+		registryCandidate("alpha", "admin", "ctr-admin", 0, nil),
+	}}
+	store := newFakeServiceEndpointStore()
+	lease := testNodeLease()
+	publisher := newServiceEndpointFixture(t, store, source,
+		&staticLeaseSource{lease: &lease}, apps, testutil.DiscardLogger())
+	publisher.hostOverride = routing.NewHostOverride("portal.test", true)
+
+	publisher.syncOnce()
+	_, first := store.lastPublish()
+	publisher.syncOnce()
+	_, second := store.lastPublish()
+
+	want := map[string]struct{ host, path string }{
+		"web":   {"api.issuer.portal.test", "/v2"},
+		"admin": {"admin.portal.test", "/admin"},
+	}
+	for pass, batch := range [][]state.ServiceRegistryEndpoint{first, second} {
+		if len(batch) != len(want) {
+			t.Fatalf("pass %d published %d endpoints, want %d routed services",
+				pass+1, len(batch), len(want))
+		}
+		for _, endpoint := range batch {
+			expect, ok := want[endpoint.Service]
+			if !ok {
+				t.Fatalf("pass %d published unexpected service %+v",
+					pass+1, endpoint)
+			}
+			if endpoint.Host != expect.host || endpoint.Path != expect.path {
+				t.Fatalf("pass %d %s route = %q/%q, want %q/%q (leading labels "+
+					"preserved, path unchanged)", pass+1, endpoint.Service,
+					endpoint.Host, endpoint.Path, expect.host, expect.path)
+			}
+		}
+	}
+	if tmpl.Services[0].Host != "api.issuer.example.com" ||
+		tmpl.Services[1].Host != "admin.example.com" {
+		t.Fatalf("template hosts = %q/%q, want the declared hosts preserved",
+			tmpl.Services[0].Host, tmpl.Services[1].Host)
+	}
+}
+
+// Given HOT_RELOAD disabled (production), when the publisher syncs with a
+// configured override — even one that would be rejected while active — then
+// the published Host is the DECLARED template host: the policy is inert and
+// never refuses the batch.
+func TestServiceEndpointSyncPublishesDeclaredHostWithoutHotReload(t *testing.T) {
+	store := newFakeServiceEndpointStore()
+	source := &fakeServiceEndpointSource{endpoints: []runtime.RegistryServiceEndpoint{
+		registryCandidate("alpha", "web", "ctr-web", 0, nil),
+	}}
+	lease := testNodeLease()
+	publisher := newServiceEndpointFixture(t, store, source,
+		&staticLeaseSource{lease: &lease}, registryRoutedApps(),
+		testutil.DiscardLogger())
+	publisher.hostOverride = routing.NewHostOverride("-bad", false)
+
+	publisher.syncOnce()
+
+	if store.publishCount() != 1 {
+		t.Fatalf("publish calls = %d, want 1 (an inactive override must never "+
+			"refuse a batch)", store.publishCount())
+	}
+	_, batch := store.lastPublish()
+	if len(batch) != 1 || batch[0].Host != "api.example.com" {
+		t.Fatalf("published batch = %+v, want the declared host with "+
+			"HOT_RELOAD off", batch)
+	}
+}
+
+// Given production configuration (HOT_RELOAD off), when the worker wires the
+// publisher, then the configured override stays inactive; the same value under
+// HOT_RELOAD activates — the config fields, not the value itself, decide.
+func TestStartServiceEndpointPublisherOverrideFollowsHotReload(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := testutil.DiscardLogger()
+	shutdown := &shutdownRegistry{}
+	inertNodes := &nodeRegistry{log: logger}
+
+	prod := startServiceEndpointPublisher(ctx, logger,
+		config.Config{ServiceBindAddr: "127.0.0.1", RoutingHostOverride: "-bad"},
+		&state.State{}, &runtime.Manager{}, &runner.Registry{}, inertNodes, shutdown)
+	if prod == nil {
+		t.Fatal("publisher did not start with publication enabled")
+	}
+	if prod.hostOverride.Active() {
+		t.Fatal("override active without HOT_RELOAD; production must ignore it, " +
+			"even an invalid value")
+	}
+
+	dev := startServiceEndpointPublisher(ctx, logger,
+		config.Config{ServiceBindAddr: "127.0.0.1",
+			RoutingHostOverride: "portal.test", HotReload: true},
+		&state.State{}, &runtime.Manager{}, &runner.Registry{}, inertNodes, shutdown)
+	if dev == nil {
+		t.Fatal("publisher did not start under HOT_RELOAD")
+	}
+	if !dev.hostOverride.Active() {
+		t.Fatal("override inactive under HOT_RELOAD; the configured value must " +
+			"activate the policy")
 	}
 }
 

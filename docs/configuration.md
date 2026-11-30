@@ -19,35 +19,35 @@ fallback. See [Operations](operations.md#node-identity-loss).
 
 ## Optional
 
-| Variable                      | Default                                                   | Purpose and accepted values                                                                  |
-| ----------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `LOG_LEVEL`                   | `INFO`                                                    | `DEBUG`, `INFO`, `WARN`, or `ERROR`, case-insensitive; `WARNING` is not accepted.            |
-| `MAX_CONCURRENT_INVOCATIONS`  | `8`                                                       | Positive integer; maximum concurrently executing invocations per worker.                     |
-| `MAX_CONCURRENT_BUILDS`       | `2`                                                       | Positive integer; concurrent image builds per worker.                                        |
-| `MAX_WARM_CONTAINERS`         | `8`                                                       | Positive integer; worker-wide cap on pooled execution containers.                            |
-| `MAX_BUFFERED_EVENTS`         | `16`                                                      | Positive integer; maximum messages held locally by one worker.                               |
-| `MAX_EVENT_BYTES`             | `256KiB`                                                  | Raw Redis `value` size limit; accepts binary sizes up to `1MiB`.                             |
-| `WARM_CONTAINER_IDLE_TIMEOUT` | `5m`                                                      | Positive Go duration.                                                                        |
-| `HOT_RELOAD`                  | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.       |
-| `PYTHON_ZUVLOOP`              | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                               |
-| `METRICS_ADDR`                | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                               |
-| `GIT_WEBHOOK_ADDR`            | unset                                                     | Listen address for the optional GitHub webhook. Requires a configured webhook secret.        |
-| `DISCOVERY_ADDR`              | unset                                                     | Listen address for the read-only discovery API (Traefik HTTP provider). Empty disables it.   |
-| `NETWORKS`                    | unset                                                     | Optional comma-separated existing, operator-managed Docker networks for app connectivity.    |
-| `REDIS_STREAM_RETENTION`      | `24h`                                                     | Age window for trimming acknowledged stream entries; see below.                              |
-| `DLQ_RETENTION`               | `168h`                                                    | Age window for settled PostgreSQL DLQ rows; see below.                                       |
-| `REDIS_INVOCATION_RETENTION`  | `48h`                                                     | Retention for terminal invocation state after ACK.                                           |
-| `STATS_RETENTION`             | `168h`                                                    | Retention for stale node statistics.                                                         |
-| `ROUTING_HOST_OVERRIDE`       | unset                                                     | Sets one exact routable hostname for every routed service; unset/blank keeps declared hosts. |
-| `SERVICE_BIND_ADDR`           | unset                                                     | Static host IP routed services publish their port on; unset keeps them internal-only.        |
-| `SERVICE_ADVERTISE_ADDR`      | `SERVICE_BIND_ADDR` when unset, empty, or whitespace-only | Static IP advertised as the backend address; defaults to bind.                               |
-| `SECRETS_PROVIDER`            | `local`                                                   | `local` or `infisical`; selects the worker-wide secret provider.                             |
-| `INFISICAL_SITE_URL`          | `https://app.infisical.com`                               | Infisical HTTPS origin; used only with `SECRETS_PROVIDER=infisical`.                         |
-| `INFISICAL_PROJECT_ID`        | Required with Infisical                                   | Infisical project; required only with `SECRETS_PROVIDER=infisical`.                          |
-| `INFISICAL_ENVIRONMENT`       | Required with Infisical                                   | Infisical environment; required only with `SECRETS_PROVIDER=infisical`.                      |
-| `INFISICAL_SECRET_PATH`       | `/`                                                       | Secret path; used only with Infisical and must begin with `/`.                               |
-| `INFISICAL_CLIENT_ID`         | Required with Infisical                                   | Universal Auth Machine Identity client ID.                                                   |
-| `INFISICAL_CLIENT_SECRET`     | Required with Infisical                                   | Universal Auth client secret.                                                                |
+| Variable                      | Default                                                   | Purpose and accepted values                                                                     |
+| ----------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `LOG_LEVEL`                   | `INFO`                                                    | `DEBUG`, `INFO`, `WARN`, or `ERROR`, case-insensitive; `WARNING` is not accepted.               |
+| `MAX_CONCURRENT_INVOCATIONS`  | `8`                                                       | Positive integer; maximum concurrently executing invocations per worker.                        |
+| `MAX_CONCURRENT_BUILDS`       | `2`                                                       | Positive integer; concurrent image builds per worker.                                           |
+| `MAX_WARM_CONTAINERS`         | `8`                                                       | Positive integer; worker-wide cap on pooled execution containers.                               |
+| `MAX_BUFFERED_EVENTS`         | `16`                                                      | Positive integer; maximum messages held locally by one worker.                                  |
+| `MAX_EVENT_BYTES`             | `256KiB`                                                  | Raw Redis `value` size limit; accepts binary sizes up to `1MiB`.                                |
+| `WARM_CONTAINER_IDLE_TIMEOUT` | `5m`                                                      | Positive Go duration.                                                                           |
+| `HOT_RELOAD`                  | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.          |
+| `PYTHON_ZUVLOOP`              | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                                  |
+| `METRICS_ADDR`                | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                                  |
+| `GIT_WEBHOOK_ADDR`            | unset                                                     | Listen address for the optional GitHub webhook. Requires a configured webhook secret.           |
+| `DISCOVERY_ADDR`              | unset                                                     | Listen address for the read-only discovery API (Traefik HTTP provider). Empty disables it.      |
+| `NETWORKS`                    | unset                                                     | Optional comma-separated existing, operator-managed Docker networks for app connectivity.       |
+| `REDIS_STREAM_RETENTION`      | `24h`                                                     | Age window for trimming acknowledged stream entries; see below.                                 |
+| `DLQ_RETENTION`               | `168h`                                                    | Age window for settled PostgreSQL DLQ rows; see below.                                          |
+| `REDIS_INVOCATION_RETENTION`  | `48h`                                                     | Retention for terminal invocation state after ACK.                                              |
+| `STATS_RETENTION`             | `168h`                                                    | Retention for stale node statistics.                                                            |
+| `ROUTING_HOST_OVERRIDE`       | unset                                                     | With `HOT_RELOAD`, replaces routed hosts' registrable domain; unset/blank keeps declared hosts. |
+| `SERVICE_BIND_ADDR`           | unset                                                     | Static host IP routed services publish their port on; unset keeps them internal-only.           |
+| `SERVICE_ADVERTISE_ADDR`      | `SERVICE_BIND_ADDR` when unset, empty, or whitespace-only | Static IP advertised as the backend address; defaults to bind.                                  |
+| `SECRETS_PROVIDER`            | `local`                                                   | `local` or `infisical`; selects the worker-wide secret provider.                                |
+| `INFISICAL_SITE_URL`          | `https://app.infisical.com`                               | Infisical HTTPS origin; used only with `SECRETS_PROVIDER=infisical`.                            |
+| `INFISICAL_PROJECT_ID`        | Required with Infisical                                   | Infisical project; required only with `SECRETS_PROVIDER=infisical`.                             |
+| `INFISICAL_ENVIRONMENT`       | Required with Infisical                                   | Infisical environment; required only with `SECRETS_PROVIDER=infisical`.                         |
+| `INFISICAL_SECRET_PATH`       | `/`                                                       | Secret path; used only with Infisical and must begin with `/`.                                  |
+| `INFISICAL_CLIENT_ID`         | Required with Infisical                                   | Universal Auth Machine Identity client ID.                                                      |
+| `INFISICAL_CLIENT_SECRET`     | Required with Infisical                                   | Universal Auth client secret.                                                                   |
 
 Set `INFISICAL_SITE_URL` to the self-hosted HTTPS origin when applicable. Other
 Infisical settings are ignored with the local provider. When Infisical is
@@ -204,12 +204,21 @@ A provider reaches each service replica through its published host port, so
 the bind address) must be reachable from the proxy. See
 [Service publication](#service-publication).
 
-`ROUTING_HOST_OVERRIDE` sets one exact hostname for every routed service
-instead of its declared `host`. Unset, empty, or whitespace-only keeps each
-service's declared host. With several routed services, setting one override
-makes their routes share the same hostname, so use distinct `path` values or
-separate deployments. A duplicate `host`/`path` within one template is
-rejected at parse time; across apps, discovery omits ambiguous routes.
+When `HOT_RELOAD` is enabled, `ROUTING_HOST_OVERRIDE` replaces the registrable
+domain (the public suffix plus one label) of every routed service's `host` with
+the configured value, preserving the leading subdomain labels. For example,
+`api.example.com` becomes `api.localhost` with
+`ROUTING_HOST_OVERRIDE=localhost`, which lets the development compose file
+reach services through the local proxy. A host with no registrable domain, such
+as an IP address or a single-label name, is kept unchanged. Unset, empty, or
+whitespace-only keeps each declared host, and the setting is ignored entirely
+when `HOT_RELOAD` is false.
+
+This is a development convenience, not a production domain-suffix mapping.
+Services whose declared hosts have the same leading labels can still collide,
+so use distinct `path` values or separate deployments. A duplicate `host`/`path`
+within one template is rejected at parse time; across apps, discovery omits
+ambiguous routes.
 
 Distinct paths on the same host are supported, and a path route strips its
 prefix before forwarding. Overlapping prefixes are ordered with explicit

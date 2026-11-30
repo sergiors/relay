@@ -94,9 +94,10 @@ type NodeLease struct {
 
 // ServiceRegistryEndpoint is one routable service replica published by a node.
 // Host is the service's effective routing hostname: the declared template host,
-// or the exact ROUTING_HOST_OVERRIDE value when configured. It intentionally
-// carries only routing/metadata: no environment, secret, or handler payload ever
-// enters the registry.
+// or, when HOT_RELOAD enables ROUTING_HOST_OVERRIDE, the declared host with its
+// registrable domain replaced while leading subdomain labels are kept. It
+// intentionally carries only routing/metadata: no environment, secret, or
+// handler payload ever enters the registry.
 type ServiceRegistryEndpoint struct {
 	// NodeID and AdvertiseAddr are filled by ReadEligible... and ignored by
 	// Publish, which takes them from the fenced node lease.

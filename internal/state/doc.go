@@ -296,8 +296,10 @@
 // materialized set of externally routable service replicas each node verified
 // on its own Docker daemon. Identity, the host/path query keys, incarnation
 // fencing, and expiry are relational; host is the service's effective routing
-// hostname (the declared host, or the exact ROUTING_HOST_OVERRIDE value when
-// configured); data holds the typed endpoint details
+// hostname (the declared host, or, when HOT_RELOAD enables
+// ROUTING_HOST_OVERRIDE, the declared host with its registrable domain
+// replaced while leading subdomain labels are kept); data holds the typed
+// endpoint details
 // (host_ip, host_port, internal_port, generation) with no duplicate columns.
 // node_id references nodes(node_id) ON DELETE CASCADE. It is a VIEW-like
 // publication for discovery only: it never drives matching, builds,

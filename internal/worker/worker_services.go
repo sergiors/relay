@@ -9,6 +9,7 @@ import (
 	"relay/internal/config"
 	"relay/internal/observability/metrics"
 	"relay/internal/reconciler"
+	"relay/internal/routing"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/secrets"
@@ -42,7 +43,7 @@ import (
 // background pass. Startup reconciliation remains the crash-recovery path when
 // shutdown cleanup did not execute. The service reconciler itself decides
 // whether a service declares a host (and therefore publishes a route); wiring
-// only forwards the configured host override. The same worker-global NETWORKS
+// only forwards the configured routing policy. The same worker-global NETWORKS
 // set applied to execution containers is forwarded too, so every service
 // container joins it.
 func startServiceConvergence(
@@ -62,7 +63,8 @@ func startServiceConvergence(
 		reconcileTimeout,
 		reconciler.WithMetrics(metricsInstance),
 		reconciler.WithNetworks(cfg.Networks),
-		reconciler.WithHostOverride(cfg.RoutingHostOverride),
+		reconciler.WithHostOverride(
+			routing.NewHostOverride(cfg.RoutingHostOverride, cfg.HotReload)),
 		// Routed services publish their port on this static host IP when set.
 		// The advertise address is deliberately not wired here: it is
 		// presentation metadata and must not affect container identity.

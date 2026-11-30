@@ -177,11 +177,15 @@ type Config struct {
 	// has no authentication, so bind it to a private address or restrict access
 	// at the network boundary. A bind failure is a fatal startup error.
 	DiscoveryAddr string
-	// RoutingHostOverride is the optional ROUTING_HOST_OVERRIDE value: a single
-	// effective hostname used for every routed service. Unset or whitespace-only
-	// leaves each service's declared host unchanged; any other value replaces the
-	// effective route hostname exactly (it is not a suffix mapping). The value is
-	// passed through as-is here and validated by the routing layer.
+	// RoutingHostOverride is the optional ROUTING_HOST_OVERRIDE value. It is
+	// applied only when HotReload is true and the value is not blank: the
+	// routing layer replaces each routed service's registrable domain (public
+	// suffix plus one label) with this value while preserving leading subdomain
+	// labels, so api.example.com becomes api.<value>. A host with no registrable
+	// domain (an IP address or single-label name) is unchanged. Unset or
+	// whitespace-only leaves declared hosts unchanged, and the value is ignored
+	// entirely when HotReload is false. This field is passed through as-is; the
+	// routing layer validates it only while it is active.
 	RoutingHostOverride string
 	// ServiceBindAddr is the optional static host IP (SERVICE_BIND_ADDR) on
 	// which routed service containers publish their TCP port. Empty (unset)

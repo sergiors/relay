@@ -899,10 +899,12 @@ func (st *State) initSchema(ctx context.Context) error {
 		// container), the route keys (host/path), the incarnation fence, and the
 		// expiry are relational because they define ownership, uniqueness, and
 		// the query surface. host is the service's effective routing hostname
-		// (the declared host, or the exact ROUTING_HOST_OVERRIDE value when
-		// configured). The cohesive, non-fencing endpoint facts (host
-		// IP/port, internal port, committed generation) are one JSONB object in
-		// data. A row never carries environment, secrets, or handler payload.
+		// (the declared host, or, when HOT_RELOAD enables
+		// ROUTING_HOST_OVERRIDE, the declared host with its registrable domain
+		// replaced while leading subdomain labels are kept). The cohesive,
+		// non-fencing endpoint facts (host IP/port, internal port, committed
+		// generation) are one JSONB object in data. A row never carries
+		// environment, secrets, or handler payload.
 		// expires_at bounds a stale snapshot even while the node heartbeat is
 		// alive (for example while Docker inspection is unavailable). The node_id
 		// FK cascades only when a node lease row is actually released.

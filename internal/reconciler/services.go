@@ -54,10 +54,11 @@
 //     reference guard remains the second line of defense for a partial
 //     supersession.
 //   - Routing for routed services (a service declaring a host) is validated
-//     before any container action for that service: the optional
-//     ROUTING_HOST_OVERRIDE must be a valid hostname. A routed service failing
-//     routing validation is reported and skipped, not half-reconciled. The
-//     route itself is served by an external provider from the discovery API.
+//     before any container action for that service: an override active under
+//     HOT_RELOAD must be a valid hostname and must resolve to a valid effective
+//     host. A routed service failing routing validation is reported and skipped,
+//     not half-reconciled. The route itself is served by an external provider
+//     from the discovery API.
 //   - A source that cannot be resolved (a failed pull, a missing image, an
 //     unlaunchable entrypoint), or an unresolvable environment/secret is
 //     reported and leaves the existing containers
@@ -473,9 +474,11 @@ type servicePass struct {
 // and are normalized into a set (see runtime.NetworkSet), so a container is
 // joined/replaced based on the SET of networks, not the declaration order.
 //
-// hostOverride is the optional worker-wide ROUTING_HOST_OVERRIDE. When set, it
-// replaces the effective hostname of every routed service exactly; unset and
-// whitespace-only values keep each service's declared host.
+// hostOverride is the worker-wide routing policy. When active (HOT_RELOAD
+// enabled with a non-blank ROUTING_HOST_OVERRIDE), it replaces each routed
+// service's registrable domain with the override, preserving leading subdomain
+// labels. An inactive policy leaves every declared host unchanged and validates
+// nothing.
 //
 // ctx is the LIFECYCLE context, NOT a pre-bounded reconcile budget. Reconcile
 // derives every normal-operation bound itself from ctx and reconcileTimeout, so a
@@ -533,7 +536,7 @@ func Reconcile(
 	preparedEnv []string,
 	serviceNetworks []string,
 	secrets SecretResolver,
-	hostOverride string,
+	hostOverride routing.HostOverride,
 	log *slog.Logger,
 ) (bool, error) {
 	pass, err := reconcileWithObserver(
@@ -560,7 +563,7 @@ func reconcileWithObserver(
 	serviceNetworks []string,
 	serviceBindAddr string,
 	secrets SecretResolver,
-	hostOverride string,
+	hostOverride routing.HostOverride,
 	log *slog.Logger,
 	nodeID string,
 	reconcileStarted func(),
@@ -699,10 +702,11 @@ func reconcileWithObserver(
 	//     candidate readiness contract or Docker-owned attempt state to persist
 	//     for it, so the bounded scheme is deliberately not applied.
 	//
-	//   - Routing validation (an invalid ROUTING_HOST_OVERRIDE) is deterministic
-	//     for the running process: the same inputs always fail until the worker
-	//     config changes, so it stays a terminal per-pass failure rather than
-	//     entering a retry loop that cannot succeed.
+	//   - Routing validation (an invalid active ROUTING_HOST_OVERRIDE or an
+	//     invalid resulting hostname) is deterministic for the running process:
+	//     the same inputs always fail until the worker config or HOT_RELOAD
+	//     changes, so it stays a terminal per-pass failure rather than entering a
+	//     retry loop that cannot succeed.
 	//
 	// A marker-persistence failure is never treated as DURABLE authority: it is
 	// reported as an independent error while the pass keeps its pending
@@ -1035,17 +1039,18 @@ func reconcileWithObserver(
 		}
 
 		// A routed service (one declaring a host) is validated before any
-		// classification or stops: an invalid worker-wide host override must be
+		// classification or stops: an invalid worker-wide host override, or an
+		// invalid hostname produced by rewriting the declared host, must be
 		// reported and the service skipped entirely — no stops, no starts —
 		// replacing it half-way would break the existing container for nothing.
 		// Routing itself is served by an external provider from the discovery
 		// API, so there is no routing network or provider config to validate here.
+		// Resolve the effective host once so validation, logging, and discovery
+		// all observe the same deterministic route.
+		effectiveHost := ""
 		if svc.Host != "" {
-			// The worker-wide override is a single effective hostname, not a
-			// suffix mapping. It is validated with the same hostname contract as
-			// a service host before any container work; whitespace-only means
-			// unset.
-			if err := routing.ValidateHostOverride(hostOverride); err != nil {
+			resolved, err := hostOverride.EffectiveHost(svc.Host)
+			if err != nil {
 				preCancel()
 				err := fmt.Errorf("service %q: %w", name, err)
 				fail(err)
@@ -1053,13 +1058,13 @@ func reconcileWithObserver(
 				log.Warn("Service: routing validation failed", "service", name, "error", err)
 				continue
 			}
+			effectiveHost = resolved
 		}
 		if !admitPreparation() {
 			preCancel()
 			continue
 		}
 		if svc.Host != "" {
-			effectiveHost := routing.EffectiveHost(svc.Host, hostOverride)
 			attrs := []any{
 				"app", fnName,
 				"service", name,
@@ -1068,8 +1073,8 @@ func reconcileWithObserver(
 			if svc.Path != "" {
 				attrs = append(attrs, "path", svc.Path)
 			}
-			if routing.HostOverrideConfigured(hostOverride) {
-				attrs = append(attrs, "host_override", hostOverride)
+			if hostOverride.Active() {
+				attrs = append(attrs, "host_override", hostOverride.Value())
 			}
 			log.Debug("Service: routing configured", attrs...)
 		}
@@ -4146,12 +4151,13 @@ func (c *ServiceReconciler) PruneServiceConvergenceStates(
 type ServiceReconciler struct {
 	docker  Docker
 	secrets SecretResolver
-	// hostOverride is the optional worker-wide ROUTING_HOST_OVERRIDE value. When
-	// set, it replaces the effective hostname of every routed service exactly;
-	// when unset or whitespace-only, each service's declared host is used
-	// unchanged. Routing itself is served by an external provider from the
-	// discovery API.
-	hostOverride string
+	// hostOverride is the worker-wide routing policy. When active (HOT_RELOAD
+	// enabled with a non-blank ROUTING_HOST_OVERRIDE), it replaces every routed
+	// service's registrable domain while preserving leading subdomain labels.
+	// An inactive policy leaves each service's declared host unchanged and
+	// validates nothing. Routing itself is served by an external provider from
+	// the discovery API.
+	hostOverride routing.HostOverride
 	// networks is the worker-global Docker network set (NETWORKS) every service
 	// container joins, exactly as it applies to execution containers. It is set
 	// through WithNetworks (the worker wires config's resolved value) and is
@@ -4279,15 +4285,16 @@ func WithNodeID(nodeID string) ServiceReconcilerOption {
 	return func(c *ServiceReconciler) { c.nodeID = nodeID }
 }
 
-// WithHostOverride sets the worker-wide ROUTING_HOST_OVERRIDE value. It is
-// shared by every routed service; whitespace-only values mean "no override".
-func WithHostOverride(override string) ServiceReconcilerOption {
-	return func(c *ServiceReconciler) { c.hostOverride = override }
+// WithHostOverride sets the worker-wide routing policy built from
+// ROUTING_HOST_OVERRIDE and HOT_RELOAD. It is shared by every routed service;
+// the zero value means no override and validates nothing.
+func WithHostOverride(hostOverride routing.HostOverride) ServiceReconcilerOption {
+	return func(c *ServiceReconciler) { c.hostOverride = hostOverride }
 }
 
-// NewServiceReconciler builds a ServiceReconciler. hostOverride is the optional
-// worker-wide ROUTING_HOST_OVERRIDE passed to Reconcile for every routed
-// service. reconcileTimeout is the worker's normal-service-operation budget,
+// NewServiceReconciler builds a ServiceReconciler. hostOverride is the
+// worker-wide routing policy passed to Reconcile for every routed service.
+// reconcileTimeout is the worker's normal-service-operation budget,
 // applied by Reconcile to every pre-resolution and post-resolution Docker
 // operation (a non-positive value leaves them bounded only by the lifecycle
 // context). Options are optional (e.g. WithMetrics for observability).

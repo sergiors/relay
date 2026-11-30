@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
@@ -79,7 +80,7 @@ type serviceEndpointPublisher struct {
 	reporter *registryFailureReporter
 
 	bindAddr     string
-	hostOverride string
+	hostOverride routing.HostOverride
 	// sourceMounted reports whether an app's current prepared generation runs
 	// from a live source mount (HOT_RELOAD). It is captured from the runtime
 	// Manager so discovery applies the same effective-probe policy as
@@ -117,7 +118,7 @@ func startServiceEndpointPublisher(
 		log:           logger,
 		reporter:      nodes.reporter,
 		bindAddr:      cfg.ServiceBindAddr,
-		hostOverride:  cfg.RoutingHostOverride,
+		hostOverride:  routing.NewHostOverride(cfg.RoutingHostOverride, cfg.HotReload),
 		sourceMounted: manager.ServiceSourceMounted,
 	}
 	r.Start(lifecycle)
@@ -208,12 +209,14 @@ func (r *serviceEndpointPublisher) syncOnce() {
 // collectEndpoints builds the exact batch this node may advertise: each
 // Docker-verified committed replica must also match the CURRENT template's
 // route (effective host and path) and be eligible under the CURRENT effective
-// probe policy. A container left from a superseded template or an earlier host
-// override therefore drops out instead of advertising a stale route, and a
-// replica created under a different probe policy is not published until the
+// probe policy. A container left from a superseded template or an earlier
+// routing policy therefore drops out instead of advertising a stale route, and
+// a replica created under a different probe policy is not published until the
 // reconciler commits one that matches. The published host is the effective
-// hostname (see routing.EffectiveHost), so discovery consumers agree on the
-// advertised name.
+// hostname (see routing.HostOverride.EffectiveHost), so discovery consumers
+// agree on the advertised name. A route that cannot be resolved is a route
+// configuration failure: no batch is published and the previous snapshot is
+// kept (bounded by endpoint expiry) until the policy is corrected.
 func (r *serviceEndpointPublisher) collectEndpoints(
 	ctx context.Context,
 ) ([]state.ServiceRegistryEndpoint, error) {
@@ -229,7 +232,10 @@ func (r *serviceEndpointPublisher) collectEndpoints(
 		return nil, collectErr
 	}
 
-	routes := desiredRoutes(templates, r.hostOverride)
+	routes, routesErr := desiredRoutes(templates, r.hostOverride)
+	if routesErr != nil {
+		return nil, errors.Join(routesErr, collectErr)
+	}
 	out := make([]state.ServiceRegistryEndpoint, 0, len(candidates))
 	seen := make(map[serviceRegistryEndpointKey]struct{}, len(candidates))
 	for _, candidate := range candidates {
@@ -323,23 +329,27 @@ func (r *serviceEndpointPublisher) desiredTemplates() []serviceRegistryTemplate 
 }
 
 func desiredRoutes(
-	templates []serviceRegistryTemplate, hostOverride string,
-) map[serviceRegistryRouteKey]serviceRegistryRoute {
+	templates []serviceRegistryTemplate, hostOverride routing.HostOverride,
+) (map[serviceRegistryRouteKey]serviceRegistryRoute, error) {
 	routes := make(map[serviceRegistryRouteKey]serviceRegistryRoute)
 	for _, entry := range templates {
 		for _, svc := range entry.tmpl.Services {
 			if svc.Host == "" {
 				continue
 			}
+			host, err := hostOverride.EffectiveHost(svc.Host)
+			if err != nil {
+				return nil, fmt.Errorf("service %s/%s: %w", entry.name, svc.Name, err)
+			}
 			routes[serviceRegistryRouteKey{
 				app: entry.name, service: svc.Name,
 			}] = serviceRegistryRoute{
-				host: routing.EffectiveHost(svc.Host, hostOverride),
+				host: host,
 				path: svc.Path,
 			}
 		}
 	}
-	return routes
+	return routes, nil
 }
 
 // desiredProbes resolves the effective probe for every configured service: a
