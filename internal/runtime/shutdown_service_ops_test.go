@@ -17,7 +17,7 @@ import (
 // newLifecycleTestManager builds a Manager whose operation authority is rooted
 // at lifecycle, over the scripted Docker client. lifecycle must be set before
 // the first operation so opsCoord() derives its normal shutdown context from it,
-// exactly as NewManager wires the worker's signal context; a cancelled
+// exactly as NewManager wires the worker's lifecycle context; a cancelled
 // lifecycle then refuses every ordinary entry point terminally. containers.ops
 // is wired the way NewManager wires it (mgr.containers.ops = mgr.ops), so the
 // execution cache shares the same single admission gate.

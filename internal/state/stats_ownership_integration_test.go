@@ -42,20 +42,20 @@ func seedDiscoveredAlpha(t *testing.T, st *State) {
 	}
 }
 
-// TestOpenRejectsUnpairedNodeInstance pins the identity invariant: a handle
-// either owns stats rows (NodeID AND Instance) or does not (neither). A
-// half-configured identity is rejected before touching the database.
-func TestOpenRejectsUnpairedNodeInstance(t *testing.T) {
+// TestOpenWithoutIdentityOpensDatabase pins the identity-free half of the
+// identity invariant against the real database: a handle with neither NodeID
+// nor Instance (a CLI/admin handle, which never owns stats rows) opens
+// successfully and stays identity-free. The rejection of half-configured
+// identities is pure validation with no database involvement, so it runs in the
+// ordinary unit suite (TestOpenRejectsUnpairedNodeInstance there).
+func TestOpenWithoutIdentityOpensDatabase(t *testing.T) {
 	dsn := newTestDSN(t)
-	if _, err := Open(context.Background(), Options{DSN: dsn, NodeID: "worker-a"}); err == nil {
-		t.Fatal("Open with NodeID but no Instance succeeded, want error")
-	}
-	if _, err := Open(context.Background(), Options{DSN: dsn, Instance: "inst-a"}); err == nil {
-		t.Fatal("Open with Instance but no NodeID succeeded, want error")
-	}
 	st, err := Open(context.Background(), Options{DSN: dsn})
 	if err != nil {
 		t.Fatalf("Open with neither NodeID nor Instance: %v", err)
+	}
+	if got := st.NodeID(); got != "" {
+		t.Fatalf("NodeID = %q, want empty for an identity-free admin handle", got)
 	}
 	_ = st.Close()
 }

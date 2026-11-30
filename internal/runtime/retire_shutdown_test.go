@@ -56,7 +56,7 @@ func shutdownRecordingManager(
 
 // TestRemoveImageCancelledByManagerLifecycle pins that the removal context is
 // derived from the manager lifecycle as well as the coordinator shutdown gate:
-// cancelling the lifecycle (the worker's signal context) alone aborts a blocked
+// cancelling the lifecycle (the worker's caller context) alone aborts a blocked
 // removal, so manager cancellation always cancels even before CloseContext runs.
 func TestRemoveImageCancelledByManagerLifecycle(t *testing.T) {
 	lifecycle, cancelLifecycle := context.WithCancel(context.Background())

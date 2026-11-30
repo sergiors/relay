@@ -101,8 +101,9 @@ func startCommand(logger *slog.Logger, deps Dependencies) *cli.Command {
 
 			// Delegation, not implementation: the CLI only parses commands; the
 			// long-running Relay lifecycle lives in internal/worker, injected as
-			// deps.Start.
-			return deps.Start(logger)
+			// deps.Start. The action context is caller-owned and carries signal
+			// cancellation into the worker.
+			return deps.Start(ctx, logger)
 		},
 	}
 }

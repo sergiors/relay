@@ -97,7 +97,7 @@ func discardLogger() *slog.Logger {
 func TestRunCommand_StartFailureUsesStructuredError(t *testing.T) {
 	deps := cli.Dependencies{
 		LockPath: filepath.Join(t.TempDir(), "relay.lock"),
-		Start: func(*slog.Logger) error {
+		Start: func(context.Context, *slog.Logger) error {
 			return fmt.Errorf("state: open failed: %w", errors.New(
 				"open state: connect to PostgreSQL failed: dial tcp db.example.com:5432: connect: connection refused"))
 		},
@@ -174,7 +174,7 @@ func TestRunCommand_StartFailurePhaseSelectsReportMessage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := cli.Dependencies{
 				LockPath: filepath.Join(t.TempDir(), "relay.lock"),
-				Start:    func(*slog.Logger) error { return tc.startErr },
+				Start:    func(context.Context, *slog.Logger) error { return tc.startErr },
 			}
 			var stderr, logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -221,7 +221,7 @@ func TestRunCommand_StartAlreadyRunningLockReportsStructuredStartup(t *testing.T
 
 	deps := cli.Dependencies{
 		LockPath: lockPath,
-		Start: func(*slog.Logger) error {
+		Start: func(context.Context, *slog.Logger) error {
 			t.Fatal("start must fail fast on the held lock, never reaching the worker")
 			return nil
 		},
@@ -258,7 +258,7 @@ func TestRunCommand_StartAlreadyRunningLockReportsStructuredStartup(t *testing.T
 func TestRunCommand_GracefulShutdownReportsNothing(t *testing.T) {
 	deps := cli.Dependencies{
 		LockPath: filepath.Join(t.TempDir(), "relay.lock"),
-		Start:    func(*slog.Logger) error { return nil },
+		Start:    func(context.Context, *slog.Logger) error { return nil },
 	}
 	var stderr, logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
@@ -305,7 +305,7 @@ func TestRunCommand_StartUsageErrorKeepsNativeExitAndStderr(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	deps := cli.Dependencies{
 		LockPath: filepath.Join(t.TempDir(), "relay.lock"),
-		Start: func(*slog.Logger) error {
+		Start: func(context.Context, *slog.Logger) error {
 			t.Fatal("a usage error must not reach the worker startup path")
 			return nil
 		},
@@ -334,7 +334,7 @@ func TestRunCommand_StartHelpIsNotReportedAsFailure(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	deps := cli.Dependencies{
 		LockPath: filepath.Join(t.TempDir(), "relay.lock"),
-		Start: func(*slog.Logger) error {
+		Start: func(context.Context, *slog.Logger) error {
 			t.Fatal("help must not reach the worker startup path")
 			return nil
 		},

@@ -37,7 +37,7 @@ import (
 //
 //   - once CloseContext has begun (normalClosed), and
 //   - once the normal shutdown context is cancelled — i.e. as soon as the
-//     manager lifecycle is cancelled (the worker's signal context, or Close).
+//     manager lifecycle is cancelled (the worker's caller context, or Close).
 //     An operation admitted after that point would receive an already-cancelled
 //     operation context, so it is refused terminally instead: cancelled work
 //     must not be admitted and must issue no Docker call.

@@ -68,7 +68,7 @@ func testDeps(t *testing.T) Dependencies {
 		GitSSHDir:      filepath.Join(dir, "ssh"),
 		GitAppsDir:     filepath.Join(dir, "apps"),
 		SecretsDir:     filepath.Join(dir, "secrets"),
-		Start:          func(*slog.Logger) error { return nil },
+		Start:          func(context.Context, *slog.Logger) error { return nil },
 	}
 }
 

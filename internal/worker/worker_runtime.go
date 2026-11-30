@@ -26,9 +26,9 @@ import (
 // that consumes a dependency image and GC fail closed); Run always passes the
 // opened handle.
 //
-// lifecycle is the worker's signal context, not the preflight step's span
-// context: builds and the startup ping must be cancelled by SIGTERM/SIGINT, and
-// the startup span is used only for the preflight's phase span.
+// lifecycle is the worker's context, not the preflight step's span context:
+// builds and the startup ping must follow caller cancellation, while the
+// startup span is used only for the preflight's phase span.
 func openRuntimeManager(
 	lifecycle context.Context,
 	logger *slog.Logger,

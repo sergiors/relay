@@ -13,10 +13,10 @@
 // rather than coverage.
 //
 // It pins the F-028 service-cleanup regression end to end. The worker cancels
-// its lifecycle (its signal context) BEFORE it runs the ordered shutdown steps,
-// so by the time the service-cleanup step runs every ORDINARY runtime admission
-// is already refused. The step therefore runs through the manager's narrow
-// shutdown-only authorization (reconciler.ShutdownDocker -> the Manager's
+// its lifecycle BEFORE it runs the ordered shutdown steps, so by the time the
+// service-cleanup step runs every ORDINARY runtime admission is already
+// refused. The step therefore runs through the manager's narrow shutdown-only
+// authorization (reconciler.ShutdownDocker -> the Manager's
 // ShutdownServiceContainerList/ShutdownStopServiceContainers), which is tracked
 // by the SAME normal-operation count CloseContext drains. The tests below prove
 // that cleanup removes this worker's container, that a real in-flight cleanup is

@@ -101,11 +101,11 @@ type readiness struct {
 	// reported not-ready even if the flag were somehow set true again.
 	ownershipLost atomic.Bool
 
-	// lifecycle is the worker's signal/lifecycle context, cancelled the moment
-	// shutdown begins — on SIGINT/SIGTERM or by the deferred stop — which can
-	// precede Run's setNotReady. It is read directly (context is concurrency
-	// safe); a cancelled lifecycle makes Ready report not-ready even while the
-	// flag is still true.
+	// lifecycle is the worker's child context. Caller cancellation or an internal
+	// terminal failure may cancel it before Run begins teardown; other return
+	// paths clear readiness before the shutdown defer cancels it. It is read
+	// directly (context is concurrency safe); a cancelled lifecycle makes Ready
+	// report not-ready even while the flag is still true.
 	lifecycle context.Context
 
 	// probe is the live dependency probe, installed at the ready-to-consume

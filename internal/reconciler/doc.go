@@ -131,10 +131,10 @@
 // start-before-stop path.
 //
 // Reconcile owns its timeouts: it receives the LIFECYCLE context (the worker
-// passes its signal context, never a pass-wide short deadline) and a reconcile
-// timeout injected into the *ServiceReconciler, and derives a FRESH bound for
-// each normal Docker operation itself. Lifecycle cancellation still cancels
-// normal operations promptly.
+// passes its caller-derived context, never a pass-wide short deadline) and a
+// reconcile timeout injected into the *ServiceReconciler, and derives a FRESH
+// bound for each normal Docker operation itself. Lifecycle cancellation still
+// cancels normal operations promptly.
 //
 // A service pass can be PENDING when the Docker backend accepts a replacement
 // but cannot confirm terminal convergence (for example, a running replacement

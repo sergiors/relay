@@ -1,7 +1,7 @@
 // Package worker is the long-running Relay runtime, started via `relay start`.
 // It loads apps, builds their images, reconciles them live, and consumes
-// the Redis stream, blocking until signalled. Configuration comes entirely
-// from the environment.
+// the Redis stream, blocking until its lifecycle context is cancelled.
+// Configuration comes entirely from the environment.
 //
 // Startup opens the required PostgreSQL state database first (which takes an
 // exclusive per-NODE_ID PostgreSQL session advisory lock), then runs an
@@ -49,8 +49,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -404,8 +402,10 @@ func runExternalPreflight(
 }
 
 // Run wires the whole worker: startup state, then the reconciler and stream
-// consumer. It blocks in Consume until the process is signalled or a terminal
-// reconciler failure cancels the lifecycle, then runs graceful shutdown. It
+// consumer. The caller owns parentCtx; Run derives a worker-owned lifecycle
+// context from it so an ownership loss or terminal reconciler failure can
+// cancel every bounded startup operation and background loop. It blocks in
+// Consume until that lifecycle is cancelled, then runs graceful shutdown. It
 // returns an error and never calls os.Exit: the CLI
 // boundary owns process exit, and every post-resource startup or runtime failure
 // converges through the SAME deferred cleanup as a normal shutdown, rather than
@@ -418,7 +418,7 @@ func runExternalPreflight(
 // internal/worker/ownership.go. Every non-nil result carries a RunPhase so the
 // process boundary can distinguish a startup failure from a runtime stop; Run
 // itself never logs the returned error.
-func Run(logger *slog.Logger) (runErr error) {
+func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	// Phase is startup until the ready-to-consume boundary. The defer is
 	// registered FIRST so it runs LAST, after the shutdown and ownership-error
 	// defers have finalized runErr, and wraps the final result for the process
@@ -430,21 +430,38 @@ func Run(logger *slog.Logger) (runErr error) {
 		}
 	}()
 
+	// A caller that cancelled before startup began is already shutting down:
+	// report a graceful stop without loading configuration or acquiring Redis,
+	// PostgreSQL, or Docker resources.
+	if parentCtx.Err() != nil {
+		return nil
+	}
+
 	cfg, err := config.Load(logger)
+	// Cancellation during configuration loading is a graceful shutdown; it
+	// must not surface an unrelated validation error or start any resource.
+	if parentCtx.Err() != nil {
+		return nil
+	}
 	if err != nil {
 		// Pre-resource failures: nothing owns cleanup yet, so return for the CLI.
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 	redisOpts, err := config.RedisOptions(cfg.RedisURI)
+	if parentCtx.Err() != nil {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("redis config invalid: %w", err)
 	}
 	client := redis.NewClient(redisOpts)
 
 	// The worker lifecycle owns every bounded startup operation, Dockerfile
-	// builds, and reconciler hook. Created before the runtime manager so builds
-	// are cancelled on SIGINT/SIGTERM or when Run returns.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// builds, and reconciler hook. It is a child of the caller's context, so
+	// caller cancellation propagates, while the cancel func lets internal
+	// failures (ownership loss, terminal reconciler error) stop the same work.
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
 
 	// Tracing is optional observability: setup always returns a usable provider,
 	// and a setup failure leaves the worker running untraced.
@@ -502,7 +519,7 @@ func Run(logger *slog.Logger) (runErr error) {
 	// is cancelled, the root span ends, and only then does ordered teardown run.
 	defer func() {
 		workerReady.setNotReady()
-		stop()
+		cancel()
 		startupSpan.End()
 		shutdown.run(logger)
 		runErr = reconcilerRunResult(runErr, reconcilerFailures)
@@ -523,7 +540,7 @@ func Run(logger *slog.Logger) (runErr error) {
 	// loss detected by the monitor, the final barrier check, or an
 	// identity-cleanup guard latches and skips identity-scoped work identically.
 	onOwnershipLost := ownershipLossAction(
-		ownership, workerReady, logger, cfg.NodeID, cfg.InstanceID, stop,
+		ownership, workerReady, logger, cfg.NodeID, cfg.InstanceID, cancel,
 	)
 	proof := startOwnershipTracking(
 		ctx, st, ownership, onOwnershipLost, logger, shutdown,
@@ -835,7 +852,7 @@ func Run(logger *slog.Logger) (runErr error) {
 		ctx, logger, reconcilerSpan, rec, apps, fingerprints,
 		startupSet.fencingTokens, prepared, shutdown,
 		func(err error) {
-			reportReconcilerFailure(ctx, stop, reconcilerFailures, err)
+			reportReconcilerFailure(ctx, cancel, reconcilerFailures, err)
 		},
 	)
 	if deploymentCoordinator != nil {

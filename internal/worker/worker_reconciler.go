@@ -220,8 +220,8 @@ func appReconcilerConfig(
 		// Apply receives the LIFECYCLE context, NOT a 30s budget wrapped
 		// around the whole pass: the ServiceReconciler injects the worker's
 		// reconcileTimeout into Reconcile, which derives a fresh bound for
-		// each normal Docker operation itself. Shutdown still
-		// cancels the operation promptly because ctx is the signal context.
+		// each normal Docker operation itself. Shutdown still cancels the
+		// operation promptly through the worker lifecycle context.
 		//
 		// The prepared env comes from the current registry entry (the runtime
 		// plan env); a nil Prepared (unavailable) falls back to no plan env,

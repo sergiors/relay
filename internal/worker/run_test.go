@@ -565,7 +565,7 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 
-	err := Run(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil {
 		t.Fatal("Run returned nil for an invalid REDIS_URI; want an error")
 	}
@@ -577,6 +577,29 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
 		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
 			phase, ok, RunPhaseStartup)
+	}
+}
+
+// TestRunPreCancelledContextReturnsGracefulNilBeforeConfig pins the
+// caller-owned cancellation contract: a parent context already cancelled when
+// Run begins is an already-starting shutdown, so Run reports a graceful nil
+// BEFORE loading configuration or acquiring Redis, PostgreSQL, or Docker
+// resources. The environment is seeded with the exact values
+// TestRunInvalidRedisDSNReturnsError proves make this path fail with "redis
+// config invalid", so a nil result can only come from the pre-cancelled
+// short-circuit running first.
+func TestRunPreCancelledContextReturnsGracefulNilBeforeConfig(t *testing.T) {
+	t.Setenv("REDIS_URI", "redis://%zz")
+	t.Setenv("REDIS_STREAM", "test-stream")
+	t.Setenv("REDIS_GROUP", "test-group")
+	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("NODE_ID", "test-worker")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := Run(ctx, discardLogger()); err != nil {
+		t.Fatalf("Run with a pre-cancelled context = %v, want nil (graceful stop before config/resources)", err)
 	}
 }
 

@@ -36,12 +36,14 @@ import (
 type OpenDLQStore func(ctx context.Context, logger *slog.Logger) (store dlq.Store, cleanup func(), err error)
 
 // StartRun is the narrow seam `relay start` delegates to for the long-running
-// Relay lifecycle. It blocks until the runtime stops and returns any
-// startup/runtime failure unchanged, which cmd/main.go prints (exactly once)
-// while it owns process exit. Production wires worker.Run; tests inject a fake
-// runner directly, so the command's dispatch is observed without a package-level
-// hook and without launching the runtime.
-type StartRun func(logger *slog.Logger) error
+// Relay lifecycle. ctx is owned by the caller: it carries signal cancellation
+// into the runtime, and the lifecycle returns once it is cancelled. It blocks
+// until the runtime stops and returns any startup/runtime failure unchanged,
+// which cmd/main.go prints (exactly once) while it owns process exit.
+// Production wires worker.Run; tests inject a fake runner directly, so the
+// command's dispatch is observed without a package-level hook and without
+// launching the runtime.
+type StartRun func(ctx context.Context, logger *slog.Logger) error
 
 // OpenState opens the state database for the administrative commands (`app`,
 // `stats`, `git sync`, and `deploy`). It is a lazy seam: it is called only by

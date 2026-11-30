@@ -211,13 +211,14 @@ Unit tests stay beside their implementation. In packages that mix unit and
 tagged tests, unit test files use `!integration && !e2e`; shared `_test.go`
 helpers remain available to every applicable build. Integration and E2E tests
 run from the physical `tests/integration/...` and `tests/e2e/...` trees plus
-package-local exceptions with conventional `_integration_test.go` /
-`_e2e_test.go` filenames (`_incontainer_e2e_test.go` for the nested
-control-network case), discovered from `go list` file metadata by filename
-suffix, not maintained test-name or package lists. New black-box tests should
-live under `tests/integration/<area>` or `tests/e2e/<area>` when that can be
-done without exposing production internals. Package-local E2E tests remain
-where they need private CLI fixtures or runtime manager state.
+the explicitly listed white-box integration packages in the Makefile.
+Package-local test selection uses build tags and package paths, not filename
+suffix discovery. Add a package to that list when a new package-local
+integration suite is necessary to preserve private guarantees. New black-box
+tests should live under `tests/integration/<area>` or `tests/e2e/<area>` when
+that can be done without exposing production internals. The nested
+control-network E2E remains in `internal/runtime` and runs in its dedicated
+in-container target.
 Redis delivery through the runner's fake executor is component integration,
 not real-app E2E. Full integration/E2E race runs are available locally and in
 the scheduled/manual workflow, not standard PR CI.

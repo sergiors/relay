@@ -60,10 +60,10 @@ const DefaultMaxConcurrentBuilds = 2
 const DefaultMaxWarmContainers = 8
 
 // managerPingTimeout bounds the startup Docker daemon ping. The ping is rooted
-// in the manager lifecycle (the worker's signal context) so it is cancelled at
-// shutdown, but it must also be finite on its own: a wedged daemon must fail
-// startup within a bounded time rather than hanging the worker before any
-// resource exists to clean up. The bound is deliberately shorter than the
+// in the manager lifecycle (the worker's caller-derived context) so it is
+// cancelled at shutdown, but it must also be finite on its own: a wedged daemon
+// must fail startup within a bounded time rather than hanging the worker before
+// any resource exists to clean up. The bound is deliberately shorter than the
 // shutdown step caps because it is not a teardown.
 const managerPingTimeout = 10 * time.Second
 
@@ -540,12 +540,12 @@ func WithNetworks(networks []string) ManagerOption {
 }
 
 // WithLifecycleContext roots the manager's build lifecycle at lifecycle (the
-// worker's signal context). Dockerfile builds are bounded by buildTimeout but
-// are ALSO cancelled when this context is cancelled, so Relay shutdown stops an
-// in-flight build. The manager derives a child of lifecycle, so Close cancels
-// builds as well. Omitting the option (or passing nil) roots the lifecycle at
-// context.Background, so a direct caller still gets Close-cancellable builds
-// without wiring a signal context.
+// worker's caller-derived context). Dockerfile builds are bounded by
+// buildTimeout but are ALSO cancelled when this context is cancelled, so Relay
+// shutdown stops an in-flight build. The manager derives a child of lifecycle,
+// so Close cancels builds as well. Omitting the option (or passing nil) roots the
+// lifecycle at context.Background, so a direct caller still gets
+// Close-cancellable builds without wiring a caller context.
 func WithLifecycleContext(lifecycle context.Context) ManagerOption {
 	return func(o *managerOptions) { o.lifecycle = lifecycle }
 }
@@ -661,8 +661,8 @@ func NewManager(
 		return nil, fmt.Errorf("cannot connect to Docker daemon: %w", err)
 	}
 	// Create the manager-owned lifecycle BEFORE the ping so the ping is
-	// cancelled by Close (and by the caller's signal context) as well as bounded
-	// by managerPingTimeout. A cancelled lifecycle during startup is a shutdown,
+	// cancelled by Close and caller cancellation, as well as bounded by
+	// managerPingTimeout. A cancelled lifecycle during startup is a shutdown,
 	// not a daemon failure; the caller (worker) classifies the context error.
 	parent := resolved.lifecycle
 	if parent == nil {

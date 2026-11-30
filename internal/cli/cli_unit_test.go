@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"relay/internal/processlock"
 )
@@ -117,7 +118,7 @@ func TestHelpAndArgumentValidationRunWithoutReachableDatabase(t *testing.T) {
 func TestStartHelpDoesNotStartWorker(t *testing.T) {
 	deps := testDeps(t)
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	_, _, err := runCLIWithDeps(t, deps, "", "start", "--help")
 	if err != nil {
@@ -145,7 +146,7 @@ func TestStartCreatesRuntimeDirBeforeLock(t *testing.T) {
 	deps.LockPath = filepath.Join(t.TempDir(), "run", "relay", "relay.lock")
 
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	if _, _, err := runCLIWithDeps(t, deps, "", "start"); err != nil {
 		t.Fatalf("start: err = %v, want nil", err)
@@ -163,13 +164,63 @@ func TestStartCreatesRuntimeDirBeforeLock(t *testing.T) {
 func TestStartDelegatesToWorker(t *testing.T) {
 	deps := testDeps(t)
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	if _, _, err := runCLIWithDeps(t, deps, "", "start"); err != nil {
 		t.Fatalf("start: err = %v, want nil", err)
 	}
 	if !called {
 		t.Fatal("start did not delegate to the worker startup path")
+	}
+}
+
+// TestStartForwardsActionContextCancellation pins the caller-owned context
+// contract of `relay start`: the action context the command runs with is the
+// one handed to deps.Start, so the process-level signal context in cmd/main.go
+// reaches the worker unchanged (Start observes cancellation the moment the
+// action context is cancelled), and a worker that returns nil on cancellation
+// keeps the command result nil — the graceful-stop path.
+func TestStartForwardsActionContextCancellation(t *testing.T) {
+	deps := testDeps(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	entered := make(chan struct{})
+	var errAtEntry error
+	deps.Start = func(actionCtx context.Context, _ *slog.Logger) error {
+		errAtEntry = actionCtx.Err()
+		close(entered)
+		// Blocks until cancellation propagates into the action context; the
+		// worker then reports the graceful stop.
+		<-actionCtx.Done()
+		return nil
+	}
+
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		cmd := New(slog.New(slog.NewTextHandler(io.Discard, nil)), &out, deps)
+		done <- cmd.Run(ctx, []string{"relay", "start"})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay start never reached the worker startup path")
+	}
+	if errAtEntry != nil {
+		t.Fatalf("action context was already cancelled at dispatch: %v", errAtEntry)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("start returned %v after cancellation, want nil (graceful stop)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not propagate into the worker's action context")
 	}
 }
 
@@ -184,7 +235,7 @@ func TestStartPassesInjectedLoggerToWorker(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	var got *slog.Logger
-	deps.Start = func(l *slog.Logger) error {
+	deps.Start = func(_ context.Context, l *slog.Logger) error {
 		got = l
 		// Emulate a worker operational log; it must land on the injected logger.
 		l.Info("worker operational log")
@@ -207,7 +258,7 @@ func TestStartPassesInjectedLoggerToWorker(t *testing.T) {
 func TestInformationalCommandsNeverStartWorker(t *testing.T) {
 	deps := testDeps(t)
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	// --help and an unknown command must not reach the injected runner.
 	_, _, _ = runCLIWithDeps(t, deps, "", "--help")
@@ -229,7 +280,7 @@ func TestStartAlreadyRunning(t *testing.T) {
 	defer held.Close()
 
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	_, _, err = runCLIWithDeps(t, deps, "", "start")
 	if err == nil || err.Error() != "relay start is already running" {
@@ -252,7 +303,7 @@ func TestStartRuntimeDirCreationFailure(t *testing.T) {
 	deps.LockPath = filepath.Join(blocker, "relay.lock")
 
 	called := false
-	deps.Start = func(l *slog.Logger) error { called = true; return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { called = true; return nil }
 
 	_, _, err := runCLIWithDeps(t, deps, "", "start")
 	if err == nil || !strings.Contains(err.Error(), "cannot create runtime dir") {
@@ -267,7 +318,7 @@ func TestStartRuntimeDirCreationFailure(t *testing.T) {
 // returns, the lock is free again for a subsequent run.
 func TestStartReleasesLockAfterRun(t *testing.T) {
 	deps := testDeps(t)
-	deps.Start = func(l *slog.Logger) error { return nil }
+	deps.Start = func(context.Context, *slog.Logger) error { return nil }
 
 	for i := 0; i < 2; i++ {
 		if _, _, err := runCLIWithDeps(t, deps, "", "start"); err != nil {
@@ -283,7 +334,7 @@ func TestStartReleasesLockAfterRun(t *testing.T) {
 func TestStartPropagatesWorkerError(t *testing.T) {
 	deps := testDeps(t)
 	workerErr := errors.New("worker failed")
-	deps.Start = func(l *slog.Logger) error { return workerErr }
+	deps.Start = func(context.Context, *slog.Logger) error { return workerErr }
 
 	_, _, err := runCLIWithDeps(t, deps, "", "start")
 	if !errors.Is(err, workerErr) {
@@ -305,7 +356,7 @@ func TestStartPropagatesWorkerError(t *testing.T) {
 func TestStartFailureClassification(t *testing.T) {
 	deps := testDeps(t)
 	workerErr := errors.New("state: open failed: connection refused")
-	deps.Start = func(*slog.Logger) error { return workerErr }
+	deps.Start = func(context.Context, *slog.Logger) error { return workerErr }
 
 	_, _, err := runCLIWithDeps(t, deps, "", "start")
 	if !IsStartFailure(err) {
