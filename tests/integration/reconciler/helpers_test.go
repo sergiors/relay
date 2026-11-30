@@ -271,8 +271,9 @@ func recordSuccess(
 	return fencingToken
 }
 
-// fixtureDebounce is the per-app debounce every fixture uses; the fence's
-// ordering margin is derived from it.
+// fixtureDebounce is the per-app debounce every fixture starts from; a cfgHook
+// may override it, and the fence's ordering margin follows the EFFECTIVE value
+// reconciler.New ends up configuring.
 const fixtureDebounce = 10 * time.Millisecond
 
 // fixture is one reconciler over a real state database with the marker/probe
@@ -285,12 +286,16 @@ type fixture struct {
 	log         *testutil.SyncBuffer
 	markerCalls atomic.Int64
 	probeCalls  atomic.Int64
-	// fenceBudget bounds one fence wait; Docker-backed builders raise it to
-	// cover image pulls and builds.
+	// fenceBudget bounds every fixture wait (marker edit, probe fence, and the
+	// cancellation join); Docker-backed builders raise it to cover image pulls
+	// and builds.
 	fenceBudget time.Duration
-	cancel      context.CancelFunc
-	startDone   chan struct{}
-	startErr    error
+	// debounce is the effective per-app debounce after cfgHook, mirroring the
+	// value reconciler.New actually configures.
+	debounce  time.Duration
+	cancel    context.CancelFunc
+	startDone chan struct{}
+	startErr  error
 }
 
 // newFixture builds the fixture: registry seeded from initial plus the fence
@@ -379,6 +384,12 @@ func newBareFixtureLogged(
 	if cfgHook != nil {
 		cfgHook(&cfg, f.st)
 	}
+	// Mirror reconciler.New's debounce defaulting so the fence margin tracks
+	// the debounce the pump actually uses.
+	f.debounce = cfg.Debounce
+	if f.debounce == 0 {
+		f.debounce = reconciler.DefaultDebounce
+	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(f.log, nil))
 	}
@@ -446,8 +457,10 @@ func (f *fixture) startCtx(t *testing.T, ctx context.Context, cancel context.Can
 }
 
 // stop cancels the lifecycle and joins Start, which is the production barrier
-// that no reconcile is in flight. It is safe to call after the caller already
-// cancelled the context.
+// that no reconcile is in flight. The join is bounded by the fixture's own
+// fence budget: a Docker-backed fixture can legitimately have an image pull or
+// build in flight, which the default 5s would report as a stop failure. It is
+// safe to call after the caller already cancelled the context.
 func (f *fixture) stop(t *testing.T) {
 	t.Helper()
 	if f.startDone == nil {
@@ -457,7 +470,7 @@ func (f *fixture) stop(t *testing.T) {
 	select {
 	case <-f.startDone:
 		f.startDone = nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(f.fenceBudget):
 		t.Error("reconciler did not stop after cancellation")
 	}
 }
@@ -482,10 +495,25 @@ func (f *fixture) fence(t *testing.T, name string) {
 		[]byte(markerFenceSource), 0o644); err != nil {
 		t.Fatalf("edit marker: %v", err)
 	}
-	testutil.WaitFor(t, 5*time.Second, "marker event processed", func() bool {
+	testutil.WaitFor(t, f.fenceBudget, "marker event processed", func() bool {
 		return f.markerCalls.Load() > markerBefore
 	})
 	f.enqueueFence(t, name)
+}
+
+// enqueueMargin is the deadline barrier between the target's and the probe's
+// enqueue: the target must have been overdue for a full configured debounce
+// before the probe is armed, so the serial pump always finishes the target
+// first. It tracks the EFFECTIVE debounce (a cfgHook may override the fixture
+// default) and requires the fixture budget to preserve that margin.
+func (f *fixture) enqueueMargin(t *testing.T) time.Duration {
+	t.Helper()
+	margin := 3 * f.debounce
+	if margin > f.fenceBudget {
+		t.Fatalf("fixture fence budget %s is shorter than debounce margin %s",
+			f.fenceBudget, margin)
+	}
+	return margin
 }
 
 // enqueueFence is fence without the marker edit: for reconciles whose target
@@ -503,7 +531,7 @@ func (f *fixture) enqueueFence(t *testing.T, name string) {
 	probeBefore := f.probeCalls.Load()
 	f.r.Enqueue(name)
 	select {
-	case <-time.After(3 * fixtureDebounce):
+	case <-time.After(f.enqueueMargin(t)):
 	}
 	f.r.Enqueue(probeName)
 	testutil.WaitFor(t, f.fenceBudget,

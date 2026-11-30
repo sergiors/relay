@@ -11,7 +11,6 @@ package reconciler_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -328,7 +327,10 @@ func TestServicesReconcileEnvChangeReplacesContainer(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 
 	root := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Buffered instead of discarded so a failure can show what the reconciler
+	// and service reconciler were doing.
+	var logs testutil.SyncBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	name := testutil.UniqueName(t, "svc-env")
 	m, err := runtime.NewManager(logger, nil, serviceTestNodeID)
 	if err != nil {
@@ -356,6 +358,40 @@ func TestServicesReconcileEnvChangeReplacesContainer(t *testing.T) {
 	f, _ := serviceReconcileFixture(t, root, m, logger)
 	f.fenceBudget = 5 * time.Minute
 	f.start(t)
+	// Failure-only diagnostics: registered after the fixture start and the
+	// container teardown (t.Cleanup runs LIFO), so on failure they run before
+	// the reconciler stop and the teardown and still observe live state.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("fence calls: marker=%d probe=%d",
+			f.markerCalls.Load(), f.probeCalls.Load())
+		logOutput := logs.String()
+		const maxLogTail = 16 << 10
+		if len(logOutput) > maxLogTail {
+			logOutput = "(truncated)\n" + logOutput[len(logOutput)-maxLogTail:]
+		}
+		t.Logf("reconciler/service log:\n%s", logOutput)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		list, err := m.ServiceContainerList(ctx)
+		if err != nil {
+			t.Logf("service container state: list failed: %v", err)
+			return
+		}
+		owned := 0
+		for _, c := range list {
+			if c.App != name {
+				continue
+			}
+			owned++
+			t.Logf("service container %s: state=%s", c.ID, c.State)
+		}
+		if owned == 0 {
+			t.Logf("service container state: none for app %q", name)
+		}
+	})
 	f.enqueueFence(t, name)
 	assertServiceCounts(t, m, name, 1)
 

@@ -17,6 +17,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -78,7 +79,10 @@ type e2eTraefikService struct {
 func TestIntegrationNoProbeServiceCommittedAndPublishedToDiscovery(t *testing.T) {
 	dcli := testutil.RequireDocker(t)
 	dsn := testutil.NewStateDSN(t)
-	logger := testutil.DiscardLogger()
+	// Buffered instead of discarded so a failure can show what the runtime,
+	// service reconciler, and endpoint publisher were doing.
+	var serviceLogs testutil.SyncBuffer
+	logger := slog.New(slog.NewTextHandler(&serviceLogs, nil))
 
 	nodeID := testutil.UniqueName(t, "noprobe")
 	appName := testutil.UniqueName(t, "noprobe-app")
@@ -190,10 +194,94 @@ func TestIntegrationNoProbeServiceCommittedAndPublishedToDiscovery(t *testing.T)
 	noProbePolicy := func(appName, service string) *app.ServiceHealthcheck {
 		return nil
 	}
+	// Failure-only diagnostics: registered after the lifecycle cleanups
+	// (t.Cleanup runs LIFO), so on failure they run before the reconciler
+	// stop, manager close, state cleanup, and container removal. The registry
+	// read is lease-gated, so a failure after the lease-release cleanup may
+	// legitimately show no rows.
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		resultMu.Lock()
+		hookResult, hookRan := lastResult, haveResult
+		resultMu.Unlock()
+		if hookRan {
+			t.Logf("UpdateServices hook result: %+v", hookResult)
+		} else {
+			t.Logf("UpdateServices hook: never completed a pass")
+		}
+		if pf := reg.GetByName(appName); pf == nil || pf.Prepared() == nil {
+			t.Logf("application registry: %q not prepared", appName)
+		} else {
+			t.Logf("application registry: %q prepared", appName)
+		}
+		if detail, ok := st.GetApp(appName); ok {
+			t.Logf("application state: status=%q lastReconcile=%q lastError=%q",
+				detail.Status, detail.LastReconcileStatus, detail.LastError)
+		} else {
+			t.Logf("application state: %q has no state row", appName)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		containers, listErr := manager.ServiceContainerList(ctx)
+		if listErr != nil {
+			t.Logf("docker service containers: list failed: %v", listErr)
+		} else {
+			owned := 0
+			for _, c := range containers {
+				if c.App != appName {
+					continue
+				}
+				owned++
+				t.Logf("docker service container %s: state=%s name=%s "+
+					"bind=%q port=%d",
+					c.ID, c.State, c.Name, c.BindAddr, c.Port)
+			}
+			if owned == 0 {
+				t.Logf("docker service containers: none for app %q", appName)
+			}
+		}
+		collectable, err := manager.RegistryServiceEndpoints(
+			ctx, bindAddr, noProbePolicy)
+		t.Logf("collectable endpoints: %d (err=%v)", len(collectable), err)
+		if logs := serviceLogs.String(); logs != "" {
+			const maxLogTail = 16 << 10
+			if len(logs) > maxLogTail {
+				logs = "(truncated)\n" + logs[len(logs)-maxLogTail:]
+			}
+			t.Logf("reconciler/service log:\n%s", logs)
+		}
+		rows, err := st.ReadEligibleServiceRegistryEndpoints(ctx,
+			state.ServiceRegistryFilter{App: appName})
+		if err != nil {
+			t.Logf("service-registry rows: read failed: %v", err)
+			return
+		}
+		if len(rows) == 0 {
+			t.Logf("service-registry rows: none eligible for app %q", appName)
+		}
+		for _, row := range rows {
+			t.Logf("service-registry row: node=%s service=%s container=%s "+
+				"port=%d generation=%q",
+				row.NodeID, row.Service, row.ContainerID, row.HostPort,
+				row.Generation)
+		}
+	})
 	testutil.WaitFor(t, 5*time.Minute,
-		"no-probe service prepared, running, and committed",
+		"no-probe service prepared, running, committed, and UpdateServices recorded",
 		func() bool {
 			if pf := reg.GetByName(appName); pf == nil || pf.Prepared() == nil {
+				return false
+			}
+			// The Docker commit marker becomes collectable inside ApplyResult,
+			// before the hook stores its result, so endpoint visibility alone
+			// does not prove UpdateServices finished: require the stored result
+			// as well.
+			resultMu.Lock()
+			recorded := haveResult
+			resultMu.Unlock()
+			if !recorded {
 				return false
 			}
 			endpoints, err := manager.RegistryServiceEndpoints(
