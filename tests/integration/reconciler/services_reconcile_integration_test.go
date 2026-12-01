@@ -154,6 +154,17 @@ func assertServiceCounts(t *testing.T, m *runtime.Manager, name string, want int
 // original test failure or aborting the rest of the cleanup.
 func registerServiceTestCleanup(t *testing.T, m *runtime.Manager, cli *client.Client, name, nodeID string) {
 	t.Helper()
+	registerServiceTestCleanups(t, m, cli, nodeID, []string{name})
+}
+
+// registerServiceTestCleanups is registerServiceTestCleanup for a fixture
+// owning SEVERAL app names on one Manager: one cleanup sweeps every name's
+// containers and images on the same bounded context, then closes the Manager
+// exactly once — the Manager close belongs to the fixture, not to one app, so
+// a second single-name registration would list containers through an already
+// shut-down Manager.
+func registerServiceTestCleanups(t *testing.T, m *runtime.Manager, cli *client.Client, nodeID string, names []string) {
+	t.Helper()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), serviceTestCleanupTimeout)
 		defer cancel()
@@ -163,6 +174,35 @@ func registerServiceTestCleanup(t *testing.T, m *runtime.Manager, cli *client.Cl
 			}
 		}()
 
+		for _, name := range names {
+			sweepServiceTestApp(ctx, t, m, cli, name, nodeID)
+		}
+	})
+}
+
+// sweepServiceTestApp stops and verifies one app's owned service containers
+// and retires its app images. The stop+verify step retries a bounded number
+// of times: shutdown can cancel a service pass between container create and
+// start, and that pass's own abort-time cleanup races this sweep (a concurrent
+// removal surfaces as a benign no-op for one side while the container still
+// exists). Reporting through t.Errorf keeps cleanup problems observable
+// without masking an original test failure.
+func sweepServiceTestApp(
+	ctx context.Context, t *testing.T, m *runtime.Manager,
+	cli *client.Client, name, nodeID string,
+) {
+	t.Helper()
+	var stopErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(750 * time.Millisecond):
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
 		listed, err := m.ServiceContainerList(ctx)
 		if err != nil {
 			t.Errorf("cleanup: list service containers: %v", err)
@@ -174,51 +214,55 @@ func registerServiceTestCleanup(t *testing.T, m *runtime.Manager, cli *client.Cl
 				owned = append(owned, ct)
 			}
 		}
-		var stopErr error
-		if len(owned) > 0 {
-			stopErr = m.StopServiceContainers(ctx, owned)
-			if stopErr != nil {
-				t.Errorf("cleanup: stop service containers: %v", stopErr)
-			}
+		if len(owned) == 0 {
+			stopErr = nil
+			break
 		}
+		stopErr = m.StopServiceContainers(ctx, owned)
+		if stopErr != nil {
+			continue
+		}
+	}
 
-		// Re-list after the stop so a survivor is observable even when the stop
-		// was best-effort and removed only some of its containers.
-		remaining, err := m.ServiceContainerList(ctx)
-		if err != nil {
-			t.Errorf("cleanup: verify service containers: %v", err)
-			return
+	// Re-list so a survivor is observable even when the stop was best-effort
+	// and removed only some of its containers.
+	remaining, err := m.ServiceContainerList(ctx)
+	if err != nil {
+		t.Errorf("cleanup: verify service containers: %v", err)
+		return
+	}
+	var survivors []runtime.ServiceContainer
+	for _, ct := range remaining {
+		if serviceContainerOwnedBy(ct.Labels, name, nodeID) {
+			survivors = append(survivors, ct)
 		}
-		var survivors []runtime.ServiceContainer
-		for _, ct := range remaining {
-			if serviceContainerOwnedBy(ct.Labels, name, nodeID) {
-				survivors = append(survivors, ct)
-			}
+	}
+	if stopErr != nil {
+		t.Errorf("cleanup: stop service containers: %v", stopErr)
+	}
+	if len(survivors) > 0 {
+		ids := make([]string, 0, len(survivors))
+		for _, id := range survivors {
+			ids = append(ids, id.ID)
 		}
-		if len(survivors) > 0 {
-			ids := make([]string, 0, len(survivors))
-			for _, id := range survivors {
-				ids = append(ids, id.ID)
-			}
-			t.Errorf("cleanup: %d service container(s) for app %q survived cleanup: %v", len(survivors), name, ids)
-		}
-		// Never force-remove an image reference while a container may still use
-		// it, or when the stop/verification was inconclusive.
-		if stopErr != nil || len(survivors) > 0 {
-			return
-		}
+		t.Errorf("cleanup: %d service container(s) for app %q survived cleanup: %v", len(survivors), name, ids)
+	}
+	// Never force-remove an image reference while a container may still use
+	// it, or when the stop/verification was inconclusive.
+	if stopErr != nil || len(survivors) > 0 {
+		return
+	}
 
-		tags, err := m.AppImageTags(ctx, name)
-		if err != nil {
-			t.Errorf("cleanup: list app images: %v", err)
-			return
+	tags, err := m.AppImageTags(ctx, name)
+	if err != nil {
+		t.Errorf("cleanup: list app images: %v", err)
+		return
+	}
+	for _, tag := range tags {
+		if _, err := cli.ImageRemove(ctx, tag, client.ImageRemoveOptions{Force: true}); err != nil {
+			t.Errorf("cleanup: remove image %s: %v", tag, err)
 		}
-		for _, tag := range tags {
-			if _, err := cli.ImageRemove(ctx, tag, client.ImageRemoveOptions{Force: true}); err != nil {
-				t.Errorf("cleanup: remove image %s: %v", tag, err)
-			}
-		}
-	})
+	}
 }
 
 // serviceReconcileFixture wires a reconciler whose service hooks drive the real
