@@ -546,6 +546,46 @@ func TestServiceCoordinatorSnapshotsTemplateAtEnqueue(t *testing.T) {
 	}
 }
 
+// TestCloneServiceTemplateSnapshotsProbeHeaders extends the enqueue snapshot
+// contract to healthcheck request headers: a queued request must keep the
+// probe configuration it was enqueued with when the caller later mutates its
+// own template's healthcheck — both struct fields and header-map entries —
+// exactly like Env and Secrets. cloneServiceTemplate copies the Healthcheck
+// struct but must not share its mutable header map with the live template.
+func TestCloneServiceTemplateSnapshotsProbeHeaders(t *testing.T) {
+	orig := &app.Template{
+		Runtime: "nodejs24.x",
+		Services: []app.Service{{
+			Name: "service.js", Entrypoint: "service.js", Port: 80, Replicas: 1,
+			Healthcheck: &app.ServiceHealthcheck{
+				Path: "/health", Interval: time.Second, Timeout: time.Second,
+				Retries: 1, StartPeriod: time.Second,
+				Headers: map[string]string{"Host": "api.internal"},
+			},
+		}},
+	}
+
+	clone := cloneServiceTemplate(orig)
+
+	// Mutate the caller's probe the way a live reconciler swapping templates
+	// could: struct field assignment and in-place header-map edits.
+	orig.Services[0].Healthcheck.Path = "/mutated"
+	orig.Services[0].Healthcheck.Headers["Host"] = "mutated"
+
+	got := clone.Services[0].Healthcheck
+	if got == nil {
+		t.Fatal("cloned probe = nil, want the enqueue-time snapshot")
+	}
+	if got.Path != "/health" {
+		t.Fatalf("cloned probe path = %q, want the snapshotted %q", got.Path, "/health")
+	}
+	if got.Headers["Host"] != "api.internal" {
+		t.Fatalf("cloned probe headers = %v, want the snapshotted "+
+			"{Host: api.internal} (a queued request must not share the live "+
+			"template's header map)", got.Headers)
+	}
+}
+
 // snapshotDocker captures the template it receives so a test can assert the
 // worker converged the enqueue-time snapshot rather than the mutated original.
 type snapshotDocker struct {

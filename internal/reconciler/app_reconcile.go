@@ -7,10 +7,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/healthcheck"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/source"
@@ -747,6 +749,14 @@ func (r *Reconciler) reconcileApp(name string) {
 					updateStatus(name, fn.Template, cur.Prepared().Image, onStart, onComplete)
 				}
 			}
+			if servicesChanged {
+				// The no-build desired configuration is now the accepted
+				// baseline. Later passes must compare against it instead of
+				// the template from the last image preparation, or the same
+				// runtime-only delta would enqueue desired work again on
+				// every tick and reset retry eligibility.
+				r.reg.UpdateAppTemplate(name, fn)
+			}
 		}
 		return
 	}
@@ -1253,7 +1263,9 @@ func serviceHealthcheckEqual(a, b *app.ServiceHealthcheck) bool {
 	}
 	return a.Path == b.Path && a.Interval == b.Interval &&
 		a.Timeout == b.Timeout && a.Retries == b.Retries &&
-		a.StartPeriod == b.StartPeriod
+		a.StartPeriod == b.StartPeriod &&
+		slices.Equal(healthcheck.CanonicalHeaders(a.Headers),
+			healthcheck.CanonicalHeaders(b.Headers))
 }
 
 // deploymentAttrs returns the shared correlation attributes for an app's

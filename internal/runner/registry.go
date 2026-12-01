@@ -299,6 +299,53 @@ func (r *Registry) Replace(name string, pf *PreparedApp) {
 	}
 }
 
+// UpdateAppTemplate republishes an existing available entry with fn's app
+// definition while preserving its prepared image, executor, and availability.
+// It serves a template edit that changes only runtime service configuration:
+// the image fingerprint is unchanged, so no new generation is prepared, but
+// later reconciliation must compare against the accepted template instead of
+// the template from the most recent preparation.
+//
+// The replacement shares the current publication lease WHILE the registry lock
+// protects the entry, then releases the superseded entry's own reference after
+// the swap. The image therefore stays admitted across the replacement, and an
+// in-flight snapshot that pinned the old entry keeps its own reference. The
+// pending desired set is untouched; the candidate index is rebuilt in the same
+// locked step as the active slice. It reports whether an available entry was
+// updated.
+func (r *Registry) UpdateAppTemplate(name string, fn app.App) bool {
+	if fn.Name != name {
+		return false
+	}
+	r.mu.Lock()
+	var replaced *PreparedApp
+	for i, pf := range r.fns {
+		if pf.fn.Name != name {
+			continue
+		}
+		if !pf.available {
+			r.mu.Unlock()
+			return false
+		}
+		replaced = pf
+		r.fns[i] = &PreparedApp{
+			fn:        fn,
+			prepared:  pf.prepared,
+			executor:  pf.executor,
+			available: true,
+			lease:     pf.sharePublication(),
+		}
+		r.ruleIdx = buildRuleIndex(r.fns)
+		break
+	}
+	r.mu.Unlock()
+	if replaced == nil {
+		return false
+	}
+	replaced.ReleasePublication()
+	return true
+}
+
 // SetPending installs (or replaces) the pending desired entry for name: a valid
 // generation's event rules that is being prepared but is not yet runnable. The
 // entry is a non-runnable NewUnavailable placeholder that carries the desired

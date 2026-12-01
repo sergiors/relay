@@ -1234,6 +1234,7 @@ func cloneServiceTemplate(tmpl *app.Template) *app.Template {
 		clone.Services[i] = svc
 		if svc.Healthcheck != nil {
 			hc := *svc.Healthcheck
+			hc.Headers = cloneStringMap(svc.Healthcheck.Headers)
 			clone.Services[i].Healthcheck = &hc
 		}
 	}
