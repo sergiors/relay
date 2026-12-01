@@ -57,10 +57,12 @@ func assertNoProbeCommit(
 		t.Fatalf("candidates = %+v, want none: a no-probe commit must not "+
 			"register with the healthcheck observer", result.Candidates)
 	}
-	if !result.RetryNotBefore.IsZero() || !result.StartupDeadline.IsZero() {
-		t.Fatalf("deadlines = (retry %v, startup %v), want none: a no-probe "+
+	if !result.RetryNotBefore.IsZero() ||
+		!result.NextObservationAt.IsZero() ||
+		!result.StartupDeadline.IsZero() {
+		t.Fatalf("deadlines = (retry %v, next observation %v, startup %v), want none: a no-probe "+
 			"service schedules no health-driven retry or soft wake",
-			result.RetryNotBefore, result.StartupDeadline)
+			result.RetryNotBefore, result.NextObservationAt, result.StartupDeadline)
 	}
 	state, ok := md.markerState(fn, service, 0)
 	if !ok || state.CommittedContainerID != wantID || state.Generation == "" {
@@ -168,6 +170,7 @@ func TestNoProbeServiceAdoptsMarkerlessRunningReplica(t *testing.T) {
 		t.Fatalf("committed marker = (%+v, %v), want it untouched", committed, ok)
 	}
 	if len(again.Candidates) != 0 || !again.RetryNotBefore.IsZero() ||
+		!again.NextObservationAt.IsZero() ||
 		!again.StartupDeadline.IsZero() {
 		t.Fatalf("second result = %+v, want no candidates and no deadlines",
 			again)
@@ -240,10 +243,12 @@ func TestNoProbeFinalRecheckFailurePreservesFallbackWithoutHealthRetry(t *testin
 					"the commit)", result)
 			}
 			if !result.RetryNotBefore.IsZero() ||
+				!result.NextObservationAt.IsZero() ||
 				!result.StartupDeadline.IsZero() {
-				t.Fatalf("deadlines = (retry %v, startup %v), want none: no "+
+				t.Fatalf("deadlines = (retry %v, next observation %v, startup %v), want none: no "+
 					"health-driven retry or backoff exists for a no-probe "+
-					"service", result.RetryNotBefore, result.StartupDeadline)
+					"service", result.RetryNotBefore, result.NextObservationAt,
+					result.StartupDeadline)
 			}
 			if len(result.Candidates) != 0 {
 				t.Fatalf("candidates = %+v, want none: a no-probe replica must "+
@@ -327,10 +332,12 @@ func TestNoProbeMarkerWriteFailurePreservesFallbackWithoutHealthRetry(t *testing
 					result.Candidates)
 			}
 			if !result.RetryNotBefore.IsZero() ||
+				!result.NextObservationAt.IsZero() ||
 				!result.StartupDeadline.IsZero() {
-				t.Fatalf("deadlines = (retry %v, startup %v), want none: no "+
+				t.Fatalf("deadlines = (retry %v, next observation %v, startup %v), want none: no "+
 					"health-driven retry or backoff exists for a no-probe "+
-					"service", result.RetryNotBefore, result.StartupDeadline)
+					"service", result.RetryNotBefore, result.NextObservationAt,
+					result.StartupDeadline)
 			}
 			if writes := pd.candidateWrites(); len(writes) != 0 {
 				t.Fatalf("candidate-family writes = %+v, want none (a failed "+

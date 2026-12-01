@@ -558,10 +558,13 @@ func TestPreparationRetryFollowsEffectiveProbeUnderHotReload(t *testing.T) {
 			t.Fatalf("result = %+v, want a TERMINAL per-pass failure (the bypassed "+
 				"probe must not drive the retry policy)", result)
 		}
-		if !result.RetryNotBefore.IsZero() || !result.StartupDeadline.IsZero() {
-			t.Fatalf("deadlines = (retry %v, startup %v), want no window: a "+
+		if !result.RetryNotBefore.IsZero() ||
+			!result.NextObservationAt.IsZero() ||
+			!result.StartupDeadline.IsZero() {
+			t.Fatalf("deadlines = (retry %v, next observation %v, startup %v), want no window: a "+
 				"probe-less service has no bounded retry to install",
-				result.RetryNotBefore, result.StartupDeadline)
+				result.RetryNotBefore, result.NextObservationAt,
+				result.StartupDeadline)
 		}
 		if got := len(md.markerWrites()); got != 0 {
 			t.Fatalf("marker writes = %+v, want none (a HOT_RELOAD preparation "+

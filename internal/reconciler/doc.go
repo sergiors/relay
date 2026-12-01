@@ -116,7 +116,15 @@
 // removal without blocking the serial pump, RemoveAppResources drops the removed
 // generation's non-image resources eagerly, and image retirement runs from the
 // settlement callback and is skipped when a live published generation exists
-// again. The worker also wires its stable NODE_ID
+// again. A removal is also subject to the coordinator's operation fence: a newer
+// desired state of the same app (a re-add) supersedes an EXECUTING removal at
+// its destructive boundaries, so the containers and their convergence markers
+// are preserved for the request that will replace them instead of being torn
+// down and recreated. The check sits immediately before each Docker stop (after
+// the node-scoped listing) and, for the unscoped batch, immediately before its
+// single removal call; a stop already submitted is allowed to settle, and the
+// settlement hook still runs exactly once. A queued obsolete removal still
+// performs no destructive work. The worker also wires its stable NODE_ID
 // (WithNodeID), so that reconciler only converges, adopts, removes, and sweeps
 // containers stamped with its own relay.node_id: a restart of the SAME identity
 // still adopts its running services, while another worker's containers on a
@@ -150,28 +158,43 @@
 // Wait and the exclusive housekeeping barrier observe only active backend work,
 // so externally pending requests do not starve housekeeping.
 //
-// A healthcheck-driven pending pass supplies separate soft and hard deadlines.
-// A starting candidate supplies its exact durable startup deadline (soft: an
-// observer hint may wake early, but reconcile never duplicates the candidate),
-// measured from the instant Docker actually started it. A failed candidate
-// supplies a hard RetryNotBefore recorded in Docker-owned state when the failure
-// is observed, together with its immutable attempt label; Notify cannot bypass it
-// and no attempt cutoff exists. A pass that converges most slots but records an
-// independent error (for example a marker write that could not be persisted)
-// still returns PENDING with that error, so the retained candidates/deadlines are
-// never dropped and the deployment is never marked concluded. The Docker health
-// observer polls only registered pending candidates at a bounded cadence and
-// calls Notify on a state/health transition; it never starts, stops, or
-// authorizes work, and it retires a startup-recovered registration once the
-// coordinator has accepted service work for that app. Pending in one replica
-// slot does not stop other slots or services from being attempted:
+// A healthcheck-driven pending pass reports its wake concepts separately rather
+// than as one ambiguous "startup deadline": a still-starting candidate supplies
+// its exact DURABLE terminal startup deadline, measured from the instant Docker
+// actually started it (a restart reconstructs the same instant); a pass that must
+// look again sooner supplies a SOFT next-observation hint (typically one polling
+// interval from now, and never a terminal bound); and a failed candidate supplies
+// a hard RetryNotBefore recorded in Docker-owned state when the failure is
+// observed, together with its immutable attempt label. Notify cannot bypass the
+// hard window and no attempt cutoff exists. The coordinator retains the hard
+// window and both observation wakes, and schedules the earliest of them; an
+// observer hint may also wake the request early. A pass that converges most slots
+// but records an independent error (for example a marker write that could not be
+// persisted) still returns PENDING with that error, so the retained
+// candidates/deadlines are never dropped and the deployment is never marked
+// concluded. The Docker health observer polls only registered pending candidates
+// at a bounded cadence and calls Notify on a state/health transition; it never
+// starts, stops, or authorizes work, and it retires a startup-recovered
+// registration once the coordinator has accepted service work for that app.
+// Pending in one replica slot does not stop other slots or services from being
+// attempted:
 // stale/excess/removed stops are deferred until every desired slot has
 // converged, remained pending, or failed. A committed active replica that later
 // becomes unhealthy is not
 // replaced for health alone; a Docker-owned committed-generation marker makes
-// that distinction durable across restarts. This metadata lives in Docker, not
+// that distinction durable across restarts. A slot also retires the uncommitted
+// containers of superseded generations — before a new candidate starts, or with
+// the deferred stale stop when the slot is pending — so repeatedly superseding a
+// desired generation cannot accumulate one container per past generation; the
+// serving fallback, the marked committed replica, and the current generation's
+// candidate are always kept. This metadata lives in Docker, not
 // PostgreSQL, and never drives matching or builds. A service with no healthcheck
 // keeps the historical running-is-converged and notify-only pending behavior.
+// The operator-facing pass summary distinguishes creation from convergence:
+// started/restarted count VALIDATED, COMMIT-BOUND container transitions, while a
+// candidate that the backend merely created and that is still awaiting health is
+// reported by the runtime's own start log line and by the pending summary's
+// candidate count, not as a started replica.
 //
 // Startup recovery of service convergence relies on the worker's unconditional
 // startup service enqueue plus the Docker daemon's surviving containers. The

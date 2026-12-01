@@ -126,6 +126,7 @@ func TestHotReloadStaleProbeStateDoesNotBlockNoProbeCommit(t *testing.T) {
 			}
 			if len(result.Candidates) != 0 ||
 				!result.RetryNotBefore.IsZero() ||
+				!result.NextObservationAt.IsZero() ||
 				!result.StartupDeadline.IsZero() {
 				t.Fatalf("result = %+v, want no health candidate and no deadlines",
 					result)
@@ -219,6 +220,7 @@ func TestHotReloadInPlaceSourceRestartCommitsNewGeneration(t *testing.T) {
 			"for a no-probe restart", secondMarker)
 	}
 	if len(second.Candidates) != 0 || !second.RetryNotBefore.IsZero() ||
+		!second.NextObservationAt.IsZero() ||
 		!second.StartupDeadline.IsZero() {
 		t.Fatalf("second result = %+v, want no health candidate and no deadlines",
 			second)
@@ -327,6 +329,7 @@ func TestEffectiveProbeTransitionsGateCommits(t *testing.T) {
 				"new generation", secondMarker, ok)
 		}
 		if len(second.Candidates) != 0 || !second.RetryNotBefore.IsZero() ||
+			!second.NextObservationAt.IsZero() ||
 			!second.StartupDeadline.IsZero() {
 			t.Fatalf("second result = %+v, want no health candidate and no "+
 				"deadlines", second)
@@ -393,10 +396,10 @@ func TestEffectiveProbeTransitionsGateCommits(t *testing.T) {
 			t.Fatalf("RetryNotBefore = %v, want zero: starting installs no hard "+
 				"retry window", second.RetryNotBefore)
 		}
-		if !second.StartupDeadline.After(time.Now()) ||
-			second.StartupDeadline.After(time.Now().Add(hc.Interval+time.Second)) {
-			t.Fatalf("StartupDeadline = %v, want the soft re-observation window "+
-				"within %s", second.StartupDeadline, hc.Interval)
+		if !second.NextObservationAt.After(time.Now()) ||
+			second.NextObservationAt.After(time.Now().Add(hc.Interval+time.Second)) {
+			t.Fatalf("NextObservationAt = %v, want the soft re-observation window "+
+				"within %s", second.NextObservationAt, hc.Interval)
 		}
 		if len(second.Candidates) != 1 ||
 			second.Candidates[0].ContainerID != newID {
@@ -447,6 +450,7 @@ func TestEffectiveProbeTransitionsGateCommits(t *testing.T) {
 				"replacement)", got)
 		}
 		if len(third.Candidates) != 0 || !third.RetryNotBefore.IsZero() ||
+			!third.NextObservationAt.IsZero() ||
 			!third.StartupDeadline.IsZero() {
 			t.Fatalf("third result = %+v, want no candidates and no deadlines "+
 				"once committed", third)

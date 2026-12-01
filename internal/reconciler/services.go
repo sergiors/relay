@@ -286,6 +286,14 @@ func reconcileAuthorityFrom(ctx context.Context) func() bool {
 	return current
 }
 
+// removalAuthorized reports whether the request that owns ctx may still perform
+// its destructive removal. A context with no authority (a direct Remove caller)
+// is always authorized, preserving its historical behavior.
+func removalAuthorized(ctx context.Context) bool {
+	authority := reconcileAuthorityFrom(ctx)
+	return authority == nil || authority()
+}
+
 // sourceApplyTracker records, per service container ID, the live source
 // fingerprint an in-place restart has already applied. Docker labels are
 // immutable, so a restarted container's relay.source label still names the
@@ -410,10 +418,19 @@ type ServicePassResult struct {
 	Outcome    ServicePassOutcome
 	Changed    bool
 	Superseded bool
+	// NextObservationAt, when set with a pending outcome, is the earliest SOFT
+	// re-observation wake for a still-starting candidate or an ambiguous probe
+	// answer. It is a bounded poll hint (typically one healthcheck interval from
+	// now, or a bounded backoff when a durable start/attempt record could not be
+	// written), never a terminal bound: an observer hint may wake earlier, and
+	// the reconciler re-derives readiness on the next pass.
+	NextObservationAt time.Time
 	// StartupDeadline, when set with a pending outcome, is the candidate's exact
-	// durable startup deadline. The coordinator schedules one soft wake for it; an
-	// observer hint may wake earlier, and reconcile still refuses to duplicate a
-	// starting candidate.
+	// DURABLE terminal startup deadline (startedAt + start_period +
+	// (retries+1) × interval), derived from Docker-owned candidate metadata so a
+	// restart reconstructs the same instant. A still-starting candidate past it
+	// is a failed attempt. Both this and NextObservationAt may be set: the
+	// wake deadline is the earliest of RetryNotBefore and both.
 	StartupDeadline time.Time
 	// RetryNotBefore, when set with a pending outcome, is the hard earliest time a
 	// failed candidate/preparation may be retried. The coordinator installs it as
@@ -437,12 +454,19 @@ func (r ServicePassResult) Failed() bool { return r.Outcome == ServicePassFailed
 // servicePass reports what one reconciliation pass actually did. changed
 // preserves the historical "any corrective action was issued" signal used by
 // callers, the no-op log-level decision, and the reconcile metric outcome;
-// started, restarted, and stopped describe the committed container transitions
-// for the operator-facing summary. superseded marks a pass that abandoned its
-// remaining work because a newer desired state replaced its request: its
-// committed counts are still real, but the summary must not present it as a
-// plain changed pass. pending marks a pass in which at least one desired replica
-// slot is not terminally converged; independent slots/services are still
+// started, restarted, and stopped describe VALIDATED, COMMIT-BOUND container
+// transitions for the operator-facing summary: started counts replicas whose
+// replacement was confirmed running (and, with an effective probe, healthy) and
+// bound to a commit intent in this pass, restarted counts confirmed in-place
+// source reloads, and stopped counts completed removals. A candidate that was
+// merely CREATED and is still awaiting health is not a start here even though
+// the backend accepted it: that transition is reported by the runtime's own
+// "Service: started; awaiting health" line, and the candidate is counted in
+// candidates (the pending observer list) instead. superseded marks a pass that
+// abandoned its remaining work because a newer desired state replaced its
+// request: its committed counts are still real, but the summary must not present
+// it as a plain changed pass. pending marks a pass in which at least one desired
+// replica slot is not terminally converged; independent slots/services are still
 // attempted, but no pending slot's fallback is stopped.
 type servicePass struct {
 	changed    bool
@@ -450,12 +474,18 @@ type servicePass struct {
 	pending    bool
 	started    int
 	restarted  int
-	// startupDeadline and retryNotBefore are the durable healthcheck wake
-	// deadlines derived from Docker-owned candidate metadata. candidates are the
-	// containers an observer should watch.
-	startupDeadline time.Time
-	retryNotBefore  time.Time
-	candidates      []runtime.ServiceHealthCandidate
+	// nextObservationAt is the earliest SOFT re-observation wake (a poll hint
+	// derived from the polling cadence), startupDeadline is the earliest DURABLE
+	// terminal startup deadline (anchored at the instant Docker started the
+	// candidate), and retryNotBefore is the hard retry window of a failed
+	// attempt. They are separate concepts because they answer different
+	// questions — when to look again, when a still-starting candidate expires,
+	// and when a failed one is eligible — even though the scheduler takes their
+	// minimum. candidates are the containers an observer should watch.
+	nextObservationAt time.Time
+	startupDeadline   time.Time
+	retryNotBefore    time.Time
+	candidates        []runtime.ServiceHealthCandidate
 	// stopped counts containers whose stop/removal completed, as reported by
 	// the runtime manager when a batch has partial failures.
 	stopped      int
@@ -1435,7 +1465,7 @@ func reconcileWithObserver(
 					}
 				}
 			} else {
-				pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+				pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 					time.Now().Add(effectiveHealthcheck.Interval))
 				if stateTracker != nil {
 					startedAt := time.Now()
@@ -1447,7 +1477,7 @@ func reconcileWithObserver(
 					); err != nil {
 						fail(fmt.Errorf("service %q replica %d: %w", name, slot, err))
 						desiredFailed = true
-						pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+						pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 							time.Now().Add(servicePreparationBackoff(
 								effectiveHealthcheck.Interval, attempt)))
 					}
@@ -1629,6 +1659,73 @@ func reconcileWithObserver(
 				olds = append(olds, ctr)
 			}
 
+			// cleanupCandidates centralizes which of this slot's old generations
+			// may be retired while the slot has no committed replacement: every
+			// `olds` member except the serving fallback, the committed active
+			// replica its durable marker still designates, and a container that
+			// still carries the current desired generation (an unready candidate
+			// this pass is pending on). Only superseded uncommitted generations
+			// remain, so removing them can never take the slot from serving to
+			// unserved.
+			cleanupCandidates := func() []runtime.ServiceContainer {
+				committedID := ""
+				if hasCommitted {
+					committedID = committed.CommittedContainerID
+				}
+				return serviceSupersededCandidates(
+					olds, pickServiceFallback(olds), committedID,
+					func(ctr runtime.ServiceContainer) bool {
+						// A source-only-stale container is the in-place reload
+						// target, not a superseded generation: its failed restart
+						// must not lead to its removal.
+						return sourceOnlyStale(ctr) ||
+							(configured(ctr) && sourceOK(ctr) && usableServiceContainer(ctr))
+					},
+				)
+			}
+			// retireSuperseded stops this slot's superseded uncommitted
+			// generations immediately BEFORE a new candidate starts, mirroring
+			// the same-generation duplicate prune above. A persistently failing
+			// cleanup therefore bounds the slot instead of letting it grow by one
+			// container per superseded generation: on a stop failure the error is
+			// recorded and no new candidate is started this pass. The serving
+			// fallback is never part of the set, so start-before-stop for it is
+			// preserved.
+			retireSuperseded := func() bool {
+				victims := cleanupCandidates()
+				if len(victims) == 0 {
+					return true
+				}
+				changed = true
+				corrective = true
+				notifyReconcile()
+				cleanupCtx, cleanupCancel := bounded()
+				stopped, known, err := stopServiceContainers(cleanupCtx, docker, victims)
+				cleanupCancel()
+				pass.stopped += stopped
+				pass.stoppedKnown = pass.stoppedKnown && known
+				if err != nil {
+					fail(fmt.Errorf("service %q superseded candidates: %w", name, err))
+					desiredFailed = true
+					return false
+				}
+				olds = removeServiceContainers(olds, victims)
+				return true
+			}
+			// deferSuperseded schedules the same set for the pass-end deferred
+			// stop, so a pending early return still retires superseded
+			// generations once every desired slot has been attempted. Removing
+			// them from olds keeps a later stop of this slot from listing the
+			// same container twice.
+			deferSuperseded := func() {
+				victims := cleanupCandidates()
+				if len(victims) == 0 {
+					return
+				}
+				stale = append(stale, victims...)
+				olds = removeServiceContainers(olds, victims)
+			}
+
 			if len(matches) > 0 {
 				keep := matches[0]
 				if activeID != "" {
@@ -1742,7 +1839,7 @@ func reconcileWithObserver(
 					if deadline, ok := serviceHealthStartupDeadline(ctr, effectiveHealthcheck); ok {
 						pass.startupDeadline = earlierDeadline(pass.startupDeadline, deadline)
 					} else {
-						pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+						pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 							time.Now().Add(effectiveHealthcheck.Interval))
 					}
 					// Ensure the attempt/start record exists for a starting
@@ -1770,6 +1867,7 @@ func reconcileWithObserver(
 						desiredFailed = true
 					}
 				}
+				deferSuperseded()
 				continue
 			}
 
@@ -1857,6 +1955,7 @@ func reconcileWithObserver(
 							for _, ctr := range failed {
 								addCandidate(ctr)
 							}
+							deferSuperseded()
 							continue
 						}
 					}
@@ -1870,6 +1969,7 @@ func reconcileWithObserver(
 					for _, ctr := range failed {
 						addCandidate(ctr)
 					}
+					deferSuperseded()
 					continue
 				}
 				// Eligible: start exactly one new candidate with the next durable
@@ -1901,9 +2001,17 @@ func reconcileWithObserver(
 					if err != nil {
 						fail(fmt.Errorf("service %q failed candidates: %w", name, err))
 						desiredFailed = true
+						deferSuperseded()
 						continue
 					}
 					failed = []runtime.ServiceContainer{retryFrom}
+				}
+				// Retire superseded uncommitted generations BEFORE starting the
+				// replacement. They cannot serve and are not the fallback, so this
+				// keeps the slot bounded even when a later stale cleanup fails; a
+				// stop failure refuses the start this pass.
+				if !retireSuperseded() {
+					continue
 				}
 				fallback := pickServiceFallback(olds)
 				changed = true
@@ -1915,12 +2023,14 @@ func reconcileWithObserver(
 					break
 				}
 				if !beginCandidateAttempt(slot, nextAttempt) {
+					deferSuperseded()
 					continue
 				}
 				startedID, err := docker.StartService(postCtx, newSpec(nextAttempt), slot)
 				if err != nil {
 					if errors.Is(err, ErrServicePending) {
 						handlePendingStart(slot, startedID, nextAttempt, failed)
+						deferSuperseded()
 						continue
 					}
 					fail(fmt.Errorf("service %q replica %d: %w", name, slot, err))
@@ -1930,11 +2040,7 @@ func reconcileWithObserver(
 							"app", fnName, "service", name, "replica", slot, "error", err)
 					}
 					retryStartFailure(slot, nextAttempt)
-					for i := range olds {
-						if !usableServiceContainer(olds[i]) {
-							stale = append(stale, olds[i])
-						}
-					}
+					deferSuperseded()
 					continue
 				}
 				if effectiveHealthcheck != nil {
@@ -1948,6 +2054,7 @@ func reconcileWithObserver(
 						for _, ctr := range failed {
 							addCandidate(ctr)
 						}
+						deferSuperseded()
 						continue
 					}
 					observation, outcome := observeServiceContainer(postCtx, docker, startedID)
@@ -1956,12 +2063,13 @@ func reconcileWithObserver(
 							(observation.Missing || observation.State != container.StateRunning ||
 								observation.Health != container.Healthy)) {
 						pass.pending = true
-						pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+						pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 							time.Now().Add(effectiveHealthcheck.Interval))
 						addCandidateID(startedID)
 						for _, ctr := range failed {
 							addCandidate(ctr)
 						}
+						deferSuperseded()
 						continue
 					}
 					commitIntents = append(commitIntents, commitIntent{
@@ -2012,11 +2120,7 @@ func reconcileWithObserver(
 							log.Warn("Service: source reload restart failed; keeping generation",
 								"app", fnName, "service", name, "replica", slot, "error", err)
 						}
-						for i := range olds {
-							if !usableServiceContainer(olds[i]) {
-								stale = append(stale, olds[i])
-							}
-						}
+						deferSuperseded()
 						continue
 					}
 					apply.record(restartTarget.ID, fnName, desiredSourceID)
@@ -2062,6 +2166,7 @@ func reconcileWithObserver(
 					// marker or starting anything.
 					pass.pending = true
 					pass.retryNotBefore = earlierDeadline(pass.retryNotBefore, floor.until)
+					deferSuperseded()
 					continue
 				}
 				if recorded, ok := stateTracker.committedState(fnName, name, slot); ok &&
@@ -2082,6 +2187,7 @@ func reconcileWithObserver(
 								pass.pending = true
 								pass.retryNotBefore = earlierDeadline(
 									pass.retryNotBefore, recorded.RetryNotBefore)
+								deferSuperseded()
 								continue
 							}
 							durableAttempt = recorded.CandidateAttempt
@@ -2120,12 +2226,14 @@ func reconcileWithObserver(
 								// start a replacement early. A restart re-derives.
 								pass.retryNotBefore = earlierDeadline(
 									pass.retryNotBefore, eligibleAt)
+								deferSuperseded()
 								continue
 							}
 							if time.Now().Before(eligibleAt) {
 								pass.pending = true
 								pass.retryNotBefore = earlierDeadline(
 									pass.retryNotBefore, eligibleAt)
+								deferSuperseded()
 								continue
 							}
 							durableAttempt = attempt
@@ -2147,13 +2255,22 @@ func reconcileWithObserver(
 				abortPass = true
 				break
 			}
+			// Retire superseded uncommitted generations BEFORE starting the
+			// replacement (the serving fallback is excluded), so the slot stays
+			// bounded even when a later stale cleanup fails. A stop failure
+			// refuses the start this pass.
+			if !retireSuperseded() {
+				continue
+			}
 			if !beginCandidateAttempt(slot, attempt) {
+				deferSuperseded()
 				continue
 			}
 			startedID, err := docker.StartService(postCtx, newSpec(attempt), slot)
 			if err != nil {
 				if errors.Is(err, ErrServicePending) {
 					handlePendingStart(slot, startedID, attempt, nil)
+					deferSuperseded()
 					continue
 				}
 				fail(fmt.Errorf("service %q replica %d: %w", name, slot, err))
@@ -2168,11 +2285,7 @@ func reconcileWithObserver(
 					}
 				}
 				retryStartFailure(slot, attempt)
-				for i := range olds {
-					if !usableServiceContainer(olds[i]) {
-						stale = append(stale, olds[i])
-					}
-				}
+				deferSuperseded()
 				continue
 			}
 			if effectiveHealthcheck != nil {
@@ -2183,6 +2296,7 @@ func reconcileWithObserver(
 				}
 				if !recordStartedCandidate(slot, startedID, attempt) {
 					addCandidateID(startedID)
+					deferSuperseded()
 					continue
 				}
 				observation, outcome := observeServiceContainer(postCtx, docker, startedID)
@@ -2191,9 +2305,10 @@ func reconcileWithObserver(
 						(observation.Missing || observation.State != container.StateRunning ||
 							observation.Health != container.Healthy)) {
 					pass.pending = true
-					pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+					pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 						time.Now().Add(effectiveHealthcheck.Interval))
 					addCandidateID(startedID)
+					deferSuperseded()
 					continue
 				}
 				commitIntents = append(commitIntents, commitIntent{
@@ -2380,8 +2495,8 @@ func reconcileWithObserver(
 							pass.pending = true
 							addHealthCandidate(&pass, fnName, intent.id)
 							if hc := intent.healthcheck; hc != nil {
-								pass.startupDeadline = earlierDeadline(
-									pass.startupDeadline,
+								pass.nextObservationAt = earlierDeadline(
+									pass.nextObservationAt,
 									time.Now().Add(hc.Interval))
 							}
 							continue
@@ -2431,7 +2546,7 @@ func reconcileWithObserver(
 			switch {
 			case outcome == serviceProbeFailed:
 				// Ambiguous probe: preserve the fallback and re-observe shortly.
-				pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+				pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 					time.Now().Add(hc.Interval))
 			case observation.Missing || observation.State != container.StateRunning ||
 				observation.Health == container.Unhealthy:
@@ -2448,7 +2563,7 @@ func reconcileWithObserver(
 					}
 				}
 			default:
-				pass.startupDeadline = earlierDeadline(pass.startupDeadline,
+				pass.nextObservationAt = earlierDeadline(pass.nextObservationAt,
 					time.Now().Add(hc.Interval))
 			}
 		}
@@ -2636,6 +2751,82 @@ func removeStaleSlot(
 			continue
 		}
 		out = append(out, ctr)
+	}
+	return out
+}
+
+// serviceSupersededCandidates returns the members of olds that are superseded
+// uncommitted generations of one replica slot and may be retired before its
+// replacement is committed. It excludes the serving fallback, a duplicate of the
+// fallback's own generation (the start-before-stop path still retires those once
+// a replacement is confirmed), the container a committed-generation marker still
+// designates as active, and any container the current predicate accepts (the
+// current desired generation's own candidate, which a pending pass must keep).
+// Order follows olds.
+func serviceSupersededCandidates(
+	olds []runtime.ServiceContainer,
+	fallback *runtime.ServiceContainer,
+	committedID string,
+	current func(runtime.ServiceContainer) bool,
+) []runtime.ServiceContainer {
+	var out []runtime.ServiceContainer
+	for _, ctr := range olds {
+		if fallback != nil && ctr.ID == fallback.ID {
+			continue
+		}
+		if fallback != nil && sameServiceGeneration(ctr, *fallback) {
+			continue
+		}
+		if committedID != "" && ctr.ID == committedID {
+			continue
+		}
+		if current != nil && current(ctr) {
+			continue
+		}
+		out = append(out, ctr)
+	}
+	return out
+}
+
+// sameServiceGeneration reports whether two containers carry the same immutable
+// implementation identity, i.e. one is a duplicate of the other's generation.
+// Readiness, health, and start time are excluded: they change without a new
+// generation.
+func sameServiceGeneration(a, b runtime.ServiceContainer) bool {
+	return a.SourceRef == b.SourceRef &&
+		a.Image == b.Image &&
+		a.ImageID == b.ImageID &&
+		a.Port == b.Port &&
+		a.BindAddr == b.BindAddr &&
+		a.EnvironmentFingerprint == b.EnvironmentFingerprint &&
+		a.Resources == b.Resources &&
+		a.Ephemeral == b.Ephemeral &&
+		a.Healthcheck == b.Healthcheck &&
+		a.Networks == b.Networks &&
+		a.SourceID == b.SourceID
+}
+
+// removeServiceContainers returns containers without the members of remove,
+// matched by ID. It may reuse the backing array; the caller must not alias the
+// original.
+func removeServiceContainers(
+	containers, remove []runtime.ServiceContainer,
+) []runtime.ServiceContainer {
+	if len(remove) == 0 {
+		return containers
+	}
+	out := containers[:0]
+	for _, ctr := range containers {
+		drop := false
+		for _, candidate := range remove {
+			if ctr.ID == candidate.ID {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, ctr)
+		}
 	}
 	return out
 }
@@ -4391,6 +4582,15 @@ func (c *ServiceReconciler) ApplyResult(
 		// candidates, and its deadlines, and resumes it on a notification, an
 		// eligible observation, or a due deadline. An independent error is
 		// carried alongside instead of replacing the pending contract.
+		// The pending summary distinguishes the three wake concepts operators
+		// need to tell apart: a hard retry window (retry_not_before, backed by a
+		// failed attempt's durable marker), a soft re-observation poll
+		// (next_observation_at, typically one healthcheck interval from now), and
+		// the durable terminal startup deadline of a still-starting candidate
+		// (startup_deadline, anchored at the instant Docker started it). Zero
+		// values are omitted. candidates counts the pending healthcheck
+		// candidates registered for observation; it is not a count of committed
+		// transitions (see started/restarted below).
 		attrs := []any{
 			"app", fnName,
 			"services", len(tmpl.Services),
@@ -4403,8 +4603,14 @@ func (c *ServiceReconciler) ApplyResult(
 		if pass.stoppedKnown {
 			attrs = append(attrs, "stopped", pass.stopped)
 		}
+		if n := len(pass.candidates); n > 0 {
+			attrs = append(attrs, "candidates", n)
+		}
 		if !pass.retryNotBefore.IsZero() {
 			attrs = append(attrs, "retry_not_before", pass.retryNotBefore)
+		}
+		if !pass.nextObservationAt.IsZero() {
+			attrs = append(attrs, "next_observation_at", pass.nextObservationAt)
 		}
 		if !pass.startupDeadline.IsZero() {
 			attrs = append(attrs, "startup_deadline", pass.startupDeadline)
@@ -4417,11 +4623,12 @@ func (c *ServiceReconciler) ApplyResult(
 		}
 		return ServicePassResult{
 			Outcome: ServicePassPending, Changed: pass.changed,
-			Superseded:      pass.superseded,
-			Err:             err,
-			StartupDeadline: pass.startupDeadline,
-			RetryNotBefore:  pass.retryNotBefore,
-			Candidates:      append([]runtime.ServiceHealthCandidate(nil), pass.candidates...),
+			Superseded:        pass.superseded,
+			Err:               err,
+			NextObservationAt: pass.nextObservationAt,
+			StartupDeadline:   pass.startupDeadline,
+			RetryNotBefore:    pass.retryNotBefore,
+			Candidates:        append([]runtime.ServiceHealthCandidate(nil), pass.candidates...),
 		}
 	}
 	if err != nil {
@@ -4553,6 +4760,19 @@ func (c *ServiceReconciler) observeReconcile(
 // the daemon, preserving the historical behavior; a worker-wired reconciler
 // additionally requires relay.node_id == its NODE_ID, so removing an app
 // never takes another worker's service containers down.
+//
+// A removal superseded by a newer desired state of the same app does not
+// destroy the generation that request now converges. The coordinator attaches
+// its operation fence to ctx (the same reconcile-authority seam Apply uses), and
+// every destructive step is gated immediately before it is issued: the unscoped
+// batch just before its Docker call, and the node-scoped batch after the
+// (non-destructive) container listing and just before the stop. The convergence
+// markers are deleted only when the removal was authorized, so a skipped removal
+// leaves containers AND markers consistent for the newer request; deleting only
+// one of the two could make a committed-but-unhealthy replica look like a failed
+// candidate and replace it for health alone. A stop that was already submitted
+// is allowed to settle — an issued Docker call cannot be cancelled — and its
+// markers are then removed with it.
 func (c *ServiceReconciler) Remove(ctx context.Context, fnName string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -4563,12 +4783,29 @@ func (c *ServiceReconciler) Remove(ctx context.Context, fnName string) {
 		}
 	}
 	if c.nodeID == "" {
+		if !removalAuthorized(ctx) {
+			c.noteRemovalSuperseded(fnName)
+			return
+		}
 		RemoveAll(ctx, c.docker, fnName, c.log)
 		deleteState()
 		return
 	}
-	c.removeAppForWorkerLocked(ctx, fnName)
+	if !removalAuthorized(ctx) {
+		c.noteRemovalSuperseded(fnName)
+		return
+	}
+	if !c.removeAppForWorkerLocked(ctx, fnName) {
+		c.noteRemovalSuperseded(fnName)
+		return
+	}
 	deleteState()
+}
+
+// noteRemovalSuperseded logs one removal abandoned because a newer desired state
+// owns the app.
+func (c *ServiceReconciler) noteRemovalSuperseded(fnName string) {
+	c.log.Info("Service: removal superseded; keeping containers", "app", fnName)
 }
 
 // removeAppForWorkerLocked removes this worker's service containers for fnName.
@@ -4577,14 +4814,20 @@ func (c *ServiceReconciler) Remove(ctx context.Context, fnName string) {
 // (ServiceContainerList then StopServiceContainers) RemoveAppServiceContainers
 // uses, adding the relay.node_id scope. It never touches another worker's
 // containers for the same app: those are that worker's to converge or remove.
+//
+// It returns false when the removal was superseded after the listing and before
+// the destructive stop: the containers were preserved, so the caller must not
+// delete their convergence markers either. Every other outcome (including a
+// listing or stop error) returns true, matching the historical contract that the
+// markers are cleaned up once the removal ran.
 func (c *ServiceReconciler) removeAppForWorkerLocked(
 	ctx context.Context, fnName string,
-) {
+) bool {
 	containers, err := c.docker.ServiceContainerList(ctx)
 	if err != nil {
 		c.log.Warn("Service: remove app containers failed",
 			"app", fnName, "error", err)
-		return
+		return true
 	}
 	var own []runtime.ServiceContainer
 	for _, ctr := range containers {
@@ -4593,14 +4836,18 @@ func (c *ServiceReconciler) removeAppForWorkerLocked(
 		}
 	}
 	if len(own) == 0 {
-		return
+		return true
+	}
+	if !removalAuthorized(ctx) {
+		return false
 	}
 	if err := c.docker.StopServiceContainers(ctx, own); err != nil {
 		c.log.Warn("Service: remove app containers failed",
 			"app", fnName, "count", len(own), "error", err)
-		return
+		return true
 	}
 	c.log.Info("Service: removed app containers", "app", fnName, "count", len(own))
+	return true
 }
 
 // SweepOrphans stops and removes every service container whose app is not

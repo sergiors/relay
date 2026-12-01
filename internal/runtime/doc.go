@@ -137,9 +137,12 @@
 // healthchecks entirely: no probe or health metadata is applied. A committed
 // generation is recorded in label-only Docker volume state, which lets the
 // reconciler distinguish an already-active unhealthy replica from an uncommitted
-// candidate. An external `image` service cannot carry a Relay healthcheck; the
-// template parser rejects it rather than fabricating readiness from tooling that
-// may not exist in the image.
+// candidate. The service registry advertises only that committed generation: a
+// probe-preserving replacement keeps the previous committed replica published
+// until its candidate commits, while a probe edit withholds the previous replica
+// until the new identity commits. An external `image` service cannot carry a
+// Relay healthcheck; the template parser rejects it rather than fabricating
+// readiness from tooling that may not exist in the image.
 //
 // The build context stages exactly the app's selected source via the shared
 // internal/source policy (the app's own and nested .gitignore rules; ignore

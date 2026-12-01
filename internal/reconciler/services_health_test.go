@@ -787,10 +787,10 @@ func TestReconcileCommitProbeAmbiguityFailsClosed(t *testing.T) {
 		t.Fatalf("probe calls = %d, want 2 (revalidation then the ambiguous final check)", got)
 	}
 	if !result.RetryNotBefore.IsZero() ||
-		result.StartupDeadline.Before(time.Now()) ||
-		result.StartupDeadline.After(time.Now().Add(2*time.Second)) {
-		t.Fatalf("deadlines = (retry %v, startup %v), want a soft re-observe window",
-			result.RetryNotBefore, result.StartupDeadline)
+		result.NextObservationAt.Before(time.Now()) ||
+		result.NextObservationAt.After(time.Now().Add(2*time.Second)) {
+		t.Fatalf("deadlines = (retry %v, next observation %v), want a soft re-observe window",
+			result.RetryNotBefore, result.NextObservationAt)
 	}
 	if len(result.Candidates) != 1 || result.Candidates[0].ContainerID != "cand-1" {
 		t.Fatalf("candidates = %+v, want [cand-1]", result.Candidates)
@@ -1460,11 +1460,13 @@ func TestReconcileMultiMatchRejectedFirstCandidateCommitsHealthySiblingWithoutSt
 					"sibling", result)
 			}
 			if !result.RetryNotBefore.IsZero() ||
+				!result.NextObservationAt.IsZero() ||
 				!result.StartupDeadline.IsZero() ||
 				len(result.Candidates) != 0 {
-				t.Fatalf("deadlines = (retry %v, startup %v, candidates %v), want "+
+				t.Fatalf("deadlines = (retry %v, next observation %v, startup %v, candidates %v), want "+
 					"none: a committed slot schedules no wake",
-					result.RetryNotBefore, result.StartupDeadline, result.Candidates)
+					result.RetryNotBefore, result.NextObservationAt,
+					result.StartupDeadline, result.Candidates)
 			}
 
 			// Adoption happens entirely before any StartService.
@@ -1549,10 +1551,12 @@ func TestReconcileMultiMatchAmbiguousFirstProbeAdoptsHealthySiblingSafely(t *tes
 		t.Fatalf("result = %+v, want a terminal changed pass adopting the sibling",
 			result)
 	}
-	if !result.RetryNotBefore.IsZero() || !result.StartupDeadline.IsZero() {
-		t.Fatalf("deadlines = (retry %v, startup %v), want none: an ambiguous "+
+	if !result.RetryNotBefore.IsZero() ||
+		!result.NextObservationAt.IsZero() ||
+		!result.StartupDeadline.IsZero() {
+		t.Fatalf("deadlines = (retry %v, next observation %v, startup %v), want none: an ambiguous "+
 			"probe alongside a healthy sibling converges without installing a window",
-			result.RetryNotBefore, result.StartupDeadline)
+			result.RetryNotBefore, result.NextObservationAt, result.StartupDeadline)
 	}
 	assertNoStartService(t, f, "ambiguous-first adoption")
 
@@ -1819,9 +1823,10 @@ func TestReconcileMultiMatchAllUnhealthyRevalidationsRecordBoundedRetryWithoutSt
 		t.Fatalf("RetryNotBefore = %v, want the fresh bounded retry window",
 			result.RetryNotBefore)
 	}
-	if !result.StartupDeadline.IsZero() {
-		t.Fatalf("StartupDeadline = %v, want zero: a hard bounded window, not a "+
-			"soft wake", result.StartupDeadline)
+	if !result.NextObservationAt.IsZero() || !result.StartupDeadline.IsZero() {
+		t.Fatalf("wake deadlines = (next observation %v, startup %v), want both zero: "+
+			"a hard bounded window, not a soft wake",
+			result.NextObservationAt, result.StartupDeadline)
 	}
 	if len(result.Candidates) != 2 ||
 		result.Candidates[0].ContainerID != "cand-a" ||

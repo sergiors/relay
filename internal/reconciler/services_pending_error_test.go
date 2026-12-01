@@ -112,10 +112,10 @@ func TestApplyResultPendingCarriesIndependentErrorAndKeepsCandidates(t *testing.
 			result.RetryNotBefore)
 	}
 	softLatest := before.Add(hc.Interval + 500*time.Millisecond)
-	if result.StartupDeadline.Before(before) ||
-		result.StartupDeadline.After(softLatest) {
-		t.Fatalf("StartupDeadline = %v, want a soft wake after %v and within %v",
-			result.StartupDeadline, before, softLatest)
+	if result.NextObservationAt.Before(before) ||
+		result.NextObservationAt.After(softLatest) {
+		t.Fatalf("NextObservationAt = %v, want a soft wake after %v and within %v",
+			result.NextObservationAt, before, softLatest)
 	}
 	if got := docker.apiFailures.Load(); got != 1 {
 		t.Fatalf("unrelated start failures = %d, want 1", got)

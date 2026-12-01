@@ -712,3 +712,208 @@ func TestCommittedServiceReplicasSelectsNewestCommittedRecord(t *testing.T) {
 			record)
 	}
 }
+
+// The committed-generation publication contract (audit F-3). The collector
+// reads ONLY this node's containers, the Docker-owned committed markers, the
+// caller's CURRENT effective probe policy, and the verified host binding —
+// never desired state — so across the window where a newer desired
+// configuration has started a replacement whose candidate has not committed
+// yet:
+//
+//	(a) a previously committed replica whose probe identity still matches the
+//	    current effective policy keeps being advertised under its COMMITTED
+//	    generation until the candidate's marker write lands: serving the last
+//	    committed generation throughout a replacement is the documented
+//	    availability contract ("the previous generation keeps serving";
+//	    "a replacement is not advertised before Relay commits it");
+//	(b) nothing here can report an obsolete DESIRED generation as active:
+//	    endpoint.Generation is exactly the Docker-owned committed identity,
+//	    and deployment activation is per-app progress owned outside this
+//	    collector (internal/deployment plus the reconciler's progress seam);
+//	(c) an uncommitted candidate — even healthy, running, correctly bound,
+//	    and probe-matching — is never advertised: the committed marker must
+//	    name it first;
+//	(d) a committed replica violating the CURRENT effective probe policy is
+//	    not advertised: after a probe edit the previous replica's readiness
+//	    was proven under a different identity, so publication withholds it
+//	    until the new candidate commits with the new identity; unhealthy and
+//	    not-running committed replicas are withheld for readiness;
+//	(e) restoring obsolete desired-state authority is structurally out of
+//	    this collector's scope (it has no desired-state input); that fence is
+//	    the service coordinator's operation fence, pinned by its own
+//	    authority tests in internal/reconciler.
+//
+// The test below pins (a)–(d) across the marker-write boundary itself: the
+// dynamic /volumes route flips the committed marker between two collections,
+// and advertisement must switch atomically with that write — no dual
+// old+new advertisement, no candidate published early, no probe-violating
+// holdover.
+func TestRegistryServiceEndpointsCommittedGenerationPublicationContract(t *testing.T) {
+	base := healthcheckSpec()
+	baseLabel := ServiceHealthcheckLabel(base)
+	// The newer desired config changed ONLY probeedit's healthcheck: the live
+	// template's effective policy is now a different probe identity, while
+	// replace/sick/stopped/fresh kept theirs (image or unrelated edits).
+	edited := healthcheckSpec()
+	edited.Interval = 5 * time.Second
+	editedLabel := ServiceHealthcheckLabel(edited)
+	if editedLabel == baseLabel {
+		t.Fatal("fixture: the probe edit must change the probe identity")
+	}
+
+	// Before the marker write: every slot is still committed to its previous
+	// replica; the replacement's candidate exists but is not yet named.
+	markersBefore := []scriptedVolume{
+		committedMarkerVolume("alpha", "replace", registryTestNodeID, 0,
+			"c-serving", "gen-prev"),
+		committedMarkerVolume("alpha", "probeedit", registryTestNodeID, 0,
+			"c-probe-old", "gen-probe-old"),
+		committedMarkerVolume("alpha", "sick", registryTestNodeID, 0,
+			"c-unhealthy", "gen-sick"),
+		committedMarkerVolume("alpha", "stopped", registryTestNodeID, 0,
+			"c-stopped", "gen-stopped"),
+		// "fresh"'s slot carries NO marker: it was never committed.
+	}
+	// After the marker write: replace/0 now commits to the candidate with the
+	// NEW generation; the previous replica is still running (start-before-stop
+	// has not stopped it yet) but must no longer be advertised.
+	markersAfter := []scriptedVolume{
+		committedMarkerVolume("alpha", "replace", registryTestNodeID, 0,
+			"c-candidate", "gen-next"),
+		committedMarkerVolume("alpha", "probeedit", registryTestNodeID, 0,
+			"c-probe-old", "gen-probe-old"),
+		committedMarkerVolume("alpha", "sick", registryTestNodeID, 0,
+			"c-unhealthy", "gen-sick"),
+		committedMarkerVolume("alpha", "stopped", registryTestNodeID, 0,
+			"c-stopped", "gen-stopped"),
+	}
+	phase := 0 // 0 = marker write pending; 1 = marker write landed
+
+	listed := serviceListJSON(
+		// replace/0 during the replacement window: the committed replica of
+		// the previous image generation, still healthy under the unchanged
+		// probe policy...
+		listedServiceJSON(t, listedService{ID: "c-serving", App: "alpha",
+			Service: "replace", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, Health: "healthy"}),
+		// ...and the newer desired image generation's candidate for the SAME
+		// slot: healthy, running, bound, probe-matching, not yet committed.
+		listedServiceJSON(t, listedService{ID: "c-candidate", App: "alpha",
+			Service: "replace", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, Health: "healthy"}),
+		// Committed, healthy, bound — but its probe identity belongs to the
+		// policy BEFORE the newer desired healthcheck edit.
+		listedServiceJSON(t, listedService{ID: "c-probe-old", App: "alpha",
+			Service: "probeedit", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, Health: "healthy"}),
+		// Committed and bound, but Docker reports the probe unhealthy.
+		listedServiceJSON(t, listedService{ID: "c-unhealthy", App: "alpha",
+			Service: "sick", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, Health: "unhealthy"}),
+		// Committed but no longer running.
+		listedServiceJSON(t, listedService{ID: "c-stopped", App: "alpha",
+			Service: "stopped", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, State: "exited"}),
+		// Healthy, running, bound, probe-matching — but its slot was never
+		// committed to it (no marker at all).
+		listedServiceJSON(t, listedService{ID: "c-fresh", App: "alpha",
+			Service: "fresh", Replica: 0, NodeID: registryTestNodeID,
+			BindAddr: "127.0.0.1", HC: baseLabel, Health: "healthy"}),
+	)
+
+	// Inspect routes exist for every container so a gate regression surfaces
+	// as a wrong endpoint list below, not as an unhandled scripted request.
+	routes := []dockerRoute{
+		{method: http.MethodGet, path: "/containers/json", body: listed},
+		{method: http.MethodGet, path: "/volumes",
+			serve: func(*http.Request) (int, string) {
+				if phase == 0 {
+					return http.StatusOK, volumeListJSON(t, markersBefore)
+				}
+				return http.StatusOK, volumeListJSON(t, markersAfter)
+			}},
+		{method: http.MethodGet, path: "/containers/c-serving/json",
+			body: registryInspectJSON(
+				t, "c-serving", "running", "healthy", 8080, "127.0.0.1", "49401")},
+		{method: http.MethodGet, path: "/containers/c-candidate/json",
+			body: registryInspectJSON(
+				t, "c-candidate", "running", "healthy", 8080, "127.0.0.1", "49402")},
+		{method: http.MethodGet, path: "/containers/c-probe-old/json",
+			body: registryInspectJSON(
+				t, "c-probe-old", "running", "healthy", 8080, "127.0.0.1", "49403")},
+		{method: http.MethodGet, path: "/containers/c-unhealthy/json",
+			body: registryInspectJSON(
+				t, "c-unhealthy", "running", "unhealthy", 8080, "127.0.0.1", "49404")},
+		{method: http.MethodGet, path: "/containers/c-stopped/json",
+			body: registryInspectJSON(
+				t, "c-stopped", "exited", "", 8080, "127.0.0.1", "49405")},
+		{method: http.MethodGet, path: "/containers/c-fresh/json",
+			body: registryInspectJSON(
+				t, "c-fresh", "running", "healthy", 8080, "127.0.0.1", "49406")},
+	}
+	m := &Manager{
+		cli:    newScriptedDockerClient(t, routes...),
+		log:    testutil.DiscardLogger(),
+		nodeID: registryTestNodeID,
+	}
+	policy := func(appName, service string) *app.ServiceHealthcheck {
+		if appName != "alpha" {
+			return nil
+		}
+		if service == "probeedit" {
+			return edited
+		}
+		return base
+	}
+	endpointIDs := func(endpoints []RegistryServiceEndpoint) []string {
+		ids := make([]string, 0, len(endpoints))
+		for _, endpoint := range endpoints {
+			ids = append(ids, endpoint.ContainerID)
+		}
+		return ids
+	}
+
+	// Before the candidate's marker write: the previous committed generation
+	// keeps serving (a), advertised under its OWN committed identity (b);
+	// the healthy candidate is not published (c); the probe-violating,
+	// unhealthy, never-committed, and stopped replicas are all withheld (c, d).
+	got, err := m.RegistryServiceEndpoints(
+		context.Background(), "127.0.0.1", policy)
+	if err != nil {
+		t.Fatalf("RegistryServiceEndpoints before the marker write: %v", err)
+	}
+	if ids := endpointIDs(got); !slices.Equal(ids, []string{"c-serving"}) {
+		t.Fatalf("endpoints before the marker write = %v, want [c-serving] "+
+			"(the previous committed generation serves; its healthy "+
+			"uncommitted candidate, the stale-probe replica, the unhealthy, "+
+			"stopped, and never-committed replicas all stay unpublished)",
+			ids)
+	}
+	if serving := got[0]; serving.Generation != "gen-prev" ||
+		serving.HostIP != "127.0.0.1" || serving.HostPort != 49401 ||
+		serving.Replica != 0 {
+		t.Fatalf("serving endpoint = %+v, want the PREVIOUS committed "+
+			"generation gen-prev with its verified binding", serving)
+	}
+
+	// After the marker write lands: publication switches atomically with the
+	// committed marker — the new generation publishes, and the previous
+	// replica (still running under start-before-stop) stops being advertised
+	// even though every one of its own gates still holds.
+	phase = 1
+	got, err = m.RegistryServiceEndpoints(
+		context.Background(), "127.0.0.1", policy)
+	if err != nil {
+		t.Fatalf("RegistryServiceEndpoints after the marker write: %v", err)
+	}
+	if ids := endpointIDs(got); !slices.Equal(ids, []string{"c-candidate"}) {
+		t.Fatalf("endpoints after the marker write = %v, want "+
+			"[c-candidate] (advertisement follows the committed marker "+
+			"exactly: never old+new dual, never early)", ids)
+	}
+	if next := got[0]; next.Generation != "gen-next" ||
+		next.HostPort != 49402 {
+		t.Fatalf("committed endpoint = %+v, want the new committed "+
+			"generation gen-next with its verified binding", next)
+	}
+}

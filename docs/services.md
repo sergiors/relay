@@ -188,6 +188,12 @@ still starting, Relay observes it at a bounded one-second cadence (plus an exact
 scheduled wake at its startup deadline), so a readiness transition prompts
 convergence promptly without starting a duplicate candidate.
 
+Only the serving replica generation and the current generation's candidate are
+kept for a replica slot. Uncommitted containers of older superseded generations
+are removed as convergence proceeds, so repeatedly changing a service's desired
+configuration while replacements are still pending does not accumulate one
+container per earlier generation in the slot.
+
 A candidate that Docker reports unhealthy, that exits, or that is still starting
 past `start_period + (retries + 1) × interval` **measured from the instant Docker
 actually started it** is a failed attempt. Create time is not used: a container

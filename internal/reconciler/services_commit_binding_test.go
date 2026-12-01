@@ -94,6 +94,7 @@ func TestNoProbeRoutedReplicaWithoutActualBindingIsNotCommitted(t *testing.T) {
 					"actual host binding must never be committed", result)
 			}
 			if len(result.Candidates) != 0 || !result.RetryNotBefore.IsZero() ||
+				!result.NextObservationAt.IsZero() ||
 				!result.StartupDeadline.IsZero() {
 				t.Fatalf("result = %+v, want no healthcheck candidate and no "+
 					"retry/startup deadline for a no-probe service", result)

@@ -300,6 +300,7 @@ func TestIntegrationNoProbeServiceCommittedAndPublishedToDiscovery(t *testing.T)
 			committed)
 	}
 	if len(committed.Candidates) != 0 || !committed.RetryNotBefore.IsZero() ||
+		!committed.NextObservationAt.IsZero() ||
 		!committed.StartupDeadline.IsZero() {
 		t.Fatalf("service pass = %+v, want no healthcheck candidate and no "+
 			"health-driven wake for a no-probe service", committed)

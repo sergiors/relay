@@ -126,15 +126,15 @@ type serviceAppState struct {
 	// candidate. While it is in the future, Notify cannot schedule a pass and the
 	// reconciler will not start a replacement. It is derived from Docker-owned
 	// candidate metadata (the immutable attempt label and the recorded failure
-	// instant), so a restart reconstructs the same eligibility. Startup-
-	// observation deadlines are soft: they may be woken early by an observer
-	// hint, but the reconciler still refuses to duplicate a starting candidate.
+	// instant), so a restart reconstructs the same eligibility.
 	retryNotBefore time.Time
-	// observationDeadline is the earliest soft startup deadline for a starting
-	// candidate in any slot. It is separate from retryNotBefore so a readiness
-	// transition in one slot can prompt a pass even while a different slot's failed
-	// retry is still ineligible; the reconciler rechecks every slot's eligibility
-	// and starts nothing early.
+	// observationDeadline marks that an observation wake exists for the retained
+	// request: either a soft re-observation poll or a starting candidate's durable
+	// startup bound. Such a wake may be woken early by an observer hint, but the
+	// reconciler still refuses to duplicate a starting candidate. Only its
+	// presence is consulted (Notify/Schedule may prompt a pass while a hard retry
+	// is pending); the scheduled wake itself lives in deadline, and its value is
+	// the earliest of those two.
 	observationDeadline time.Time
 	// pendingCandidates are the Docker containers the last pending pass asked a
 	// health observer to watch. They are hints only.
@@ -855,16 +855,27 @@ func (c *ServiceCoordinator) run(job serviceJob) {
 			// log/metric and must NOT authorize the terminal completion
 			// callback, which would mark the deployment concluded.
 			//
-			// A healthcheck-driven pending pass supplies its durable deadlines.
-			// A failed candidate installs a HARD retryNotBefore that Notify cannot
-			// bypass; a starting candidate installs a SOFT startup deadline that an
-			// observer hint may wake early. When neither is set, the historical
-			// notify/observation-only resumption is unchanged.
+			// A healthcheck-driven pending pass supplies its distinct wake
+			// concepts. A failed candidate installs a HARD retryNotBefore that
+			// Notify cannot bypass. A still-starting candidate installs its exact
+			// DURABLE terminal startup deadline, which a restart reconstructs from
+			// Docker-owned metadata. A soft re-observation poll (next_observation_at)
+			// is a hint to look again sooner. An observer hint may wake the request
+			// early, and the wake deadline is the earliest of the three; when none is
+			// set, the historical notify/observation-only resumption is unchanged.
 			state.pendingCandidates = append(
 				state.pendingCandidates[:0], result.Candidates...)
 			state.retryNotBefore = result.RetryNotBefore
-			state.observationDeadline = result.StartupDeadline
-			state.deadline = earlierDeadline(result.RetryNotBefore, result.StartupDeadline)
+			// observationDeadline is consulted only for its presence: it marks that
+			// some observation wake exists, so Notify/Schedule may prompt a pass
+			// while a hard retry is pending. The combined non-retry minimum keeps
+			// it exactly as the old single deadline value (a soft poll and a
+			// durable startup bound are both observation wakes).
+			state.observationDeadline = earlierDeadline(
+				result.NextObservationAt, result.StartupDeadline)
+			state.deadline = earlierDeadline(
+				earlierDeadline(result.RetryNotBefore, result.NextObservationAt),
+				result.StartupDeadline)
 			if !state.deadline.IsZero() {
 				c.wakeSchedulerLocked()
 			}
@@ -944,7 +955,19 @@ func (c *ServiceCoordinator) runRemoval(req *serviceRequest) {
 	// rooted in the coordinator lifecycle. Bounding it here is what keeps
 	// RemoveAndWait's deterministic wait safe.
 	opCtx, cancel := c.removalContext()
-	c.services.Remove(opCtx, req.name)
+	// A removal superseded by a newer desired state must not destroy the
+	// generation that request now converges. The check is the same operation
+	// fence Apply commits against, consulted here immediately before the
+	// destructive call and threaded into the bounded context so the reconciler
+	// can re-check it at its own destructive boundary (a Docker listing runs
+	// first on the node-scoped path). A stop already submitted is allowed to
+	// settle; it cannot be cancelled once issued.
+	opCtx = withReconcileAuthority(opCtx, func() bool { return c.currentOperation(req) })
+	if c.currentOperation(req) {
+		c.services.Remove(opCtx, req.name)
+	} else {
+		c.services.noteRemovalSuperseded(req.name)
+	}
 	cancel()
 
 	req.releaseLease()
