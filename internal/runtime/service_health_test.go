@@ -4,8 +4,13 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +63,161 @@ func TestServiceHealthcheckLabelIdentity(t *testing.T) {
 		if got := ServiceHealthcheckLabel(hc); got == base {
 			t.Errorf("%s change did not change the healthcheck identity", name)
 		}
+	}
+}
+
+// legacyServiceHealthcheckLabel reproduces the pre-Headers identity digest over
+// the probe fields alone, so a headerless probe's exact historical label can be
+// pinned: an upgrade must not replace every already-running probe container.
+func legacyServiceHealthcheckLabel(hc *app.ServiceHealthcheck) string {
+	h := sha256.New()
+	for _, field := range []string{
+		hc.Path,
+		hc.Interval.String(),
+		hc.Timeout.String(),
+		strconv.Itoa(hc.Retries),
+		hc.StartPeriod.String(),
+	} {
+		_, _ = h.Write([]byte(field))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:serviceIdentityHashLen]
+}
+
+// The probe identity treats configured headers canonically: nil and empty
+// headers equal the historical no-header digest, header names are case- and
+// order-insensitive, and every value change, addition, and removal produces a
+// new identity so the container rotates.
+func TestServiceHealthcheckLabelHeadersIdentity(t *testing.T) {
+	base := healthcheckSpec()
+	wantLegacy := legacyServiceHealthcheckLabel(base)
+	if got := ServiceHealthcheckLabel(base); got != wantLegacy {
+		t.Fatalf("headerless label = %q, want the legacy identity %q",
+			got, wantLegacy)
+	}
+	empty := healthcheckSpec()
+	empty.Headers = map[string]string{}
+	if got := ServiceHealthcheckLabel(empty); got != wantLegacy {
+		t.Fatalf("empty-headers label = %q, want the legacy identity %q",
+			got, wantLegacy)
+	}
+
+	ordered := healthcheckSpec()
+	ordered.Headers = map[string]string{}
+	ordered.Headers["Host"] = "api.internal"
+	ordered.Headers["X-Trace-Id"] = "trace-42"
+	ordered.Headers["Authorization"] = "Bearer canary"
+	shuffled := healthcheckSpec()
+	shuffled.Headers = map[string]string{}
+	shuffled.Headers["authorization"] = "Bearer canary"
+	shuffled.Headers["host"] = "api.internal"
+	shuffled.Headers["x-trace-id"] = "trace-42"
+
+	want := ServiceHealthcheckLabel(ordered)
+	if want == wantLegacy {
+		t.Fatal("configured headers must change the healthcheck identity")
+	}
+	for i := 0; i < 32; i++ {
+		if got := ServiceHealthcheckLabel(shuffled); got != want {
+			t.Fatalf("run %d: label = %q, want %q (header order and casing "+
+				"never matter)", i, got, want)
+		}
+	}
+
+	copyOf := func(in map[string]string) map[string]string {
+		out := make(map[string]string, len(in))
+		for name, value := range in {
+			out[name] = value
+		}
+		return out
+	}
+	valueChanged := copyOf(ordered.Headers)
+	valueChanged["X-Trace-Id"] = "trace-43"
+	added := copyOf(ordered.Headers)
+	added["X-Extra"] = "1"
+	removed := copyOf(ordered.Headers)
+	delete(removed, "Authorization")
+	for name, headers := range map[string]map[string]string{
+		"value changed":  valueChanged,
+		"header added":   added,
+		"header removed": removed,
+	} {
+		hc := healthcheckSpec()
+		hc.Headers = headers
+		if got := ServiceHealthcheckLabel(hc); got == want {
+			t.Errorf("%s: label = %q, want a new identity", name, got)
+		}
+	}
+}
+
+// The Docker HEALTHCHECK command carries the configured headers as ONE JSON
+// argument, appended only when headers exist (a headerless probe keeps the
+// historical argument list), and the encoding is canonical and deterministic
+// for both runtime engines.
+func TestServiceHealthcheckConfigSerializesHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, runtimeName, timeoutArg string
+	}{
+		{"node", "nodejs24.x", "3000"},
+		{"python", "python3.14", "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, err := serviceHealthConfig(
+				tc.runtimeName, 8080, healthcheckSpec())
+			if err != nil {
+				t.Fatalf("serviceHealthConfig without headers: %v", err)
+			}
+			if len(plain.Test) != 7 {
+				t.Fatalf("headerless command = %q, want 7 elements (no headers "+
+					"argument)", plain.Test)
+			}
+
+			withHeaders := healthcheckSpec()
+			withHeaders.Headers = map[string]string{}
+			withHeaders.Headers["Host"] = "api.internal"
+			withHeaders.Headers["X-Trace-Id"] = "trace-42"
+			withHeaders.Headers["x-lower"] = "v"
+			cfg, err := serviceHealthConfig(tc.runtimeName, 8080, withHeaders)
+			if err != nil {
+				t.Fatalf("serviceHealthConfig: %v", err)
+			}
+			test := cfg.Test
+			if len(test) != 8 {
+				t.Fatalf("command = %q, want the headers JSON appended", test)
+			}
+			if test[4] != "8080" || test[5] != "/health" ||
+				test[6] != tc.timeoutArg {
+				t.Fatalf("probe args = %q, want port 8080, path /health, "+
+					"timeout %s", test[4:], tc.timeoutArg)
+			}
+			var entries [][2]string
+			if err := json.Unmarshal([]byte(test[7]), &entries); err != nil {
+				t.Fatalf("headers argument %q is not JSON: %v", test[7], err)
+			}
+			want := [][2]string{
+				{"host", "api.internal"},
+				{"x-lower", "v"},
+				{"x-trace-id", "trace-42"},
+			}
+			if !slices.Equal(entries, want) {
+				t.Fatalf("headers = %+v, want the canonical %+v", entries, want)
+			}
+
+			// Same headers spelled in a different order: identical argument.
+			reordered := healthcheckSpec()
+			reordered.Headers = map[string]string{}
+			reordered.Headers["x-trace-id"] = "trace-42"
+			reordered.Headers["x-lower"] = "v"
+			reordered.Headers["host"] = "api.internal"
+			again, err := serviceHealthConfig(tc.runtimeName, 8080, reordered)
+			if err != nil {
+				t.Fatalf("serviceHealthConfig (reordered): %v", err)
+			}
+			if again.Test[7] != test[7] {
+				t.Fatalf("headers argument = %q, want the deterministic %q",
+					again.Test[7], test[7])
+			}
+		})
 	}
 }
 
@@ -142,6 +302,21 @@ func TestServiceHealthcheckConfigRejectsInvalidDirectSpec(t *testing.T) {
 		"zero retries":   func(hc *app.ServiceHealthcheck) { hc.Retries = 0 },
 		"too many":       func(hc *app.ServiceHealthcheck) { hc.Retries = 11 },
 		"negative start": func(hc *app.ServiceHealthcheck) { hc.StartPeriod = -time.Second },
+		"invalid header name": func(hc *app.ServiceHealthcheck) {
+			hc.Headers = map[string]string{"X Trace": "v"}
+		},
+		"empty header name": func(hc *app.ServiceHealthcheck) {
+			hc.Headers = map[string]string{"": "v"}
+		},
+		"control in header value": func(hc *app.ServiceHealthcheck) {
+			hc.Headers = map[string]string{"X-Trace": "a\nb"}
+		},
+		"header value outside Latin-1": func(hc *app.ServiceHealthcheck) {
+			hc.Headers = map[string]string{"X-Trace": "Ā"}
+		},
+		"case-insensitive duplicate headers": func(hc *app.ServiceHealthcheck) {
+			hc.Headers = map[string]string{"Host": "a", "host": "b"}
+		},
 	}
 	for name, mutate := range broken {
 		t.Run(name, func(t *testing.T) {

@@ -123,10 +123,12 @@ const (
 	labelEphemeral = "relay.ephemeral"
 
 	// labelHealthcheck pins the canonical identity of a service's healthcheck
-	// configuration (path and probe timings). It lets the service reconciler
-	// replace a running container whose probe configuration changed even though
-	// its image and environment did not. It is omitted for a service with no
-	// healthcheck, so such a container's label set is unchanged.
+	// configuration (path, probe timings, and effective headers). It lets the
+	// service reconciler replace a running container whose probe configuration
+	// changed even though its image and environment did not. Header names are
+	// case-insensitive and order-insensitive, and values affect the identity. It
+	// is omitted for a service with no healthcheck, so such a container's label
+	// set is unchanged.
 	labelHealthcheck = "relay.healthcheck"
 
 	// labelHealthcheckAttempt records the one-based retry generation of a

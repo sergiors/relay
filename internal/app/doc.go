@@ -100,20 +100,30 @@
 // Service health checks:
 //   - An `entrypoint` service may declare `healthcheck` with optional `path`
 //     (default "/"), `interval` (default 10s), `timeout` (default 3s), `retries`
-//     (default 3), and `start_period` (default 10s). Durations are Go duration
-//     strings; the resolved values are positive, timeout does not exceed
-//     interval, and retries stays within [1, 10]. The check is an HTTP GET on
-//     127.0.0.1:<port><path> where 2xx/3xx is healthy. The path is validated as a
-//     safe absolute URL path and used exactly as configured; a trailing slash is
-//     significant and is not canonicalized away.
+//     (default 3), `start_period` (default 10s), and `headers` (default none).
+//     Durations are Go duration strings; the resolved values are positive,
+//     timeout does not exceed interval, and retries stays within [1, 10]. The
+//     check is an HTTP GET on 127.0.0.1:<port><path>; a 2xx/3xx response with
+//     a complete body is healthy, while a truncated or aborted body is a
+//     failed exchange. The path is validated as a safe absolute URL path and
+//     used exactly as configured; a trailing slash is significant and is not
+//     canonicalized away.
+//   - `headers` maps HTTP header names to values sent with every probe. Names
+//     must be HTTP tokens and unique case-insensitively; values must be
+//     explicit YAML strings, may be empty, and are sent verbatim. CR, LF, NUL,
+//     other unsupported controls, and characters outside Latin-1 are rejected.
+//     An omitted or empty mapping is equivalent to no headers; a null mapping
+//     or a null header value is rejected rather than coerced to an empty
+//     string.
 //   - A healthcheck on an external `image` service is rejected at parse time:
 //     Relay does not assume a shell or probe tool inside an image it does not
 //     build. It never reports readiness it cannot prove.
 //   - The `healthcheck` mapping is decoded strictly: a key that is not one of
-//     path/interval/timeout/retries/start_period is a template error naming the
-//     unknown key and the accepted ones, so a typo cannot silently fall back to
-//     Relay's defaults. (Other template mappings keep yaml.v3's
-//     ignore-unknown-fields behavior.)
+//     path/interval/timeout/retries/start_period/headers is a template error
+//     naming the unknown key and the accepted ones, so a typo cannot silently
+//     fall back to Relay's defaults. Header names and values must be strings;
+//     nested mappings, sequences, and null values are rejected. (Other template
+//     mappings keep yaml.v3's ignore-unknown-fields behavior.)
 //   - Healthcheck settings (like the top-level `resources` mapping and service
 //     `ephemeral`) are runtime-only and excluded from the image fingerprint.
 //

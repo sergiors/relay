@@ -119,11 +119,18 @@
 // for reconciliation; it is not a confidentiality boundary.
 //
 // A managed entrypoint service may declare an HTTP healthcheck. Relay maps it
-// onto Docker's native HEALTHCHECK using the runtime's own node/python executable
-// (exec form, standard-library HTTP only; no shell, curl, or wget is assumed).
-// A 2xx/3xx response is healthy; errors, timeouts, and other statuses are
-// unhealthy. StartService reports ErrServicePending when the replacement is
-// running but not yet healthy, so the reconciler preserves the old generation.
+// onto Docker's native HEALTHCHECK using the runtime's own node/python
+// executable (exec form, standard-library HTTP only; no shell, curl, or wget is
+// assumed). A 2xx/3xx response with a complete body is healthy; errors,
+// timeouts, other statuses, and a truncated or aborted body are unhealthy.
+// Optional headers are passed as one deterministic JSON argument, so header
+// text is never interpolated into the probe program; the probe connects only to
+// loopback and an explicitly configured Host changes the request header, not
+// the destination. A failed probe emits one bounded, fixed-message stderr line
+// with no configured header values, response body, reason phrase, or arbitrary
+// exception text; a successful probe is silent. StartService reports
+// ErrServicePending when the replacement is running but not yet healthy, so the
+// reconciler preserves the old generation.
 // ServiceContainerList derives Ready from Docker's health summary and exposes the
 // durable start instant and retry-attempt label so a candidate's bounded retry is
 // reconstructible after a restart. A HOT_RELOAD source mount bypasses Relay

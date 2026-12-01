@@ -496,9 +496,9 @@ func ServiceEphemeralLabel(destinations []string) string {
 // relay.resources and relay.ephemeral pin the effective per-container resources
 // and the configured additional ephemeral-volume destinations, so a change to
 // either replaces a running service. relay.healthcheck pins the configured
-// healthcheck identity (path and timings) so a probe-only change replaces the
-// running container without a rebuild; it is omitted for a service with no
-// healthcheck.
+// healthcheck identity (path, timings, and effective headers) so a probe-only
+// change replaces the running container without a rebuild; it is omitted for a
+// service with no healthcheck.
 //
 // Extra caller-supplied labels (spec.Labels, e.g. routing labels) are merged
 // on top, then the relay ownership keys are RE-applied last so Relay's

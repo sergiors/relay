@@ -220,7 +220,7 @@ func TestParseServiceHealthcheckRejectsUnknownKeys(t *testing.T) {
 		}
 		for _, want := range []string{
 			"healthcheck: unknown key(s)", `"startPeriod"`,
-			"accepted keys are path, interval, timeout, retries, start_period",
+			"accepted keys are path, interval, timeout, retries, start_period, headers",
 		} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %v, want it to contain %q", err, want)
@@ -260,6 +260,170 @@ func TestParseServiceHealthcheckRejectsUnknownKeys(t *testing.T) {
 			"      retries:\n        max: 5\n")))
 		if err == nil || !strings.Contains(err.Error(), "healthcheck: retries") {
 			t.Fatalf("error = %v, want a retries rejection naming the healthcheck", err)
+		}
+	})
+}
+
+// `headers` maps HTTP header names to the values sent with every probe. An
+// omitted or empty mapping resolves to no headers; a declared mapping is kept
+// verbatim — the declared name casing, exact values (including quoted text,
+// tabs, and Latin-1), and an empty value.
+func TestParseServiceHealthcheckHeaders(t *testing.T) {
+	t.Run("omitted", func(t *testing.T) {
+		tmpl := mustParse(t, healthcheckTemplate("      path: /health\n"))
+		hc := tmpl.Services[0].Healthcheck
+		if hc == nil {
+			t.Fatal("healthcheck = nil, want the declared probe")
+		}
+		if hc.Headers != nil {
+			t.Fatalf("headers = %v, want nil (no headers configured)", hc.Headers)
+		}
+	})
+	t.Run("empty mapping normalizes to nil", func(t *testing.T) {
+		tmpl := mustParse(t, healthcheckTemplate("      headers: {}\n"))
+		if got := tmpl.Services[0].Healthcheck.Headers; got != nil {
+			t.Fatalf("headers = %v, want nil (an empty mapping is no headers)", got)
+		}
+	})
+	t.Run("multiple headers keep declared casing and values", func(t *testing.T) {
+		tmpl := mustParse(t, healthcheckTemplate(
+			"      headers:\n"+
+				"        Host: api.internal\n"+
+				"        X-Trace-Id: \"trace 42\"\n"+
+				"        x-empty: \"\"\n"))
+		want := map[string]string{
+			"Host":       "api.internal",
+			"X-Trace-Id": "trace 42",
+			"x-empty":    "",
+		}
+		got := tmpl.Services[0].Healthcheck.Headers
+		if len(got) != len(want) {
+			t.Fatalf("headers = %v, want exactly %d entries", got, len(want))
+		}
+		for name, value := range want {
+			if got[name] != value {
+				t.Errorf("header %q = %q, want %q", name, got[name], value)
+			}
+		}
+	})
+	t.Run("quoted, tabbed, Latin-1 values are verbatim", func(t *testing.T) {
+		tmpl := mustParse(t, healthcheckTemplate(
+			"      headers:\n"+
+				"        X-Quote: \"say \\\"hi\\\"\"\n"+
+				"        X-Tab: \"a\\tb\"\n"+
+				"        X-Latin1: \"café\"\n"))
+		want := map[string]string{
+			"X-Quote":  `say "hi"`,
+			"X-Tab":    "a\tb",
+			"X-Latin1": "café",
+		}
+		got := tmpl.Services[0].Healthcheck.Headers
+		for name, value := range want {
+			if got[name] != value {
+				t.Errorf("header %q = %q, want %q", name, got[name], value)
+			}
+		}
+	})
+}
+
+// The `headers` mapping is decoded strictly: a null mapping (explicit or
+// implicit) and a null value fail instead of silently meaning "no headers",
+// including when they arrive through a YAML alias; a scalar or sequence is not
+// a mapping, names must be non-empty HTTP token strings, values must be
+// strings, and a name may appear only once case-insensitively.
+func TestParseServiceHealthcheckRejectsInvalidHeaders(t *testing.T) {
+	cases := []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{"explicit null mapping", "      headers: ~\n",
+			"headers must be a mapping"},
+		{"implicit null mapping", "      headers:\n",
+			"headers must be a mapping"},
+		{"scalar instead of mapping", "      headers: \"Host: api\"\n",
+			"headers must be a mapping"},
+		{"sequence instead of mapping", "      headers: [Host]\n",
+			"headers must be a mapping"},
+		{"explicit null value", "      headers:\n        X-Trace:\n",
+			`value for header "X-Trace" must be a string`},
+		{"non-string name", "      headers:\n        5: v\n",
+			"header names must be strings"},
+		{"boolean name", "      headers:\n        true: v\n",
+			"header names must be strings"},
+		{"numeric value", "      headers:\n        X-Trace: 5\n",
+			`value for header "X-Trace" must be a string`},
+		{"boolean value", "      headers:\n        X-Trace: true\n",
+			`value for header "X-Trace" must be a string`},
+		{"nested mapping value",
+			"      headers:\n        X-Trace:\n          nested: v\n",
+			`value for header "X-Trace" must be a string`},
+		{"sequence value", "      headers:\n        X-Trace: [a]\n",
+			`value for header "X-Trace" must be a string`},
+		{"space in name", "      headers:\n        \"X Trace\": v\n",
+			"not a valid HTTP token"},
+		{"colon in name", "      headers:\n        \"X:Trace\": v\n",
+			"not a valid HTTP token"},
+		{"empty name", "      headers:\n        \"\": v\n",
+			"not a valid HTTP token"},
+		{"newline in value",
+			"      headers:\n        X-Trace: \"a\\nb\"\n",
+			"control character"},
+		{"NUL in value",
+			"      headers:\n        X-Trace: \"a\\x00b\"\n",
+			"control character"},
+		{"DEL in value",
+			"      headers:\n        X-Trace: \"a\\x7fb\"\n",
+			"control character"},
+		{"value outside Latin-1",
+			"      headers:\n        X-Trace: \"\\u0100\"\n",
+			"outside Latin-1"},
+		{"case-insensitive duplicate",
+			"      headers:\n        Host: a\n        host: b\n",
+			"case-insensitive"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseTemplate([]byte(healthcheckTemplate(tc.block)))
+			if err == nil {
+				t.Fatalf("parse of %q unexpectedly succeeded", tc.block)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+
+	// A null arriving through an anchor/alias is still a null: neither the
+	// mapping nor a value may be aliased into "no headers" silently.
+	t.Run("alias to a null mapping", func(t *testing.T) {
+		const template = `runtime: nodejs24.x
+sharedHeaders: &sharedHeaders ~
+services:
+  - name: web
+    entrypoint: service.js
+    healthcheck:
+      headers: *sharedHeaders
+`
+		_, err := ParseTemplate([]byte(template))
+		if err == nil || !strings.Contains(err.Error(), "headers must be a mapping") {
+			t.Fatalf("error = %v, want a null-mapping rejection", err)
+		}
+	})
+	t.Run("alias to a null value", func(t *testing.T) {
+		const template = `runtime: nodejs24.x
+sharedValue: &sharedValue ~
+services:
+  - name: web
+    entrypoint: service.js
+    healthcheck:
+      headers:
+        X-Trace: *sharedValue
+`
+		_, err := ParseTemplate([]byte(template))
+		if err == nil || !strings.Contains(err.Error(),
+			`value for header "X-Trace" must be a string`) {
+			t.Fatalf("error = %v, want a null-value rejection", err)
 		}
 	})
 }

@@ -435,6 +435,25 @@ services:
       interval: 30s
 `
 
+// headersHealthcheckCoordinatorTemplate differs from
+// healthcheckCoordinatorTemplate ONLY by a request-headers block: the exact
+// headers-only probe edit whose content fingerprint must stay put while the
+// raw template identity moves.
+const headersHealthcheckCoordinatorTemplate = `runtime: nodejs24.x
+events:
+  - handler: index.hi
+    pattern:
+      event_name: [INSERT]
+services:
+  - name: web
+    entrypoint: service.js
+    port: 3000
+    healthcheck:
+      path: /health
+      headers:
+        Host: api.internal
+`
+
 // writeHealthcheckApp materializes the healthcheck app into appsDir and returns
 // its content fingerprint plus raw template identity.
 func writeHealthcheckApp(t *testing.T, appsDir, raw string) (fingerprint, templateID string) {

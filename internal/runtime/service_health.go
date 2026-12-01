@@ -12,15 +12,18 @@ import (
 	"github.com/moby/moby/api/types/container"
 
 	"relay/internal/app"
+	"relay/internal/healthcheck"
 	"relay/internal/runtime/plan"
 )
 
 // ServiceHealthcheckLabel returns the canonical identity of a service's desired
 // healthcheck configuration, stamped as relay.healthcheck so a configuration
 // change replaces the running container even when its image and environment are
-// unchanged. An empty result (no healthcheck) omits the label, keeping an
-// unrelated service's label set byte-for-byte identical to the pre-healthcheck
-// shape and letting an existing unlabeled container remain converged.
+// unchanged. Header names are case-insensitive and order-insensitive, header
+// values affect the hash exactly, and nil/empty headers are equivalent. An
+// empty result (no healthcheck) omits the label, keeping an unrelated service's
+// label set byte-for-byte identical to the pre-healthcheck shape and letting an
+// existing unlabeled container remain converged.
 func ServiceHealthcheckLabel(hc *app.ServiceHealthcheck) string {
 	if hc == nil {
 		return ""
@@ -36,6 +39,9 @@ func ServiceHealthcheckLabel(hc *app.ServiceHealthcheck) string {
 		_, _ = h.Write([]byte(field))
 		_, _ = h.Write([]byte{0})
 	}
+	// No header contribution when no headers are configured keeps the historical
+	// identity unchanged.
+	healthcheck.WriteIdentity(h, hc.Headers)
 	return hex.EncodeToString(h.Sum(nil))[:serviceIdentityHashLen]
 }
 
@@ -56,8 +62,10 @@ func EffectiveServiceHealthcheck(
 // managed entrypoint service. The probe is an exec-form command using the same
 // node/python executable the service entrypoint runs with, so it relies on no
 // shell and no external tool inside the image. It performs one HTTP GET against
-// 127.0.0.1:<port><path> and exits 0 for a 2xx/3xx response, 1 otherwise
-// (connection error, timeout, 4xx/5xx).
+// 127.0.0.1:<port><path> and exits 0 only for a 2xx/3xx response read to a
+// complete body; a connection error, timeout, 4xx/5xx, or truncated/aborted
+// response exits 1. Configured headers are passed as one deterministic JSON
+// argument, never interpolated into the probe program.
 //
 // External `image` services never reach this path: the template parser rejects a
 // healthcheck on them, because Relay cannot assume any probe tooling in an image
@@ -75,6 +83,14 @@ func serviceHealthConfig(
 	}
 	if err := validateServiceHealthcheck(hc); err != nil {
 		return nil, err
+	}
+	headersArg := ""
+	if len(hc.Headers) > 0 {
+		encoded, err := healthcheck.ProbeHeadersJSON(hc.Headers)
+		if err != nil {
+			return nil, fmt.Errorf("healthcheck: %w", err)
+		}
+		headersArg = encoded
 	}
 	spec, err := lookup(runtimeName)
 	if err != nil {
@@ -97,6 +113,9 @@ func serviceHealthConfig(
 	default:
 		return nil, fmt.Errorf("healthcheck: unsupported runtime %q", runtimeName)
 	}
+	if headersArg != "" {
+		test = append(test, headersArg)
+	}
 	return &container.HealthConfig{
 		Test:        test,
 		Interval:    hc.Interval,
@@ -107,20 +126,20 @@ func serviceHealthConfig(
 }
 
 // nodeHealthcheckScript is invoked as
-// `node -e <script> <port> <path> <timeout-ms>`. It uses only Node's built-in
-// http module and never follows redirects, so the probe verdict is the status
-// of the exact response to the configured path. The source is embedded from
-// healthcheck.mjs, which is not part of the runtime module set shipped into an
-// image (see the node engine).
+// `node -e <script> <port> <path> <timeout-ms> [<headers-json>]`. It uses only
+// Node's built-in http module and never follows redirects, so the probe verdict
+// is the status of the exact response to the configured path. The source is
+// embedded from healthcheck.mjs, which is not part of the runtime module set
+// shipped into an image (see the node engine).
 //
 //go:embed node/healthcheck.mjs
 var nodeHealthcheckScript string
 
 // pythonHealthcheckScript is invoked as
-// `python -c <script> <port> <path> <timeout-seconds>`. It uses only the standard
-// library and does not follow redirects. The source is embedded from
-// healthcheck.py, which is not part of the runtime module set shipped into an
-// image (see the python engine).
+// `python -c <script> <port> <path> <timeout-seconds> [<headers-json>]`. It
+// uses only the standard library and does not follow redirects. The source is
+// embedded from healthcheck.py, which is not part of the runtime module set
+// shipped into an image (see the python engine).
 //
 //go:embed python/healthcheck.py
 var pythonHealthcheckScript string
@@ -153,6 +172,9 @@ func validateServiceHealthcheck(hc *app.ServiceHealthcheck) error {
 	}
 	if hc.StartPeriod < 0 || hc.StartPeriod > app.MaxServiceHealthcheckStartPeriod {
 		return fmt.Errorf("healthcheck: start_period %s is out of range", hc.StartPeriod)
+	}
+	if err := healthcheck.ValidateHeaders(hc.Headers); err != nil {
+		return fmt.Errorf("healthcheck: %w", err)
 	}
 	return nil
 }

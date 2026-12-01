@@ -440,12 +440,18 @@ func TestRegistryServiceEndpointsPartialInspectFailureReturnsVerifiedBatch(t *te
 // (no declared probe, or HOT_RELOAD) ignores stale relay.healthcheck labels and
 // Docker health entirely while still requiring running, ownership, the exact
 // committed marker, and the verified binding. A nil policy keeps the legacy
-// label-based gate byte-for-byte.
+// label-based gate byte-for-byte. A headers-only probe edit is a stale
+// identity like any other probe edit.
 func TestRegistryServiceEndpointsEffectiveProbePolicyGatesPublication(t *testing.T) {
 	current := ServiceHealthcheckLabel(healthcheckSpec())
 	staleSpec := healthcheckSpec()
 	staleSpec.Interval = 30 * time.Second
 	stale := ServiceHealthcheckLabel(staleSpec)
+	// A probe edit that changed ONLY the request headers: same probe fields,
+	// different identity.
+	headersStaleSpec := healthcheckSpec()
+	headersStaleSpec.Headers = map[string]string{"Host": "api.internal"}
+	headersStale := ServiceHealthcheckLabel(headersStaleSpec)
 
 	markers := []scriptedVolume{
 		committedMarkerVolume("alpha", "web", registryTestNodeID, 0, "c-ok", "gen-ok"),
@@ -456,6 +462,10 @@ func TestRegistryServiceEndpointsEffectiveProbePolicyGatesPublication(t *testing
 		committedMarkerVolume("alpha", "web", registryTestNodeID, 4, "c-other", "gen-other"),
 		committedMarkerVolume("alpha", "web", registryTestNodeID, 5, "c-exited", "gen-exited"),
 		committedMarkerVolume("alpha", "web", registryTestNodeID, 6, "c-bind", "gen-bind"),
+		// Created before a headers-only probe edit: same probe fields,
+		// different identity.
+		committedMarkerVolume("alpha", "web", registryTestNodeID, 7, "c-hdr-stale",
+			"gen-hdr-stale"),
 		committedMarkerVolume("hot", "web", registryTestNodeID, 0, "c-hot", "gen-hot"),
 	}
 	listed := []listedService{
@@ -489,6 +499,11 @@ func TestRegistryServiceEndpointsEffectiveProbePolicyGatesPublication(t *testing
 		{ID: "c-bind", App: "alpha", Service: "web", Replica: 6,
 			NodeID: registryTestNodeID, BindAddr: "127.0.0.1",
 			HC: current, Health: "healthy"},
+		// Healthy under a headers-only-edited probe identity: the policy's
+		// probe (no headers) does not match it.
+		{ID: "c-hdr-stale", App: "alpha", Service: "web", Replica: 7,
+			NodeID: registryTestNodeID, BindAddr: "127.0.0.1",
+			HC: headersStale, Health: "healthy"},
 		// HOT_RELOAD replica from a normal-mode era: stale label plus
 		// starting/Ready=false health. The effective policy for "hot" is nil,
 		// so none of that may gate it.
@@ -531,6 +546,11 @@ func TestRegistryServiceEndpointsEffectiveProbePolicyGatesPublication(t *testing
 		{method: http.MethodGet, path: "/containers/c-bind/json",
 			body: registryInspectJSON(
 				t, "c-bind", "running", "healthy", 8080, "10.0.0.9", "49205")},
+		// Only the legacy (nil-policy) pass inspects it: the explicit policy
+		// rejects the stale headers identity before inspecting.
+		{method: http.MethodGet, path: "/containers/c-hdr-stale/json",
+			body: registryInspectJSON(
+				t, "c-hdr-stale", "running", "healthy", 8080, "127.0.0.1", "49207")},
 	}
 	m := &Manager{
 		cli:    newScriptedDockerClient(t, routes...),
@@ -574,18 +594,20 @@ func TestRegistryServiceEndpointsEffectiveProbePolicyGatesPublication(t *testing
 	}
 
 	// A nil policy keeps the legacy label-based gate exactly: the stale-labeled
-	// healthy replica and the label-less (native-unhealthy) replica publish,
-	// while the starting labeled replica and the stale-labeled starting HOT_
-	// RELOAD replica are rejected by their own labels.
+	// healthy replica, the stale headers-labeled healthy replica, and the
+	// label-less (native-unhealthy) replica publish, while the starting labeled
+	// replica and the stale-labeled starting HOT_RELOAD replica are rejected by
+	// their own labels.
 	legacy, err := m.RegistryServiceEndpoints(
 		context.Background(), "127.0.0.1", nil)
 	if err != nil {
 		t.Fatalf("RegistryServiceEndpoints with a nil policy: %v", err)
 	}
 	if ids := endpointIDs(legacy); !slices.Equal(ids,
-		[]string{"c-ok", "c-stale", "c-unlabeled"}) {
-		t.Fatalf("legacy endpoints = %v, want [c-ok c-stale c-unlabeled] "+
-			"(the historical label-presence gate, unchanged)", ids)
+		[]string{"c-ok", "c-stale", "c-unlabeled", "c-hdr-stale"}) {
+		t.Fatalf("legacy endpoints = %v, want [c-ok c-stale c-unlabeled "+
+			"c-hdr-stale] (the historical label-presence gate, unchanged: the "+
+			"identity value never gates a nil policy)", ids)
 	}
 }
 

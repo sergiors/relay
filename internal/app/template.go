@@ -9,6 +9,8 @@ import (
 
 	"github.com/go-co-op/gocron/v2"
 	"gopkg.in/yaml.v3"
+
+	"relay/internal/healthcheck"
 )
 
 // DefaultTimeout is applied to a rule that omits an explicit timeout.
@@ -88,8 +90,9 @@ const (
 
 // ServiceHealthcheck is a service's optional Docker-native HTTP health probe.
 // After ParseTemplate every field carries its effective value: Path defaults to
-// "/", Interval/Timeout/StartPeriod are positive (StartPeriod may be zero), and
-// Retries is within [1, MaxServiceHealthcheckRetries].
+// "/", Interval/Timeout/StartPeriod are positive (StartPeriod may be zero),
+// Retries is within [1, MaxServiceHealthcheckRetries], and Headers is nil or a
+// validated map with an empty mapping normalized to nil.
 //
 // The probe is implemented with the runtime's own node/python executable, so it
 // is available only for a runtime-managed `entrypoint` service. An external
@@ -106,17 +109,63 @@ type ServiceHealthcheck struct {
 	// container is reported unhealthy.
 	Retries     int
 	StartPeriod time.Duration
+	// Headers are optional HTTP request headers sent with every probe. Names
+	// are matched case-insensitively and must be unique case-insensitively;
+	// values are sent verbatim. An omitted or empty map is equivalent to no
+	// headers.
+	Headers map[string]string
 }
 
 // rawServiceHealthcheck is the decoded `healthcheck` mapping. Durations stay
 // strings so an omitted duration is distinguishable from an explicit zero (and
 // so "0" is not silently accepted as a nanosecond value).
 type rawServiceHealthcheck struct {
-	Path        string `yaml:"path"`
-	Interval    string `yaml:"interval"`
-	Timeout     string `yaml:"timeout"`
-	Retries     any    `yaml:"retries"`
-	StartPeriod string `yaml:"start_period"`
+	Path        string                       `yaml:"path"`
+	Interval    string                       `yaml:"interval"`
+	Timeout     string                       `yaml:"timeout"`
+	Retries     any                          `yaml:"retries"`
+	StartPeriod string                       `yaml:"start_period"`
+	Headers     rawServiceHealthcheckHeaders `yaml:"headers"`
+}
+
+// rawServiceHealthcheckHeaders decodes the optional `headers` mapping strictly.
+// It accepts only a mapping of string header names to explicit string values,
+// so a null mapping, a null value, a nested mapping, a sequence, and a
+// boolean/number value all fail instead of being coerced.
+type rawServiceHealthcheckHeaders map[string]string
+
+// UnmarshalYAML decodes one `headers` mapping. YAML's default map decoding
+// would silently coerce scalar keys and values to strings (and a duplicate
+// exact key would overwrite an earlier one), so the node tree is inspected
+// directly. An omitted or empty mapping means no headers; every present value
+// must be an explicit YAML string.
+func (h *rawServiceHealthcheckHeaders) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf(
+			"headers must be a mapping of header names to string values")
+	}
+	headers := make(map[string]string, len(value.Content)/2)
+	seen := make(map[string]string, len(value.Content)/2)
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i]
+		val := value.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			return fmt.Errorf("headers: header names must be strings")
+		}
+		lower := strings.ToLower(key.Value)
+		if previous, ok := seen[lower]; ok {
+			return fmt.Errorf(
+				"headers: duplicate header name %q conflicts with %q "+
+					"(names are case-insensitive)", key.Value, previous)
+		}
+		seen[lower] = key.Value
+		if val.Kind != yaml.ScalarNode || val.Tag != "!!str" {
+			return fmt.Errorf("headers: value for header %q must be a string", key.Value)
+		}
+		headers[key.Value] = val.Value
+	}
+	*h = headers
+	return nil
 }
 
 // rawServiceHealthcheckFields is rawServiceHealthcheck without its strict
@@ -129,7 +178,7 @@ type rawServiceHealthcheckFields rawServiceHealthcheck
 // running with Relay's defaults, which is the opposite of what the template
 // asked for.
 var serviceHealthcheckKeys = []string{
-	"path", "interval", "timeout", "retries", "start_period",
+	"path", "interval", "timeout", "retries", "start_period", "headers",
 }
 
 // UnmarshalYAML decodes one `healthcheck` mapping strictly. yaml.v3 ignores
@@ -147,6 +196,16 @@ func (r *rawServiceHealthcheck) UnmarshalYAML(value *yaml.Node) error {
 			key := value.Content[i].Value
 			if !accepted[key] {
 				unknown = append(unknown, key)
+			}
+			// yaml.v3 treats a null node as an absent custom unmarshaler
+			// target, so reject a present-but-null headers mapping here
+			// instead of letting it resolve to the omitted value. ShortTag
+			// follows an alias to its anchor, closing the
+			// `headers: *nullAnchor` bypass.
+			if key == "headers" &&
+				value.Content[i+1].ShortTag() == "!!null" {
+				return fmt.Errorf(
+					"headers must be a mapping of header names to string values")
 			}
 		}
 		if len(unknown) > 0 {
@@ -1291,7 +1350,8 @@ func resolveServiceReplicas(raw any) (int, error) {
 // `healthcheck`. A nil raw value (omitted key) yields nil, preserving the
 // historical no-probe behavior exactly. Every present field is independently
 // optional and resolves to its default. Durations accept Go duration strings
-// (for example "10s", "1m", "500ms").
+// (for example "10s", "1m", "500ms"); headers use the shared HTTP header
+// validation and an empty mapping is normalized to nil.
 func resolveServiceHealthcheck(raw *rawServiceHealthcheck) (*ServiceHealthcheck, error) {
 	if raw == nil {
 		return nil, nil
@@ -1344,12 +1404,20 @@ func resolveServiceHealthcheck(raw *rawServiceHealthcheck) (*ServiceHealthcheck,
 		}
 		retries = n
 	}
+	if err := healthcheck.ValidateHeaders(raw.Headers); err != nil {
+		return nil, fmt.Errorf("healthcheck: %w", err)
+	}
+	headers := map[string]string(raw.Headers)
+	if len(headers) == 0 {
+		headers = nil
+	}
 	return &ServiceHealthcheck{
 		Path:        path,
 		Interval:    interval,
 		Timeout:     timeout,
 		Retries:     retries,
 		StartPeriod: startPeriod,
+		Headers:     headers,
 	}, nil
 }
 

@@ -121,6 +121,8 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+      headers:
+        Host: api.example.com
 ```
 
 All fields are optional:
@@ -134,16 +136,35 @@ All fields are optional:
   `interval`; an omitted timeout is capped at a shorter configured interval.
 - `retries` defaults to `3`. Accepted range `1`–`10`.
 - `start_period` defaults to `10s`. Accepted range `0s`–`10m`.
+- `headers` is an optional mapping of HTTP request header names to values. Names
+  are case-insensitive and must be unique regardless of case; values must be
+  explicit YAML strings, may be empty using `""`, and are sent exactly as
+  configured. CR, LF, NUL, and other unsupported control characters are
+  rejected. An omitted or empty mapping is equivalent to no headers; a null
+  mapping or a null header value is rejected. Header values are ordinary static
+  template configuration, not a secret-delivery mechanism, and must not contain
+  secrets. They are part of the container's Docker healthcheck configuration, so
+  anyone with Docker daemon access can read them through `docker inspect`; treat
+  that visibility as part of the trust boundary.
 
 The mapping is strict: any other key (for example a misspelled `interval`) is a
-template error that names the unknown key and the accepted ones, so a typo never
-silently falls back to Relay's defaults.
+template error that names the unknown key and the accepted ones, so a typo
+never silently falls back to Relay's defaults. Header names and values must be
+strings; nested mappings, sequences, booleans, numbers, and nulls are rejected.
 
-The probe performs one HTTP GET and treats a **2xx or 3xx** response as healthy.
-A connection error, timeout, `4xx`, or `5xx` response is unhealthy. Redirects are
-not followed. The probe runs inside the container with the runtime's own
-`node` or `python` executable — no shell, `curl`, or `wget` is assumed — using
-only standard-library HTTP support.
+The probe performs one HTTP GET and treats a **2xx or 3xx** response with a
+complete body as healthy. A connection error, timeout, `4xx`, `5xx`, or a
+truncated/aborted response body is unhealthy: the probe reads the whole
+response, so a success status alone does not guarantee a successful exchange.
+Redirects are not followed. The probe runs inside the container with the
+runtime's own `node` or `python` executable — no shell, `curl`, or `wget` is
+assumed — using only standard-library HTTP support. A configured `Host` header
+changes only the HTTP `Host` field: the probe still connects to `127.0.0.1`,
+and the header does not change DNS resolution, routing, or the service's routing
+hostname. Relay does not derive or override a routing hostname from probe
+headers. Probe failures write at most one short, fixed message to stderr,
+without configured header values, the response body, or server-provided text;
+a successful probe writes nothing.
 
 Health checks are supported only for `entrypoint` services. An `image` service
 that declares `healthcheck` is rejected at template parse time: Relay cannot

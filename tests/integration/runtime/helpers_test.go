@@ -73,6 +73,9 @@ const (
 	labelRuntime     = "relay.runtime"
 	labelDependency  = "relay.dependency"
 
+	labelHealthcheck        = "relay.healthcheck"
+	labelHealthcheckAttempt = "relay.healthcheck_attempt"
+
 	labelProvenanceRuntime     = "relay.provenance.runtime"
 	labelProvenanceSourceImage = "relay.provenance.source_image"
 	labelProvenanceDigest      = "relay.provenance.digest"

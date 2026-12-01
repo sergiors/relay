@@ -76,6 +76,8 @@ services: # persistent long-running containers
     healthcheck: # optional, entrypoint services only
       path: /health
       interval: 10s
+      headers: # optional HTTP request headers for the probe
+        X-Healthcheck: relay
   - name: cache
     image: nginxinc/nginx-unprivileged:1.27-alpine
     ephemeral: [/run, /var/cache/nginx] # optional additional disk-backed volumes

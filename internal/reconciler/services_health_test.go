@@ -561,6 +561,48 @@ func TestReconcileProbeOnlyEditReplacesConvergedContainer(t *testing.T) {
 	}
 }
 
+// A HEADERS-ONLY probe edit is a probe edit like any other: the converged
+// container carries the old identity, so the pass replaces it with one created
+// under the new headers — start before stop, old generation gone — even
+// though the image fingerprint deliberately did not change.
+func TestReconcileHeadersOnlyProbeEditReplacesConvergedContainer(t *testing.T) {
+	f := newFakeDocker()
+	oldHC := testServiceHealthcheck(time.Second)
+	seedConvergedHealthService(f, "gen-1", "fn", "service.js", "img-1",
+		80, 0, oldHC, container.Healthy, 1)
+
+	changed := testServiceHealthcheck(time.Second)
+	changed.Headers = map[string]string{
+		"Host": "api.internal", "X-Trace-Id": "trace-42",
+	}
+	tmpl := serviceTemplate("nodejs24.x", app.Service{
+		Name: "service.js", Entrypoint: "service.js", Port: 80, Replicas: 1,
+		Healthcheck: changed,
+	})
+	c := NewServiceReconciler(f, nil, testutil.DiscardLogger(), testReconcileTimeout)
+
+	result := healthApply(t, c, "fn", tmpl, "img-1")
+
+	if !result.Changed || result.Pending() {
+		t.Fatalf("result = %+v, want a terminal changed pass", result)
+	}
+	replacement := f.lastStartedFor("fn", "service.js")
+	if replacement == nil || replacement.id == "gen-1" {
+		t.Fatalf("replacement = %+v, want a new container for the new headers", replacement)
+	}
+	if replacement.healthcheck != runtime.ServiceHealthcheckLabel(changed) {
+		t.Fatalf("probe identity = %q, want the headers-bearing identity",
+			replacement.healthcheck)
+	}
+	if start, stop := f.indexOfEvent("start:0"), f.indexOfEvent("stop:gen-1"); start < 0 ||
+		stop < 0 || start > stop {
+		t.Fatalf("order = %v, want start before stop", f.order())
+	}
+	if _, ok := f.containerByID("gen-1"); ok {
+		t.Fatal("the old-probe generation survived a headers-only edit")
+	}
+}
+
 // An ACTIVE replica that later turns unhealthy is never replaced for health
 // alone: the committed marker keeps it authoritative and the pass ends as a
 // terminal no-op — no start, no stop, no new marker.
@@ -1170,6 +1212,41 @@ func TestReconcileHotReloadKeepsHealthLabeledContainerInPlace(t *testing.T) {
 			t.Fatalf("events = %v, want none: the health-labeled container stays in place", events)
 		}
 	})
+
+	t.Run("headers-only probe edit does not churn a source-mounted container",
+		func(t *testing.T) {
+			f := newRestartFakeDocker()
+			f.setMountIdentity("service.js", "fp1")
+			seedLive(f, "fp1")
+			withHeaders := testServiceHealthcheck(time.Second)
+			withHeaders.Headers = map[string]string{
+				"Host": "api.internal", "X-Trace-Id": "trace-42",
+			}
+			headersTmpl := serviceTemplate("nodejs24.x", app.Service{
+				Name: "service.js", Entrypoint: "service.js", Port: 80, Replicas: 1,
+				Healthcheck: withHeaders,
+			})
+			c := NewServiceReconciler(f, nil, testutil.DiscardLogger(), testReconcileTimeout)
+
+			result := healthApply(t, c, "fn", headersTmpl, "img-1")
+
+			if result.Changed || result.Pending() {
+				t.Fatalf("result = %+v, want an unchanged terminal pass: HOT_RELOAD "+
+					"bypasses Relay probes, headers included", result)
+			}
+			if events := f.order(); len(events) != 0 {
+				t.Fatalf("events = %v, want none (a headers-only edit never churns a "+
+					"source-mounted container)", events)
+			}
+			if got := f.restartCount(); got != 0 {
+				t.Fatalf("restarts = %d, want 0", got)
+			}
+			ctr, ok := f.containerByID("live-1")
+			if !ok || ctr.state != container.StateRunning {
+				t.Fatalf("live-1 = (%+v, %v), want the same container still running",
+					ctr, ok)
+			}
+		})
 
 	t.Run("control: without the label an unready container still gates", func(t *testing.T) {
 		f := newRestartFakeDocker()
