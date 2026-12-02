@@ -474,6 +474,15 @@ type servicePass struct {
 	pending    bool
 	started    int
 	restarted  int
+	// committed counts durable promotions written in this pass: a successful
+	// commitServiceState marker write for a validated candidate, an adopted
+	// healthy candidate, or an in-place source reload. It is a transition
+	// counter like started/restarted/stopped, not a final-state count: it only
+	// counts writes that actually succeeded in this pass, so a marker write
+	// failure, a no-op verification, or a worker that loaded the marker at
+	// startup contributes nothing. A seam without a durable marker store never
+	// increments it because no committed marker exists to report.
+	committed int
 	// nextObservationAt is the earliest SOFT re-observation wake (a poll hint
 	// derived from the polling cadence), startupDeadline is the earliest DURABLE
 	// terminal startup deadline (anchored at the instant Docker started the
@@ -1418,6 +1427,30 @@ func reconcileWithObserver(
 				App: fnName, ContainerID: id,
 			})
 		}
+		// logCandidateCreated reports a container the backend accepted as this
+		// pass's replacement attempt. It is a Debug observation: the runtime's
+		// own "Service: started; awaiting health" line is the operator-facing
+		// creation event, while this one adds the generation and durable attempt
+		// an operator correlates the later readiness/commitment events with.
+		// Recovery or an unchanged pass never reaches it, so it cannot duplicate
+		// a transition this pass did not issue.
+		logCandidateCreated := func(id string, slot, attempt int) {
+			if id == "" {
+				return
+			}
+			attrs := []any{
+				"app", fnName,
+				"service", name,
+				"replica", slot,
+				"container", id,
+				"generation", desiredGeneration,
+				"outcome", "pending",
+			}
+			if effectiveHealthcheck != nil {
+				attrs = append(attrs, "attempt", attempt)
+			}
+			log.Debug("Service: candidate created", attrs...)
+		}
 		// handlePendingStart classifies a StartService ErrServicePending result. A
 		// health-gated container that already exited/unhealthy enters the SAME hard
 		// bounded-retry lifecycle as an observed failure, and its durable failure
@@ -1710,6 +1743,9 @@ func reconcileWithObserver(
 					return false
 				}
 				olds = removeServiceContainers(olds, victims)
+				log.Debug("Service: retired superseded candidates",
+					"app", fnName, "service", name, "replica", slot,
+					"count", stopped, "outcome", "retired")
 				return true
 			}
 			// deferSuperseded schedules the same set for the pass-end deferred
@@ -2029,6 +2065,7 @@ func reconcileWithObserver(
 				startedID, err := docker.StartService(postCtx, newSpec(nextAttempt), slot)
 				if err != nil {
 					if errors.Is(err, ErrServicePending) {
+						logCandidateCreated(startedID, slot, nextAttempt)
 						handlePendingStart(slot, startedID, nextAttempt, failed)
 						deferSuperseded()
 						continue
@@ -2043,6 +2080,7 @@ func reconcileWithObserver(
 					deferSuperseded()
 					continue
 				}
+				logCandidateCreated(startedID, slot, nextAttempt)
 				if effectiveHealthcheck != nil {
 					if superseded() {
 						pass.superseded = true
@@ -2269,6 +2307,7 @@ func reconcileWithObserver(
 			startedID, err := docker.StartService(postCtx, newSpec(attempt), slot)
 			if err != nil {
 				if errors.Is(err, ErrServicePending) {
+					logCandidateCreated(startedID, slot, attempt)
 					handlePendingStart(slot, startedID, attempt, nil)
 					deferSuperseded()
 					continue
@@ -2288,6 +2327,7 @@ func reconcileWithObserver(
 				deferSuperseded()
 				continue
 			}
+			logCandidateCreated(startedID, slot, attempt)
 			if effectiveHealthcheck != nil {
 				if superseded() {
 					pass.superseded = true
@@ -2503,6 +2543,23 @@ func reconcileWithObserver(
 						}
 					}
 				}
+				if intent.healthcheck != nil {
+					// Readiness is reported separately from commitment: the
+					// candidate passed the final revalidation and its durable
+					// attempt record, but the promotion event below is emitted
+					// only after the committed marker write succeeds. A commit
+					// failure therefore leaves this observation without ever
+					// claiming a promotion.
+					log.Debug("Service: candidate ready",
+						"app", fnName,
+						"service", intent.name,
+						"replica", intent.replica,
+						"container", intent.id,
+						"generation", intent.generation,
+						"attempt", intent.attempt,
+						"outcome", "ready",
+					)
+				}
 				if stateTracker != nil && stateTracker.stateStore != nil {
 					if err := stateTracker.commitServiceState(
 						ctx, fnName, intent.name, intent.replica,
@@ -2520,6 +2577,24 @@ func reconcileWithObserver(
 						if intent.healthcheck != nil {
 							addHealthCandidate(&pass, fnName, intent.id)
 						}
+					} else {
+						// The durable marker is written: this is the promotion.
+						// Later old-generation cleanup is a separate event, and a
+						// loaded marker or an already-committed active replica
+						// never reaches this branch.
+						pass.committed++
+						attrs := []any{
+							"app", fnName,
+							"service", intent.name,
+							"replica", intent.replica,
+							"container", intent.id,
+							"generation", intent.generation,
+							"outcome", "committed",
+						}
+						if intent.healthcheck != nil {
+							attrs = append(attrs, "attempt", intent.attempt)
+						}
+						log.Info("Service: candidate committed", attrs...)
 					}
 				}
 				continue
@@ -2583,6 +2658,11 @@ func reconcileWithObserver(
 		pass.stoppedKnown = pass.stoppedKnown && known
 		if err != nil {
 			fail(fmt.Errorf("service stale: %w", err))
+		} else {
+			// Cleanup of obsolete generations is reported separately from the
+			// durable commitment that made them safe to retire.
+			log.Debug("Service: stopped stale generations",
+				"app", fnName, "count", stopped, "outcome", "stopped")
 		}
 	}
 
@@ -2678,6 +2758,10 @@ func cleanupProvisional(
 			log.Warn("Service: remove provisional replacement failed",
 				"app", fnName, "service", name, "count", len(provisional), "error", err)
 		}
+	} else {
+		log.Debug("Service: removed provisional replacements",
+			"app", fnName, "service", name,
+			"count", len(provisional), "outcome", "removed")
 	}
 }
 
@@ -4542,6 +4626,22 @@ func NewServiceReconciler(
 // instead of a plain changed outcome, because a newer desired state owns the
 // remaining convergence.
 //
+// Candidate lifecycle events are separate from the per-pass summary so an
+// operator can follow one replica: "Service: candidate created" (Debug, the
+// backend accepted this pass's replacement attempt), "Service: candidate ready"
+// (Debug, the final revalidation passed with the durable attempt recorded),
+// "Service: candidate committed" (Info, emitted only after the committed marker
+// write succeeded), and "Service: retired superseded candidates" or
+// "Service: removed provisional replacements" (Debug, cleanup). An
+// already-committed active replica, or a worker that loaded the committed
+// marker at startup, emits no duplicate promotion event on later observation or
+// no-op passes. The pass summary's started/restarted/stopped/committed
+// attributes are TRANSITION counters for work THIS pass validated or durably
+// committed; services, replicas, and the pending candidates attribute are
+// final-state counts. An adopted healthy candidate therefore reports
+// committed=1 with started=0 — possibly on an otherwise-unchanged pass, which
+// still logs its promotion at Info.
+//
 // ctx is the LIFECYCLE context, NOT a pre-bounded pass budget: Reconcile
 // derives its own fresh per-operation bounds from it and the injected
 // reconcileTimeout, so a caller must pass a lifecycle-rooted context (not a
@@ -4597,6 +4697,7 @@ func (c *ServiceReconciler) ApplyResult(
 			"replicas", replicas,
 			"started", pass.started,
 			"restarted", pass.restarted,
+			"committed", pass.committed,
 			"duration", duration,
 			"outcome", "pending",
 		}
@@ -4639,6 +4740,7 @@ func (c *ServiceReconciler) ApplyResult(
 				"replicas", replicas,
 				"started", pass.started,
 				"restarted", pass.restarted,
+				"committed", pass.committed,
 				"duration", duration,
 				"outcome", "cancelled",
 				"error", err,
@@ -4660,6 +4762,7 @@ func (c *ServiceReconciler) ApplyResult(
 			"replicas", replicas,
 			"started", pass.started,
 			"restarted", pass.restarted,
+			"committed", pass.committed,
 			"superseded", pass.superseded,
 			"duration", duration,
 			"outcome", "error",
@@ -4691,6 +4794,7 @@ func (c *ServiceReconciler) ApplyResult(
 			"started", pass.started,
 			"restarted", pass.restarted,
 			"stopped", pass.stopped,
+			"committed", pass.committed,
 			"duration", duration,
 			"outcome", "superseded",
 		)
@@ -4706,6 +4810,7 @@ func (c *ServiceReconciler) ApplyResult(
 			"started", pass.started,
 			"restarted", pass.restarted,
 			"stopped", pass.stopped,
+			"committed", pass.committed,
 			"duration", duration,
 			"outcome", "changed",
 		)
@@ -4715,6 +4820,7 @@ func (c *ServiceReconciler) ApplyResult(
 		"app", fnName,
 		"services", len(tmpl.Services),
 		"replicas", replicas,
+		"committed", pass.committed,
 		"duration", duration,
 		"outcome", "unchanged",
 	)

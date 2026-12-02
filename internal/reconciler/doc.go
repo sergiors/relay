@@ -191,10 +191,17 @@
 // PostgreSQL, and never drives matching or builds. A service with no healthcheck
 // keeps the historical running-is-converged and notify-only pending behavior.
 // The operator-facing pass summary distinguishes creation from convergence:
-// started/restarted count VALIDATED, COMMIT-BOUND container transitions, while a
-// candidate that the backend merely created and that is still awaiting health is
-// reported by the runtime's own start log line and by the pending summary's
-// candidate count, not as a started replica.
+// started/restarted/stopped/committed count VALIDATED, COMMIT-BOUND container
+// transitions of one pass, while services/replicas (and a pending pass's
+// candidates) are final-state counts, so adopting an already-healthy candidate
+// can report committed=1 with started=0. A candidate that the backend merely
+// created and that is still awaiting health is reported by the runtime's own
+// start log line and by the pending summary's candidate count, not as a started
+// replica. Per-replica lifecycle events name the phase explicitly: candidate
+// created and candidate ready are observations, candidate committed is emitted
+// only after the durable marker write succeeds, cleanup is reported when
+// superseded or provisional containers are removed, and the pass summary's
+// changed/unchanged/pending/error outcome is the terminal convergence line.
 //
 // Startup recovery of service convergence relies on the worker's unconditional
 // startup service enqueue plus the Docker daemon's surviving containers. The
