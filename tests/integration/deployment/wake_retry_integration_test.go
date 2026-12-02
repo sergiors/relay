@@ -5,6 +5,7 @@ package deployment_test
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -79,17 +80,39 @@ func TestNormalWakeOnlyChecksUnchangedGeneration(t *testing.T) {
 		func(n state.DeploymentNodeProgress) bool {
 			return n.Incarnation > baseline.Incarnation
 		})
+	if forced.AppliedGeneration != 1 {
+		t.Fatalf("forced claim = %+v, want generation 1 still applied", forced)
+	}
+	// The claim above is intentionally observed mid-attempt: its incarnation is
+	// allocated before any Git work and the retry cadence can already be running
+	// the next attempt. The failure log is emitted only after
+	// RecordDeploymentNodeFailure commits, so it is the terminal barrier.
 	waitLog(t, env, "materialization failed; retaining active generation")
-	if forced.Phase != state.DeploymentNodeFailed || forced.AppliedGeneration != 1 {
-		t.Fatalf("forced node = %+v, want a failed attempt that keeps generation 1 applied",
-			forced)
+	failed := readDeploymentNode(t, env)
+	if failed.Incarnation <= baseline.Incarnation {
+		t.Fatalf("failed attempt node = %+v, want an incarnation past baseline %d",
+			failed, baseline.Incarnation)
+	}
+	if failed.Generation != 1 || failed.AppliedGeneration != 1 ||
+		!strings.EqualFold(failed.AppliedCommit, commitOne) {
+		t.Fatalf("failed attempt node = %+v, want generation 1 still applied",
+			failed)
 	}
 	// ...and arms the short retry cadence: the next claims below can only
 	// come from retry ticks re-driving that failure while poll and drift stay
 	// an hour away.
-	waitDeploymentNode(t, env, "retry cadence re-driving the forced failure",
+	retry := waitDeploymentNode(t, env, "retry cadence re-driving the forced failure",
 		func(n state.DeploymentNodeProgress) bool {
-			return n.Incarnation > forced.Incarnation
+			return n.Incarnation > failed.Incarnation &&
+				n.AppliedGeneration == 1
+		})
+	if !strings.EqualFold(retry.AppliedCommit, commitOne) {
+		t.Fatalf("retry node = %+v, want generation 1 still applied", retry)
+	}
+	testutil.WaitFor(t, 5*time.Second, "retry cadence reporting another failed attempt",
+		func() bool {
+			return logOccurrences(env.log,
+				"materialization failed; retaining active generation") >= 2
 		})
 
 	cancel()
@@ -97,6 +120,11 @@ func TestNormalWakeOnlyChecksUnchangedGeneration(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("coordinator loop did not stop after cancellation")
+	}
+	final := readDeploymentNode(t, env)
+	if final.Generation != 1 || final.AppliedGeneration != 1 ||
+		!strings.EqualFold(final.AppliedCommit, commitOne) {
+		t.Fatalf("final node = %+v, want generation 1 still applied", final)
 	}
 }
 
@@ -268,15 +296,17 @@ func TestFailedDesiredReadIsPendingRetryWork(t *testing.T) {
 	cfg.PollInterval = time.Hour
 	cfg.RetryInterval = 40 * time.Millisecond
 	cfg.DriftInterval = time.Hour
+	// Closing the handle BEFORE the loop starts makes every desired-row read
+	// fail deterministically: the loop's first pass cannot race a still-open
+	// handle and succeed.
+	if err := env.st.Close(); err != nil {
+		t.Fatalf("close state: %v", err)
+	}
 	c := deployment.New(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := c.Start(ctx, nil, nil)
 
-	// Closing the handle makes every desired-row read fail: the loop's first
-	// pass reports it once...
-	if err := env.st.Close(); err != nil {
-		t.Fatalf("close state: %v", err)
-	}
+	// The loop's first pass reports the failing read once...
 	waitLog(t, env, "read desired revision failed")
 	// ...and only an armed retry cadence can produce the further report: poll
 	// and drift are an hour away, and an idle coordinator has nothing else to

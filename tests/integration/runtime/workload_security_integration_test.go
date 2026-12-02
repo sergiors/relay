@@ -9,13 +9,15 @@ package runtime_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
 	"relay/internal/app"
@@ -60,6 +62,7 @@ func TestIntegrationServiceControlNetworkRejected(t *testing.T) {
 	defer cancel()
 
 	networkName := uniqueControlNetwork(t, ctx, cli)
+	isolateAppServiceContainers(t, ctx, cli, "ctl-svc")
 	t.Cleanup(func() {
 		cc, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer ccancel()
@@ -112,6 +115,7 @@ CMD []
 	}
 
 	m, _ := newManager(t)
+	isolateAppServiceContainers(t, ctx, cli, "declared-volume")
 	_, err = m.StartService(ctx, ServiceSpec{
 		App: "declared-volume", Name: "external", SourceRef: image,
 		Image: image, Port: 8080,
@@ -159,10 +163,8 @@ CMD ["sh", "-c", "printf volume-ok > /run/cache/relay-proof || exit 21; test \"$
 		t.Fatalf("fixture image Config.Volumes = %v, want /run/cache", imageInfo.Config.Volumes)
 	}
 
-	// Snapshot after the image build so the delta is specifically attributable
-	// to creating the service container, not build-side effects.
-	volumesBefore := dockerVolumeNames(t, ctx, cli)
 	m, _ := newManager(t)
+	isolateAppServiceContainers(t, ctx, cli, "svc-volume-ephemeral")
 	t.Cleanup(func() {
 		cc, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer ccancel()
@@ -189,6 +191,16 @@ CMD ["sh", "-c", "printf volume-ok > /run/cache/relay-proof || exit 21; test \"$
 	if len(insp.Container.HostConfig.Tmpfs) != 0 {
 		t.Errorf("HostConfig.Tmpfs = %v, want none", insp.Container.HostConfig.Tmpfs)
 	}
+	// HostConfig.Mounts is the requested configuration. The runtime mounts below
+	// would also show Docker's implicit mount for the image VOLUME, so only this
+	// proves Relay's Ephemeral entry was actually passed through.
+	cacheVolume, ok := mountAt(insp.Container.HostConfig.Mounts, "/run/cache")
+	if !ok || cacheVolume.Type != mount.TypeVolume || cacheVolume.Source != "" ||
+		cacheVolume.ReadOnly || cacheVolume.VolumeOptions != nil {
+		t.Errorf("HostConfig.Mounts at /run/cache = %+v (present=%v), want an "+
+			"anonymous writable volume without options", cacheVolume, ok)
+	}
+	assertBaselineTmpVolume(t, insp.Container.HostConfig.Mounts)
 	if insp.Container.Config == nil || insp.Container.Config.User != "10001:10001" {
 		t.Errorf("container user = %v, want image's non-root 10001:10001", insp.Container.Config)
 	}
@@ -212,36 +224,32 @@ CMD ["sh", "-c", "printf volume-ok > /run/cache/relay-proof || exit 21; test \"$
 	}
 
 	var logs string
+	var logErr error
 	if !pollUntil(ctx, 30*time.Second, func() bool {
-		rc, logErr := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
-		if logErr != nil {
-			t.Fatalf("read service logs: %v", logErr)
+		rc, err := cli.ContainerLogs(ctx, id, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
+		if err != nil {
+			logErr = err
+			return false
 		}
 		var buf bytes.Buffer
-		_, _ = io.Copy(&buf, rc)
-		_ = rc.Close()
+		_, copyErr := io.Copy(&buf, rc)
+		closeErr := rc.Close()
 		logs = buf.String()
+		if copyErr != nil || closeErr != nil {
+			logErr = errors.Join(copyErr, closeErr)
+			return false
+		}
 		return strings.Contains(logs, "VOLUME_WRITE_OK_ROOTFS_READONLY") || strings.Contains(logs, "ROOTFS_WRITABLE")
 	}) {
+		if logErr != nil {
+			t.Fatalf("read service logs: %v; last logs:\n%s", logErr, logs)
+		}
 		t.Fatalf("service did not report volume write/rootfs checks; logs:\n%s", logs)
 	}
 	if !strings.Contains(logs, "VOLUME_WRITE_OK_ROOTFS_READONLY") {
 		t.Errorf("service did not prove a writable ephemeral volume plus unwritable rootfs; logs:\n%s", logs)
 	}
 	t.Logf("non-root service write checks passed; logs=%q", logs)
-
-	volumesAfter := dockerVolumeNames(t, ctx, cli)
-	var createdVolumes []string
-	for name := range volumesAfter {
-		if _, existed := volumesBefore[name]; !existed {
-			createdVolumes = append(createdVolumes, name)
-		}
-	}
-	sort.Strings(createdVolumes)
-	t.Logf("Docker volume inventory around service create: before=%d after=%d newly-created=%v", len(volumesBefore), len(volumesAfter), createdVolumes)
-	if len(createdVolumes) != 2 {
-		t.Errorf("Docker volume inventory gained %v after service create, want exactly the /tmp and /run/cache anonymous volumes", createdVolumes)
-	}
 
 	// Volume independence: a second replica of the same image and the same
 	// ephemeral set must receive its OWN anonymous volumes rather than share
@@ -275,16 +283,19 @@ CMD ["sh", "-c", "printf volume-ok > /run/cache/relay-proof || exit 21; test \"$
 				"first replica", name2, destination)
 		}
 	}
-	volumesAfterReplica2 := dockerVolumeNames(t, ctx, cli)
-	gainedAfterReplica2 := 0
-	for name := range volumesAfterReplica2 {
-		if _, existed := volumesBefore[name]; !existed {
-			gainedAfterReplica2++
+	if len(replica2Volumes) != 2 {
+		t.Errorf("second replica volume mounts = %v, want exactly /tmp and /run/cache",
+			replica2Volumes)
+	}
+	allVolumeNames := make(map[string]struct{}, len(volumeNames)+len(replica2Volumes))
+	for _, volumes := range []map[string]string{volumeNames, replica2Volumes} {
+		for _, name := range volumes {
+			allVolumeNames[name] = struct{}{}
 		}
 	}
-	if gainedAfterReplica2 != 4 {
-		t.Errorf("volume inventory gained %d volumes after two replicas, want 4 "+
-			"(an independent /tmp and /run/cache pair per replica)", gainedAfterReplica2)
+	if len(allVolumeNames) != len(volumeNames)+len(replica2Volumes) {
+		t.Errorf("replica volume names = %v, want every replica to have its own "+
+			"/tmp and /run/cache volumes", allVolumeNames)
 	}
 
 	// Explicit removal must reclaim the anonymous volumes of BOTH replicas, not
@@ -293,27 +304,20 @@ CMD ["sh", "-c", "printf volume-ok > /run/cache/relay-proof || exit 21; test \"$
 	if _, err := m.RemoveAppServiceContainers(ctx, "svc-volume-ephemeral"); err != nil {
 		t.Fatalf("remove service containers: %v", err)
 	}
-	volumesRemoved := dockerVolumeNames(t, ctx, cli)
 	for _, volumes := range []map[string]string{volumeNames, replica2Volumes} {
 		for destination, name := range volumes {
-			if _, exists := volumesRemoved[name]; exists {
-				t.Errorf("anonymous volume %q at %s still exists after explicit service removal", name, destination)
+			_, err := cli.VolumeInspect(ctx, name, client.VolumeInspectOptions{})
+			switch {
+			case cerrdefs.IsNotFound(err):
+			case err != nil:
+				t.Errorf("inspect anonymous volume %q at %s after explicit service removal: %v",
+					name, destination, err)
+			default:
+				t.Errorf("anonymous volume %q at %s still exists after explicit service removal",
+					name, destination)
 			}
 		}
 	}
-}
-
-func dockerVolumeNames(t *testing.T, ctx context.Context, cli *client.Client) map[string]struct{} {
-	t.Helper()
-	listed, err := cli.VolumeList(ctx, client.VolumeListOptions{})
-	if err != nil {
-		t.Fatalf("list Docker volumes: %v", err)
-	}
-	names := make(map[string]struct{}, len(listed.Items))
-	for _, item := range listed.Items {
-		names[item.Name] = struct{}{}
-	}
-	return names
 }
 
 // TestIntegrationExecutionControlNetworkRejected proves the shared execution
@@ -479,15 +483,20 @@ CMD ["sh", "-c", "dd if=/dev/zero of=/tmp/big bs=1048576 count=256 2>&1 || exit 
 	waitForContainerRunning(t, ctx, cli, id)
 
 	var logs string
+	var logErr error
 	if !pollUntil(ctx, 2*time.Minute, func() bool {
-		stdout, stderr, logErr := fetchAppLogs(ctx, cli, id)
-		if logErr != nil {
+		stdout, stderr, err := fetchAppLogs(ctx, cli, id)
+		if err != nil {
+			logErr = err
 			return false
 		}
 		logs = stdout + stderr
 		return strings.Contains(logs, "TMP256_OK") ||
 			strings.Contains(logs, "SIZE_MISMATCH")
 	}) {
+		if logErr != nil {
+			t.Fatalf("read 256 MiB /tmp write logs: %v; last logs:\n%s", logErr, logs)
+		}
 		t.Fatalf("container did not report the 256 MiB /tmp write; logs:\n%s", logs)
 	}
 	if !strings.Contains(logs, "TMP256_OK size=268435456") {
