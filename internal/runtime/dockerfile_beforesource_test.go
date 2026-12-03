@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"io/fs"
+	"strings"
 	"testing"
 
 	"relay/internal/runtime/plan"
@@ -95,5 +96,81 @@ ENTRYPOINT ["python", "-u", "/relay/bootstrap.py"]
 `
 	if got := mustRenderDockerfileWithSource(t, p, false); got != want {
 		t.Errorf("source-mounted dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+// TestRenderDockerfileBakedRejectsBeforeSourceInsideSourceCopy pins the guard a
+// baked image needs: a BeforeSource file whose destination the later whole-tree
+// source COPY would overwrite is rejected. The comparison is POSIX and
+// component-aware, so a sibling such as /app2 stays a sibling of /app, not a
+// child, and a generated file outside WorkDir remains valid.
+func TestRenderDockerfileBakedRejectsBeforeSourceInsideSourceCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		workDir string
+		path    string
+		wantErr string
+	}{
+		{name: "at source root", workDir: "/app", path: "/app/package.json", wantErr: "overwritten by the source COPY"},
+		{name: "file is source root", workDir: "/app", path: "/app", wantErr: "overwritten by the source COPY"},
+		{name: "under source root", workDir: "/app", path: "/app/relay/config.json", wantErr: "overwritten by the source COPY"},
+		{name: "root source copy", workDir: "", path: "/relay/bootstrap.py", wantErr: "overwritten by the source COPY"},
+		{name: "trailing separator workdir", workDir: "/app/", path: "/app/package.json", wantErr: "overwritten by the source COPY"},
+		{name: "sibling boundary", workDir: "/app", path: "/app2/bootstrap.py"},
+		{name: "prefix boundary", workDir: "/app", path: "/application/x"},
+		{name: "outside workdir", workDir: "/app", path: "/relay/otel/package.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := plan.BuildPlan{
+				BaseImage: "example:1",
+				WorkDir:   tc.workDir,
+				Files: []plan.File{{
+					Path:         tc.path,
+					Content:      []byte("{}"),
+					BeforeSource: true,
+				}},
+			}
+
+			df, err := renderDockerfile(p)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("renderDockerfile = (%q, %v), want error containing %q", df, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("renderDockerfile: %v", err)
+			}
+			if !strings.Contains(df, "COPY "+strings.TrimPrefix(tc.path, "/")) {
+				t.Errorf("rendered dockerfile missing the accepted BeforeSource COPY:\n%s", df)
+			}
+		})
+	}
+}
+
+// TestRenderDockerfileSourceMountedAllowsBeforeSourceInsideWorkDir pins the
+// guard's scope: a source-mounted plan has no source COPY, so a BeforeSource
+// destination under WorkDir cannot be overwritten and the historical order must
+// render unchanged.
+func TestRenderDockerfileSourceMountedAllowsBeforeSourceInsideWorkDir(t *testing.T) {
+	p := plan.BuildPlan{
+		BaseImage: "example:1",
+		WorkDir:   "/app",
+		Files: []plan.File{
+			{Path: "/app/package.json", Content: []byte("{}"), BeforeSource: true},
+			{Path: "/relay/bootstrap.py", Content: []byte("x")},
+		},
+	}
+
+	want := `FROM example:1
+WORKDIR /app
+COPY app/package.json /app/
+COPY relay/bootstrap.py /relay/
+`
+	if got := mustRenderDockerfileWithSource(t, p, false); got != want {
+		t.Errorf("source-mounted dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+	if _, err := renderDockerfile(p); err == nil {
+		t.Fatal("baked render must reject the same destination the source COPY would overwrite")
 	}
 }

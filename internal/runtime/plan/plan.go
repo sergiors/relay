@@ -77,8 +77,10 @@ type File struct {
 	// source COPY. Only a file the engine reads during a source-independent
 	// build step (e.g. the Node private OTel manifest and lock consumed by its
 	// managed install) belongs here, so a source-only edit does not re-stage
-	// that file in a later layer. It is ignored for a source-mounted plan,
-	// which has no source COPY and emits every file in plan order.
+	// that file in a later layer. A baked plan must place it outside WorkDir:
+	// the source COPY into WorkDir could otherwise overwrite it. It is ignored
+	// for a source-mounted plan, which has no source COPY and emits every file
+	// in plan order.
 	BeforeSource bool
 }
 
