@@ -23,6 +23,13 @@ func renderDockerfile(p plan.BuildPlan) (string, error) {
 // are emitted exactly as before. The build context still holds the same
 // immutable snapshot the fingerprint was derived from, so the tag and the
 // mounted tree cannot describe different bytes.
+//
+// A baked image emits the source-independent work first (runtime tools, user
+// setup, BeforeSource files, and BeforeSourceInstall commands), then the app
+// source, then the source-dependent files and Install commands. Only a
+// source-only edit invalidates the source and later layers; the earlier layers
+// stay cached. A source-mounted image has no source COPY, so it keeps the
+// historical file/tool/install/user order byte-for-byte.
 func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, error) {
 	// Validate the generated file list once and use the SAME relative paths the
 	// stager writes, so a rendered COPY can never name a path the stager would
@@ -43,37 +50,61 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		fmt.Fprintf(&b, "WORKDIR %s\n", p.WorkDir)
 	}
 
+	// Each file's absolute Path is mirrored into the context at its validated
+	// relative path, so COPY names that same relative path and writes it into
+	// the file's parent directory in the image.
+	renderPlanFileCopies := func(include func(plan.File) bool) {
+		for i, f := range p.Files {
+			if !include(f) {
+				continue
+			}
+			fmt.Fprintf(&b, "COPY%s %s %s/\n", copyOwnerFlag, planFileRels[i], path.Dir(f.Path))
+		}
+	}
+	renderCommands := func(commands []string) {
+		for _, cmd := range commands {
+			if cmd != "" {
+				fmt.Fprintf(&b, "RUN %s\n", cmd)
+			}
+		}
+	}
+
 	if copySource {
+		// Source-independent work runs first so a source-only edit leaves these
+		// layers cached. UserSetup only provisions the runtime identity and
+		// must not read copied app content (see plan.BuildPlan.UserSetup).
+		if err := renderRuntimeTools(&b, p); err != nil {
+			return "", err
+		}
+		if p.UserSetup != "" {
+			fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
+		}
+		renderPlanFileCopies(func(f plan.File) bool { return f.BeforeSource })
+		renderCommands(p.BeforeSourceInstall)
+
 		dest := p.WorkDir
 		if dest == "" {
 			dest = "/"
 		}
 		fmt.Fprintf(&b, "COPY%s . %s\n", copyOwnerFlag, dest)
-	}
 
-	// Each file's absolute Path is mirrored into the context at its validated
-	// relative path, so COPY names that same relative path and writes it into
-	// the file's parent directory in the image.
-	for i, f := range p.Files {
-		fmt.Fprintf(&b, "COPY%s %s %s/\n", copyOwnerFlag, planFileRels[i], path.Dir(f.Path))
-	}
-
-	// Runtime tools are materialized before the install RUN so it can use them.
-	if err := renderRuntimeTools(&b, p); err != nil {
-		return "", err
-	}
-
-	for _, cmd := range p.Install {
-		if cmd != "" {
-			fmt.Fprintf(&b, "RUN %s\n", cmd)
+		renderPlanFileCopies(func(f plan.File) bool { return !f.BeforeSource })
+		renderCommands(p.Install)
+	} else {
+		// Historical order for a source-mounted image, which has nothing to
+		// separate. Phase markers do not reorder its files or commands, so its
+		// rendered identity is unchanged.
+		renderPlanFileCopies(func(plan.File) bool { return true })
+		if err := renderRuntimeTools(&b, p); err != nil {
+			return "", err
+		}
+		renderCommands(p.BeforeSourceInstall)
+		renderCommands(p.Install)
+		if p.UserSetup != "" {
+			fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
 		}
 	}
 
-	// UserSetup runs as root after Install (which needs root for
-	// site-packages/node_modules) and before the USER switch.
-	if p.UserSetup != "" {
-		fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
-	}
 	if p.User != "" {
 		fmt.Fprintf(&b, "USER %s\n", p.User)
 	}

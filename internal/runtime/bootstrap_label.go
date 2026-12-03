@@ -11,8 +11,9 @@ import (
 // bootstrapHash returns a short (16 hex char) sha256 over the plan's
 // runtime-injected files (the embedded bootstrap and anything else the engine
 // injects, e.g. a package.json), the runtime's external tools (the pinned uv
-// binary or the pinned pnpm artifact), the build-time Install commands (e.g.
-// the pinned esbuild TypeScript transpilation), the COPY --chown ownership,
+// binary or the pinned pnpm artifact), the source-independent and
+// source-dependent build-time Install commands (e.g. the managed OTel installs
+// or the pinned esbuild TypeScript transpilation), the COPY --chown ownership,
 // the user-setup command, the runtime user, AND the entrypoint. It is the
 // content the relay.bootstrap image label pins: an image whose label differs
 // was built with a different (stale) bootstrap, tool version, compile step, or
@@ -36,6 +37,9 @@ func bootstrapHash(p plan.BuildPlan, arch string) (string, error) {
 		if err := hashRuntimeTool(h, tool, arch); err != nil {
 			return "", err
 		}
+	}
+	for _, cmd := range p.BeforeSourceInstall {
+		hashField(h, cmd)
 	}
 	for _, cmd := range p.Install {
 		hashField(h, cmd)

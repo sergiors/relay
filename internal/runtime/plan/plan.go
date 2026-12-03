@@ -73,6 +73,13 @@ type File struct {
 	Path    string
 	Content []byte
 	Mode    fs.FileMode
+	// BeforeSource marks a generated file whose COPY runs before the baked app
+	// source COPY. Only a file the engine reads during a source-independent
+	// build step (e.g. the Node private OTel manifest and lock consumed by its
+	// managed install) belongs here, so a source-only edit does not re-stage
+	// that file in a later layer. It is ignored for a source-mounted plan,
+	// which has no source COPY and emits every file in plan order.
+	BeforeSource bool
 }
 
 // RuntimeTool is an external tool a runtime requires in its images (e.g. the
@@ -252,14 +259,26 @@ type BuildPlan struct {
 	// and the app image's Dockerfile builds FROM that dependency image
 	// instead of BaseImage. Zero value = no dependency layer.
 	Deps Deps
-	// Install are shell commands run inside the image at build time. With the
-	// dependency install moved into Deps, engines that have no dependency stage
-	// leave this empty; it remains for any future non-dependency build step.
+	// Install are shell commands run inside the image at build time after the
+	// baked app source (if any) is copied. With the dependency install moved
+	// into Deps, engines that have no dependency stage leave this empty; it
+	// remains for build steps that read the app source, such as Node TypeScript
+	// transpilation.
 	Install []string
+	// BeforeSourceInstall are shell commands run inside the image before the
+	// baked app source COPY. They must be independent of the app source: the
+	// runtime tools and every BeforeSource plan file are already present, but
+	// no app files are. Keeping them here lets a source-only edit reuse their
+	// layer (e.g. the Python managed OTel/zuvloop installs or the Node private
+	// OTel package install). A source-mounted plan has no source COPY, so the
+	// renderer emits these before Install in their historical position.
+	BeforeSourceInstall []string
 	// UserSetup is a single RUN command that creates the runtime user and
 	// prepares the writable paths it needs (e.g. "groupadd ... && useradd ...
-	// && chown ..."). It runs as root AFTER Install so dependency installation
-	// is unaffected. Empty when the image should keep its default user.
+	// && chown ..."). In a baked image it runs as root before the source COPY
+	// and before any Install step, so it must not depend on copied app content.
+	// A source-mounted plan has no source COPY and keeps the historical position
+	// after Install. Empty when the image should keep its default user.
 	UserSetup string
 	// User is the USER instruction rendered after UserSetup (e.g. "10001:10001").
 	// Empty when no USER line should be emitted (back-compat with unhardened
@@ -270,9 +289,9 @@ type BuildPlan struct {
 	// variable. Empty when the runtime needs no extra environment.
 	Env []string
 	// RuntimeTools are the external tools this image requires (see
-	// Spec.RuntimeTools). The builder materializes them before the dependency
-	// install so the install can use the tool. Empty when the image needs no
-	// external tool.
+	// Spec.RuntimeTools). The builder materializes them before the baked app
+	// source COPY and the dependency install so both can use them. Empty when
+	// the image needs no external tool.
 	RuntimeTools []RuntimeTool
 	// Entrypoint is the container entrypoint as a JSON-array ENTRYPOINT.
 	Entrypoint []string

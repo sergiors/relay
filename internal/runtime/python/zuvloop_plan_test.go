@@ -46,8 +46,8 @@ func TestPlanZuvloopDisabledKeepsStandardBootstrap(t *testing.T) {
 			if err != nil {
 				t.Fatalf("plan: %v", err)
 			}
-			if got, want := p.Install, []string{otelInstall}; len(got) != 1 || got[0] != want[0] {
-				t.Errorf("Install = %v, want exactly the managed OTel install %v", got, want)
+			if got, want := p.BeforeSourceInstall, []string{otelInstall}; len(got) != 1 || got[0] != want[0] {
+				t.Errorf("BeforeSourceInstall = %v, want exactly the managed OTel install %v", got, want)
 			}
 			assertBootstrapFile(t, p, Bootstrap)
 			if bytes.Contains(Bootstrap, []byte(zuvloopImportLine)) {
@@ -82,12 +82,12 @@ func TestPlanZuvloopEnabledWithHandlersSwitchesBootstrapAndInstall(t *testing.T)
 			assertBootstrapFile(t, p, wantBootstrap)
 
 			wantInstall := []string{otelInstall, zuvloopInstall}
-			if len(p.Install) != len(wantInstall) {
-				t.Fatalf("Install = %v, want %v", p.Install, wantInstall)
+			if len(p.BeforeSourceInstall) != len(wantInstall) {
+				t.Fatalf("BeforeSourceInstall = %v, want %v", p.BeforeSourceInstall, wantInstall)
 			}
 			for i := range wantInstall {
-				if p.Install[i] != wantInstall[i] {
-					t.Errorf("Install[%d] = %q, want %q", i, p.Install[i], wantInstall[i])
+				if p.BeforeSourceInstall[i] != wantInstall[i] {
+					t.Errorf("BeforeSourceInstall[%d] = %q, want %q", i, p.BeforeSourceInstall[i], wantInstall[i])
 				}
 			}
 			// The install is the managed uv path with the EXACT pinned release.
@@ -131,8 +131,8 @@ func TestPlanZuvloopAppliesUnderSourceMountedImages(t *testing.T) {
 		}
 		assertBootstrapFile(t, mounted, wantBootstrap)
 		wantInstall := []string{otelInstall, zuvloopInstall}
-		if strings.Join(mounted.Install, "\x00") != strings.Join(wantInstall, "\x00") {
-			t.Errorf("mounted Install = %v, want %v", mounted.Install, wantInstall)
+		if strings.Join(mounted.BeforeSourceInstall, "\x00") != strings.Join(wantInstall, "\x00") {
+			t.Errorf("mounted BeforeSourceInstall = %v, want %v", mounted.BeforeSourceInstall, wantInstall)
 		}
 
 		// Mounting must not reshape the mode's plan at all: the engine treats
@@ -141,8 +141,8 @@ func TestPlanZuvloopAppliesUnderSourceMountedImages(t *testing.T) {
 		if got, want := findBootstrapFile(mounted).Content, findBootstrapFile(baked).Content; !bytes.Equal(got, want) {
 			t.Error("mounted enabled bootstrap differs from the baked enabled bootstrap")
 		}
-		if got, want := mounted.Install, baked.Install; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
-			t.Errorf("mounted Install = %v, want the baked plan's %v", got, want)
+		if got, want := mounted.BeforeSourceInstall, baked.BeforeSourceInstall; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("mounted BeforeSourceInstall = %v, want the baked plan's %v", got, want)
 		}
 		if got, want := strings.Join(mounted.Entrypoint, "\x00"), strings.Join(baked.Entrypoint, "\x00"); got != want {
 			t.Errorf("mounted entrypoint = %v, want the baked plan's %v", mounted.Entrypoint, baked.Entrypoint)
@@ -162,8 +162,8 @@ func TestPlanZuvloopAppliesUnderSourceMountedImages(t *testing.T) {
 		assertBootstrapFile(t, mounted, Bootstrap)
 		// A service-only image never runs the invocation provider, so it keeps
 		// the API-only managed install (no SDK/exporters).
-		if len(mounted.Install) != 1 || mounted.Install[0] != otelAPIInstall {
-			t.Errorf("mounted service-only Install = %v, want only the API-only managed OTel install", mounted.Install)
+		if len(mounted.BeforeSourceInstall) != 1 || mounted.BeforeSourceInstall[0] != otelAPIInstall {
+			t.Errorf("mounted service-only BeforeSourceInstall = %v, want only the API-only managed OTel install", mounted.BeforeSourceInstall)
 		}
 		if got, want := findBootstrapFile(mounted).Content, findBootstrapFile(baked).Content; !bytes.Equal(got, want) {
 			t.Error("mounted service-only bootstrap differs from the baked service-only bootstrap")
@@ -237,11 +237,11 @@ func TestPlanZuvloopEnabledServiceOnlyKeepsStandardBootstrap(t *testing.T) {
 			assertBootstrapFile(t, enabled, Bootstrap)
 			// A service-only image never runs the invocation provider, so it
 			// keeps the API-only managed install under either mode.
-			if len(enabled.Install) != 1 || enabled.Install[0] != otelAPIInstall {
-				t.Errorf("service-only Install = %v, want only the API-only managed OTel install", enabled.Install)
+			if len(enabled.BeforeSourceInstall) != 1 || enabled.BeforeSourceInstall[0] != otelAPIInstall {
+				t.Errorf("service-only BeforeSourceInstall = %v, want only the API-only managed OTel install", enabled.BeforeSourceInstall)
 			}
-			if got, want := enabled.Install, disabled.Install; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
-				t.Errorf("service-only Install = %v, want the disabled plan's %v", got, want)
+			if got, want := enabled.BeforeSourceInstall, disabled.BeforeSourceInstall; strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+				t.Errorf("service-only BeforeSourceInstall = %v, want the disabled plan's %v", got, want)
 			}
 			if !bytes.Equal(findBootstrapFile(enabled).Content, findBootstrapFile(disabled).Content) {
 				t.Error("service-only bootstrap must be byte-identical across modes")

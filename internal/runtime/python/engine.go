@@ -307,6 +307,12 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	// matching versions is not disturbed (see otelAPIFloor). uv is available:
 	// the no-deps app image copies it as a tool, and a deps app image inherits it
 	// from the dependency base.
+	//
+	// They are source-independent: they install into the system site-packages
+	// without reading the app directory, so the builder runs them before the
+	// baked source COPY and a source-only edit keeps their layer cached. A
+	// source-mounted plan has no source COPY and the renderer keeps their
+	// historical position.
 	install := []string{otelAPIInstall}
 	if len(handlers) > 0 {
 		install[0] = otelInstall
@@ -319,17 +325,17 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 		install = append(install, zuvloopInstall)
 	}
 	return plan.BuildPlan{
-		BaseImage:    spec.BaseImage,
-		WorkDir:      workDir,
-		CopyOwner:    userID,
-		Files:        files,
-		Deps:         deps,
-		Install:      install,
-		RuntimeTools: spec.RuntimeTools,
-		UserSetup:    userSetup,
-		User:         userID,
-		Env:          []string{noBytecodeEnv},
-		Entrypoint:   entrypoint,
+		BaseImage:           spec.BaseImage,
+		WorkDir:             workDir,
+		CopyOwner:           userID,
+		Files:               files,
+		Deps:                deps,
+		BeforeSourceInstall: install,
+		RuntimeTools:        spec.RuntimeTools,
+		UserSetup:           userSetup,
+		User:                userID,
+		Env:                 []string{noBytecodeEnv},
+		Entrypoint:          entrypoint,
 	}, nil
 }
 

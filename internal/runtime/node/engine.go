@@ -245,57 +245,81 @@ const (
 	mountedEsbuildBin = mountedEsbuildPrefix + "/node_modules/.bin/esbuild"
 )
 
-// otelInstall is the managed OpenTelemetry API install for a SERVICE-ONLY Node
-// image (mounted or baked) so user modules resolve one shared API singleton from
-// /app/node_modules. Invocation images use the frozen private trace manifest
-// instead (see otelInvocationInstall), which installs the API in the same tree.
+// otelInstall is the source-independent managed OpenTelemetry API install for a
+// SERVICE-ONLY Node image (mounted or baked) so user modules resolve one shared
+// API singleton from /app/node_modules. Invocation images use the frozen private
+// trace manifest instead (see otelInvocationInstall), which installs the API in
+// the same tree.
 //
-// It installs with pnpm into a PRIVATE project (otelProjectDir) and links the
-// API package into /app/node_modules rather than running `pnpm add` in /app:
-// pnpm add always saves, so installing in /app would rewrite the app's
-// package.json and pnpm-lock.yaml. @opentelemetry/api has no dependencies, so
-// one symlink is the whole API install and the bootstrap's createRequire from
-// /app resolves the same singleton user modules do. The store is removed in the
-// same RUN. This preserves the previous npm `--no-save` behavior (the managed
-// version wins over a declared one) without touching the app's manifest. It
-// invokes the standalone pnpm binary the runtime tool materialized at pnpmBin.
+// It installs with pnpm into a PRIVATE project (otelProjectDir) rather than
+// running `pnpm add` in /app: pnpm add always saves, so installing in /app
+// would rewrite the app's package.json and pnpm-lock.yaml. @opentelemetry/api
+// has no dependencies, so linking the private package is the whole API install.
+// The store is removed in the same RUN. This preserves the previous npm
+// `--no-save` behavior (the managed version wins over a declared one) without
+// touching the app's manifest. It invokes the standalone pnpm binary the runtime
+// tool materialized at pnpmBin.
 //
-// The target package path is removed before the link is created: the app's
-// vendored node_modules may already carry a REAL @opentelemetry/api directory,
-// and `ln -sfn` treats an existing real directory as a destination to link
-// INSIDE (creating .../api/api or failing) rather than replacing it. Removing
-// only the package path (never the parent @opentelemetry scope, which may hold
-// other packages) makes the managed version win unconditionally. `rm -rf` does
-// not follow a symlink, so it is also correct when a previous install already
-// left a link there.
-const otelInstall = "mkdir -p " + otelProjectDir +
-	" && printf '%s' '{\"name\":\"relay-otel\",\"private\":true}' > " + otelProjectDir + "/package.json" +
-	" && pnpm add -C " + otelProjectDir + " --store-dir " + pnpmStoreDir + " --save-exact @opentelemetry/api@" + otelAPIVersion +
-	" && mkdir -p " + workDir + "/node_modules/@opentelemetry" +
+// The /app link is a separate, source-dependent step (otelAPILink) so a
+// vendored node_modules in the app source cannot override the managed API.
+const otelServiceInstallPrefix = "mkdir -p " + otelProjectDir +
+	" && printf '%s' '{\"name\":\"relay-otel\",\"private\":true}' > " +
+	otelProjectDir + "/package.json" +
+	" && pnpm add -C " + otelProjectDir + " --store-dir " + pnpmStoreDir +
+	" --save-exact @opentelemetry/api@" + otelAPIVersion
+
+// otelAPILink points /app/node_modules/@opentelemetry/api at the managed
+// package in otelProjectDir. It runs AFTER the baked source COPY so a vendored
+// real directory cannot win. The target package path is removed before the link
+// is created: `ln -sfn` treats an existing real directory as a destination to
+// link INSIDE (creating .../api/api or failing) rather than replacing it.
+// Removing only the package path (never the parent @opentelemetry scope, which
+// may hold other packages) makes the managed version win unconditionally.
+// `rm -rf` does not follow a symlink, so it is also correct when a previous
+// install already left a link there.
+const otelAPILink = "mkdir -p " + workDir + "/node_modules/@opentelemetry" +
 	" && rm -rf " + workDir + "/node_modules/@opentelemetry/api" +
-	" && ln -s " + otelProjectDir + "/node_modules/@opentelemetry/api " + workDir + "/node_modules/@opentelemetry/api" +
+	" && ln -s " + otelProjectDir + "/node_modules/@opentelemetry/api " +
+	workDir + "/node_modules/@opentelemetry/api"
+
+// otelInstall is the source-independent half of the service-only install: it
+// creates the private project, installs the pinned API, and removes the
+// scratch store. A baked image runs it before the app source; a source-mounted
+// image uses otelInstallWithAPILink instead, which keeps the pre-split command
+// byte-for-byte.
+const otelInstall = otelServiceInstallPrefix + " && rm -rf " + pnpmStoreDir
+
+// otelInstallWithAPILink is the historical combined command: the private
+// project install followed by the /app link in one RUN. A source-mounted image
+// has no source COPY, so it has nothing to protect and keeps this exact form
+// (and therefore its image identity).
+const otelInstallWithAPILink = otelServiceInstallPrefix +
+	" && " + otelAPILink + " && rm -rf " + pnpmStoreDir
+
+// otelInvocationInstall is the source-independent half of the INVOCATION image
+// install. It installs the managed trace stack from the staged private manifest
+// and committed lock. --frozen-lockfile is what makes every transitive version
+// and integrity hash reproducible: the install never resolves a floating
+// dependency on rebuild. --prod excludes any development tree, and
+// --allow-build=protobufjs ensures the postinstall the locked OTLP transformer
+// needs actually runs; without it pnpm may omit the dependency build script, or
+// reject it when strict build handling is enabled. The store is removed in the
+// same RUN.
+//
+// No trace package is linked into /app: the runtime resolves them directly from
+// otelProjectDir, leaving an application's own declared OTel packages alone.
+// The API itself is linked by otelAPILink after the source COPY.
+const otelInvocationInstallPrefix = "pnpm install -C " + otelProjectDir +
+	" --frozen-lockfile --prod --store-dir " + pnpmStoreDir +
+	" --allow-build=protobufjs"
+
+const otelInvocationInstall = otelInvocationInstallPrefix +
 	" && rm -rf " + pnpmStoreDir
 
-// otelInvocationInstall installs the managed trace stack for an INVOCATION
-// image from the staged private manifest and committed lock. --frozen-lockfile
-// is what makes every transitive version and integrity hash reproducible: the
-// install never resolves a floating dependency on rebuild. --prod excludes any
-// development tree, and --allow-build=protobufjs ensures the postinstall the
-// locked OTLP transformer needs actually runs; without it pnpm may omit the
-// dependency build script, or reject it when strict build handling is enabled.
-// The store is removed in the same RUN.
-//
-// The API symlink is the same one the service-only install creates, so user
-// modules resolve the singleton installed in the private project. No trace
-// package is linked into /app: the runtime resolves them directly from
-// otelProjectDir, leaving an application's own declared OTel packages alone.
-var otelInvocationInstall = "pnpm install -C " + otelProjectDir +
-	" --frozen-lockfile --prod --store-dir " + pnpmStoreDir +
-	" --allow-build=protobufjs" +
-	" && mkdir -p " + workDir + "/node_modules/@opentelemetry" +
-	" && rm -rf " + workDir + "/node_modules/@opentelemetry/api" +
-	" && ln -s " + otelProjectDir + "/node_modules/@opentelemetry/api " + workDir + "/node_modules/@opentelemetry/api" +
-	" && rm -rf " + pnpmStoreDir
+// otelInvocationInstallWithAPILink is the historical combined invocation
+// command, kept for a source-mounted image that has no source COPY to protect.
+const otelInvocationInstallWithAPILink = otelInvocationInstallPrefix +
+	" && " + otelAPILink + " && rm -rf " + pnpmStoreDir
 
 // The runtime user is a fixed numeric identity (10001:10001) shared by every
 // Relay app so the container never runs as root and the identity is stable
@@ -405,6 +429,12 @@ func runtimeFiles() ([]plan.File, error) {
 // neither a JS nor a TS source — or to both — fails Plan, turning what would be a
 // per-invocation "module not found" into a deterministic build-time error.
 //
+// A baked plan marks the private OTel manifest and lock BeforeSource and puts
+// the frozen private-project install in BeforeSourceInstall, so both are cached
+// across source-only edits. The /app API link stays in Install, after the source
+// COPY, so a vendored node_modules cannot override the managed API. TypeScript
+// transpilation also stays in Install because it reads the copied source.
+//
 // When spec.SourceMounted is set the plan instead describes a
 // source-independent image: no source is baked (the caller omits the COPY), the
 // live source is mounted at SourceMountTarget, the shared resolve hook is
@@ -454,19 +484,23 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	}
 
 	// An invocation image stages the Relay-owned private manifest and lock so
-	// its trace stack install is frozen and reproducible. A service-only image
-	// stages neither file and never installs the trace tree.
+	// its trace stack install is frozen and reproducible. They are marked
+	// BeforeSource because the source-independent invocation install reads them;
+	// a service-only image stages neither file and never installs the trace
+	// tree.
 	if len(handlers) > 0 {
 		files = append(files,
 			plan.File{
-				Path:    path.Join(otelProjectDir, pkgFile),
-				Content: otelPackageJSON,
-				Mode:    fs.FileMode(0o644),
+				Path:         path.Join(otelProjectDir, pkgFile),
+				Content:      otelPackageJSON,
+				Mode:         fs.FileMode(0o644),
+				BeforeSource: true,
 			},
 			plan.File{
-				Path:    path.Join(otelProjectDir, pnpmLockFile),
-				Content: otelLockfile,
-				Mode:    fs.FileMode(0o644),
+				Path:         path.Join(otelProjectDir, pnpmLockFile),
+				Content:      otelLockfile,
+				Mode:         fs.FileMode(0o644),
+				BeforeSource: true,
 			},
 		)
 	}
@@ -490,9 +524,27 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	// any Install RUN. An invocation image installs the frozen private trace
 	// tree; a service-only image installs only the managed API and pays for
 	// neither the SDK, the exporters, nor the private lock tree.
-	install := []string{otelInstall}
-	if len(handlers) > 0 {
-		install = []string{otelInvocationInstall}
+	//
+	// A baked image splits the private-project install from the /app API link:
+	// the install is source-independent and runs before the source COPY, while
+	// the link runs after it so a vendored node_modules cannot override the
+	// managed API. A source-mounted image has no source COPY, so it keeps the
+	// historical combined RUN and its exact image identity.
+	beforeSourceInstall := make([]string, 0, 1)
+	install := make([]string, 0, 2)
+	if spec.SourceMounted {
+		if len(handlers) > 0 {
+			install = append(install, otelInvocationInstallWithAPILink)
+		} else {
+			install = append(install, otelInstallWithAPILink)
+		}
+	} else {
+		if len(handlers) > 0 {
+			beforeSourceInstall = append(beforeSourceInstall, otelInvocationInstall)
+		} else {
+			beforeSourceInstall = append(beforeSourceInstall, otelInstall)
+		}
+		install = append(install, otelAPILink)
 	}
 	if spec.SourceMounted {
 		entry = []string{"node", "/relay/bootstrap.mjs", sourceMountFlag}
@@ -524,19 +576,20 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	}
 
 	return plan.BuildPlan{
-		BaseImage:          spec.BaseImage,
-		WorkDir:            workDir,
-		CopyOwner:          userID,
-		Files:              files,
-		Deps:               deps,
-		Install:            install,
-		RuntimeTools:       spec.RuntimeTools,
-		UserSetup:          userSetup,
-		User:               userID,
-		Entrypoint:         entry,
-		SourceMountTarget:  mountTarget,
-		SourceMountWorkDir: mountWorkDir,
-		SourceMountMasks:   mountMasks,
+		BaseImage:           spec.BaseImage,
+		WorkDir:             workDir,
+		CopyOwner:           userID,
+		Files:               files,
+		Deps:                deps,
+		BeforeSourceInstall: beforeSourceInstall,
+		Install:             install,
+		RuntimeTools:        spec.RuntimeTools,
+		UserSetup:           userSetup,
+		User:                userID,
+		Entrypoint:          entry,
+		SourceMountTarget:   mountTarget,
+		SourceMountWorkDir:  mountWorkDir,
+		SourceMountMasks:    mountMasks,
 	}, nil
 }
 

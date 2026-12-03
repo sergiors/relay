@@ -176,16 +176,12 @@ export function run() {
 	baselinePlan.TargetArch = arch
 	baselinePlan.RuntimeTools = nil
 	baselinePlan.CopyOwner = ""
-	baselinePlan.UserSetup = strings.Replace(
-		baselinePlan.UserSetup,
-		" && mkdir -p",
-		" && chown -R 10001:10001 /app /relay && mkdir -p",
-		1,
-	)
-	if !strings.Contains(
-		baselinePlan.UserSetup,
+	baselinePlan.Install = append(
+		baselinePlan.Install,
 		"chown -R 10001:10001 /app /relay",
-	) {
+	)
+	if !strings.Contains(strings.Join(baselinePlan.Install, "\n"),
+		"chown -R 10001:10001 /app /relay") {
 		t.Fatal("baseline does not restore the former ownership behavior")
 	}
 	baselineRef := fmt.Sprintf(
@@ -396,16 +392,12 @@ def run(event, context):
 	baselinePlan.TargetArch = arch
 	baselinePlan.RuntimeTools = nil
 	baselinePlan.CopyOwner = ""
-	baselinePlan.UserSetup = strings.Replace(
-		baselinePlan.UserSetup,
-		" && mkdir -p",
-		" && chown -R 10001:10001 /app /relay && mkdir -p",
-		1,
-	)
-	if !strings.Contains(
-		baselinePlan.UserSetup,
+	baselinePlan.Install = append(
+		baselinePlan.Install,
 		"chown -R 10001:10001 /app /relay",
-	) {
+	)
+	if !strings.Contains(strings.Join(baselinePlan.Install, "\n"),
+		"chown -R 10001:10001 /app /relay") {
 		t.Fatal("baseline does not restore the former ownership behavior")
 	}
 	baselineRef := fmt.Sprintf(

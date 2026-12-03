@@ -11,7 +11,11 @@
 //     The app source and generated plan files are copied with the runtime
 //     user's ownership, so the read-only runtime needs no recursive chown; the
 //     dependency layer's payload stays root-owned and is never rewritten into
-//     the app layer.
+//     the app layer. A baked image emits source-independent build steps
+//     (runtime tools, safe user setup, and plan-declared BeforeSource files and
+//     installs) before the source COPY so a source-only edit keeps those layers
+//     cached; a source-mounted image has no source COPY and keeps its historical
+//     rendering.
 //   - Build bounds: a Dockerfile build (app or dependency image) runs on
 //     an independent buildTimeout (10m) rooted in the manager
 //     lifecycle, NOT in the caller's context. In production the reconciler and

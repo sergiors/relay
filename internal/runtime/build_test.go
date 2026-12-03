@@ -119,9 +119,9 @@ COPY . /app
 }
 
 // TestRenderDockerfileHardening verifies the hardening instructions are emitted
-// in the correct order: FROM → WORKDIR → COPY → RUN install → RUN user setup →
-// USER → ENTRYPOINT. The user setup must run as root AFTER install (so
-// dependency installation is unaffected) and before the USER switch.
+// in the correct order: FROM → WORKDIR → RUN user setup → COPY source → RUN
+// install → USER → ENTRYPOINT. The user setup provisions the runtime identity
+// before the source COPY and before any install, and the USER switch stays last.
 // pythonUserSetup is the runtime-user provisioning command the python plans
 // emit; kept as a fixture so the long line does not repeat inline.
 const pythonUserSetup = "groupadd -g 10001 app && useradd -u 10001 -g 10001 -m -d /home/app " +
@@ -150,10 +150,10 @@ func TestRenderDockerfileHardening(t *testing.T) {
 	// The full expected shape, in order.
 	want := `FROM python:3.14-slim
 WORKDIR /app
+RUN ` + pythonUserSetup + `
 COPY --chown=10001:10001 . /app
 COPY --chown=10001:10001 relay/bootstrap.py /relay/
 RUN uv pip install --system --no-cache -r requirements.txt
-RUN ` + pythonUserSetup + `
 USER 10001:10001
 ENTRYPOINT ["python", "/relay/bootstrap.py"]
 `
@@ -161,25 +161,26 @@ ENTRYPOINT ["python", "/relay/bootstrap.py"]
 		t.Errorf("rendered dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", df, want)
 	}
 
-	// The USER line must come after the user-setup RUN and after the install RUN.
+	// The USER line must come after the user-setup RUN and after the install RUN,
+	// while user setup precedes the source COPY and the install.
 	userIdx := strings.Index(df, "USER 10001:10001")
 	setupIdx := strings.Index(df, "RUN groupadd")
+	sourceIdx := strings.Index(df, "COPY --chown=10001:10001 . /app")
 	installIdx := strings.Index(df, "RUN uv pip install")
-	if userIdx < 0 || setupIdx < 0 || installIdx < 0 {
-		t.Fatalf("expected USER, user-setup RUN, and install RUN lines, got:\n%s", df)
+	if userIdx < 0 || setupIdx < 0 || sourceIdx < 0 || installIdx < 0 {
+		t.Fatalf("expected USER, user-setup RUN, source COPY, and install RUN lines, got:\n%s", df)
 	}
-	if !(installIdx < setupIdx && setupIdx < userIdx) {
-		t.Errorf("expected order install RUN < user-setup RUN < USER, got install=%d setup=%d user=%d",
-			installIdx, setupIdx, userIdx)
+	if !(setupIdx < sourceIdx && sourceIdx < installIdx && installIdx < userIdx) {
+		t.Errorf("expected order user-setup < source COPY < install RUN < USER, got setup=%d source=%d install=%d user=%d",
+			setupIdx, sourceIdx, installIdx, userIdx)
 	}
 }
 
 // TestRenderDockerfileRuntimeTools verifies a runtime tool (the uv binary) is
-// materialized as `COPY --from=<image> <src> <dest>` BEFORE the install RUN, so
-// the install can use the tool. The order is the whole point: a tool after the
-// install would make uv unavailable at install time. The full golden output also
-// pins that a RuntimeTool renders byte-for-byte as the historical external tool
-// copy did.
+// materialized as `COPY --from=<image> <src> <dest>` BEFORE the source COPY and
+// the install RUN, so both can use the tool and a source-only edit leaves the
+// tool layer cached. The full golden output also pins that a RuntimeTool renders
+// byte-for-byte as the historical external tool copy did.
 func TestRenderDockerfileRuntimeTools(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage: "python:3.14-slim",
@@ -205,12 +206,12 @@ func TestRenderDockerfileRuntimeTools(t *testing.T) {
 		t.Errorf("runtime tool must not use a floating latest tag:\n%s", df)
 	}
 
-	// The exact rendering is unchanged by the terminology rename: the tool is
-	// still a COPY --from in the same position.
+	// The exact rendering: the pinned tool is materialized before the source
+	// COPY and the install RUN.
 	want := `FROM python:3.14-slim
 WORKDIR /app
-COPY . /app
 COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
+COPY . /app
 RUN uv pip install --system --no-cache -r requirements.txt
 `
 	if df != want {
@@ -320,9 +321,10 @@ func TestRenderDockerfileNoUser(t *testing.T) {
 // byte-for-byte: with copySource=false the renderer emits everything the
 // historical baked-source image did EXCEPT the whole-tree source COPY — the
 // generated-plan-file COPYs, the runtime tool, the install, the user setup, the
-// USER switch, and the ENTRYPOINT are unchanged, in the same order. The
-// copySource=true form must stay byte-identical to renderDockerfile, so the
-// flag is the ONLY difference between a baked and a mounted Dockerfile.
+// USER switch, and the ENTRYPOINT are unchanged, in the same order. A baked
+// image emits its source-independent steps (tool, user setup) before the source
+// COPY. The copySource=true form must stay byte-identical to renderDockerfile,
+// so the flag is the ONLY difference between a baked and a mounted Dockerfile.
 func TestRenderDockerfileSourceMountedOmitsSourceCopy(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage: "python:3.14-slim",
@@ -353,10 +355,18 @@ ENTRYPOINT ["python", "/relay/bootstrap.py"]
 		t.Errorf("source-mounted dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 
-	// The baked form is the mounted form plus exactly the one source COPY line;
-	// and copySource=true stays byte-identical to the historical renderDockerfile
-	// entry point.
-	wantBaked := strings.Replace(want, "WORKDIR /app\n", "WORKDIR /app\nCOPY --chown=10001:10001 . /app\n", 1)
+	// The baked form moves the source-independent tool and user setup before
+	// the source COPY; the mounted form keeps the historical order.
+	wantBaked := `FROM python:3.14-slim
+WORKDIR /app
+COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
+RUN ` + pythonUserSetup + `
+COPY --chown=10001:10001 . /app
+COPY --chown=10001:10001 relay/bootstrap.py /relay/
+RUN uv pip install --system --no-cache -r requirements.txt
+USER 10001:10001
+ENTRYPOINT ["python", "/relay/bootstrap.py"]
+`
 	if got := mustRenderDockerfileWithSource(t, p, true); got != wantBaked {
 		t.Errorf("copySource=true dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, wantBaked)
 	}

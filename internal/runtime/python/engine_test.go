@@ -66,8 +66,8 @@ func TestPlanBootstrapAndBase(t *testing.T) {
 			if !p.Deps.IsZero() {
 				t.Errorf("expected zero Deps without a manifest, got %+v", p.Deps)
 			}
-			if len(p.Install) != 1 || !strings.Contains(p.Install[0], "opentelemetry-api") {
-				t.Errorf("expected the managed OTel API install, got %v", p.Install)
+			if len(p.BeforeSourceInstall) != 1 || !strings.Contains(p.BeforeSourceInstall[0], "opentelemetry-api") {
+				t.Errorf("expected the managed OTel API install, got %v", p.BeforeSourceInstall)
 			}
 			wantEntry := []string{"python", "-u", "/relay/bootstrap.py"}
 			if len(p.Entrypoint) != len(wantEntry) {
@@ -161,8 +161,8 @@ func TestPlanWithRequirements(t *testing.T) {
 			if err != nil {
 				t.Fatalf("plan: %v", err)
 			}
-			if len(p.Install) != 1 || !strings.Contains(p.Install[0], "opentelemetry-api") {
-				t.Errorf("expected only the managed OTel API install, got %v", p.Install)
+			if len(p.BeforeSourceInstall) != 1 || !strings.Contains(p.BeforeSourceInstall[0], "opentelemetry-api") {
+				t.Errorf("expected only the managed OTel API install, got %v", p.BeforeSourceInstall)
 			}
 			want := plan.Deps{
 				Files:   []string{"requirements.txt"},
@@ -329,10 +329,10 @@ func TestPlanInstallsManagedOtelAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	if len(p.Install) != 1 {
-		t.Fatalf("Install = %v, want exactly the managed OTel API install", p.Install)
+	if len(p.BeforeSourceInstall) != 1 {
+		t.Fatalf("BeforeSourceInstall = %v, want exactly the managed OTel API install", p.BeforeSourceInstall)
 	}
-	cmd := p.Install[0]
+	cmd := p.BeforeSourceInstall[0]
 	if !strings.HasPrefix(cmd, "uv pip install --system") {
 		t.Errorf("managed install must use uv --system, got %q", cmd)
 	}

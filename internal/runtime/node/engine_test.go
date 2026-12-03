@@ -454,7 +454,7 @@ func TestPlanManagedOtelInstallFrozenAndScopedToPrivateProject(t *testing.T) {
 			}
 
 			var frozenStep string
-			for _, cmd := range invocation.Install {
+			for _, cmd := range managedInstallCommands(invocation) {
 				if strings.Contains(cmd, otelProjectDir) && strings.Contains(cmd, "--frozen-lockfile") {
 					frozenStep = cmd
 				}
@@ -482,27 +482,40 @@ func TestPlanManagedOtelInstallFrozenAndScopedToPrivateProject(t *testing.T) {
 			// project's API is linked into /app by replacing only the package
 			// path, never via ln -sfn (which links INSIDE an existing real
 			// directory) and never by removing the parent @opentelemetry
-			// scope (which may hold the application's sibling packages).
+			// scope (which may hold the application's sibling packages). A baked
+			// image runs the link after the source COPY, so it is a separate
+			// command from the frozen install; a mounted image keeps them combined.
 			linkStep := "rm -rf " + workDir + "/node_modules/@opentelemetry/api" +
 				" && ln -s " + otelProjectDir + "/node_modules/@opentelemetry/api " +
 				workDir + "/node_modules/@opentelemetry/api"
-			if !strings.Contains(frozenStep, linkStep) {
-				t.Errorf("frozen OTel install is missing the exact API link step, want %q:\n%s",
-					linkStep, frozenStep)
+			var managed []string
+			linkFound := false
+			for _, cmd := range managedInstallCommands(invocation) {
+				if strings.Contains(cmd, otelProjectDir) {
+					managed = append(managed, cmd)
+				}
+				if strings.Contains(cmd, linkStep) {
+					linkFound = true
+				}
 			}
-			if strings.Contains(frozenStep, "ln -sfn") {
-				t.Errorf("frozen OTel install must not use ln -sfn (fails on an existing real directory):\n%s",
-					frozenStep)
+			if !linkFound {
+				t.Errorf("managed OTel install is missing the exact API link step, want %q:\n%v",
+					linkStep, managed)
 			}
-			if strings.Contains(frozenStep, "rm -rf "+workDir+"/node_modules/@opentelemetry &&") {
-				t.Errorf("frozen OTel install must not remove the parent @opentelemetry scope:\n%s",
-					frozenStep)
+			for _, cmd := range managed {
+				if strings.Contains(cmd, "ln -sfn") {
+					t.Errorf("frozen OTel install must not use ln -sfn (fails on an existing real directory):\n%s",
+						cmd)
+				}
+				if strings.Contains(cmd, "rm -rf "+workDir+"/node_modules/@opentelemetry &&") {
+					t.Errorf("frozen OTel install must not remove the parent @opentelemetry scope:\n%s", cmd)
+				}
 			}
 
 			// Nothing may install into the app workdir or name /app as its
 			// target: the application's package.json/pnpm-lock.yaml are the
 			// app's own and are never rewritten by Relay's managed installs.
-			for _, cmd := range invocation.Install {
+			for _, cmd := range managedInstallCommands(invocation) {
 				if strings.Contains(cmd, "-C /app") || strings.Contains(cmd, "--dir /app") {
 					t.Errorf("install step targets the application workdir:\n%s", cmd)
 				}
@@ -521,7 +534,7 @@ func TestPlanManagedOtelInstallFrozenAndScopedToPrivateProject(t *testing.T) {
 
 			// The service-only image keeps the API-only install: no frozen
 			// private-project step and no SDK tree.
-			for _, cmd := range serviceOnly.Install {
+			for _, cmd := range managedInstallCommands(serviceOnly) {
 				if strings.Contains(cmd, otelProjectDir) && strings.Contains(cmd, "--frozen-lockfile") {
 					t.Errorf("service-only image must not install a frozen private OTel project:\n%s", cmd)
 				}
@@ -662,21 +675,34 @@ func requireInstall(t *testing.T, p plan.BuildPlan) string {
 	return ""
 }
 
-// requireOTelInstall returns the managed OpenTelemetry install command,
-// failing when the plan omits it. Its shape differs by image: a service-only
+// managedInstallCommands returns every managed install command in build order:
+// source-independent commands first, then commands that run after the source
+// COPY. Tests use it where the split phase is irrelevant.
+func managedInstallCommands(p plan.BuildPlan) []string {
+	commands := make([]string, 0, len(p.BeforeSourceInstall)+len(p.Install))
+	commands = append(commands, p.BeforeSourceInstall...)
+	commands = append(commands, p.Install...)
+	return commands
+}
+
+// requireOTelInstall returns the managed OpenTelemetry install commands,
+// failing when the plan omits them. Its shape differs by image: a service-only
 // image saves the API pin with `pnpm add`, while an invocation image installs
 // the staged frozen tree (the pins live in the staged manifest, not the
-// command). It is not necessarily the first Install entry: a TypeScript build
-// appends an esbuild step after it.
+// command). A baked image splits the private install from the /app API link, so
+// this returns every command that names the private project, joined by newlines.
 func requireOTelInstall(t *testing.T, p plan.BuildPlan) string {
 	t.Helper()
-	for _, cmd := range p.Install {
+	var managed []string
+	for _, cmd := range managedInstallCommands(p) {
 		if strings.Contains(cmd, otelProjectDir) {
-			return cmd
+			managed = append(managed, cmd)
 		}
 	}
-	t.Fatalf("Install = %v, want the managed OTel install of %s", p.Install, otelProjectDir)
-	return ""
+	if len(managed) == 0 {
+		t.Fatalf("Install = %v, want the managed OTel install of %s", p.Install, otelProjectDir)
+	}
+	return strings.Join(managed, "\n")
 }
 
 // TestPlanJSHandlersNoBuild asserts the JavaScript path is untouched: a .js
