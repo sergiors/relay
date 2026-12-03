@@ -215,7 +215,9 @@ func TestDLQReplayClaimClassifiesMissingUnsettledAndInvalidLease(t *testing.T) {
 // lapses. Short/medium leases keep the waits bounded in the test.
 func TestDLQReplayClaimExpiredLeaseAdmitsNewerFencedToken(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 	entry := claimFixture(t, c, "claim-expiry-1", "fn/index.run")
 
 	first, err := c.ClaimDLQReplay(ctx, entry.ID, shortLease)
@@ -228,7 +230,7 @@ func TestDLQReplayClaimExpiredLeaseAdmitsNewerFencedToken(t *testing.T) {
 	}
 
 	// When the lease lapses...
-	waitForLeaseExpiry(t, first.LeaseUntil)
+	waitForLeaseExpiry(t, raw, first.LeaseUntil)
 	// ...a newer claimant is admitted with the next fencing token.
 	second, err := c.ClaimDLQReplay(ctx, entry.ID, 2*time.Second)
 	if err != nil {
@@ -246,7 +248,7 @@ func TestDLQReplayClaimExpiredLeaseAdmitsNewerFencedToken(t *testing.T) {
 
 	// Expiry recovers a crashed claimant even after a long silence: a fresh
 	// claim with the next token is admitted again.
-	waitForLeaseExpiry(t, second.LeaseUntil)
+	waitForLeaseExpiry(t, raw, second.LeaseUntil)
 	third, err := c.ClaimDLQReplay(ctx, entry.ID, time.Minute)
 	if err != nil {
 		t.Fatalf("claim after the second expiry: %v", err)
@@ -256,11 +258,20 @@ func TestDLQReplayClaimExpiredLeaseAdmitsNewerFencedToken(t *testing.T) {
 	}
 }
 
-func waitForLeaseExpiry(t *testing.T, leaseUntil time.Time) {
+// waitForLeaseExpiry polls the DATABASE clock — the same clock ClaimDLQReplay
+// compares leases against — until it has passed the stamped lease, so
+// host-vs-DB clock skew can neither cut the wait short nor overrun it. The
+// deadline is only a host-clock bound on a stalled database; it never decides
+// expiry.
+func waitForLeaseExpiry(t *testing.T, db *sql.DB, leaseUntil time.Time) {
 	t.Helper()
-	rest := time.Until(leaseUntil)
-	if rest > 0 {
-		time.Sleep(rest + 20*time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
+	for dbNowMillisInt(t, db) < leaseUntil.UnixMilli() {
+		if time.Now().After(deadline) {
+			t.Fatalf("database clock did not pass lease %v within %v",
+				leaseUntil, 10*time.Second)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -360,7 +371,7 @@ func TestDLQReplayStaleClaimantCannotReleaseOrDeleteNewerClaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stale claim: %v", err)
 	}
-	waitForLeaseExpiry(t, stale.LeaseUntil)
+	waitForLeaseExpiry(t, raw, stale.LeaseUntil)
 	fresh, err := c.ClaimDLQReplay(ctx, entry.ID, dlq.ReplayLease)
 	if err != nil {
 		t.Fatalf("fresh claim: %v", err)
@@ -443,7 +454,9 @@ func TestDLQReplayReleasedAndNeverClaimedDeleteFailClosed(t *testing.T) {
 // the claim is released or its lease has expired.
 func TestDLQRemoveEntryRefusesActiveReplayClaimUntilFreed(t *testing.T) {
 	ctx := context.Background()
-	c := openTestState(t)
+	dsn := newTestDSN(t)
+	c := openTestStateOn(t, dsn)
+	raw := openRawDB(t, dsn)
 
 	releasedEntry := claimFixture(t, c, "claim-rm-1", "fn/first.run")
 	expiredEntry := claimFixture(t, c, "claim-rm-2", "fn/second.run")
@@ -476,7 +489,7 @@ func TestDLQRemoveEntryRefusesActiveReplayClaimUntilFreed(t *testing.T) {
 
 	// Expiry frees the removal path too: claim B's expired lease no longer
 	// protects the row.
-	waitForLeaseExpiry(t, claimB.LeaseUntil)
+	waitForLeaseExpiry(t, raw, claimB.LeaseUntil)
 	if deleted, err := c.DeleteDLQEntry(ctx, expiredEntry.ID); err != nil || !deleted {
 		t.Fatalf("rm after expiry = (%v,%v), want (true,nil)", deleted, err)
 	}

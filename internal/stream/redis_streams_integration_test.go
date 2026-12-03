@@ -504,6 +504,10 @@ func TestIntegrationExhaustRetriesRoutesToDLQ(t *testing.T) {
 		_, ok := e.pending()[id]
 		return !ok
 	})
+	testutil.WaitFor(t, 8*time.Second, "DLQ row settled after the confirmed ACK", func() bool {
+		m, ok := e.dlqEntry(id)
+		return ok && m.SettledAt != ""
+	})
 	e.stop(t)
 
 	m, ok := e.dlqEntry(id)

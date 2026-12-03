@@ -498,6 +498,10 @@ func TestIntegrationMongoUpdateExhaustedCarriesWireValueAndNormalizedReplay(t *t
 		_, ok := e.pending()[id]
 		return !ok
 	})
+	testutil.WaitFor(t, 8*time.Second, "mongo update DLQ row settled after the confirmed ACK", func() bool {
+		m, ok := e.dlqEntry(id)
+		return ok && m.SettledAt != ""
+	})
 	e.stop(t)
 
 	m, ok := e.dlqEntry(id)
@@ -581,6 +585,10 @@ func TestIntegrationDebeziumTombstoneAckedNeverMatched(t *testing.T) {
 		_, ok := e.pending()[normalID]
 		return !ok
 	})
+	testutil.WaitFor(t, 8*time.Second, "raw-marked sentinel DLQ row settled after the confirmed ACK", func() bool {
+		m, ok := e.dlqEntry(rawSentinelID)
+		return ok && m.SettledAt != ""
+	})
 	e.stop(t)
 
 	if got := deleteruns.Load(); got != 0 {
@@ -649,6 +657,10 @@ func TestIntegrationDebeziumExhaustedEntryCarriesReplayPayload(t *testing.T) {
 	testutil.WaitFor(t, 8*time.Second, "CDC message acked", func() bool {
 		_, ok := e.pending()[id]
 		return !ok
+	})
+	testutil.WaitFor(t, 8*time.Second, "CDC message DLQ row settled after the confirmed ACK", func() bool {
+		m, ok := e.dlqEntry(id)
+		return ok && m.SettledAt != ""
 	})
 	e.stop(t)
 
