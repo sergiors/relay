@@ -126,6 +126,26 @@ func TestBootstrapHashChangesWithInjectedContent(t *testing.T) {
 	if got := hash(installBumped); got == hash(installAdded) {
 		t.Error("changing the pinned esbuild version must change the bootstrap hash")
 	}
+
+	// The ownership conversion and runtime-user setup are image content too.
+	// This is what makes a baked image built before COPY --chown replaced the
+	// recursive user-setup chown report a stale bootstrap label and rebuild
+	// under its unchanged source tag.
+	owned := base
+	owned.CopyOwner = "10001:10001"
+	if got := hash(owned); got == orig {
+		t.Error("adding the COPY --chown ownership must change the bootstrap hash")
+	}
+	setupChanged := base
+	setupChanged.UserSetup = "groupadd -g 10001 app && useradd -u 10001 app"
+	if got := hash(setupChanged); got == orig {
+		t.Error("changing the user-setup command must change the bootstrap hash")
+	}
+	userChanged := base
+	userChanged.User = "10001:10001"
+	if got := hash(userChanged); got == orig {
+		t.Error("changing the runtime user must change the bootstrap hash")
+	}
 }
 
 // mustBootstrapHash computes the bootstrap label hash for the package's

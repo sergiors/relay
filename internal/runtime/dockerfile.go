@@ -31,6 +31,10 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 	if err != nil {
 		return "", err
 	}
+	copyOwnerFlag, err := copyOwnerFlag(p.CopyOwner)
+	if err != nil {
+		return "", err
+	}
 
 	var b strings.Builder
 
@@ -44,14 +48,14 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		if dest == "" {
 			dest = "/"
 		}
-		fmt.Fprintf(&b, "COPY . %s\n", dest)
+		fmt.Fprintf(&b, "COPY%s . %s\n", copyOwnerFlag, dest)
 	}
 
 	// Each file's absolute Path is mirrored into the context at its validated
 	// relative path, so COPY names that same relative path and writes it into
 	// the file's parent directory in the image.
 	for i, f := range p.Files {
-		fmt.Fprintf(&b, "COPY %s %s/\n", planFileRels[i], path.Dir(f.Path))
+		fmt.Fprintf(&b, "COPY%s %s %s/\n", copyOwnerFlag, planFileRels[i], path.Dir(f.Path))
 	}
 
 	// Runtime tools are materialized before the install RUN so it can use them.
@@ -79,6 +83,35 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 	return b.String(), nil
 }
 
+// copyOwnerFlag renders the COPY --chown flag for p.CopyOwner, or "" when no
+// ownership conversion is requested. The owner is restricted to a numeric
+// user[:group] because a Dockerfile flag is a single unquoted token: an
+// arbitrary string could terminate the COPY line, switch to another
+// instruction, or name a user that does not exist in the image.
+func copyOwnerFlag(owner string) (string, error) {
+	if owner == "" {
+		return "", nil
+	}
+	user, group, hasGroup := strings.Cut(owner, ":")
+	if !numericID(user) || (hasGroup && !numericID(group)) {
+		return "", fmt.Errorf("copy owner %q must be a numeric user[:group]", owner)
+	}
+	return " --chown=" + owner, nil
+}
+
+// numericID reports whether s is a non-empty unsigned decimal integer.
+func numericID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // renderRuntimeTools writes the Dockerfile instructions for every runtime tool,
 // in plan order. An image-copy tool becomes a COPY --from; an artifact tool
 // becomes one fail-closed RUN. An artifact with no variant for the target
@@ -92,29 +125,43 @@ func renderRuntimeTools(b *strings.Builder, p plan.BuildPlan) error {
 		if tool.Artifact == nil {
 			// Image-copy form: pull the pinned binary out of another image.
 			if tool.From == "" || tool.Source == "" || tool.Destination == "" {
-				return fmt.Errorf("runtime tool %d: incomplete image copy (from=%q source=%q destination=%q)",
-					i, tool.From, tool.Source, tool.Destination)
+				return fmt.Errorf(
+					"runtime tool %d: incomplete image copy (from=%q source=%q destination=%q)",
+					i, tool.From, tool.Source, tool.Destination,
+				)
 			}
 			fmt.Fprintf(b, "COPY --from=%s %s %s\n", tool.From, tool.Source, tool.Destination)
 			continue
 		}
 		if p.TargetArch == "" {
-			return fmt.Errorf("runtime tool %q: artifact requires a target architecture", tool.Destination)
+			return fmt.Errorf(
+				"runtime tool %q: artifact requires a target architecture",
+				tool.Destination,
+			)
 		}
 		variant, ok := tool.Artifact.VariantForArch(p.TargetArch)
 		if !ok {
-			return fmt.Errorf("runtime tool %q: no artifact variant for architecture %q", tool.Destination, p.TargetArch)
+			return fmt.Errorf(
+				"runtime tool %q: no artifact variant for architecture %q",
+				tool.Destination, p.TargetArch,
+			)
 		}
 		if err := validateArtifactVariant(variant); err != nil {
 			return fmt.Errorf("runtime tool %q: %w", tool.Destination, err)
 		}
 		if tool.Destination == "" || !strings.HasPrefix(tool.Destination, "/") {
-			return fmt.Errorf("runtime tool: artifact destination %q must be an absolute path", tool.Destination)
+			return fmt.Errorf(
+				"runtime tool: artifact destination %q must be an absolute path",
+				tool.Destination,
+			)
 		}
 		// The destination is emitted into the heredoc body; a control character
 		// such as a newline could terminate the heredoc or split the RUN.
 		if strings.IndexFunc(tool.Destination, unicode.IsControl) >= 0 {
-			return fmt.Errorf("runtime tool: artifact destination %q must not contain control characters", tool.Destination)
+			return fmt.Errorf(
+				"runtime tool: artifact destination %q must not contain control characters",
+				tool.Destination,
+			)
 		}
 		b.WriteString(renderArtifactTool(i, tool.Destination, variant))
 	}
@@ -287,19 +334,27 @@ func validateArtifactVariant(v plan.ArtifactVariant) error {
 		return fmt.Errorf("artifact variant for %s: url %q must be https", v.Arch, v.URL)
 	}
 	if strings.ContainsAny(v.URL, " \t\r\n\"'`\\") {
-		return fmt.Errorf("artifact variant for %s: url %q contains unsafe characters", v.Arch, v.URL)
+		return fmt.Errorf(
+			"artifact variant for %s: url %q contains unsafe characters", v.Arch, v.URL,
+		)
 	}
 	// Raw control bytes (notably NUL and ESC) would otherwise reach the
 	// rendered heredoc verbatim; member and destination use the same rule.
 	if strings.IndexFunc(v.URL, unicode.IsControl) >= 0 {
-		return fmt.Errorf("artifact variant for %s: url %q must not contain control characters", v.Arch, v.URL)
+		return fmt.Errorf(
+			"artifact variant for %s: url %q must not contain control characters", v.Arch, v.URL,
+		)
 	}
 	if len(v.SHA256) != 64 {
-		return fmt.Errorf("artifact variant for %s: sha256 %q must be 64 hex characters", v.Arch, v.SHA256)
+		return fmt.Errorf(
+			"artifact variant for %s: sha256 %q must be 64 hex characters", v.Arch, v.SHA256,
+		)
 	}
 	for _, c := range v.SHA256 {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return fmt.Errorf("artifact variant for %s: sha256 %q must be lowercase hex", v.Arch, v.SHA256)
+			return fmt.Errorf(
+				"artifact variant for %s: sha256 %q must be lowercase hex", v.Arch, v.SHA256,
+			)
 		}
 	}
 	if err := validateArtifactMember(v.Member); err != nil {

@@ -302,21 +302,22 @@ var otelInvocationInstall = "pnpm install -C " + otelProjectDir +
 // across images and rebuilds; the numeric id is what the kernel enforces, so the
 // user/group name is cosmetic. The node:24-alpine and node:26-alpine images
 // (BusyBox) have no pre-created user, so the Dockerfile creates one at build time
-// via UserSetup. Node needs only read
-// access to /app (ESM modules are read, not compiled to a cache by default), so
-// /app is chowned to the user for symmetry with the Python engine; the read-only
-// rootfs is never written at runtime.
+// via UserSetup. Node needs only read access to /app (ESM modules are read, not
+// compiled to a cache by default), which the COPY --chown ownership conversion
+// provides without rewriting the dependency layer. The read-only rootfs is never
+// written at runtime.
 const (
 	userID   = "10001:10001"
 	userName = "app"
 	// userSetup runs as root at build time. /relay holds the bootstrap, which the
-	// user only needs to read. chown uses the numeric id so it is independent of
-	// the user/group name. The writable roots Relay may mount an anonymous volume
-	// over are pre-created with runtime-user ownership: Docker copies a mount
-	// target's mode and ownership into an empty volume, so a missing directory
-	// would leave a root-owned, non-writable volume.
+	// user only needs to read. The writable roots Relay may mount an anonymous
+	// volume over are pre-created with runtime-user ownership: Docker copies a
+	// mount target's mode and ownership into an empty volume, so a missing
+	// directory would leave a root-owned, non-writable volume. Copied application
+	// files get their runtime-user ownership from COPY --chown
+	// (BuildPlan.CopyOwner); a recursive chown here would duplicate the
+	// dependency layer's node_modules payload into a new layer.
 	userSetup = "addgroup -g 10001 app && adduser -D -u 10001 -G app -h /home/app -s /sbin/nologin app" +
-		" && chown -R 10001:10001 /app /relay" +
 		" && mkdir -p /tmp /run /var/cache" +
 		" && chmod 1777 /tmp" +
 		" && chown 10001:10001 /run /var/cache" +
@@ -525,6 +526,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	return plan.BuildPlan{
 		BaseImage:          spec.BaseImage,
 		WorkDir:            workDir,
+		CopyOwner:          userID,
 		Files:              files,
 		Deps:               deps,
 		Install:            install,

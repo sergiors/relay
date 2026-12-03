@@ -77,6 +77,7 @@ func TestDockerfileTemplateEmbedsAppSource(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage: "node:24-alpine",
 		WorkDir:   "/app",
+		CopyOwner: "10001:10001",
 		Files: []plan.File{
 			{Path: "/relay/bootstrap.mjs", Content: []byte("x"), Mode: fs.FileMode(0o644)},
 		},
@@ -88,8 +89,8 @@ func TestDockerfileTemplateEmbedsAppSource(t *testing.T) {
 
 	want := `FROM node:24-alpine
 WORKDIR /app
-COPY . /app
-COPY relay/bootstrap.mjs /relay/
+COPY --chown=10001:10001 . /app
+COPY --chown=10001:10001 relay/bootstrap.mjs /relay/
 RUN pnpm install --prod --frozen-lockfile
 ENTRYPOINT ["node", "/relay/bootstrap.mjs"]
 `
@@ -124,7 +125,7 @@ COPY . /app
 // pythonUserSetup is the runtime-user provisioning command the python plans
 // emit; kept as a fixture so the long line does not repeat inline.
 const pythonUserSetup = "groupadd -g 10001 app && useradd -u 10001 -g 10001 -m -d /home/app " +
-	"-s /usr/sbin/nologin app && chown -R 10001:10001 /app /relay" +
+	"-s /usr/sbin/nologin app" +
 	" && mkdir -p /tmp /run /var/cache" +
 	" && chmod 1777 /tmp" +
 	" && chown 10001:10001 /run /var/cache" +
@@ -134,6 +135,7 @@ func TestRenderDockerfileHardening(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage: "python:3.14-slim",
 		WorkDir:   "/app",
+		CopyOwner: "10001:10001",
 		Files: []plan.File{
 			{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)},
 		},
@@ -148,8 +150,8 @@ func TestRenderDockerfileHardening(t *testing.T) {
 	// The full expected shape, in order.
 	want := `FROM python:3.14-slim
 WORKDIR /app
-COPY . /app
-COPY relay/bootstrap.py /relay/
+COPY --chown=10001:10001 . /app
+COPY --chown=10001:10001 relay/bootstrap.py /relay/
 RUN uv pip install --system --no-cache -r requirements.txt
 RUN ` + pythonUserSetup + `
 USER 10001:10001
@@ -216,6 +218,87 @@ RUN uv pip install --system --no-cache -r requirements.txt
 	}
 }
 
+// TestRenderDockerfileCopyOwnerSelectsOnlyCopiedContent pins the ownership
+// conversion contract: CopyOwner renders COPY --chown on the app source and on
+// generated plan files, never on a runtime tool copied from another image. An
+// empty CopyOwner keeps the historical plain COPY, so dependency base images and
+// synthetic plans are unchanged.
+func TestRenderDockerfileCopyOwnerSelectsOnlyCopiedContent(t *testing.T) {
+	p := plan.BuildPlan{
+		BaseImage: "node:24-alpine",
+		WorkDir:   "/app",
+		CopyOwner: "10001:10001",
+		Files: []plan.File{
+			{Path: "/relay/bootstrap.mjs", Content: []byte("x")},
+			{Path: "/relay/otel/package.json", Content: []byte("{}")},
+		},
+		RuntimeTools: []plan.RuntimeTool{{
+			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
+		}},
+	}
+	df := mustRenderDockerfile(t, p)
+	for _, want := range []string{
+		"COPY --chown=10001:10001 . /app\n",
+		"COPY --chown=10001:10001 relay/bootstrap.mjs /relay/\n",
+		"COPY --chown=10001:10001 relay/otel/package.json /relay/otel/\n",
+		"COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv\n",
+	} {
+		if !strings.Contains(df, want) {
+			t.Errorf("rendered Dockerfile does not contain %q:\n%s", want, df)
+		}
+	}
+	if got := strings.Count(df, "--chown="); got != 3 {
+		t.Errorf("--chown occurrences = %d, want exactly the source and two plan-file COPYs:\n%s", got, df)
+	}
+	for _, line := range strings.Split(df, "\n") {
+		if strings.HasPrefix(line, "COPY --from=") && strings.Contains(line, "--chown") {
+			t.Errorf("runtime tool copy must remain root-owned, got %q", line)
+		}
+	}
+
+	// The source-mounted form has no source COPY, but its generated files keep
+	// the same ownership conversion.
+	mounted := mustRenderDockerfileWithSource(t, p, false)
+	if strings.Contains(mounted, "COPY --chown=10001:10001 . /app") {
+		t.Errorf("source-mounted render must omit the source COPY:\n%s", mounted)
+	}
+	if got := strings.Count(mounted, "--chown="); got != 2 {
+		t.Errorf("source-mounted --chown occurrences = %d, want the two plan-file COPYs:\n%s", got, mounted)
+	}
+
+	// Empty CopyOwner is the historical plain rendering, byte-for-byte.
+	p.CopyOwner = ""
+	plain := mustRenderDockerfile(t, p)
+	if got := strings.Count(plain, "--chown="); got != 0 {
+		t.Errorf("empty CopyOwner rendered %d --chown flags, want none:\n%s", got, plain)
+	}
+	if !strings.Contains(plain, "COPY . /app\n") || !strings.Contains(plain, "COPY relay/bootstrap.mjs /relay/\n") {
+		t.Errorf("empty CopyOwner did not render the historical plain COPYs:\n%s", plain)
+	}
+}
+
+// TestRenderDockerfileRejectsInvalidCopyOwner pins fail-closed validation of a
+// value rendered inside a Dockerfile flag: only a numeric user[:group] is
+// accepted, so plan data can never terminate the COPY line or switch instruction.
+func TestRenderDockerfileRejectsInvalidCopyOwner(t *testing.T) {
+	for _, owner := range []string{
+		"root",
+		"10001:",
+		":10001",
+		"10001:10001:10001",
+		"10001:10001\nRUN touch /tmp/injected",
+		"10001:10001 --chmod=0777",
+		"user:10001",
+	} {
+		t.Run(owner, func(t *testing.T) {
+			p := plan.BuildPlan{BaseImage: "example:1", WorkDir: "/app", CopyOwner: owner}
+			if _, err := renderDockerfile(p); err == nil {
+				t.Fatalf("renderDockerfile accepted invalid copy owner %q", owner)
+			}
+		})
+	}
+}
+
 // TestRenderDockerfileNoUser verifies back-compat: a plan with empty User and
 // UserSetup emits no USER or user-setup RUN line.
 func TestRenderDockerfileNoUser(t *testing.T) {
@@ -244,6 +327,7 @@ func TestRenderDockerfileSourceMountedOmitsSourceCopy(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage: "python:3.14-slim",
 		WorkDir:   "/app",
+		CopyOwner: "10001:10001",
 		Files: []plan.File{
 			{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)},
 		},
@@ -258,7 +342,7 @@ func TestRenderDockerfileSourceMountedOmitsSourceCopy(t *testing.T) {
 
 	want := `FROM python:3.14-slim
 WORKDIR /app
-COPY relay/bootstrap.py /relay/
+COPY --chown=10001:10001 relay/bootstrap.py /relay/
 COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
 RUN uv pip install --system --no-cache -r requirements.txt
 RUN ` + pythonUserSetup + `
@@ -272,7 +356,7 @@ ENTRYPOINT ["python", "/relay/bootstrap.py"]
 	// The baked form is the mounted form plus exactly the one source COPY line;
 	// and copySource=true stays byte-identical to the historical renderDockerfile
 	// entry point.
-	wantBaked := strings.Replace(want, "WORKDIR /app\n", "WORKDIR /app\nCOPY . /app\n", 1)
+	wantBaked := strings.Replace(want, "WORKDIR /app\n", "WORKDIR /app\nCOPY --chown=10001:10001 . /app\n", 1)
 	if got := mustRenderDockerfileWithSource(t, p, true); got != wantBaked {
 		t.Errorf("copySource=true dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, wantBaked)
 	}
@@ -309,9 +393,15 @@ func TestRenderDockerfileDependencyBase(t *testing.T) {
 		t.Errorf("expected WORKDIR install-dir line, got:\n%s", df)
 	}
 	// The dep build context contains ONLY the manifest files, so COPY . /app
-	// stages exactly them into the install dir.
+	// stages exactly them into the install dir. The dependency base must stay
+	// root-owned and carry no COPY --chown: its payload is inherited by every
+	// app image, and rewriting its ownership in the app layer would duplicate
+	// it.
 	if !strings.Contains(df, "COPY . /app") {
 		t.Errorf("expected COPY manifests line, got:\n%s", df)
+	}
+	if strings.Contains(df, "--chown") {
+		t.Errorf("dependency base must not convert the ownership of its payload, got:\n%s", df)
 	}
 	if !strings.Contains(df, "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv") {
 		t.Errorf("expected uv runtime tool line in the dependency base, got:\n%s", df)
@@ -335,8 +425,9 @@ func TestRenderDockerfileAppFromDependency(t *testing.T) {
 	p := plan.BuildPlan{
 		BaseImage:  "relay-dep-abcdef1234567890",
 		WorkDir:    "/app",
+		CopyOwner:  "10001:10001",
 		Files:      []plan.File{{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)}},
-		UserSetup:  "groupadd -g 10001 app && useradd -u 10001 -g 10001 app && chown -R 10001:10001 /app /relay",
+		UserSetup:  pythonUserSetup,
 		User:       "10001:10001",
 		Entrypoint: []string{"python", "/relay/bootstrap.py"},
 	}
@@ -350,9 +441,16 @@ func TestRenderDockerfileAppFromDependency(t *testing.T) {
 	if strings.Contains(df, "RUN uv pip install") {
 		t.Errorf("function image built FROM the dep layer must not re-run install, got:\n%s", df)
 	}
-	// The user setup is still needed (the dep layer's /app contents are owned by
-	// root; chown hands them to the runtime user), and the user switch + entry
-	// point stay in the app layer.
+	// The app image's own source/plan COPYs carry the runtime-user ownership,
+	// and the user switch + entrypoint stay in the app layer. The dependency
+	// layer's own payload is NOT recursively chowned here, so its bytes are
+	// never duplicated into the app layer.
+	if !strings.Contains(df, "COPY --chown=10001:10001 . /app") {
+		t.Errorf("expected the app source COPY to carry runtime-user ownership, got:\n%s", df)
+	}
+	if strings.Contains(df, "chown -R") {
+		t.Errorf("app image must not recursively chown the dependency payload, got:\n%s", df)
+	}
 	if !strings.Contains(df, "RUN groupadd") {
 		t.Errorf("expected user-setup RUN kept in the function image, got:\n%s", df)
 	}

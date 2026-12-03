@@ -55,8 +55,14 @@ func TestPlanBootstrapAndBase(t *testing.T) {
 			if p.User != "10001:10001" {
 				t.Errorf("user = %q, want 10001:10001", p.User)
 			}
+			if p.CopyOwner != "10001:10001" {
+				t.Errorf("copy owner = %q, want 10001:10001", p.CopyOwner)
+			}
 			if !strings.Contains(p.UserSetup, "adduser -D -u 10001") {
 				t.Errorf("user setup = %q, want an adduser for uid 10001", p.UserSetup)
+			}
+			if strings.Contains(p.UserSetup, "chown -R") {
+				t.Errorf("user setup = %q must not recursively chown copied content", p.UserSetup)
 			}
 			if len(p.Env) != 0 {
 				t.Errorf("env = %v, want none for node", p.Env)
@@ -96,7 +102,9 @@ func TestPlanBootstrapAndBase(t *testing.T) {
 // image pre-creates every path Relay may mount an anonymous volume over with
 // runtime-user ownership. Docker copies a mount target's mode and ownership
 // into an empty volume, so a missing or root-owned directory would leave a
-// volume the non-root process cannot write.
+// volume the non-root process cannot write. It also pins that the setup does NOT
+// recursively chown copied application content: COPY --chown owns that layer
+// without duplicating dependency payload.
 func TestPlanUserSetupPreparesWritableEphemeralRoots(t *testing.T) {
 	p, err := Engine{}.Plan(testSpecs[0], t.TempDir(), nil)
 	if err != nil {
@@ -112,6 +120,12 @@ func TestPlanUserSetupPreparesWritableEphemeralRoots(t *testing.T) {
 			t.Errorf("user setup = %q, want it to contain %q",
 				p.UserSetup, fragment)
 		}
+	}
+	if strings.Contains(p.UserSetup, "chown -R") {
+		t.Errorf("user setup = %q must not recursively chown copied content", p.UserSetup)
+	}
+	if p.CopyOwner != userID {
+		t.Errorf("copy owner = %q, want %q", p.CopyOwner, userID)
 	}
 }
 

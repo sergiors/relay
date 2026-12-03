@@ -227,6 +227,16 @@ func (d Deps) Equal(o Deps) bool {
 type BuildPlan struct {
 	BaseImage string
 	WorkDir   string
+	// CopyOwner, when non-empty, is the numeric user:group (e.g.
+	// "10001:10001") rendered as COPY --chown for the baked app source and
+	// every generated plan file. It gives the runtime user ownership of the
+	// files this plan copies without a separate recursive chown that would
+	// rewrite the ownership of every copied file AND every dependency payload
+	// inherited from a dependency image (duplicating that payload in a new
+	// layer). Permissions are still the source's; COPY --chown changes only
+	// owner/group. Empty renders a plain COPY (the dependency base image and
+	// synthetic plans keep their historical root-owned content).
+	CopyOwner string
 	// TargetArch is the GOARCH the image is built for (e.g. "amd64", "arm64").
 	// It selects a RuntimeTool's artifact variant and is passed to the Docker
 	// build as the target platform, so an arch-specific tool and the image it is

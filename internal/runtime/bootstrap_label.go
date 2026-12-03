@@ -12,10 +12,12 @@ import (
 // runtime-injected files (the embedded bootstrap and anything else the engine
 // injects, e.g. a package.json), the runtime's external tools (the pinned uv
 // binary or the pinned pnpm artifact), the build-time Install commands (e.g.
-// the pinned esbuild TypeScript transpilation), AND the entrypoint. It is the
+// the pinned esbuild TypeScript transpilation), the COPY --chown ownership,
+// the user-setup command, the runtime user, AND the entrypoint. It is the
 // content the relay.bootstrap image label pins: an image whose label differs
-// was built with a different (stale) bootstrap, tool version, or compile step
-// and must be rebuilt even though its tag is content-current for the app source.
+// was built with a different (stale) bootstrap, tool version, compile step, or
+// ownership model and must be rebuilt even though its tag is content-current
+// for the app source.
 //
 // Each runtime tool is hashed by its RESOLVED identity for the plan's target
 // architecture (the artifact variant selected by arch), so the pinned download
@@ -38,6 +40,14 @@ func bootstrapHash(p plan.BuildPlan, arch string) (string, error) {
 	for _, cmd := range p.Install {
 		hashField(h, cmd)
 	}
+	// Ownership conversion and the user-setup/user switch are image content:
+	// they decide the ownership and runtime identity of the copied files even
+	// when the app source and bootstrap bytes are unchanged. Hashing them makes
+	// an image built before an ownership-model change report a stale bootstrap
+	// label, so it is rebuilt rather than reused under the same source tag.
+	hashField(h, p.CopyOwner)
+	hashField(h, p.UserSetup)
+	hashField(h, p.User)
 	for _, e := range p.Entrypoint {
 		_, _ = h.Write([]byte(e))
 		_, _ = h.Write([]byte{0})

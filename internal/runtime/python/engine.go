@@ -231,13 +231,14 @@ const (
 const (
 	userID   = "10001:10001"
 	userName = "app"
-	// Create the non-root runtime user, make application files readable under
-	// the same ownership, and pre-create the writable roots Relay may mount an
-	// anonymous volume over. Docker copies a mount target's ownership and mode
-	// into an empty volume, so these directories must exist and be writable by
-	// the runtime user before the container starts.
+	// Create the non-root runtime user and pre-create the writable roots Relay
+	// may mount an anonymous volume over. Docker copies a mount target's
+	// ownership and mode into an empty volume, so these directories must exist
+	// and be writable by the runtime user before the container starts. Copied
+	// application files get their runtime-user ownership from COPY --chown
+	// (BuildPlan.CopyOwner) instead: a recursive chown here would also rewrite
+	// the lower dependency layer's payload into a new layer.
 	userSetup = "groupadd -g 10001 app && useradd -u 10001 -g 10001 -m -d /home/app -s /usr/sbin/nologin app" +
-		" && chown -R 10001:10001 /app /relay" +
 		" && mkdir -p /tmp /run /var/cache" +
 		" && chmod 1777 /tmp" +
 		" && chown 10001:10001 /run /var/cache" +
@@ -320,6 +321,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	return plan.BuildPlan{
 		BaseImage:    spec.BaseImage,
 		WorkDir:      workDir,
+		CopyOwner:    userID,
 		Files:        files,
 		Deps:         deps,
 		Install:      install,

@@ -7,7 +7,11 @@
 //   - Build: one image per app via a single generic Dockerfile renderer;
 //     a declared dependency layer (plan.Deps) is built once as a content-
 //     addressed, shared `relay-dep-*` base image that the app image builds
-//     FROM, so unchanged dependency manifests are reused across source changes
+//     FROM, so unchanged dependency manifests are reused across source changes.
+//     The app source and generated plan files are copied with the runtime
+//     user's ownership, so the read-only runtime needs no recursive chown; the
+//     dependency layer's payload stays root-owned and is never rewritten into
+//     the app layer.
 //   - Build bounds: a Dockerfile build (app or dependency image) runs on
 //     an independent buildTimeout (10m) rooted in the manager
 //     lifecycle, NOT in the caller's context. In production the reconciler and
