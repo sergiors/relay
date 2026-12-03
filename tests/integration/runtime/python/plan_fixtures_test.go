@@ -16,9 +16,13 @@ package python_test
 // is RECORDED inside the Once body and re-raised by every caller with t.Fatal
 // after Do returns: calling t.Fatal inside Do would consume the Once while
 // leaving the value zero, so every later test would observe an empty fixture
-// instead of the failure. TestMain (telemetry_integration_test)
-// owns the process-lifetime TEMP directories the suite creates; these fixtures
-// own no state beyond their immutable snapshot.
+// instead of the failure. A fixture computed INSIDE another fixture's Once
+// body (the materialized OTel install path below) must therefore return its
+// failure as an error, never terminate the test: terminating the outer load
+// would consume the OUTER Once with a zero value, which every later caller
+// would read as a legitimate empty-directory success. TestMain
+// (telemetry_integration_test) owns the process-lifetime TEMP directories the
+// suite creates; these fixtures own no state beyond their immutable snapshot.
 
 import (
 	"fmt"
@@ -52,15 +56,31 @@ type sharedDir struct {
 	message string
 }
 
-func (s *sharedDir) resolve(t *testing.T, load func() (dir string, owned bool, err error)) string {
-	t.Helper()
+// fetch runs load exactly once and thereafter hands every caller the same
+// recorded result. load MUST return its failure instead of terminating the
+// calling test (t.Fatal) or otherwise unwinding past this frame: termination
+// inside Do consumes the Once while the recorded fields are still zero, and
+// every later caller would observe that zero value as success — an empty
+// BORROWED directory. An empty dir with a nil error is the legitimate ambient
+// success, reachable only when load itself returned it (having proved the host
+// provides the resource).
+func (s *sharedDir) fetch(load func() (dir string, owned bool, err error)) (string, bool, error) {
 	s.once.Do(func() {
 		s.dir, s.owned, s.err = load()
 	})
-	if s.err != nil {
-		t.Fatalf("environmental blocker: %s: %v", s.message, s.err)
+	return s.dir, s.owned, s.err
+}
+
+// resolve returns the shared directory or fails the calling test with the
+// recorded load error. The fatal happens AFTER Do returns, so the Once keeps
+// its recorded failure and every later caller observes the same error.
+func (s *sharedDir) resolve(t *testing.T, load func() (dir string, owned bool, err error)) string {
+	t.Helper()
+	dir, _, err := s.fetch(load)
+	if err != nil {
+		t.Fatalf("environmental blocker: %s: %v", s.message, err)
 	}
-	return s.dir
+	return dir
 }
 
 // planSpec is the minimal spec the Python engine plans a fake test layout
@@ -172,49 +192,145 @@ func bootstrapVariant(t *testing.T, zuvloop bool) []byte {
 }
 
 var (
-	otelSpecsOnce sync.Once
-	otelSpecsVal  []string
-	otelSpecsErr  string
+	// otelSpecQuoted matches one single-quoted install spec: the engine
+	// single-quotes every spec because the version ranges' < and > are shell
+	// redirection operators.
+	otelSpecQuoted = regexp.MustCompile(`'([^']+)'`)
+	// otelSpecName matches the leading distribution name of a PEP 508 spec,
+	// stopping at the first character that cannot be part of the name.
+	otelSpecName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*`)
 )
+
+// otelSpecPackages are the four version-coupled distributions the invocation
+// image installs together, listed without version text: extraction classifies
+// every quoted spec by distribution name alone, so a floor change can never
+// drift the harness, while a package added, dropped, or renamed fails it
+// loudly. The kinds order the missing-spec diagnostics.
+var otelSpecPackages = []struct{ name, kind string }{
+	{"opentelemetry-api", "API"},
+	{"opentelemetry-sdk", "SDK"},
+	{"opentelemetry-exporter-otlp-proto-http", "HTTP exporter"},
+	{"opentelemetry-exporter-otlp-proto-grpc", "gRPC exporter"},
+}
+
+// otelPythonSpecsFrom extracts the managed OTel install set from an invocation
+// build plan. The engine stages it in BeforeSourceInstall — the
+// source-independent phase the builder runs before the app source COPY — so
+// extraction scans that phase for the command carrying the opentelemetry-
+// marker instead of trusting any fixed position, and every returned spec is
+// quoted verbatim from the command the image actually runs. The set must
+// cover all four managed distributions: a plan with no such command, an
+// unquotable command, an unrecognized distribution, or an incomplete set is
+// an explicit error, never a partial set.
+func otelPythonSpecsFrom(p plan.BuildPlan) ([]string, error) {
+	const marker = "opentelemetry-"
+	var specs []string
+	matched := false
+	for _, cmd := range p.BeforeSourceInstall {
+		if !strings.Contains(cmd, marker) {
+			continue
+		}
+		matched = true
+		quoted := otelSpecQuoted.FindAllStringSubmatch(cmd, -1)
+		if len(quoted) == 0 {
+			return nil, fmt.Errorf(
+				"the managed OTel install command %q carries no single-quoted spec", cmd)
+		}
+		for _, match := range quoted {
+			specs = append(specs, match[1])
+		}
+	}
+	if !matched {
+		return nil, fmt.Errorf(
+			"the invocation plan carries no managed OTel install command (BeforeSourceInstall = %v, Install = %v)",
+			p.BeforeSourceInstall, p.Install)
+	}
+	installed := make(map[string]bool, len(otelSpecPackages))
+	for _, spec := range specs {
+		pkg := otelSpecName.FindString(spec)
+		known := false
+		for _, managed := range otelSpecPackages {
+			if pkg == managed.name {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return nil, fmt.Errorf(
+				"the managed OTel install spec %q is not one of the four managed distributions", spec)
+		}
+		installed[pkg] = true
+	}
+	var missing []string
+	for _, managed := range otelSpecPackages {
+		if !installed[managed.name] {
+			missing = append(missing, managed.kind)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("the managed OTel install set is missing specs for: %s",
+			strings.Join(missing, ", "))
+	}
+	return specs, nil
+}
+
+// otelSpecsFixture is the write-once managed-install set: the first caller
+// computes it, every later caller receives the same value OR the same error.
+// A compute failure is recorded before the Once completes, so no later caller
+// can read the zero value as success.
+type otelSpecsFixture struct {
+	once sync.Once
+	val  []string
+	err  error
+}
+
+func (f *otelSpecsFixture) resolve(compute func() ([]string, error)) ([]string, error) {
+	f.once.Do(func() {
+		f.val, f.err = compute()
+	})
+	return f.val, f.err
+}
+
+var otelSpecs otelSpecsFixture
+
+// computeOtelPythonSpecs plans a fake invocation layout (handlers non-empty:
+// the image that serves event/schedule invocations) and extracts the managed
+// OTel install set from the resulting BuildPlan. Every failure is returned,
+// never raised, so it stays safe inside another fixture's Once load body.
+func computeOtelPythonSpecs() ([]string, error) {
+	dir, err := os.MkdirTemp("", "relay-python-otel-")
+	if err != nil {
+		return nil, fmt.Errorf("create the fake layout dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	p, err := python.Engine{}.Plan(planSpec, dir, []string{"handler"})
+	if err != nil {
+		return nil, fmt.Errorf("plan the invocation layout: %w", err)
+	}
+	return otelPythonSpecsFrom(p)
+}
+
+// otelPythonSpecsResult is the never-terminating accessor: the materialized
+// OTel install runs INSIDE the shared directory Once's load body, where a
+// t.Fatal would consume that Once with a zero directory and turn every later
+// caller's view into an empty ambient success. Failures return here as errors,
+// recorded once for every caller.
+func otelPythonSpecsResult() ([]string, error) {
+	return otelSpecs.resolve(computeOtelPythonSpecs)
+}
 
 // otelPythonSpecs returns the managed OTel install set exactly as the engine
 // declares it in the invocation image's install command — the four floor
-// specs resolved together so the packages stay version-coupled. It is parsed
-// from the plan rather than restated here, so the harness can never drift
-// from what the image actually installs. Write-once and read-only afterwards;
-// a compute failure is recorded in otelSpecsErr and re-raised after Do, never
-// fatal inside it.
+// specs resolved together so the packages stay version-coupled. It is
+// extracted from the plan rather than restated here, so the harness can never
+// drift from what the image actually installs. A compute failure fails the
+// calling test only AFTER Do returns, so every later caller observes the same
+// recorded error instead of a zero fixture.
 func otelPythonSpecs(t *testing.T) []string {
 	t.Helper()
-	otelSpecsOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "relay-python-otel-")
-		if err != nil {
-			otelSpecsErr = "create the fake layout dir: " + err.Error()
-			return
-		}
-		defer func() { _ = os.RemoveAll(dir) }()
-		p, err := python.Engine{}.Plan(planSpec, dir, []string{"handler"})
-		if err != nil {
-			otelSpecsErr = fmt.Sprintf("plan the invocation layout: %v", err)
-			return
-		}
-		if len(p.Install) == 0 {
-			otelSpecsErr = "the invocation plan carries no managed install command"
-			return
-		}
-		matches := regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(p.Install[0], -1)
-		if len(matches) == 0 {
-			otelSpecsErr = fmt.Sprintf("the managed install command %q carries no quoted spec", p.Install[0])
-			return
-		}
-		specs := make([]string, 0, len(matches))
-		for _, match := range matches {
-			specs = append(specs, match[1])
-		}
-		otelSpecsVal = specs
-	})
-	if otelSpecsErr != "" {
-		t.Fatal(otelSpecsErr)
+	specs, err := otelPythonSpecsResult()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return otelSpecsVal
+	return specs
 }

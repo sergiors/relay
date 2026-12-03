@@ -87,9 +87,16 @@ func pythonProbe(spec, pythonPath string) error {
 // installOtelPython materializes the managed OTel set into a fresh temp
 // directory with uv (preferred, matching production's installer) or pip.
 // Every attempt's failure is preserved and reported together, so a broken
-// fallback can never mask the primary installer's real error.
+// fallback can never mask the primary installer's real error. It never
+// terminates the calling test: it runs inside the shared directory Once's
+// load body, so every failure leaves as a return value that the Once records
+// for all later callers.
 func installOtelPython(t *testing.T) (string, error) {
 	t.Helper()
+	specs, err := otelPythonSpecsResult()
+	if err != nil {
+		return "", err
+	}
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		return "", fmt.Errorf("locate python3: %w", err)
@@ -122,7 +129,7 @@ func installOtelPython(t *testing.T) (string, error) {
 			return "", err
 		}
 		args := append(append([]string{}, inst.args...), "--target", dir)
-		args = append(args, otelPythonSpecs(t)...)
+		args = append(args, specs...)
 		out, err := exec.Command(inst.bin, args...).CombinedOutput()
 		if err != nil {
 			failures = append(failures,
@@ -154,7 +161,10 @@ func tailOutput(out []byte) string {
 // requireOtelPython resolves the shared real-OTel PYTHONPATH directory,
 // installing it once per test run when the host interpreter lacks the
 // packages. It FAILS (never skips) when neither the system nor a managed
-// install can provide them.
+// install can provide them. The empty borrowed directory is recorded ONLY
+// when the ambient probe above just proved the interpreter imports the
+// requirements; every failure below returns as an error the shared Once
+// captures before it completes.
 func requireOtelPython(t *testing.T) string {
 	t.Helper()
 	requirePython(t)
