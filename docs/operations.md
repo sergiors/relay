@@ -35,6 +35,16 @@ that identity, it becomes unready and exits so its supervisor can restart or
 alert. Detection is periodic, so it is not instantaneous. See
 [Configuration](configuration.md#required).
 
+A worker starting with a `NODE_ID` that another live session still holds waits
+up to two minutes for the holder to release it. Only a confirmed database lock
+conflict is retried; connection, authentication, and schema failures fail
+immediately. If startup still fails, Relay does not take over the identity:
+stop the process using that `NODE_ID`, confirm it has exited, and use the
+reported PostgreSQL backend (pid, user, application, client) or `pg_locks` and
+`pg_stat_activity` to identify the holder. A crashed process releases the lock
+when PostgreSQL ends its session; a partitioned host can take longer because
+the dead connection must first be detected.
+
 ## State paths and persistence
 
 Relay uses these locations:

@@ -16,6 +16,7 @@ package state
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -301,11 +302,20 @@ func TestIntegrationNodeLockExclusive(t *testing.T) {
 		t.Fatalf("live snapshot: %v", err)
 	}
 
-	// A second incarnation of the same owner is refused. The lock is taken BEFORE
-	// the stats claim, so the refusal must leave the live owner's row untouched.
-	_, err := Open(ctx, Options{DSN: dsn, NodeID: "node-locked", Instance: "inst-2"})
+	// A second incarnation of the same owner is refused after a bounded recovery
+	// window. The lock is taken BEFORE the stats claim, so the refusal must leave
+	// the live owner's row untouched.
+	_, err := Open(ctx, Options{
+		DSN:                     dsn,
+		NodeID:                  "node-locked",
+		Instance:                "inst-2",
+		nodeLockRecoveryTimeout: 500 * time.Millisecond,
+	})
 	if err == nil {
 		t.Fatal("second Open with the same owner succeeded, want an exclusive-lock error")
+	}
+	if !errors.Is(err, ErrOwnerLockContended) {
+		t.Fatalf("second Open error = %v, want ErrOwnerLockContended", err)
 	}
 	if !strings.Contains(err.Error(), "node-locked") {
 		t.Fatalf("lock error %q must name the node identity", err)

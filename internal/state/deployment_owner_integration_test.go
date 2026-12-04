@@ -777,7 +777,9 @@ func TestAcquireDeploymentNodeOrderedAgainstOwnershipLossWhileBlocked(t *testing
 	// acquisition statement is still in flight — the session advisory lock
 	// lives on that backend throughout the statement's implicit transaction.
 	if successor, err := Open(ctx, Options{DSN: dsn, NodeID: nodeID,
-		Instance: "inst-2"}); err == nil {
+		Instance:                "inst-2",
+		nodeLockRecoveryTimeout: 300 * time.Millisecond,
+	}); err == nil {
 		_ = successor.Close()
 		t.Fatal("a successor opened the same NODE_ID while the owner's " +
 			"acquisition statement was still in flight")

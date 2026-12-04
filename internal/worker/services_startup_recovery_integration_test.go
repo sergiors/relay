@@ -208,7 +208,10 @@ func openRecoveryReplacementState(t *testing.T, dsn, nodeID, instanceID string) 
 	defer cancel()
 	var lastErr error
 	for {
-		st, err := state.Open(context.Background(), state.Options{
+		// The helper's 15s context bounds each Open attempt: the production
+		// recovery window (2m) must not outlive the test's own budget, so a
+		// lock still held when the budget expires fails the helper below.
+		st, err := state.Open(ctx, state.Options{
 			DSN:      dsn,
 			NodeID:   nodeID,
 			Instance: instanceID,

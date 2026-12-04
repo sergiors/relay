@@ -417,6 +417,10 @@ type Options struct {
 	ConnMaxLifetime time.Duration
 	ConnMaxIdleTime time.Duration
 	ConnectTimeout  time.Duration
+	// nodeLockRecoveryTimeout overrides the bounded startup window for waiting
+	// out CONFIRMED contention on NODE_ID. It is unexported: production uses
+	// the fixed default, while tests in this package shorten it.
+	nodeLockRecoveryTimeout time.Duration
 }
 
 // fallbackLogger is the package-level default logger used when a State is
@@ -438,8 +442,11 @@ var fallbackLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOption
 // advisory lock on that stable node identity, held for the handle's lifetime
 // and released by Close (or by PostgreSQL when the process/connection dies). A
 // second concurrent Open presenting the same NODE_ID — on this host or any
-// other sharing the database — FAILS with a clear error naming the identity,
-// instead of silently sharing the identity and fighting over one stats row.
+// other sharing the database — is retried for a bounded recovery window
+// because the previous incarnation may still be releasing it, and then FAILS
+// with a clear error naming the identity instead of silently sharing it and
+// fighting over one stats row. Only a CONFIRMED advisory-lock conflict is
+// retried; connection, schema, and unverified failures fail immediately.
 // Ownerless CLI/admin handles never take the lock and are never blocked by a
 // running worker.
 func Open(ctx context.Context, opts Options) (*State, error) {
@@ -483,24 +490,46 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Schema initialization is shared, idempotent database setup, not
+	// identity-scoped work: the node identity is claimed below before any
+	// worker/state path runs.
 	// Take the per-node EXCLUSIVE session lock (held for the handle's lifetime)
 	// BEFORE claiming the stats row: a second concurrent process presenting the
 	// same NODE_ID — on this host or any other sharing the database — fails
 	// Open here, without re-stamping the live owner's stats row and thus fencing
 	// it. The lock is released by Close, or by PostgreSQL when the pinned
-	// connection dies.
-	ownerConn, err := st.acquireNodeLock(pingCtx)
+	// connection dies. Recovery from a CONFIRMED conflict gets its OWN window:
+	// the short connect/schema context above would routinely expire during a
+	// graceful overlapping restart, and recovery must never inherit it.
+	lockCtx, lockCancel := context.WithTimeout(
+		ctx,
+		orDuration(opts.nodeLockRecoveryTimeout, defaultNodeLockRecoveryTimeout),
+	)
+	ownerConn, err := st.acquireNodeLock(
+		lockCtx,
+		ctx,
+		orDuration(opts.ConnectTimeout, defaultConnectTimeout),
+	)
+	lockCancel()
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	st.ownerConn = ownerConn
+	// The connect/schema context can expire while a previous NODE_ID holder
+	// releases ownership, so post-lock setup uses a fresh bounded context. No
+	// stats claim happens before the lock is held.
+	setupCtx, setupCancel := context.WithTimeout(
+		ctx,
+		orDuration(opts.ConnectTimeout, defaultConnectTimeout),
+	)
+	defer setupCancel()
 	// Record the pinned backend's PID so VerifyOwnerLock can tell the lock
 	// connection apart from any replacement: a silently dropped and re-dialed
 	// connection would land on a backend that does not hold the lock, and the
 	// PID mismatch makes that a detected loss.
 	if ownerConn != nil {
-		pid, pidErr := backendPID(pingCtx, ownerConn)
+		pid, pidErr := backendPID(setupCtx, ownerConn)
 		if pidErr != nil {
 			_ = ownerConn.Close()
 			_ = db.Close()
@@ -512,7 +541,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	// node lock is held, so a fresh owner gets a row and a restart re-stamps its
 	// (possibly next) incarnation without disturbing the prior totals (see
 	// claimStatsOwnership).
-	if err := st.claimStatsOwnership(pingCtx, ownerConn); err != nil {
+	if err := st.claimStatsOwnership(setupCtx, ownerConn); err != nil {
 		if ownerConn != nil {
 			_ = ownerConn.Close()
 		}
@@ -606,45 +635,6 @@ func (st *State) Close() error {
 	}
 	st.ownerMu.Unlock()
 	return st.db.Close()
-}
-
-// acquireNodeLock takes the EXCLUSIVE session advisory lock for this handle's
-// node identity on a dedicated connection, pinned for the State handle's
-// lifetime (see Close). One pool connection is therefore reserved for the whole
-// run (the pool defaults leave ample headroom); the alternative — taking the
-// session lock on a pooled connection — would return the lock to the pool with
-// the connection and leak it. It returns (nil, nil) for an ownerless CLI/admin
-// handle, which must never be blocked by a running worker. A second process
-// presenting the same node identity — on this host or any other sharing the
-// database — gets a clear error naming the identity, so two instances can never
-// silently share a NODE_ID. The lock is non-blocking (pg_try_advisory_lock): a
-// conflict fails fast rather than hanging startup, and PostgreSQL releases a
-// session
-// advisory lock automatically when its connection closes, so a crashed worker
-// never leaves a stale lock behind.
-func (st *State) acquireNodeLock(ctx context.Context) (*sql.Conn, error) {
-	if st.nodeID == "" {
-		return nil, nil
-	}
-	conn, err := st.db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("acquire node lock: %w", err)
-	}
-	var locked bool
-	if err := conn.QueryRowContext(ctx,
-		`SELECT pg_try_advisory_lock($1)`, nodeLockKey(st.nodeID)).Scan(&locked); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("acquire node lock: %w", err)
-	}
-	if !locked {
-		// Release the borrowed connection before failing: the lock was not taken,
-		// so nothing would hold it, but the pool slot must not leak.
-		_ = conn.Close()
-		return nil, fmt.Errorf(
-			"open state: node identity %q is already in use by another running instance; each concurrent node must set a distinct NODE_ID",
-			st.nodeID)
-	}
-	return conn, nil
 }
 
 // initSchema creates the current tables if they do not already exist, so a

@@ -406,7 +406,13 @@
 // exclusive per-node session advisory lock held for the handle's lifetime, so
 // the second concurrent worker fails to start with a clear error instead of
 // silently fighting over one row (each concurrent worker must set a distinct
-// NODE_ID).
+// NODE_ID). Because a previous incarnation may still be releasing the identity,
+// Open retries a CONFIRMED lock conflict within a bounded recovery window
+// (two minutes by default); connection, schema, and unverified failures fail
+// immediately and are never retried. The dedicated ownership connection applies
+// TCP keepalives, and the contention error reports the exact lock holder from
+// pg_locks and pg_stat_activity on a best-effort basis without elevated
+// privileges.
 //
 // In addition to the event/handler counters, app_stats carries the
 // CUMULATIVE warm-container pool counters (warm acquires, cold starts,
