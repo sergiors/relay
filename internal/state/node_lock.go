@@ -369,10 +369,7 @@ func (st *State) acquireNodeLock(
 	}
 	budget := time.Duration(0)
 	if deadline, ok := recoveryCtx.Deadline(); ok {
-		var budget = time.Until(deadline)
-		if budget < 0 {
-			budget = 0
-		}
+		budget = max(time.Until(deadline), 0)
 	}
 
 	connectCtx, cancel := context.WithTimeout(recoveryCtx, connectTimeout)

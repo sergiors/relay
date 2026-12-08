@@ -3,8 +3,12 @@
 package state
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +179,131 @@ func TestOwnerLockContentionErrorIsTypedAndActionable(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("contention error %q must contain %q", text, want)
 		}
+	}
+}
+
+// TestConfigureOwnerConnectionKeepalivesFallbackAndFailClosed pins the
+// configuration contract of the dedicated ownership connection: every setting
+// is applied in production order; a permission (42501) or unsupported-platform
+// (0A000) rejection of one setting is tolerated with a logged warning and the
+// remaining settings are still attempted; a connection (08xxx), unclassified,
+// or canceled-context failure fails closed WITHOUT the fallback warning,
+// because the session state is then uncertain.
+func TestConfigureOwnerConnectionKeepalivesFallbackAndFailClosed(t *testing.T) {
+	cases := []struct {
+		name         string
+		execErr      error
+		cancelFirst  bool
+		wantErr      string
+		wantCanceled bool
+		wantWarns    int
+		wantExecs    int
+	}{
+		{
+			name:      "all settings applied",
+			wantExecs: len(ownerConnectionKeepalives),
+		},
+		{
+			name: "permission denied falls back with warnings",
+			execErr: fakeSQLStateError{
+				sqlState: "42501", msg: "permission denied for parameter",
+			},
+			wantWarns: len(ownerConnectionKeepalives),
+			wantExecs: len(ownerConnectionKeepalives),
+		},
+		{
+			name: "unsupported platform falls back with warnings",
+			execErr: fakeSQLStateError{
+				sqlState: "0A000", msg: "not supported",
+			},
+			wantWarns: len(ownerConnectionKeepalives),
+			wantExecs: len(ownerConnectionKeepalives),
+		},
+		{
+			name: "connection failure fails closed",
+			execErr: fakeSQLStateError{
+				sqlState: "08006", msg: "connection failure",
+			},
+			wantErr:   "configure node lock connection tcp_keepalives_idle",
+			wantExecs: 1,
+		},
+		{
+			name: "unclassified failure fails closed",
+			execErr: fakeSQLStateError{
+				sqlState: "22023", msg: "invalid value",
+			},
+			wantErr:   "configure node lock connection tcp_keepalives_idle",
+			wantExecs: 1,
+		},
+		{
+			name:         "canceled context fails closed",
+			cancelFirst:  true,
+			wantErr:      "configure node lock connection",
+			wantCanceled: true,
+			wantExecs:    0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFakeLockConnector()
+			c.execErr = tc.execErr
+			db := sql.OpenDB(c)
+			t.Cleanup(func() { _ = db.Close() })
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("pinned connection: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+			ctx := context.Background()
+			if tc.cancelFirst {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			err = configureOwnerConnectionKeepalives(ctx, conn, logger)
+
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("configure = nil, want an error containing %q",
+						tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("configure error = %q, want it to contain %q",
+						err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("configure = %v, want nil", err)
+			}
+			if tc.wantCanceled && !errors.Is(err, context.Canceled) {
+				t.Fatalf("configure error = %v, want context.Canceled", err)
+			}
+
+			const warnMarker = "TCP keepalive setting not applied"
+			if warns := strings.Count(logBuf.String(), warnMarker); warns != tc.wantWarns {
+				t.Fatalf("fallback warnings = %d (%q), want %d",
+					warns, logBuf.String(), tc.wantWarns)
+			}
+
+			stmts := c.executedStatements()
+			if len(stmts) != tc.wantExecs {
+				t.Fatalf("executed statements = %d %v, want %d",
+					len(stmts), stmts, tc.wantExecs)
+			}
+			// The clean path must issue each SET exactly as production
+			// composes it, in order.
+			if tc.wantErr == "" && tc.execErr == nil && !tc.cancelFirst {
+				for i, setting := range ownerConnectionKeepalives {
+					want := "SET " + setting.name + " = " + setting.value
+					if stmts[i] != want {
+						t.Fatalf("statement %d = %q, want %q",
+							i, stmts[i], want)
+					}
+				}
+			}
+		})
 	}
 }

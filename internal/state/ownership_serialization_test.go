@@ -48,6 +48,14 @@ type fakeLockConnector struct {
 	// queryErr, when set, fails every verification query with this error so a
 	// test can script a driver/server failure without PostgreSQL.
 	queryErr error
+
+	// execErr, when set, fails every executed statement with this error so a
+	// test can script a SET failure (permission, unsupported parameter, or
+	// connection loss) without PostgreSQL.
+	execErr error
+	// executed records every statement the driver executed, in order,
+	// including statements that then failed.
+	executed []string
 }
 
 func newFakeLockConnector() *fakeLockConnector {
@@ -121,6 +129,29 @@ func (c *fakeLockConn) QueryContext(ctx context.Context, _ string, _ []driver.Na
 }
 
 var _ driver.QueryerContext = (*fakeLockConn)(nil)
+
+// ExecContext records the statement and scripts the connector's execErr, so a
+// test can drive configureOwnerConnectionKeepalives' SET handling (applied,
+// tolerated fallback, or fail-closed) without PostgreSQL.
+func (c *fakeLockConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.c.mu.Lock()
+	c.c.executed = append(c.c.executed, query)
+	err := c.c.execErr
+	c.c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(1), nil
+}
+
+var _ driver.ExecerContext = (*fakeLockConn)(nil)
+
+// executedStatements returns a snapshot of the statements ExecContext ran.
+func (c *fakeLockConnector) executedStatements() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.executed...)
+}
 
 // fakeLockRows returns the single (pid, held) row VerifyOwnerLock scans.
 type fakeLockRows struct {
