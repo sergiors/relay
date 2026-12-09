@@ -115,7 +115,9 @@ func (g *countingRaceGate) parked(req *http.Request, slot <-chan struct{}) {
 
 // dependencyLifecycleFixture writes one dependency-bearing Python app and
 // returns it with the exact image and dependency references production derives,
-// so a test can name both without a real daemon.
+// so a test can name both without a real daemon. The app image tag folds the
+// dependency reference (imageIdentityWithSelection), so it is derived exactly
+// as Prepare does: source fingerprint folded with the dependency reference.
 func dependencyLifecycleFixture(t *testing.T, name string) (app.App, string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -126,7 +128,8 @@ func dependencyLifecycleFixture(t *testing.T, name string) (app.App, string, str
 	if err != nil {
 		t.Fatalf("fingerprint %q: %v", name, err)
 	}
-	return fn, ImageRef(fn.Name, fp), dependencyRefForTest(t, fn)
+	depRef := dependencyRefForTest(t, fn)
+	return fn, ImageRef(fn.Name, imageIdentityWithSelection(fp, imageSelection{}, depRef)), depRef
 }
 
 // TestPrepareDependencyLeaseReleasedOnDependencyBuildFailure pins the failure

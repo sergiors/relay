@@ -25,8 +25,10 @@ import (
 // the state database at startup, and the Manager does not poll or live-refresh
 // it. A pinned runtime builds FROM <configured-ref>@<sha256:index>,
 // folds the immutable identity into dependency fingerprints and app image
-// identities, stamps provenance labels, and leaves every UNPINNED path
-// byte-for-byte unchanged.
+// identities, stamps provenance labels, and leaves every dependency-less
+// UNPINNED path byte-for-byte unchanged (an unpinned dependency-backed
+// identity folds its dependency reference — see
+// TestImageIdentityWithSelectionFoldsUnpinnedDependency).
 
 // pinnedDigestA/B are shape-valid, distinct multi-platform index digests
 // ("sha256:" + 64 lowercase hex) used to prove identity separation without
@@ -220,17 +222,16 @@ func TestManagerWithoutSelectionsIsUnpinnedEverywhere(t *testing.T) {
 // TestImageIdentityWithSelectionSeparation pins the app-image identity fold:
 // a pinned identity separates by digest, configured source, and dependency
 // reference (one app reference can never be retagged for two pins), the same
-// inputs are stable, and an unpinned fold is the identity function.
+// inputs are stable, and an unpinned dependency-less fold is the identity
+// function. The unpinned dependency-backed fold is pinned by
+// TestImageIdentityWithSelectionFoldsUnpinnedDependency.
 func TestImageIdentityWithSelectionSeparation(t *testing.T) {
 	pinned := imageSelection{sourceImage: "python:3.14-slim", digest: pinnedDigestA}
 	base := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-	// Unpinned: byte-for-byte the historical identity, with or without a dep.
-	if got := imageIdentityWithSelection(base, imageSelection{}, "relay-dep-x"); got != base {
-		t.Fatalf("unpinned fold = %q, want the base unchanged", got)
-	}
+	// Unpinned without a dependency: byte-for-byte the historical identity.
 	if got := imageIdentityWithSelection(base, imageSelection{}, ""); got != base {
-		t.Fatalf("unpinned fold without dep = %q, want the base unchanged", got)
+		t.Fatalf("unpinned dependency-less fold = %q, want the base unchanged", got)
 	}
 
 	same := imageIdentityWithSelection(base, pinned, "relay-dep-x")

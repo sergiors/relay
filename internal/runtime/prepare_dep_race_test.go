@@ -70,8 +70,11 @@ func TestPrepareDependencyLeaseSpansBuildVsGC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("function fingerprint: %v", err)
 	}
-	image := ImageRef(fn.Name, fp)
 	depRef := dependencyRefForTest(t, fn)
+	// The app image tag folds the dependency reference for an unpinned
+	// dependency-backed build, so the build dispatch below must name the same
+	// tag Prepare derives.
+	image := ImageRef(fn.Name, imageIdentityWithSelection(fp, imageSelection{}, depRef))
 	if image == "" || depRef == "" {
 		t.Fatalf("image=%q depRef=%q must both be non-empty", image, depRef)
 	}

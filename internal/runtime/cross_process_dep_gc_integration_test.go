@@ -241,7 +241,9 @@ events:
 	if err != nil {
 		t.Fatalf("app fingerprint: %v", err)
 	}
-	appImage := ImageRef(appName, fp)
+	appImage := ImageRef(appName, imageIdentityWithSelection(
+		fp, imageSelection{}, depRef,
+	))
 	if imageExistsInDaemon(cli, ctx, depRef) {
 		t.Fatalf("unique dependency layer %s must not pre-exist", depRef)
 	}

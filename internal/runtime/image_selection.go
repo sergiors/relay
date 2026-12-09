@@ -375,23 +375,35 @@ func (m *Manager) PublishPrepared(
 	return nil
 }
 
-// imageIdentityWithSelection folds a pinned runtime identity into an app image's
-// derived identity. An unpinned selection returns base unchanged, preserving
-// every historical tag byte-for-byte. For a pinned runtime the digest, the
-// configured source reference, and the dependency reference (when present) are
-// hashed in, so baked source, dependency-backed, HOT_RELOAD (whose rendered
-// Dockerfile already carries FROM ref@digest), and zuvloop mode all get a
-// distinct image for a different pin and can never retag one reference for two
-// pins. Prepared.Fingerprint remains the source-only identity.
+// imageIdentityWithSelection folds a pinned runtime identity and a
+// dependency-backed build's dependency reference into an app image's derived
+// identity. An unpinned selection WITHOUT a dependency returns base unchanged,
+// preserving every historical dependency-less tag byte-for-byte. For a pinned
+// runtime the digest, the configured source reference, and the dependency
+// reference (when present) are hashed in, so baked source, dependency-backed,
+// HOT_RELOAD (whose rendered Dockerfile already carries FROM ref@digest), and
+// zuvloop mode all get a distinct image for a different pin and can never
+// retag one reference for two pins. An unpinned dependency-backed image folds
+// the dependency reference too: its FROM is the dependency image, so a changed
+// dependency manifest or install must yield a new app tag instead of retagging
+// one reference over an old dependency image. Prepared.Fingerprint remains the
+// source-only identity.
 func imageIdentityWithSelection(base string, selection imageSelection, dependency string) string {
-	if !selection.pinned() {
+	if selection.pinned() {
+		h := sha256.New()
+		hashField(h, "relay-image-selection")
+		hashField(h, base)
+		hashField(h, selection.sourceImage)
+		hashField(h, selection.digest)
+		hashField(h, dependency)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	if dependency == "" {
 		return base
 	}
 	h := sha256.New()
-	hashField(h, "relay-image-selection")
+	hashField(h, "relay-image-dependency")
 	hashField(h, base)
-	hashField(h, selection.sourceImage)
-	hashField(h, selection.digest)
 	hashField(h, dependency)
 	return hex.EncodeToString(h.Sum(nil))
 }

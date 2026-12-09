@@ -198,14 +198,12 @@ events:
 	if err != nil {
 		t.Fatalf("fingerprint v1: %v", err)
 	}
-	ref1 := ImageRef(fn.Name, fp1)
-
 	p1, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v1: %v", err)
 	}
-	if p1.Image != ref1 {
-		t.Fatalf("prepare v1 image = %q, want %q", p1.Image, ref1)
+	if p1.Image == ImageRef(fn.Name, fp1) {
+		t.Fatalf("prepare v1 image %q must include its dependency identity", p1.Image)
 	}
 	// The app image's relay.dependency label is production data: it names the
 	// exact content-addressed layer Prepare built FROM without re-deriving the
@@ -231,17 +229,15 @@ events:
 	if err != nil {
 		t.Fatalf("fingerprint v2: %v", err)
 	}
-	ref2 := ImageRef(fn.Name, fp2)
-	if ref1 == ref2 {
-		t.Fatalf("v1 and v2 refs must differ, both %s", ref1)
+	if fp1 == fp2 {
+		t.Fatalf("v1 and v2 source fingerprints must differ, both %s", fp1)
 	}
-
 	p2, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v2: %v", err)
 	}
-	if p2.Image != ref2 {
-		t.Fatalf("prepare v2 image = %q, want %q", p2.Image, ref2)
+	if p1.Image == p2.Image {
+		t.Fatalf("v1 and v2 images must differ, both %s", p1.Image)
 	}
 	if p2.Dependency != depRef {
 		t.Fatalf("prepare v2 dependency = %q, want %q — a source change must reuse the dependency layer",

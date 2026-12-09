@@ -145,8 +145,10 @@ events:
 	if err != nil {
 		t.Fatalf("fingerprint: %v", err)
 	}
-	appImage := ImageRef(fn.Name, fp)
 	depRef := expectedDependencyRef(t, fn)
+	appImage := ImageRef(fn.Name, imageIdentityWithSelection(
+		fp, imageSelection{}, depRef,
+	))
 	if imageExistsInDaemon(cli, ctx, depRef) {
 		t.Fatalf("the per-run dependency layer %s must not pre-exist", depRef)
 	}
