@@ -14,7 +14,9 @@
 // for an app image that serves event or schedule handlers the engine injects a
 // bootstrap variant and a managed install of the pinned zuvloop package, so the
 // warm invocation process selects that loop once at startup. It is never applied
-// to a service-only image, and services keep their own command and loop.
+// to a service-only image, and services keep their own command and loop. The
+// related slow-callback settings are runtime configuration applied per
+// invocation by the bootstrap, not build inputs.
 package python
 
 import (

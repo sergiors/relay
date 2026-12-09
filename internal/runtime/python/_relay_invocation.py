@@ -23,6 +23,10 @@ Process-model notes (intended semantics, not a bug):
     and dependency cleanup), so import-time instrumentation joins Relay's
     invocation trace and one invocation's context never leaks into the next
     despite the warm interpreter.
+  - The effective zuvloop slow-callback settings are applied after the
+    invocation environment and before the handler module is imported. An invalid
+    app-provided value fails only this invocation (the handler is not imported);
+    the next invocation applies its own environment and can succeed.
   - The shared logging context is bound before the trace context and before the
     handler module is imported, then expired and restored in the outer finally.
     Import-time, call-time, and dependency-cleanup log records therefore carry
@@ -36,6 +40,7 @@ import inspect
 
 import _relay_handlers as handlers
 import _relay_logging_context as logging_context
+import _relay_loop as loop_config
 import _relay_tracing as tracing
 from _relay_context import build_handler_context
 
@@ -55,6 +60,19 @@ async def invoke(handler, event, context_frame, trace=None):
     try:
         trace_token = tracing.attach_invocation_context(trace)
         try:
+            # The invocation's environment is already applied. Configure the
+            # loop before the handler module is imported so import-time work
+            # also runs with this invocation's slow-callback settings.
+            try:
+                cpu_changed = loop_config.configure()
+            except ValueError as exc:
+                return _configuration_failure(_error_text(exc))
+            if cpu_changed:
+                # zuvloop samples slow_callback_cpu_time_enabled at callback
+                # start. Yield once so the handler callback starts with the
+                # app's value instead of the previous invocation's baseline.
+                await asyncio.sleep(0)
+
             try:
                 func = handlers.load(handler)
             except handlers.HandlerLoadError as exc:
@@ -90,11 +108,19 @@ async def invoke(handler, event, context_frame, trace=None):
             tracing.detach_invocation_context(trace_token)
     finally:
         logging_context.end(log_token)
+        # Do not leave this invocation's override on the loop for idle or
+        # background callbacks that run before the next invocation.
+        loop_config.defer_restore()
 
 
 def _handler_failure(handler, detail):
     """Format every handler, import, or context failure the same way."""
     return f"handler {handler!r} failed: {detail}"
+
+
+def _configuration_failure(detail):
+    """Format an invocation configuration failure (the handler never ran)."""
+    return f"invalid invocation configuration: {detail}"
 
 
 def _error_text(exc):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -85,6 +86,25 @@ const DefaultMaxConcurrentBuilds = 2
 // import config); the worker always passes config's resolved value explicitly.
 // A zero value falls back to this constant, never "unbounded".
 const DefaultMaxWarmContainers = 8
+
+// DefaultPythonZuvloopSlowCallbackDuration is the zuvloop slow-callback
+// threshold (seconds) applied by NewManager when no
+// WithPythonZuvloopSlowCallback option is given, or when a caller supplies a
+// non-positive or non-finite value. It mirrors
+// config.DefaultPythonZuvloopSlowCallbackDuration and preserves zuvloop's own
+// default.
+const DefaultPythonZuvloopSlowCallbackDuration = 0.1
+
+// pythonZuvloopSlowCallbackDurationEnv and
+// pythonZuvloopSlowCallbackCPUEnv are the app-visible environment names Relay
+// injects into every invocation frame of an eligible zuvloop image. They are
+// also the names an app may set in its template env to override the worker
+// baseline for one invocation. The Python bootstrap reads them from the
+// effective per-invocation environment.
+const (
+	pythonZuvloopSlowCallbackDurationEnv = "PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION"
+	pythonZuvloopSlowCallbackCPUEnv      = "PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME"
+)
 
 // managerPingTimeout bounds the startup Docker daemon ping. The ping is rooted
 // in the manager lifecycle (the worker's caller-derived context) so it is
@@ -299,6 +319,17 @@ type Manager struct {
 	// handlers. It never affects Node, managed services, or dependency-image
 	// identity. False (the default) is the standard asyncio loop.
 	pythonZuvloop bool
+	// pythonSlowCallbackDuration and pythonSlowCallbackCPU are the
+	// worker-level zuvloop slow-callback instrumentation baseline. They are
+	// set once at construction (WithPythonZuvloopSlowCallback; the worker wires
+	// config's resolved values) and read without the lock: they are startup
+	// configuration and are NOT hot-reloadable. They are written into the
+	// environment of an eligible zuvloop Python handler EXECUTION container,
+	// where an app's template env may override either per invocation and the
+	// bootstrap restores this baseline after each invocation. Services and
+	// non-zuvloop images never receive them.
+	pythonSlowCallbackDuration float64
+	pythonSlowCallbackCPU      bool
 	// imageSelections is the current validated snapshot of runtime base-image
 	// pins, keyed by template runtime identifier. It is resolved at construction
 	// (WithRuntimeImageSelections; the worker wires the state database's rows) and
@@ -497,6 +528,12 @@ type managerOptions struct {
 	// pythonZuvloop is the worker-global PYTHON_ZUVLOOP switch
 	// (WithPythonZuvloop). False preserves the standard asyncio loop.
 	pythonZuvloop bool
+	// pythonSlowCallbackDuration and pythonSlowCallbackCPU are the worker-level
+	// zuvloop slow-callback baseline (WithPythonZuvloopSlowCallback). They are
+	// applied only to an eligible zuvloop invocation image's execution
+	// containers.
+	pythonSlowCallbackDuration float64
+	pythonSlowCallbackCPU      bool
 	// imageSelections is the startup runtime base-image pin snapshot
 	// (WithRuntimeImageSelections). Nil/empty preserves the historical
 	// configured-tag behavior for every runtime.
@@ -627,6 +664,28 @@ func WithPythonZuvloop(enabled bool) ManagerOption {
 	return func(o *managerOptions) { o.pythonZuvloop = enabled }
 }
 
+// WithPythonZuvloopSlowCallback sets the worker-level zuvloop slow-callback
+// instrumentation baseline: durationSeconds is the slow-callback threshold in
+// seconds and cpuEnabled adds a thread CPU time to slow-callback spans. Both
+// values are written into the environment of an eligible zuvloop Python
+// handler EXECUTION container, so an app's template env can override either per
+// invocation with the same environment variable; the bootstrap restores this
+// baseline after every invocation, and removing the app override restores it
+// for the next invocation through the existing exact-environment mechanism.
+// They never affect services, non-zuvloop images, or other runtimes.
+// A non-positive or non-finite duration falls back to
+// DefaultPythonZuvloopSlowCallbackDuration (config.Load rejects such values
+// before they reach here). The worker wires config's resolved values; a direct
+// NewManager caller that omits the option gets the zuvloop defaults
+// (0.1 seconds, CPU time off). It is startup configuration: changing it
+// requires a worker restart.
+func WithPythonZuvloopSlowCallback(durationSeconds float64, cpuEnabled bool) ManagerOption {
+	return func(o *managerOptions) {
+		o.pythonSlowCallbackDuration = durationSeconds
+		o.pythonSlowCallbackCPU = cpuEnabled
+	}
+}
+
 // WithDeferredMaintenance makes NewManager return WITHOUT starting the
 // warm-container maintenance loop; the caller must start it explicitly with
 // StartMaintenance once its own startup prerequisites hold. It exists for the
@@ -730,26 +789,28 @@ func NewManager(
 		return nil, fmt.Errorf("cannot connect to Docker daemon: %w", pingErr)
 	}
 	mgr := &Manager{
-		log:                      logger,
-		cli:                      cli,
-		metrics:                  registry,
-		nodeID:                   nodeID,
-		selfHostname:             osHostname(),
-		maxConcurrentInvocations: resolved.maxConcurrentInvocations,
-		maxConcurrentBuilds:      resolved.maxConcurrentBuilds,
-		maxWarmContainers:        resolved.maxWarmContainers,
-		shutdownGrace:            resolved.shutdownGrace,
-		networks:                 resolved.networks,
-		done:                     make(chan struct{}),
-		maintDone:                make(chan struct{}),
-		now:                      resolved.now,
-		sourceMount:              resolved.sourceMount,
-		pythonZuvloop:            resolved.pythonZuvloop,
-		imageSelections:          imageSelections,
-		selectionStore:           resolved.selectionStore,
-		pullChecks:               map[string]time.Time{},
-		depCoord:                 resolved.depCoord,
-		startBuildSessionFn:      connectBuildSession,
+		log:                        logger,
+		cli:                        cli,
+		metrics:                    registry,
+		nodeID:                     nodeID,
+		selfHostname:               osHostname(),
+		maxConcurrentInvocations:   resolved.maxConcurrentInvocations,
+		maxConcurrentBuilds:        resolved.maxConcurrentBuilds,
+		maxWarmContainers:          resolved.maxWarmContainers,
+		shutdownGrace:              resolved.shutdownGrace,
+		networks:                   resolved.networks,
+		done:                       make(chan struct{}),
+		maintDone:                  make(chan struct{}),
+		now:                        resolved.now,
+		sourceMount:                resolved.sourceMount,
+		pythonZuvloop:              resolved.pythonZuvloop,
+		pythonSlowCallbackDuration: resolved.pythonSlowCallbackDuration,
+		pythonSlowCallbackCPU:      resolved.pythonSlowCallbackCPU,
+		imageSelections:            imageSelections,
+		selectionStore:             resolved.selectionStore,
+		pullChecks:                 map[string]time.Time{},
+		depCoord:                   resolved.depCoord,
+		startBuildSessionFn:        connectBuildSession,
 	}
 	// An unknown runtime ID can only be a pin written by another Relay version
 	// sharing this database. No app in this process can select it, so it is safe
@@ -889,6 +950,11 @@ func resolveManagerOptions(opts []ManagerOption) managerOptions {
 	}
 	if resolved.shutdownGrace <= 0 {
 		resolved.shutdownGrace = DefaultShutdownGrace
+	}
+	if math.IsNaN(resolved.pythonSlowCallbackDuration) ||
+		math.IsInf(resolved.pythonSlowCallbackDuration, 0) ||
+		resolved.pythonSlowCallbackDuration <= 0 {
+		resolved.pythonSlowCallbackDuration = DefaultPythonZuvloopSlowCallbackDuration
 	}
 	return resolved
 }

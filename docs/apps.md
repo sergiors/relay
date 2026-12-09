@@ -106,8 +106,12 @@ without rebuilding the image. Other runtimes continue using baked source. See
 [Configuration](configuration.md#hot-reload).
 
 For Python event and schedule handlers, `PYTHON_ZUVLOOP` selects the event loop
-used for invocations. It does not affect services. See
-[Configuration](configuration.md#python-event-loop).
+used for invocations. It does not affect services, and the default is the
+standard asyncio loop. On an eligible zuvloop image, `env` can override the
+worker's `PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` and
+`PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME` per invocation. They do not apply to
+services or to a standard asyncio invocation loop. See
+[Configuration](configuration.md#python-event-loop-and-slow-callbacks).
 
 ### Handlers
 

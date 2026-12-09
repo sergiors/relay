@@ -1301,6 +1301,166 @@ func TestLoadInvalidPythonZuvloopReturnsError(t *testing.T) {
 	}
 }
 
+// TestParsePositiveSeconds exercises the shared positive-seconds parser used
+// for the zuvloop slow-callback threshold. It accepts a trimmed finite decimal
+// number and rejects empty, zero, negative, NaN, infinite, and malformed
+// values, naming the variable in every error.
+func TestParsePositiveSeconds(t *testing.T) {
+	tests := []struct {
+		name      string
+		value     string
+		want      float64
+		wantError bool
+	}{
+		{"empty rejected", "", 0, true},
+		{"whitespace rejected", "  ", 0, true},
+		{"valid default", "0.1", 0.1, false},
+		{"valid integer", "2", 2, false},
+		{"valid fraction", "0.05", 0.05, false},
+		{"trimmed valid", " 1.5 ", 1.5, false},
+		{"exponent valid", "1e-3", 0.001, false},
+		{"zero rejected", "0", 0, true},
+		{"negative rejected", "-0.1", 0, true},
+		{"NaN rejected", "NaN", 0, true},
+		{"positive infinity rejected", "Inf", 0, true},
+		{"negative infinity rejected", "-Inf", 0, true},
+		{"malformed rejected", "bogus", 0, true},
+		{"duration syntax rejected", "100ms", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParsePositiveSeconds("PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION", tt.value)
+			if tt.wantError {
+				if err == nil {
+					t.Fatalf("ParsePositiveSeconds(%q) = %v, nil; want error", tt.value, got)
+				}
+				if !strings.Contains(err.Error(), "PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION") {
+					t.Fatalf("error should name the variable: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParsePositiveSeconds(%q) error: %v", tt.value, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ParsePositiveSeconds(%q) = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadPythonZuvloopSlowCallbackDefaults pins the zuvloop slow-callback
+// baseline defaults: an unset or empty duration is 0.1 seconds and the CPU
+// time flag is off. These defaults are validated/resolved even when
+// PYTHON_ZUVLOOP is disabled, but only an eligible invocation image receives
+// them.
+func TestLoadPythonZuvloopSlowCallbackDefaults(t *testing.T) {
+	setRequiredEnv(t)
+
+	unsetConfigEnvForTest(t, "PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION")
+	unsetConfigEnvForTest(t, "PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME")
+	cfg := mustLoad(t)
+	if cfg.PythonZuvloopSlowCallbackDuration != DefaultPythonZuvloopSlowCallbackDuration {
+		t.Fatalf("duration = %v, want %v", cfg.PythonZuvloopSlowCallbackDuration, DefaultPythonZuvloopSlowCallbackDuration)
+	}
+	if cfg.PythonZuvloopSlowCallbackCPU {
+		t.Fatal("CPU time = true, want false when unset")
+	}
+
+	t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION", "")
+	t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME", "")
+	cfg = mustLoad(t)
+	if cfg.PythonZuvloopSlowCallbackDuration != DefaultPythonZuvloopSlowCallbackDuration {
+		t.Fatalf("duration with empty env = %v, want %v", cfg.PythonZuvloopSlowCallbackDuration, DefaultPythonZuvloopSlowCallbackDuration)
+	}
+	if cfg.PythonZuvloopSlowCallbackCPU {
+		t.Fatal("CPU time with empty env = true, want false")
+	}
+}
+
+// TestLoadPythonZuvloopSlowCallbackExplicit pins explicit values through Load,
+// including every ParseBool form for the CPU flag.
+func TestLoadPythonZuvloopSlowCallbackExplicit(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"compose true", "1", true},
+		{"compose false", "0", false},
+		{"lower true", "true", true},
+		{"lower false", "false", false},
+		{"upper true", "TRUE", true},
+		{"upper false", "FALSE", false},
+		{"mixed true", "True", true},
+		{"trimmed true", " 1 ", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION", "0.05")
+			t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME", tt.value)
+			cfg := mustLoad(t)
+			if cfg.PythonZuvloopSlowCallbackDuration != 0.05 {
+				t.Errorf("duration = %v, want 0.05", cfg.PythonZuvloopSlowCallbackDuration)
+			}
+			if cfg.PythonZuvloopSlowCallbackCPU != tt.want {
+				t.Errorf("CPU time = %v, want %v for %q", cfg.PythonZuvloopSlowCallbackCPU, tt.want, tt.value)
+			}
+		})
+	}
+}
+
+// TestLoadInvalidPythonZuvloopSlowCallbackReturnsError pins that invalid
+// worker-level values fail startup with an error naming the variable and its
+// accepted form; Load logs nothing for a returned configuration error.
+func TestLoadInvalidPythonZuvloopSlowCallbackReturnsError(t *testing.T) {
+	// The slow-callback values are validated at startup even when zuvloop is
+	// disabled, so a typo fails loudly instead of lingering unseen.
+	t.Setenv("PYTHON_ZUVLOOP", "false")
+
+	for _, value := range []string{"bogus", "0", "-0.1", "NaN", "Inf", "-Inf", "100ms"} {
+		t.Run("duration="+value, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION", value)
+
+			logger, buf := testLogger()
+			_, err := Load(logger)
+			if err == nil {
+				t.Fatalf("Load returned nil error for invalid duration %q", value)
+			}
+			for _, want := range []string{"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION", "finite positive"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not mention %q", err, want)
+				}
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("Load logged %q for a returned config error; want no fatal log", buf.String())
+			}
+		})
+	}
+
+	for _, value := range []string{"yes", "2", "on", "off"} {
+		t.Run("cpu="+value, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME", value)
+
+			logger, buf := testLogger()
+			_, err := Load(logger)
+			if err == nil {
+				t.Fatalf("Load returned nil error for invalid CPU flag %q", value)
+			}
+			for _, want := range []string{"PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME", "boolean"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not mention %q", err, want)
+				}
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("Load logged %q for a returned config error; want no fatal log", buf.String())
+			}
+		})
+	}
+}
+
 // unsetEnv unsets key for the duration of the test and restores its previous
 // value (or absence) on cleanup. t.Setenv cannot model an OMITTED variable
 // because it always sets one, so this helper keeps omitted and empty

@@ -132,6 +132,19 @@ schedules:
 	}
 }
 
+// zuvloopSlowCallbackProbeHandler prints the effective zuvloop slow-callback
+// settings from the running loop, so a test can prove the worker baseline
+// reached the invocation frame and an app env override won for one invocation.
+const zuvloopSlowCallbackProbeHandler = `
+import asyncio
+
+
+def inspect(event, context):
+    loop = asyncio.get_running_loop()
+    print("slow-callback duration=%s cpu=%s" % (
+        loop.slow_callback_duration, loop.slow_callback_cpu_time_enabled))
+`
+
 // imageBootstrapLabel inspects the named image's relay.bootstrap label and
 // fails the test when the daemon cannot report it.
 func imageBootstrapLabel(t *testing.T, ctx context.Context, image string) string {
@@ -200,6 +213,63 @@ func TestIntegrationPythonZuvloopEndToEndWarmLoop(t *testing.T) {
 	}
 	if !strings.Contains(logs, "schedule loopmod=zuvloop call=3") {
 		t.Errorf("the scheduled handler must still be the same loop (call=3); logs:\n%s", logs)
+	}
+}
+
+// TestIntegrationPythonZuvloopSlowCallbackBaselineWarm proves the worker-level
+// zuvloop slow-callback baseline reaches the invocation frame of a real built
+// image, an app env override wins for one invocation on the same warm process,
+// and removing it restores the worker baseline. The probe reads the loop's
+// actual properties, not a cached value.
+func TestIntegrationPythonZuvloopSlowCallbackBaselineWarm(t *testing.T) {
+	cli := testutil.RequireDocker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	dir := t.TempDir()
+	writeFile(t, dir, "handler.py", zuvloopSlowCallbackProbeHandler)
+	fn := app.App{
+		Name: "py-zuvloop-slow-callback",
+		Dir:  dir,
+		Template: &app.Template{
+			Runtime: "python3.14",
+			Events:  []app.EventRule{{Handler: "handler.inspect"}},
+		},
+	}
+	m, _ := newManagerWithOptions(t,
+		WithPythonZuvloop(true),
+		WithPythonZuvloopSlowCallback(0.25, true),
+	)
+	prepared, err := m.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+
+	// Worker baseline, with no application env.
+	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil); err != nil {
+		t.Fatalf("execute baseline: %v", err)
+	}
+	// The app overrides both values for one invocation on the same warm process.
+	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), []string{
+		"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION=0.05",
+		"PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME=false",
+	}); err != nil {
+		t.Fatalf("execute override: %v", err)
+	}
+	// Removing the app values restores the worker baseline.
+	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil); err != nil {
+		t.Fatalf("execute restored baseline: %v", err)
+	}
+
+	logs := awaitAppLogsFor(t, ctx, cli, fn.Name,
+		"slow-callback duration=0.25 cpu=True",
+		"slow-callback duration=0.05 cpu=False",
+	)
+	if got := strings.Count(logs, "slow-callback duration=0.25 cpu=True"); got < 2 {
+		t.Errorf("baseline setting must be applied before and after the app override; saw %d baseline line(s), logs:\n%s", got, logs)
+	}
+	if !strings.Contains(logs, "slow-callback duration=0.05 cpu=False") {
+		t.Errorf("app override did not win; logs:\n%s", logs)
 	}
 }
 

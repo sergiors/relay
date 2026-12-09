@@ -225,6 +225,41 @@ added through `NETWORKS`) and set the OTLP endpoint to an address reachable from
 inside an execution container. A loopback endpoint such as `127.0.0.1` is not
 reachable from a separate container.
 
+#### Python zuvloop slow callbacks
+
+With `PYTHON_ZUVLOOP=true`, eligible Python event and schedule handlers run on
+zuvloop. zuvloop emits `zuvloop.slow_callback` spans and loop metrics through
+OpenTelemetry, but only while a real tracing or meter provider is installed.
+Relay's managed provider is installed on the first invocation when an OTLP
+endpoint is configured; with no endpoint, or with `OTEL_SDK_DISABLED=true`,
+zuvloop has no provider and emits no slow-callback spans. If the app owns the
+provider (`RELAY_OTEL_PROVIDER=application` or a provider registered earlier),
+the same provider requirement applies. See
+[Configuration](configuration.md#python-event-loop-and-slow-callbacks) for the
+two instrumentation settings and their precedence.
+
+The spans are best-effort diagnostics, not an invocation record. They carry
+wall duration, a callback representation, the loop thread ID, an awaiting call
+graph captured after the callback returns, and optional `cpu_time`; Relay does
+not attach invocation identity, so they do not reliably join the invocation's
+trace. The call graph's last await is the next suspension point, not proof of
+the slow work. Callback strings can contain application data. Monitoring adds
+per-callback clock reads (and, with CPU time enabled, a thread CPU-clock read)
+while a provider is installed; keep the threshold useful rather than very
+small.
+
+Settings are applied per invocation on the warm process and reverted to the
+worker baseline afterward, so duration and CPU settings follow only the
+invocation that supplied them. zuvloop samples the
+CPU-time flag when a callback starts, so a value applied during one invocation
+governs later callbacks; the callback already in progress keeps the value it
+started with. Monitoring itself is armed once a provider exists and is
+re-checked every 10 seconds by default, so with a managed provider installed
+after loop startup there can be a short delay before the first slow-callback
+signal. Relay does not force a re-arm. A changed app environment does not by
+itself replace the warm process unless it also changes a managed-provider
+input.
+
 ### Logging
 
 `LOG_LEVEL` controls Relay worker logs, not handler logs or output. Handler

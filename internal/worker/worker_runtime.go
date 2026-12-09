@@ -90,6 +90,15 @@ func openRuntimeManager(
 		// service-only images keep their existing startup and loop. Startup
 		// configuration; a change requires a worker restart.
 		runtime.WithPythonZuvloop(cfg.PythonZuvloop),
+		// The worker-level zuvloop slow-callback baseline. It is written into
+		// the Config.Env of execution containers for an eligible Python handler
+		// image (PYTHON_ZUVLOOP applies to an app with event/schedule handlers),
+		// never into services or non-zuvloop images. An app overrides either
+		// value per invocation through the request frame; startup configuration.
+		runtime.WithPythonZuvloopSlowCallback(
+			cfg.PythonZuvloopSlowCallbackDuration,
+			cfg.PythonZuvloopSlowCallbackCPU,
+		),
 		// Runtime base-image pin snapshot read from PostgreSQL after the state
 		// handle opened. The Manager validates each pin against the runtime
 		// registry and rejects a malformed or mismatched selection for a known

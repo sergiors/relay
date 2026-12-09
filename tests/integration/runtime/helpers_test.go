@@ -124,6 +124,7 @@ var (
 	WithMaxWarmContainers          = relayruntime.WithMaxWarmContainers
 	WithDeferredMaintenance        = relayruntime.WithDeferredMaintenance
 	WithPythonZuvloop              = relayruntime.WithPythonZuvloop
+	WithPythonZuvloopSlowCallback  = relayruntime.WithPythonZuvloopSlowCallback
 	WithRuntimeImageSelections     = relayruntime.WithRuntimeImageSelections
 	WithRunMeta                    = relayruntime.WithRunMeta
 	WithWarmPermit                 = relayruntime.WithWarmPermit

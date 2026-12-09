@@ -31,6 +31,7 @@ import (
 	"time"
 
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -58,12 +59,16 @@ var (
 	}
 )
 
-// TestMain removes the shared materialized OTel install after the package's
-// tests have run — it is the single owner of that process-lifetime directory.
+// TestMain removes the shared materialized OTel and zuvloop installs after the
+// package's tests have run — it is the single owner of those process-lifetime
+// directories.
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if otelPythonInstall.owned && otelPythonInstall.dir != "" {
 		_ = os.RemoveAll(otelPythonInstall.dir)
+	}
+	if zuvloopPythonInstall.owned && zuvloopPythonInstall.dir != "" {
+		_ = os.RemoveAll(zuvloopPythonInstall.dir)
 	}
 	os.Exit(code)
 }
@@ -228,26 +233,46 @@ type otlpReceiver struct {
 	grpcAddress string
 }
 
+// otlpAttributeString renders any OTLP attribute value for test assertions.
+// Most app attributes are strings, but zuvloop's duration/cpu_time are doubles;
+// a string-only read would silently turn those into empty values.
+func otlpAttributeString(v *commonv1.AnyValue) string {
+	switch value := v.GetValue().(type) {
+	case *commonv1.AnyValue_StringValue:
+		return value.StringValue
+	case *commonv1.AnyValue_BoolValue:
+		return fmt.Sprintf("%t", value.BoolValue)
+	case *commonv1.AnyValue_IntValue:
+		return fmt.Sprintf("%d", value.IntValue)
+	case *commonv1.AnyValue_DoubleValue:
+		return fmt.Sprintf("%v", value.DoubleValue)
+	case *commonv1.AnyValue_BytesValue:
+		return string(value.BytesValue)
+	default:
+		return ""
+	}
+}
+
 func (r *otlpReceiver) record(req *collectortrace.ExportTraceServiceRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, rs := range req.GetResourceSpans() {
 		resource := make(map[string]string, len(rs.GetResource().GetAttributes()))
 		for _, attr := range rs.GetResource().GetAttributes() {
-			resource[attr.GetKey()] = attr.GetValue().GetStringValue()
+			resource[attr.GetKey()] = otlpAttributeString(attr.GetValue())
 		}
 		service := resource["service.name"]
 		for _, ss := range rs.GetScopeSpans() {
 			for _, sp := range ss.GetSpans() {
 				attrs := make(map[string]string, len(sp.GetAttributes()))
 				for _, a := range sp.GetAttributes() {
-					attrs[a.GetKey()] = a.GetValue().GetStringValue()
+					attrs[a.GetKey()] = otlpAttributeString(a.GetValue())
 				}
 				events := make([]otlpEvent, 0, len(sp.GetEvents()))
 				for _, ev := range sp.GetEvents() {
 					eventAttrs := make(map[string]string, len(ev.GetAttributes()))
 					for _, a := range ev.GetAttributes() {
-						eventAttrs[a.GetKey()] = a.GetValue().GetStringValue()
+						eventAttrs[a.GetKey()] = otlpAttributeString(a.GetValue())
 					}
 					events = append(events, otlpEvent{
 						Name:       ev.GetName(),

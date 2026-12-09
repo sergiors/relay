@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,18 @@ func engineFor(spec plan.Spec) (interface {
 // service-only image never runs the invocation bootstrap.
 func engineUsesManagedOtel(engine plan.Engine) bool {
 	return engine == plan.EnginePython || engine == plan.EngineNode
+}
+
+// pythonLoopEnv formats the worker-level zuvloop slow-callback baseline as
+// execution-container environment entries. FormatFloat with -1 precision
+// preserves the exact configured value round-trip (including 0.1) without a
+// lossy fixed precision.
+func pythonLoopEnv(durationSeconds float64, cpuEnabled bool) []string {
+	return []string{
+		pythonZuvloopSlowCallbackDurationEnv + "=" +
+			strconv.FormatFloat(durationSeconds, 'g', -1, 64),
+		pythonZuvloopSlowCallbackCPUEnv + "=" + strconv.FormatBool(cpuEnabled),
+	}
 }
 
 // errBuildSlotWait marks a build that never started because the caller's
@@ -171,10 +184,12 @@ type Prepared struct {
 	Env []string
 	// execEnv is the environment for EXECUTION containers only: Env plus the
 	// allowlisted non-secret OpenTelemetry process configuration for a managed
-	// Python or Node invocation image. It is nil when no managed configuration
-	// applies, in which case Execute uses Env. Keeping it separate is what stops
-	// Relay's tracing configuration from being inherited by service processes
-	// or service-only images.
+	// Python or Node invocation image, and the worker-level zuvloop
+	// slow-callback baseline for an eligible Python handler image. It is nil
+	// when neither applies, in which case Execute uses Env. Keeping it separate
+	// is what stops Relay's tracing and loop configuration from being inherited
+	// by service processes or service-only images. An app's per-invocation
+	// template env stays in the request frame and overrides these baselines.
 	execEnv []string
 	// Concurrency is the app's EFFECTIVE per-app concurrency: the
 	// template's resolved `concurrency` clipped to the worker-global
@@ -535,6 +550,16 @@ func (m *Manager) prepare(
 	}
 
 	handlers := templateHandlers(fn)
+	// The zuvloop slow-callback baseline is an invocation-execution setting:
+	// it applies only to the exact image shape the engine gives the zuvloop
+	// bootstrap (a Python app with event/schedule handlers and the worker-global
+	// switch on). It is written into the execution container's Config.Env
+	// (execEnv), so services and non-zuvloop images cannot inherit it. The
+	// per-invocation request frame carries only the app's template override.
+	var loopEnv []string
+	if spec.Engine == plan.EnginePython && spec.PythonZuvloop && len(handlers) > 0 {
+		loopEnv = pythonLoopEnv(m.pythonSlowCallbackDuration, m.pythonSlowCallbackCPU)
+	}
 	// Managed function execution for every invocation-capable engine gets
 	// Relay's worker-inherited OpenTelemetry defaults plus the app-name service
 	// default. The app's own OTEL values stay on the normal per-invocation
@@ -661,13 +686,16 @@ func (m *Manager) prepare(
 	}
 	image := ImageRef(fn.Name, imageFingerprint)
 
-	// Worker-inherited OTel values are applied only to execution containers
-	// (never baked, never in labels, never to services), after the plan's own
-	// runtime environment. They are non-secret by construction: the application's
-	// own values and exporter authentication stay on the per-invocation frame.
+	// Worker-inherited OTel values and the zuvloop slow-callback baseline are
+	// applied only to execution containers (never baked, never in labels, never
+	// to services), after the plan's own runtime environment. They are
+	// non-secret by construction: the application's own values and exporter
+	// authentication stay on the per-invocation frame.
 	var execEnv []string
-	if len(managedOtel.Env) > 0 {
-		execEnv = append(append([]string(nil), planResult.Env...), managedOtel.Env...)
+	if len(managedOtel.Env) > 0 || len(loopEnv) > 0 {
+		execEnv = append([]string(nil), planResult.Env...)
+		execEnv = append(execEnv, managedOtel.Env...)
+		execEnv = append(execEnv, loopEnv...)
 	}
 
 	prepared := &Prepared{

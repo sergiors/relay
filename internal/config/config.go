@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/netip"
 	"os"
 	"strconv"
@@ -252,6 +253,25 @@ type Config struct {
 	// service's command, startup, or event loop. False (the default) preserves
 	// the standard asyncio behavior exactly and installs nothing extra.
 	PythonZuvloop bool
+	// PythonZuvloopSlowCallbackDuration is the optional
+	// PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION value (default 0.1): the zuvloop
+	// slow-callback threshold in seconds used by Python event and schedule
+	// handler invocations. It is a finite positive number (not a Go duration),
+	// and an invalid value is a returned configuration error naming the
+	// variable. It is a worker-level baseline: an app can override it per
+	// invocation with the same environment variable, and removing the app value
+	// restores this baseline. It applies only when PythonZuvloop applies to the
+	// image; it never affects services or non-zuvloop apps.
+	PythonZuvloopSlowCallbackDuration float64
+	// PythonZuvloopSlowCallbackCPU is the optional
+	// PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME value (default false): whether
+	// zuvloop records a thread CPU time on slow-callback spans in addition to
+	// wall duration. It is parsed with Relay's ParseBool conventions (see
+	// ParseBool), and an invalid value is a returned configuration error naming
+	// the variable. Like the duration it is a per-process baseline that an app
+	// can override per invocation with the same environment variable. It
+	// applies only when PythonZuvloop applies to the image.
+	PythonZuvloopSlowCallbackCPU bool
 }
 
 // Default max-concurrency, max-build-concurrency, and max-buffered-events
@@ -267,6 +287,10 @@ const (
 	DefaultMaxConcurrentBuilds = 2
 	DefaultMaxWarmContainers   = 8
 	DefaultMaxBufferedEvents   = 16
+	// DefaultPythonZuvloopSlowCallbackDuration is the zuvloop slow-callback
+	// threshold applied when PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION is unset or
+	// empty. It is the loop's own documented default, in seconds.
+	DefaultPythonZuvloopSlowCallbackDuration = 0.1
 	// DefaultMaxEventBytes is the byte cap applied to a message's raw `value`
 	// when MAX_EVENT_BYTES is unset/empty. MaxEventBytesLimit is the hard
 	// ceiling: a configured or default value above it is rejected, so the cap
@@ -581,6 +605,27 @@ func Load(logger *slog.Logger) (Config, error) {
 	}
 	cfg.PythonZuvloop = pythonZuvloop
 
+	slowCallbackDuration, err := ParsePositiveSeconds(
+		"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION",
+		getEnv(
+			"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION",
+			strconv.FormatFloat(DefaultPythonZuvloopSlowCallbackDuration, 'g', -1, 64),
+		),
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.PythonZuvloopSlowCallbackDuration = slowCallbackDuration
+
+	slowCallbackCPU, err := ParseBool(
+		"PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME",
+		getEnv("PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME", "false"),
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.PythonZuvloopSlowCallbackCPU = slowCallbackCPU
+
 	return cfg, nil
 }
 
@@ -756,6 +801,25 @@ func ParsePositiveDuration(name, value string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid %s %q: must be a positive duration", name, value)
 	}
 	return d, nil
+}
+
+// ParsePositiveSeconds parses a positive number-of-seconds environment value.
+// Callers resolve any default at the getEnv call site, so the value here is the
+// provided one. It accepts a base-10 decimal number (surrounding whitespace is
+// trimmed) and rejects empty, non-numeric, zero, negative, NaN, and infinite
+// values. Unlike ParsePositiveDuration it takes a bare numeric seconds value
+// rather than Go duration syntax because it feeds zuvloop's
+// slow_callback_duration, which is expressed in seconds. The error names the
+// variable and the required form so a typo fails startup instead of silently
+// disabling or distorting slow-callback telemetry.
+func ParsePositiveSeconds(name, value string) (float64, error) {
+	v := strings.TrimSpace(value)
+	seconds, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
+		return 0, fmt.Errorf(
+			"invalid %s %q: must be a finite positive number of seconds", name, value)
+	}
+	return seconds, nil
 }
 
 // ParseNetworks parses the NETWORKS value: a comma-separated list of Docker

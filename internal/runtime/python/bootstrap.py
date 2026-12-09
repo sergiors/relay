@@ -11,6 +11,7 @@ source mount), so application files cannot shadow them:
   _relay_protocol     framing, JSON, authentication handshake, result envelopes
   _relay_context      the per-invocation HandlerContext Relay passes to handlers
   _relay_environment  exact per-invocation environment application
+  _relay_loop         per-invocation zuvloop slow-callback settings
   _relay_logging_context  per-invocation logging metadata shared by the SDK
   _relay_tracing      per-invocation OpenTelemetry context attach/detach
   _relay_telemetry    process-lifetime managed OpenTelemetry tracer provider
@@ -44,6 +45,7 @@ import _relay_lifecycle as lifecycle
 # resolve one module object and the invocation runner can enrich application
 # logs even when no handler imports the SDK.
 import _relay_logging_context  # noqa: F401
+import _relay_loop as loop_config
 import _relay_memory as memory
 from _relay_config import load_execution_config
 from _relay_server import runtime_loop
@@ -85,6 +87,10 @@ def main():
     lifecycle.initialize()
     memory.initialize()
     config = load_execution_config()
+    # Capture the worker's slow-callback baseline from the container
+    # environment before any invocation can apply an app override. The
+    # invocation runner restores this baseline after every handler call.
+    loop_config.capture_baseline()
 
     # The enabled branch requires the module installed by the engine's managed
     # build step; an import or loop-initialization failure propagates and fails

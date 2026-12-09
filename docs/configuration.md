@@ -31,6 +31,8 @@ fallback. See [Operations](operations.md#node-identity-loss).
 | `RUNTIME_SHUTDOWN_GRACE_PERIOD` | `30s`                                                   | Positive Go duration of at least `1s`; idle execution-container cleanup window at shutdown.     |
 | `HOT_RELOAD`                  | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.          |
 | `PYTHON_ZUVLOOP`              | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                                  |
+| `PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` | `0.1`                                          | Finite positive seconds; zuvloop slow-callback threshold for eligible handlers.                |
+| `PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME`  | `false`                                        | Boolean; include thread CPU time on zuvloop slow-callback spans.                               |
 | `METRICS_ADDR`                | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                                  |
 | `GIT_WEBHOOK_ADDR`            | unset                                                     | Listen address for the optional GitHub webhook. Requires a configured webhook secret.           |
 | `DISCOVERY_ADDR`              | unset                                                     | Listen address for the read-only discovery API (Traefik HTTP provider). Empty disables it.      |
@@ -71,8 +73,11 @@ reserved and rejected for `NETWORKS`. This marker does not prove ownership or
 isolate containers. Most worker settings require a restart to change.
 App-level concurrency and resources are documented in [Apps](apps.md).
 
-Boolean settings accept `1`, `t`, `true`, `0`, `f`, or `false`. Durations use Go
+Boolean settings accept `1`, `t`, `true`, `0`, `f`, or `false` (with
+`strconv.ParseBool` case variants such as `TRUE` and `False`). Durations use Go
 syntax such as `90s` or `1h30m`; retention settings do not accept a `d` suffix.
+`PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` is the exception: it is a bare numeric
+number of seconds (for example `0.05`), not a Go duration string.
 
 Read-only admin commands need only the settings required for that command. For
 example, `relay dlq` needs `DATABASE_URL`, while `relay health` asks the running
@@ -161,12 +166,71 @@ asks Docker to fail container creation if it cannot enforce that mode.
 `HOT_RELOAD` does not make the source tree private from the host or from the
 privileged Relay control plane.
 
-### Python event loop
+### Python event loop and slow callbacks
 
 `PYTHON_ZUVLOOP` applies to Python event and schedule handlers only. When enabled,
 Relay installs the pinned `zuvloop` package in eligible app images and uses it
 for handler invocations. It does not affect services or Node apps. Changing the
 setting requires a worker restart.
+
+The two instrumentation settings are zuvloop-only. Relay injects and applies
+them only in the managed zuvloop invocation bootstrap of an app image that
+declares at least one event or schedule handler and was built with
+`PYTHON_ZUVLOOP=true`. Services, service-only apps, and images built while
+`PYTHON_ZUVLOOP` is disabled never receive them, and a standard asyncio loop
+ignores them if the app sets the names itself.
+
+- `PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` is the slow-callback threshold in
+  seconds. It must be a finite positive number; the default `0.1` is zuvloop's
+  own default. Zero, negative, `NaN`, `Inf`, and non-numeric values are
+  rejected at worker startup.
+- `PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME` is a boolean (Relay's usual
+  `1`/`0`/`true`/`false` forms). When true, slow-callback spans include the
+  callback's thread CPU time in seconds as `cpu_time`, in addition to wall
+  duration. The default is off to avoid a thread CPU-clock read on every
+  monitored callback.
+
+Both are worker-level baselines. An app may set the same names in its template
+`env` to override either value for its invocations; Relay applies the
+invocation's effective environment exactly, and removing the app override
+restores the worker baseline. Values are applied on the warm process before
+each handler import and reverted to the worker baseline when the invocation
+ends, so idle or background callbacks do not keep an app override. They do not
+require rebuilding an image or replacing a container. Invalid app-provided values fail that invocation (the handler does
+not run) and do not affect later invocations. Because the worker-level values
+are validated at startup regardless of whether `PYTHON_ZUVLOOP` is enabled, a
+bad worker value stops `relay start`.
+
+zuvloop emits slow-callback telemetry only once a real OpenTelemetry tracing or
+meter provider is installed. Relay's managed provider is installed on the first
+invocation when the app configures an OTLP endpoint; without one, or with
+`OTEL_SDK_DISABLED=true`, there is no provider and no slow-callback spans.
+`RELAY_OTEL_PROVIDER=application` leaves the provider to the app; the same
+gating applies. See [Tracing](operations.md#tracing) for provider ownership and
+export configuration.
+
+zuvloop samples `slow_callback_cpu_time_enabled` when a callback starts, so a
+value applied during one invocation governs later callbacks rather than the
+callback already in progress. With a stable app setting it is effective on the
+next invocation; toggling it on a single warm invocation may not affect the
+current measurement. Slow-callback monitoring is armed once a provider exists,
+with a periodic re-check every 10 seconds by default, so timing also depends on
+when Relay's managed provider was installed. The wall-duration threshold is
+read per callback. Relay applies both values every invocation but does not force
+zuvloop to re-arm monitoring.
+
+Slow-callback spans are standalone diagnostic spans. They carry the callback
+duration, the callback representation, the loop thread ID, and an awaiting call
+graph, and (with CPU time enabled) a `cpu_time`. The call graph is captured
+after the callback returns, so its last await identifies the next suspension
+point rather than necessarily the work that was slow. Relay does not add
+invocation identity to these spans, so do not expect them to join the
+invocation's trace; correlate by service, time, and the diagnostic strings.
+Callback representations and call graphs can contain application data and are
+truncated by zuvloop, but they should still be handled according to the
+telemetry backend's data policy. Monitoring adds per-callback clock reads while
+a provider is installed; it is not free, so keep the threshold at a useful
+level.
 
 ### Event size limit
 
