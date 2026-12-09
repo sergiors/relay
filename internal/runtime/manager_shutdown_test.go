@@ -361,3 +361,58 @@ func TestManagerCloseContextBoundedDuringMaintenanceEviction(t *testing.T) {
 		}
 	}
 }
+
+// TestResolveManagerOptionsShutdownGrace pins the WithShutdownGrace contract:
+// an explicit positive window is honored, while an omitted or non-positive
+// value falls back to DefaultShutdownGrace (never "no grace"). Direct
+// NewManager callers therefore get the same documented default as the worker.
+func TestResolveManagerOptionsShutdownGrace(t *testing.T) {
+	if got := resolveManagerOptions(nil).shutdownGrace; got != DefaultShutdownGrace {
+		t.Fatalf("default shutdownGrace = %v, want %v", got, DefaultShutdownGrace)
+	}
+	if got := resolveManagerOptions([]ManagerOption{WithShutdownGrace(45 * time.Second)}).shutdownGrace; got != 45*time.Second {
+		t.Fatalf("explicit shutdownGrace = %v, want 45s", got)
+	}
+	for _, bad := range []time.Duration{0, -time.Second} {
+		got := resolveManagerOptions([]ManagerOption{WithShutdownGrace(bad)}).shutdownGrace
+		if got != DefaultShutdownGrace {
+			t.Errorf("non-positive shutdownGrace %v resolved to %v, want default %v",
+				bad, got, DefaultShutdownGrace)
+		}
+	}
+}
+
+// TestShutdownStepTimeoutReservesTerminationMargin pins the worker-facing step
+// cap: the configured idle graceful window plus the force-kill/remove margin,
+// with a non-positive window falling back to the default. The step cap must be
+// strictly larger than the window it advertises, or the step deadline alone
+// would truncate the grace before the container can use it.
+func TestShutdownStepTimeoutReservesTerminationMargin(t *testing.T) {
+	for _, grace := range []time.Duration{time.Second, 30 * time.Second, 90 * time.Second} {
+		got := ShutdownStepTimeout(grace)
+		if want := grace + ShutdownTerminationMargin; got != want {
+			t.Errorf("ShutdownStepTimeout(%v) = %v, want %v", grace, got, want)
+		}
+		if got <= grace {
+			t.Errorf("ShutdownStepTimeout(%v) = %v, want strictly above the grace", grace, got)
+		}
+	}
+	if got := ShutdownStepTimeout(0); got != DefaultShutdownGrace+ShutdownTerminationMargin {
+		t.Errorf("ShutdownStepTimeout(0) = %v, want the default grace plus margin (%v)",
+			got, DefaultShutdownGrace+ShutdownTerminationMargin)
+	}
+	if ShutdownTerminationMargin <= 0 {
+		t.Fatalf("ShutdownTerminationMargin = %v, want a positive kill/remove allowance",
+			ShutdownTerminationMargin)
+	}
+}
+
+// TestManagerContainerOpsCarriesShutdownGrace proves the configured window
+// reaches the execution container that actually drains an idle bootstrap:
+// containerOps is the only seam carrying it from the Manager to teardown.
+func TestManagerContainerOpsCarriesShutdownGrace(t *testing.T) {
+	m := &Manager{shutdownGrace: 45 * time.Second}
+	if got := m.containerOps().shutdownGrace; got != 45*time.Second {
+		t.Fatalf("containerOps shutdownGrace = %v, want the Manager's 45s", got)
+	}
+}

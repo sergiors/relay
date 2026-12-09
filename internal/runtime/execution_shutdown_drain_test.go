@@ -4,12 +4,16 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -96,10 +100,44 @@ func (f *shutdownDrainFixture) waitRoute(confirmExit bool) dockerRoute {
 	}
 }
 
+// defaultFixtureShutdownGrace is the fixture's configured cleanup window when
+// a test does not override it: short enough for a drain test to observe an
+// expiring grace quickly, positive enough to exercise the graceful path.
+const defaultFixtureShutdownGrace = 300 * time.Millisecond
+
+// shutdownDrainConfig customizes the container under test. It is applied when
+// the fixture constructs the container — BEFORE the production goroutines
+// start — so configuration never races the reader, monitor, or exit watcher
+// (which read the container's fields for their whole lifetime).
+type shutdownDrainConfig struct {
+	credential            string
+	supportsShutdownGrace bool
+	shutdownGrace         time.Duration
+}
+
+// grace returns the configured window, falling back to the fixture default for
+// a zero value (mirroring WithShutdownGrace's fallback contract).
+func (c shutdownDrainConfig) grace() time.Duration {
+	if c.shutdownGrace > 0 {
+		return c.shutdownGrace
+	}
+	return defaultFixtureShutdownGrace
+}
+
 // newShutdownDrainFixture builds the container with the full production
 // goroutine set. confirmExit controls whether the scripted daemon reports the
 // process gone once the channel closes (see waitRoute).
 func newShutdownDrainFixture(t *testing.T, confirmExit bool) *shutdownDrainFixture {
+	t.Helper()
+	return newShutdownDrainFixtureConfig(t, confirmExit, shutdownDrainConfig{})
+}
+
+// newShutdownDrainFixtureConfig is newShutdownDrainFixture with an explicit
+// container configuration (execution credential, shutdown-frame capability,
+// configured cleanup window).
+func newShutdownDrainFixtureConfig(
+	t *testing.T, confirmExit bool, cfg shutdownDrainConfig,
+) *shutdownDrainFixture {
 	t.Helper()
 	f := &shutdownDrainFixture{ops: newManagerOps(nil)}
 
@@ -126,12 +164,18 @@ func newShutdownDrainFixture(t *testing.T, confirmExit bool) *shutdownDrainFixtu
 	)
 
 	f.c = &executionContainer{
-		cli:        cli,
-		log:        testutil.DiscardLogger(),
-		fn:         "test-fn",
-		image:      "test-image",
-		id:         "test-container",
-		ops:        containerOps{lifecycle: f.ops.context(), gate: f.ops},
+		cli:                   cli,
+		log:                   testutil.DiscardLogger(),
+		fn:                    "test-fn",
+		image:                 "test-image",
+		id:                    "test-container",
+		supportsShutdownGrace: cfg.supportsShutdownGrace,
+		credential:            cfg.credential,
+		ops: containerOps{
+			lifecycle:     f.ops.context(),
+			gate:          f.ops,
+			shutdownGrace: cfg.grace(),
+		},
 		conn:       conn,
 		fail:       make(chan failEvent, 4),
 		exitInfo:   make(chan exitInfo, 1),
@@ -245,9 +289,10 @@ func TestShutdownTeardownForceKillsAfterDrainGraceExpires(t *testing.T) {
 	}
 	f.ops.openTeardown()
 
-	// A short deadline caps the drain grace at half the remaining budget, so
-	// the test observes the timeout-kill path without waiting the fixed grace.
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	// The configured cleanup window is the effective grace: with 300ms
+	// configured, the drain actually waits rather than spending the context's
+	// termination margin.
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	start := time.Now()
 	if !f.c.discardContext(ctx, reasonShutdown) {
@@ -327,69 +372,113 @@ func TestShutdownTeardownBusyContainerSkipsDrain(t *testing.T) {
 	f.assertGoroutinesJoined(t)
 }
 
-// TestShutdownFlushGraceOutlivesPythonProviderFlush pins the cross-language
-// shutdown budget: an idle shutdown teardown must give the managed Python
-// bootstrap strictly longer to flush its process-lifetime provider than the
-// bootstrap's own bounded flush (SHUTDOWN_TIMEOUT_SECONDS in
-// internal/runtime/python/_relay_telemetry.py), or the force-kill would always
-// truncate the flush. The Python bound is read from its module source so a
-// coordinated change on either side fails here instead of silently narrowing
-// the margin.
-func TestShutdownFlushGraceOutlivesPythonProviderFlush(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("python", "_relay_telemetry.py"))
-	if err != nil {
-		t.Fatalf("read the embedded Python telemetry module: %v", err)
+// TestPythonShutdownUsesOneDeadline pins the Python bootstrap's shared
+// shutdown budget statically: Relay announces the effective grace in an
+// authenticated frame, cleanup and the provider flush draw from one monotonic
+// deadline, and neither phase has an independent fixed timeout. The Go grace
+// helpers remain bounded by the shutdown context and reserve a termination
+// margin so the force-kill and removal still run.
+func TestPythonShutdownUsesOneDeadline(t *testing.T) {
+	readSource := func(name string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join("python", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(raw)
 	}
-	match := regexp.MustCompile(`SHUTDOWN_TIMEOUT_SECONDS\s*=\s*([0-9.]+)`).
-		FindStringSubmatch(string(raw))
-	if match == nil {
-		t.Fatal("SHUTDOWN_TIMEOUT_SECONDS not found in _relay_telemetry.py")
-	}
-	seconds, err := strconv.ParseFloat(match[1], 64)
-	if err != nil {
-		t.Fatalf("parse SHUTDOWN_TIMEOUT_SECONDS %q: %v", match[1], err)
-	}
-	pythonFlush := time.Duration(seconds * float64(time.Second))
+	server := readSource("_relay_server.py")
+	telemetry := readSource("_relay_telemetry.py")
+	shutdown := readSource("_relay_shutdown.py")
 
-	if pythonFlush != 8*time.Second {
-		t.Errorf("Python provider flush bound = %v, want the coordinated 8s", pythonFlush)
+	for source, obsolete := range map[string]string{
+		server:    "DEPENDENCY_CLEANUP_TIMEOUT_SECONDS",
+		telemetry: "SHUTDOWN_TIMEOUT_SECONDS",
+	} {
+		if strings.Contains(source, obsolete) {
+			t.Errorf("Python shutdown must not allocate a fixed %s timeout", obsolete)
+		}
 	}
-	if executionShutdownFlushGrace != 10*time.Second {
-		t.Errorf("Go shutdown drain grace = %v, want the coordinated 10s", executionShutdownFlushGrace)
+	for _, required := range []string{
+		"validate_shutdown_frame",
+		"shutdown_state.receive",
+		"budget_from_grace_ms",
+		"deadline.remaining()",
+	} {
+		if !strings.Contains(server, required) {
+			t.Errorf("_relay_server.py must share the announced shutdown grace through %q", required)
+		}
 	}
-	if pythonFlush >= executionShutdownFlushGrace {
-		t.Errorf("Python flush bound %v must fit strictly inside the Go drain grace %v, "+
-			"or an idle container's provider flush is always killed mid-export",
-			pythonFlush, executionShutdownFlushGrace)
+	for _, required := range []string{
+		"DEFAULT_SHUTDOWN_BUDGET_SECONDS",
+		"PROCESS_EXIT_MARGIN_SECONDS",
+		"budget_from_grace_ms",
+	} {
+		if !strings.Contains(shutdown, required) {
+			t.Errorf("_relay_shutdown.py must define %q", required)
+		}
 	}
 
-	// The grace is the fixed cap with no deadline, capped to half the
-	// remaining budget under one, and zero once the budget is spent.
-	if got := shutdownFlushGrace(context.Background()); got != executionShutdownFlushGrace {
-		t.Errorf("grace without a deadline = %v, want the fixed %v", got, executionShutdownFlushGrace)
+	parseSeconds := func(pattern, label string) time.Duration {
+		t.Helper()
+		match := regexp.MustCompile(pattern).FindStringSubmatch(shutdown)
+		if match == nil {
+			t.Fatalf("%s not found in _relay_shutdown.py", label)
+		}
+		value, err := strconv.ParseFloat(match[1], 64)
+		if err != nil {
+			t.Fatalf("parse %s %q: %v", label, match[1], err)
+		}
+		return time.Duration(value * float64(time.Second))
 	}
-	budgeted, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	fallback := parseSeconds(
+		`DEFAULT_SHUTDOWN_BUDGET_SECONDS\s*=\s*([0-9.]+)`,
+		"DEFAULT_SHUTDOWN_BUDGET_SECONDS")
+	margin := parseSeconds(
+		`PROCESS_EXIT_MARGIN_SECONDS\s*=\s*([0-9.]+)`,
+		"PROCESS_EXIT_MARGIN_SECONDS")
+	if fallback >= DefaultShutdownGrace {
+		t.Errorf("legacy EOF fallback %v must fit inside the default grace %v",
+			fallback, DefaultShutdownGrace)
+	}
+	if margin <= 0 || margin >= DefaultShutdownGrace {
+		t.Errorf("process exit margin %v must be small and positive", margin)
+	}
+
+	// The grace is the configured cap with no deadline, reduced by the
+	// termination margin under one, and zero once the budget is too short.
+	if got := shutdownFlushGrace(context.Background(), DefaultShutdownGrace); got != DefaultShutdownGrace {
+		t.Errorf("grace without a deadline = %v, want the configured %v", got, DefaultShutdownGrace)
+	}
+	budget := 400 * time.Millisecond
+	budgeted, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	// Half the remaining budget (allowing a little elapsed time between
-	// creating the context and reading the grace).
-	if got := shutdownFlushGrace(budgeted); got <= 150*time.Millisecond || got > 200*time.Millisecond {
-		t.Errorf("grace with ~400ms remaining = %v, want about half the budget (<= 200ms)", got)
+	// The effective grace leaves the termination margin reserved, allowing a
+	// little elapsed time between creating the context and reading the grace.
+	if got := shutdownFlushGrace(budgeted, DefaultShutdownGrace); got != 0 {
+		t.Errorf("grace with %v remaining = %v, want 0 (termination margin wins)", budget, got)
+	}
+	shortBudget, cancelShort := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancelShort()
+	if got := shutdownFlushGrace(shortBudget, DefaultShutdownGrace); got <= 1900*time.Millisecond || got > 2*time.Second {
+		t.Errorf("grace with 12s remaining = %v, want the 2s after the 10s termination margin", got)
 	}
 	expired, cancelExpired := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancelExpired()
 	<-expired.Done()
-	if got := shutdownFlushGrace(expired); got != 0 {
+	if got := shutdownFlushGrace(expired, DefaultShutdownGrace); got != 0 {
 		t.Errorf("grace with an expired budget = %v, want 0 (force-kill immediately)", got)
 	}
 }
 
 // TestCombinedRuntimeShutdownBudgetFitsContainerGrace pins the cross-language
-// shutdown budget statically: the Python dependency-cleanup wait + provider
-// flush, and the Node provider flush + exit-stream flush inside its process
-// shutdown deadline, must each fit strictly inside the worker's drain grace,
-// so an idle container's shutdown can never be truncated by the force-kill.
-// Every constant is read from its module source, so a coordinated change on
-// any side fails here instead of silently narrowing the margin.
+// shutdown budget statically: Python uses the grace Relay announces on the
+// authenticated channel, so it has no independent cleanup or flush bound, while
+// Node's provider flush plus exit-stream flush must fit inside its process
+// shutdown deadline. The whole Node deadline, the Python legacy EOF fallback,
+// and the Go grace helper must each fit strictly inside the default container
+// grace, so an idle container's shutdown can never be truncated by the
+// force-kill. Every constant is read from its module source.
 func TestCombinedRuntimeShutdownBudgetFitsContainerGrace(t *testing.T) {
 	readSource := func(path string) string {
 		t.Helper()
@@ -428,60 +517,74 @@ func TestCombinedRuntimeShutdownBudgetFitsContainerGrace(t *testing.T) {
 
 	pythonServer := filepath.Join("python", "_relay_server.py")
 	pythonTelemetry := filepath.Join("python", "_relay_telemetry.py")
+	pythonShutdown := filepath.Join("python", "_relay_shutdown.py")
 	nodeTelemetry := filepath.Join("node", "telemetry.mjs")
 	nodeProtocol := filepath.Join("node", "protocol.mjs")
 
-	pythonCleanup := seconds(pythonServer,
-		`DEPENDENCY_CLEANUP_TIMEOUT_SECONDS\s*=\s*([0-9.]+)`,
-		"DEPENDENCY_CLEANUP_TIMEOUT_SECONDS")
-	pythonFlush := seconds(pythonTelemetry,
-		`SHUTDOWN_TIMEOUT_SECONDS\s*=\s*([0-9.]+)`, "SHUTDOWN_TIMEOUT_SECONDS")
-	nodeProvider := millis(nodeTelemetry,
-		`SHUTDOWN_TIMEOUT_MS\s*=\s*([0-9]+)`, "SHUTDOWN_TIMEOUT_MS")
+	// Python no longer budgets cleanup and flush independently; both draw from
+	// the deadline Relay announces.
+	for source, obsolete := range map[string]string{
+		readSource(pythonServer):    "DEPENDENCY_CLEANUP_TIMEOUT_SECONDS",
+		readSource(pythonTelemetry): "SHUTDOWN_TIMEOUT_SECONDS",
+	} {
+		if strings.Contains(source, obsolete) {
+			t.Errorf("Python shutdown must not allocate a fixed %s timeout", obsolete)
+		}
+	}
+
+	pythonFallback := seconds(pythonShutdown,
+		`DEFAULT_SHUTDOWN_BUDGET_SECONDS\s*=\s*([0-9.]+)`,
+		"DEFAULT_SHUTDOWN_BUDGET_SECONDS")
+	pythonMargin := seconds(pythonShutdown,
+		`PROCESS_EXIT_MARGIN_SECONDS\s*=\s*([0-9.]+)`,
+		"PROCESS_EXIT_MARGIN_SECONDS")
+	// Node no longer budgets provider flush and exit-stream flush separately;
+	// its protocol keeps one process deadline and the telemetry module draws
+	// from the same announced grace.
+	for source, obsolete := range map[string]string{
+		readSource(nodeTelemetry): "SHUTDOWN_TIMEOUT_MS = 7500",
+		readSource(nodeProtocol):  "PROCESS_EXIT_FLUSH_TIMEOUT_MS",
+	} {
+		if strings.Contains(source, obsolete) {
+			t.Errorf("Node shutdown must not allocate independent %q", obsolete)
+		}
+	}
+	if !strings.Contains(readSource(nodeProtocol), "shutdown-grace-v1") ||
+		!strings.Contains(readSource(nodeTelemetry), "shutdownDeadline.remainingMs()") {
+		t.Error("Node shutdown must share the announced grace through one deadline")
+	}
+
 	nodeProcess := millis(nodeProtocol,
 		`PROCESS_SHUTDOWN_TIMEOUT_MS\s*=\s*([0-9]+)`, "PROCESS_SHUTDOWN_TIMEOUT_MS")
-	nodeExitFlush := millis(nodeProtocol,
-		`PROCESS_EXIT_FLUSH_TIMEOUT_MS\s*=\s*([0-9]+)`, "PROCESS_EXIT_FLUSH_TIMEOUT_MS")
 
 	// the coordinated values, pinned so any side's re-budgeting is deliberate
-	if pythonCleanup != time.Second {
-		t.Errorf("Python dependency-cleanup bound = %v, want the coordinated 1s", pythonCleanup)
+	if pythonFallback != 9*time.Second {
+		t.Errorf("Python legacy EOF fallback = %v, want the coordinated 9s", pythonFallback)
 	}
-	if pythonFlush != 8*time.Second {
-		t.Errorf("Python provider flush bound = %v, want the coordinated 8s", pythonFlush)
+	if pythonMargin != time.Second {
+		t.Errorf("Python process exit margin = %v, want the coordinated 1s", pythonMargin)
 	}
-	if nodeProvider != 7500*time.Millisecond {
-		t.Errorf("Node provider flush bound = %v, want the coordinated 7.5s", nodeProvider)
-	}
-	if nodeProcess != 9500*time.Millisecond {
-		t.Errorf("Node process shutdown bound = %v, want the coordinated 9.5s", nodeProcess)
-	}
-	if nodeExitFlush != 250*time.Millisecond {
-		t.Errorf("Node exit-stream flush bound = %v, want the coordinated 250ms", nodeExitFlush)
+	if nodeProcess != 10000*time.Millisecond {
+		t.Errorf("Node process shutdown bound = %v, want the coordinated 10s", nodeProcess)
 	}
 
-	// Python: the cleanup wait spent before the flush plus the provider flush
-	// must fit strictly inside the container grace
-	pythonTotal := pythonCleanup + pythonFlush
-	if pythonTotal >= executionShutdownFlushGrace {
-		t.Errorf("Python combined shutdown wait %v must fit strictly inside the drain grace %v, "+
-			"or an idle container's provider flush is always killed mid-export",
-			pythonTotal, executionShutdownFlushGrace)
+	// Python: the legacy EOF fallback must fit strictly inside the container
+	// grace; the margin is reserved inside a frame-provided grace.
+	if pythonFallback >= DefaultShutdownGrace {
+		t.Errorf("Python legacy shutdown budget %v must fit strictly inside the drain grace %v",
+			pythonFallback, DefaultShutdownGrace)
+	}
+	if pythonMargin >= pythonFallback {
+		t.Errorf("Python exit margin %v must leave cleanup budget inside %v",
+			pythonMargin, pythonFallback)
 	}
 
-	// Node: the provider flush bound plus the 250ms exit-stream flush must fit
-	// inside the process shutdown deadline...
-	nodeTotal := nodeProvider + nodeExitFlush
-	if nodeTotal > nodeProcess {
-		t.Errorf("Node provider flush %v + exit-stream flush %v = %v exceeds the process shutdown deadline %v",
-			nodeProvider, nodeExitFlush, nodeTotal, nodeProcess)
-	}
-	// ...and the whole process deadline must fit strictly inside the same
+	// ...and the whole Node process deadline must fit strictly inside the same
 	// container grace
-	if nodeProcess >= executionShutdownFlushGrace {
+	if nodeProcess >= DefaultShutdownGrace {
 		t.Errorf("Node process shutdown bound %v must fit strictly inside the drain grace %v, "+
 			"or the container is force-killed before the process can exit",
-			nodeProcess, executionShutdownFlushGrace)
+			nodeProcess, DefaultShutdownGrace)
 	}
 }
 
@@ -680,4 +783,249 @@ func TestCacheCloseTearsDownDeadButUnclaimedContainer(t *testing.T) {
 	if n := f.ops.count(); n != 0 {
 		t.Errorf("operations after cache teardown = %d, want 0", n)
 	}
+}
+
+// TestShutdownFlushGraceHonorsConfiguredWindow pins the configured window
+// itself: when the shutdown context can accommodate the configured grace, the
+// effective window is exactly that value — not the package default — and a
+// generous deadline never extends it. A non-positive configured window falls
+// back to the package default (matching WithShutdownGrace), never to "no
+// grace".
+func TestShutdownFlushGraceHonorsConfiguredWindow(t *testing.T) {
+	const configured = 45 * time.Second
+	if got := shutdownFlushGrace(context.Background(), configured); got != configured {
+		t.Errorf("grace without a deadline = %v, want the configured %v", got, configured)
+	}
+	generous, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if got := shutdownFlushGrace(generous, configured); got != configured {
+		t.Errorf("grace under a generous deadline = %v, want the configured %v "+
+			"(a deadline must never extend the window)", got, configured)
+	}
+	if got := shutdownFlushGrace(context.Background(), 0); got != DefaultShutdownGrace {
+		t.Errorf("grace with a zero configured window = %v, want the default %v",
+			got, DefaultShutdownGrace)
+	}
+	if got := shutdownFlushGrace(context.Background(), -time.Second); got != DefaultShutdownGrace {
+		t.Errorf("grace with a negative configured window = %v, want the default %v",
+			got, DefaultShutdownGrace)
+	}
+}
+
+// TestShutdownFlushGraceNeverExtendsShutdownBudget pins the authority
+// direction: a shorter Manager shutdown deadline always wins over the
+// configured window. With a one-hour configured grace the effective window is
+// the remaining budget minus ShutdownTerminationMargin (which reserves room
+// for the force-kill and removal), and zero once the budget cannot cover the
+// margin — so RUNTIME_SHUTDOWN_GRACE_PERIOD can never extend the shutdown
+// context it runs inside.
+func TestShutdownFlushGraceNeverExtendsShutdownBudget(t *testing.T) {
+	const configured = time.Hour
+	budgeted, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	got := shutdownFlushGrace(budgeted, configured)
+	// ~2s remains after the 10s termination margin (a little elapsed since
+	// the context was created).
+	if got <= 1900*time.Millisecond || got > 2*time.Second {
+		t.Errorf("grace with a 12s budget and %v configured = %v, want the ~2s "+
+			"after the termination margin", configured, got)
+	}
+	exactMargin, cancelMargin := context.WithTimeout(
+		context.Background(), ShutdownTerminationMargin)
+	defer cancelMargin()
+	if got := shutdownFlushGrace(exactMargin, configured); got != 0 {
+		t.Errorf("grace with only the termination margin left = %v, "+
+			"want 0 (force-kill immediately)", got)
+	}
+	expired, cancelExpired := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancelExpired()
+	<-expired.Done()
+	if got := shutdownFlushGrace(expired, configured); got != 0 {
+		t.Errorf("grace with an expired budget = %v, want 0 (force-kill immediately)", got)
+	}
+}
+
+// TestShutdownTeardownSendsAuthenticatedFrameToCapableBootstrap pins the
+// shutdown-frame contract end to end: a bootstrap that advertised the
+// shutdown-grace capability receives ONE authenticated frame carrying the
+// effective grace — the configured window here, because the shutdown context
+// has no deadline — before the channel closes, and the frame authenticates
+// under this container's own execution-channel credential over the decimal
+// milliseconds. The teardown then stays graceful: the process confirms exit
+// and no kill is issued.
+func TestShutdownTeardownSendsAuthenticatedFrameToCapableBootstrap(t *testing.T) {
+	secret, err := newExecutionCredential()
+	if err != nil {
+		t.Fatalf("credential: %v", err)
+	}
+	f := newShutdownDrainFixtureConfig(t, true, shutdownDrainConfig{
+		credential:            secret,
+		supportsShutdownGrace: true,
+		shutdownGrace:         45 * time.Second,
+	})
+	f.waitWatcherAdmitted(t)
+	f.ops.closeNormal()
+	select {
+	case <-f.c.watchDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the exit watcher did not conclude when normal admission closed")
+	}
+	f.ops.openTeardown()
+
+	// net.Pipe writes block until the peer reads, so the frame read must be
+	// armed before the teardown starts the write.
+	frames := make(chan []byte, 1)
+	readErrs := make(chan error, 1)
+	go func() {
+		raw, err := readFrame(f.peer, maxHandshakeFrame)
+		if err != nil {
+			readErrs <- err
+			return
+		}
+		frames <- raw
+	}()
+
+	if !f.c.discardContext(context.Background(), reasonShutdown) {
+		t.Fatal("the first shutdown discard must perform the teardown")
+	}
+
+	var raw []byte
+	select {
+	case raw = <-frames:
+	case err := <-readErrs:
+		t.Fatalf("read the shutdown frame: %v", err)
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the capable bootstrap never received the shutdown frame")
+	}
+	var frame shutdownFrame
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatalf("shutdown frame is not valid JSON: %v", err)
+	}
+	if frame.Type != frameTypeShutdown || frame.Version != executionProtocolVersion {
+		t.Errorf("frame = %+v, want a versioned %q frame", frame, frameTypeShutdown)
+	}
+	if frame.GraceMS != 45000 {
+		t.Errorf("graceMs = %d, want the configured window in milliseconds (45000)",
+			frame.GraceMS)
+	}
+	if !verifyExecutionChallenge(secret, executionShutdownAuthContext,
+		strconv.FormatInt(frame.GraceMS, 10), frame.MAC) {
+		t.Error("the shutdown frame must authenticate under the container's own credential")
+	}
+
+	if !f.conn.closedObserved() {
+		t.Error("the execution channel must close after the frame")
+	}
+	if f.waits.Load() < 2 {
+		t.Errorf("wait requests = %d, want >= 2 (the drain must actually wait)",
+			f.waits.Load())
+	}
+	if n := f.kills.Load(); n != 0 {
+		t.Errorf("kills = %d, want 0 (the bootstrap confirmed exit within the grace)",
+			n)
+	}
+	if n := f.ops.count(); n != 0 {
+		t.Errorf("operations after teardown = %d, want 0", n)
+	}
+	f.assertGoroutinesJoined(t)
+}
+
+// TestShutdownTeardownWithholdsFrameFromLegacyBootstrap pins the
+// compatibility gate: a bootstrap that did NOT advertise the shutdown-grace
+// capability must observe the historical FIN-only shutdown — EOF with no frame
+// at all — while still receiving its bounded cleanup opportunity and a
+// graceful, kill-free teardown.
+func TestShutdownTeardownWithholdsFrameFromLegacyBootstrap(t *testing.T) {
+	f := newShutdownDrainFixtureConfig(t, true, shutdownDrainConfig{
+		shutdownGrace: 45 * time.Second,
+	})
+	f.waitWatcherAdmitted(t)
+	f.ops.closeNormal()
+	select {
+	case <-f.c.watchDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the exit watcher did not conclude when normal admission closed")
+	}
+	f.ops.openTeardown()
+
+	if !f.c.discardContext(context.Background(), reasonShutdown) {
+		t.Fatal("the first shutdown discard must perform the teardown")
+	}
+	if !f.conn.closedObserved() {
+		t.Error("the legacy bootstrap must still observe the channel close")
+	}
+	// Reading after the close proves EOF arrived with NO frame before it.
+	if _, err := readFrame(f.peer, maxHandshakeFrame); !errors.Is(err, io.EOF) {
+		t.Errorf("legacy peer read error = %v, want io.EOF (FIN-only shutdown, no frame)",
+			err)
+	}
+	if f.waits.Load() < 2 {
+		t.Errorf("wait requests = %d, want >= 2 (the legacy drain still waits)",
+			f.waits.Load())
+	}
+	if n := f.kills.Load(); n != 0 {
+		t.Errorf("kills = %d, want 0 (the bootstrap confirmed exit within the grace)",
+			n)
+	}
+	if n := f.ops.count(); n != 0 {
+		t.Errorf("operations after teardown = %d, want 0", n)
+	}
+	f.assertGoroutinesJoined(t)
+}
+
+// TestConfiguredShutdownGraceNeverExtendsShutdownContext proves the authority
+// direction end to end: an idle container configured with a one-hour shutdown
+// grace but torn down under a 400ms Manager shutdown context gets no drain
+// window at all (the budget cannot even cover the termination margin), so the
+// channel closes WITHOUT a shutdown frame and the force-kill happens promptly
+// — the configured hour never extends the context.
+func TestConfiguredShutdownGraceNeverExtendsShutdownContext(t *testing.T) {
+	secret, err := newExecutionCredential()
+	if err != nil {
+		t.Fatalf("credential: %v", err)
+	}
+	f := newShutdownDrainFixtureConfig(t, false, shutdownDrainConfig{ // never confirms exit
+		credential:            secret,
+		supportsShutdownGrace: true,
+		shutdownGrace:         time.Hour,
+	})
+	f.waitWatcherAdmitted(t)
+	f.ops.closeNormal()
+	select {
+	case <-f.c.watchDone:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("the exit watcher did not conclude when normal admission closed")
+	}
+	f.ops.openTeardown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if !f.c.discardContext(ctx, reasonShutdown) {
+		t.Fatal("the first shutdown discard must perform the teardown")
+	}
+	elapsed := time.Since(start)
+
+	if !f.conn.closedObserved() {
+		t.Error("the execution channel must close before the force-kill")
+	}
+	if _, err := readFrame(f.peer, maxHandshakeFrame); !errors.Is(err, io.EOF) {
+		t.Errorf("peer read error = %v, want io.EOF (no frame beyond the context budget)",
+			err)
+	}
+	if n := f.kills.Load(); n != 1 {
+		t.Errorf("kills = %d, want 1 (no usable window, so the idle container is force-killed)",
+			n)
+	}
+	if !f.channelClosedAtKill.Load() {
+		t.Error("the force-kill must happen after the channel close")
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("teardown took %v, want it bounded by the 400ms shutdown context, "+
+			"not the one-hour configured grace", elapsed)
+	}
+	if n := f.ops.count(); n != 0 {
+		t.Errorf("operations after teardown = %d, want 0", n)
+	}
+	f.assertGoroutinesJoined(t)
 }

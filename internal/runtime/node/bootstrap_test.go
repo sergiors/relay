@@ -156,3 +156,33 @@ func TestTelemetryModuleNeverTerminatesTheProcess(t *testing.T) {
 			"exit belongs to the protocol's final bounded shutdown only")
 	}
 }
+
+func TestNodeShutdownUsesOneDeadline(t *testing.T) {
+	joined := joinedModuleSources(t)
+	for _, obsolete := range []string{
+		"SHUTDOWN_TIMEOUT_MS = 7500",
+		"PROCESS_SHUTDOWN_TIMEOUT_MS = 9500",
+		"PROCESS_EXIT_FLUSH_TIMEOUT_MS = 250",
+	} {
+		if strings.Contains(joined, obsolete) {
+			t.Errorf("node shutdown must not use independent timeout %q", obsolete)
+		}
+	}
+	for _, required := range []string{
+		"const budgetMs = graceMs ?? PROCESS_SHUTDOWN_TIMEOUT_MS",
+		"onShutdown(shutdownDeadline)",
+		"shutdownDeadline.remainingMs()",
+		"Math.max(0, workExpiresAt - performance.now())",
+		"Math.min(1000, Math.floor(budgetMs / 10))",
+		"workExpiresAt = expiresAt - flushMarginMs",
+		"shutdownHardDeadline.remainingMs()",
+		"Math.max(0, shutdownHardDeadline.at - performance.now())",
+		`capabilities: ["shutdown-grace-v1"]`,
+		`macFor("relay-shutdown-v1:", String(value.graceMs))`,
+		"parseShutdown(raw)",
+	} {
+		if !strings.Contains(joined, required) {
+			t.Errorf("node shutdown must share its monotonic deadline through %q", required)
+		}
+	}
+}

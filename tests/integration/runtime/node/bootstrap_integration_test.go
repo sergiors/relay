@@ -46,6 +46,7 @@ const (
 
 	bootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	clientAuthContext    = "relay-client-auth-v1:"
+	shutdownAuthContext  = "relay-shutdown-v1:"
 )
 
 // nodeProc is a live bootstrap process driven over its authenticated channel:
@@ -149,6 +150,25 @@ func (p *nodeProc) closeChannel() error {
 		return nil
 	}
 	return p.conn.Close()
+}
+
+// sendShutdown writes Relay's final authenticated shutdown frame with the
+// effective grace the bootstrap should use for cleanup, measured from receipt.
+func (p *nodeProc) sendShutdown(t *testing.T, grace time.Duration) error {
+	t.Helper()
+	if p.conn == nil {
+		t.Fatal("shutdown on a process without a channel")
+	}
+	graceMS := grace.Milliseconds()
+	frame, err := json.Marshal(map[string]any{
+		"type": "shutdown", "version": 1, "graceMs": graceMS,
+		"mac": channelChallengeMAC(
+			p.secret, shutdownAuthContext, strconv.FormatInt(graceMS, 10)),
+	})
+	if err != nil {
+		t.Fatalf("build shutdown frame: %v", err)
+	}
+	return channelWriteFrame(p.conn, frame)
 }
 
 // waitExit waits for the process to exit within bound and returns its error
@@ -624,16 +644,20 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 		return fmt.Errorf("read auth: %w", err)
 	}
 	var auth struct {
-		Type    string `json:"type"`
-		Version int    `json:"version"`
-		MAC     string `json:"mac"`
-		Nonce   string `json:"nonce"`
+		Type         string   `json:"type"`
+		Version      int      `json:"version"`
+		MAC          string   `json:"mac"`
+		Nonce        string   `json:"nonce"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return fmt.Errorf("malformed auth frame: %w", err)
 	}
 	if auth.Type != "auth" || auth.Version != 1 || len(auth.Nonce) != 64 {
 		return fmt.Errorf("unexpected auth frame: %q", raw)
+	}
+	if !slices.Contains(auth.Capabilities, "shutdown-grace-v1") {
+		return fmt.Errorf("auth frame does not advertise shutdown-grace-v1: %q", raw)
 	}
 	want := channelChallengeMAC(secret, bootstrapAuthContext, relayNonce)
 	if !hmac.Equal([]byte(want), []byte(auth.MAC)) {
@@ -832,6 +856,26 @@ export function send(event, context) {
 	}
 	if !strings.Contains(r3.Out, "send hi") {
 		t.Errorf("third invoke (different handler) out = %q, want it to contain 'send hi'", r3.Out)
+	}
+}
+
+func TestNodeRuntimeShutdownFrameRequiresAuthentication(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	p := startNode(t, root)
+	frame, err := json.Marshal(map[string]any{
+		"type": "shutdown", "version": 1, "graceMs": int64(3000),
+		"mac": strings.Repeat("0", 64),
+	})
+	if err != nil {
+		t.Fatalf("build forged shutdown frame: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, frame); err != nil {
+		t.Fatalf("write forged shutdown frame: %v", err)
+	}
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	if err := p.waitExit(t, 10*time.Second); err == nil {
+		t.Fatal("bootstrap exited successfully after rejecting a forged shutdown frame")
 	}
 }
 

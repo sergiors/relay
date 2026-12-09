@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,7 +61,8 @@ import (
 //	                        "nonce":"<64 lowercase hex chars>"}
 //	bootstrap -> Relay:    {"type":"auth","version":1,
 //	                        "mac":"<64 lowercase hex chars>",
-//	                        "nonce":"<64 lowercase hex chars>"}
+//	                        "nonce":"<64 lowercase hex chars>",
+//	                        "capabilities":["shutdown-grace-v1"]}
 //	Relay    -> bootstrap: {"type":"ready","version":1,
 //	                        "mac":"<64 lowercase hex chars>"}
 //
@@ -77,6 +80,33 @@ import (
 // unauthenticated connections (with a short handshake deadline) and accept
 // again, but it serves exactly one authenticated connection at a time. A wrong
 // MAC, wrong version, unexpected frame, or handshake timeout fails the start.
+//
+// capabilities is optional and ignored when absent. A bootstrap that advertises
+// "shutdown-grace-v1" accepts the shutdown frame below; Relay sends it only to
+// those bootstraps, so older bootstraps keep the FIN-only shutdown behavior.
+//
+// Shutdown (at most once, after the last invocation, before the channel closes)
+//
+//	Relay -> bootstrap: {"type":"shutdown","version":1,"graceMs":30000,
+//	                     "mac":"<64 lowercase hex chars>"}
+//
+// Relay sends this only for an IDLE container during its final cache teardown;
+// a busy container is still killed immediately with no frame. graceMs is the
+// integer number of milliseconds the bootstrap has, measured from receipt, to
+// run its cleanup and exit. It is Relay's EFFECTIVE remaining grace: the
+// configured window capped by the authoritative shutdown context, so it can be
+// less than RUNTIME_SHUTDOWN_GRACE_PERIOD. Relay closes the channel immediately
+// after writing the frame and force-kills the container when its own wait
+// expires. The frame is authenticated on the already-authenticated channel:
+//
+//	mac = HMAC("relay-shutdown-v1:" + decimal(graceMs))
+//
+// with the same RELAY_EXECUTION_SECRET key, lowercase hex. A bootstrap must
+// verify it, must not treat it as an invocation, and should bound its own
+// cleanup by graceMs. The Node bootstrap reserves min(1s, graceMs/10) of this
+// budget for process output flushing; Relay's grace remains the hard deadline.
+// A malformed frame, wrong version, negative graceMs, or bad MAC is a protocol
+// violation.
 //
 // Invocation (sequential; one request/response at a time on the connection)
 //
@@ -133,14 +163,22 @@ const (
 	maxResponseFrame  = 1 << 20  // 1 MiB
 	maxResponseError  = 64 << 10 // 64 KiB
 
-	frameTypeHello  = "hello"
-	frameTypeAuth   = "auth"
-	frameTypeReady  = "ready"
-	frameTypeInvoke = "invoke"
-	frameTypeResult = "result"
+	frameTypeHello    = "hello"
+	frameTypeAuth     = "auth"
+	frameTypeReady    = "ready"
+	frameTypeInvoke   = "invoke"
+	frameTypeResult   = "result"
+	frameTypeShutdown = "shutdown"
 
 	executionBootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	executionClientAuthContext    = "relay-client-auth-v1:"
+	executionShutdownAuthContext  = "relay-shutdown-v1:"
+
+	// executionCapabilityShutdownGrace is advertised by a bootstrap that
+	// understands the authenticated shutdown frame. Relay never sends the frame
+	// to a bootstrap that does not advertise it, preserving the FIN-only
+	// contract for older images.
+	executionCapabilityShutdownGrace = "shutdown-grace-v1"
 )
 
 // handshakeRequest is Relay's hello frame.
@@ -152,12 +190,20 @@ type handshakeRequest struct {
 
 // handshakeResponse is the bootstrap's challenge response. MAC authenticates
 // the bootstrap over Relay's hello nonce; Nonce is the bootstrap's own challenge
-// that Relay must answer with the ready frame.
+// that Relay must answer with the ready frame. Capabilities is optional; an
+// empty or unknown list preserves the legacy FIN-only shutdown behavior.
 type handshakeResponse struct {
-	Type    string `json:"type"`
-	Version int    `json:"version"`
-	MAC     string `json:"mac"`
-	Nonce   string `json:"nonce"`
+	Type         string   `json:"type"`
+	Version      int      `json:"version"`
+	MAC          string   `json:"mac"`
+	Nonce        string   `json:"nonce"`
+	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// supportsShutdownGrace reports whether the bootstrap advertised the
+// authenticated shutdown-frame capability.
+func (r handshakeResponse) supportsShutdownGrace() bool {
+	return slices.Contains(r.Capabilities, executionCapabilityShutdownGrace)
 }
 
 // handshakeReady is Relay's answer to the bootstrap's challenge.
@@ -165,6 +211,33 @@ type handshakeReady struct {
 	Type    string `json:"type"`
 	Version int    `json:"version"`
 	MAC     string `json:"mac"`
+}
+
+// shutdownFrame is Relay's final, authenticated instruction to an idle
+// bootstrap. GraceMS is the effective remaining cleanup window measured from
+// receipt; it is never larger than the Manager's configured window.
+type shutdownFrame struct {
+	Type    string `json:"type"`
+	Version int    `json:"version"`
+	GraceMS int64  `json:"graceMs"`
+	MAC     string `json:"mac"`
+}
+
+// encodeShutdownFrame renders the authenticated shutdown frame for graceMS.
+func encodeShutdownFrame(secret string, graceMS int64) ([]byte, error) {
+	return json.Marshal(shutdownFrame{
+		Type:    frameTypeShutdown,
+		Version: executionProtocolVersion,
+		GraceMS: graceMS,
+		MAC:     executionShutdownMAC(secret, graceMS),
+	})
+}
+
+// executionShutdownMAC computes the shutdown frame MAC over the decimal
+// millisecond window, using the same credential as the handshake.
+func executionShutdownMAC(secret string, graceMS int64) string {
+	return executionChallengeHex(
+		secret, executionShutdownAuthContext, strconv.FormatInt(graceMS, 10))
 }
 
 // invokeRequest is one request frame. Event is the raw event JSON passed through
@@ -268,7 +341,9 @@ func newTraceFrame(ctx context.Context) *traceFrame {
 // carries no trace context. The context object is always present: it is
 // execution metadata, not payload, and a handler side may depend on its identity
 // fields.
-func encodeInvokeRequest(ctx context.Context, id, handler string, eventJSON []byte, env map[string]string) ([]byte, error) {
+func encodeInvokeRequest(
+	ctx context.Context, id, handler string, eventJSON []byte, env map[string]string,
+) ([]byte, error) {
 	return json.Marshal(invokeRequest{
 		Type:    frameTypeInvoke,
 		ID:      id,
@@ -340,7 +415,9 @@ func writeFrame(w io.Writer, payload []byte, max int) error {
 		return errors.New("protocol: empty frame")
 	}
 	if len(payload) > max {
-		return fmt.Errorf("protocol: frame of %d bytes exceeds the %d-byte limit", len(payload), max)
+		return fmt.Errorf(
+			"protocol: frame of %d bytes exceeds the %d-byte limit", len(payload), max,
+		)
 	}
 	var header [4]byte
 	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
@@ -380,7 +457,9 @@ func readFrame(r io.Reader, max int) ([]byte, error) {
 		return nil, errors.New("protocol: empty frame")
 	}
 	if int64(size) > int64(max) {
-		return nil, fmt.Errorf("protocol: frame of %d bytes exceeds the %d-byte limit", size, max)
+		return nil, fmt.Errorf(
+			"protocol: frame of %d bytes exceeds the %d-byte limit", size, max,
+		)
 	}
 	payload := make([]byte, int(size))
 	if _, err := io.ReadFull(r, payload); err != nil {

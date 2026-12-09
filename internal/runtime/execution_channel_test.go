@@ -43,6 +43,10 @@ type bootstrapScript struct {
 	// sends after a successful handshake (peer-liveness proof), or the read
 	// error.
 	afterHandshake chan []byte
+	// capabilities is the optional protocol-extension list the auth frame
+	// advertises (for example the shutdown-grace extension); nil omits the
+	// field entirely, preserving the legacy bootstrap contract.
+	capabilities []string
 }
 
 // serveBootstrapHandshake runs one bootstrap side of the contract handshake on
@@ -87,10 +91,11 @@ func serveBootstrapHandshake(conn net.Conn, secret string, s bootstrapScript) er
 		return report(err)
 	}
 	auth, err := json.Marshal(handshakeResponse{
-		Type:    frameTypeAuth,
-		Version: executionProtocolVersion,
-		MAC:     executionChallengeHex(secret, authContext, hello.Nonce),
-		Nonce:   bootstrapNonce,
+		Type:         frameTypeAuth,
+		Version:      executionProtocolVersion,
+		MAC:          executionChallengeHex(secret, authContext, hello.Nonce),
+		Nonce:        bootstrapNonce,
+		Capabilities: s.capabilities,
 	})
 	if err != nil {
 		return report(err)
@@ -147,7 +152,7 @@ func TestHandshakeSuccessOverPipe(t *testing.T) {
 		_, _ = io.Copy(io.Discard, bootstrapSide)
 		_ = bootstrapSide.Close()
 	}()
-	if err := handshakeExecutionChannel(context.Background(), relaySide, secret); err != nil {
+	if _, err := handshakeExecutionChannel(context.Background(), relaySide, secret); err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
 	if err := <-verified; err != nil {
@@ -171,7 +176,7 @@ func TestHandshakeRejectsWrongBootstrapMAC(t *testing.T) {
 		_ = serveBootstrapHandshake(bootstrapSide, secret, bootstrapScript{wrongMAC: true})
 		_ = bootstrapSide.Close()
 	}()
-	err = handshakeExecutionChannel(context.Background(), relaySide, secret)
+	_, err = handshakeExecutionChannel(context.Background(), relaySide, secret)
 	if err == nil || !strings.Contains(err.Error(), "bootstrap authentication failed") {
 		t.Fatalf("error = %v, want the authentication-failure rejection", err)
 	}
@@ -210,7 +215,7 @@ func TestHandshakeRejectsMalformedAuth(t *testing.T) {
 					bootstrapScript{malformedAuth: tc.raw})
 				_ = bootstrapSide.Close()
 			}()
-			err = handshakeExecutionChannel(context.Background(), relaySide, secret)
+			_, err = handshakeExecutionChannel(context.Background(), relaySide, secret)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
@@ -235,7 +240,7 @@ func TestHandshakeCancellationClosesConnection(t *testing.T) {
 		cancel()
 	}()
 	start := time.Now()
-	err = handshakeExecutionChannel(ctx, relaySide, secret)
+	_, err = handshakeExecutionChannel(ctx, relaySide, secret)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
@@ -262,12 +267,66 @@ func TestHandshakeBoundedByContextDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err = handshakeExecutionChannel(ctx, relaySide, secret)
+	_, err = handshakeExecutionChannel(ctx, relaySide, secret)
 	if err == nil {
 		t.Fatal("a silent peer must fail the handshake")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("handshake took %v, want the context-bound ~200ms", elapsed)
+	}
+}
+
+// TestHandshakeReportsShutdownGraceCapability pins the extension gate: Relay
+// may send the authenticated shutdown frame ONLY to a bootstrap that
+// advertised shutdown-grace-v1 in its authenticated auth frame. A legacy
+// bootstrap (no capability list) and a bootstrap advertising only unknown
+// extensions keep the FIN-only shutdown contract, and a near-miss capability
+// name must not match — an exact capability string is what authorizes the
+// frame.
+func TestHandshakeReportsShutdownGraceCapability(t *testing.T) {
+	cases := []struct {
+		name         string
+		capabilities []string
+		want         bool
+	}{
+		{"advertised capability", []string{executionCapabilityShutdownGrace}, true},
+		{"advertised among unknown capabilities",
+			[]string{"future-v2", executionCapabilityShutdownGrace}, true},
+		{"absent keeps the legacy contract", nil, false},
+		{"unknown capability only", []string{"future-v2"}, false},
+		{"near-miss capability name",
+			[]string{executionCapabilityShutdownGrace + "x"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			secret, err := newExecutionCredential()
+			if err != nil {
+				t.Fatalf("credential: %v", err)
+			}
+			relaySide, bootstrapSide := net.Pipe()
+			defer relaySide.Close()
+			verified := make(chan error, 1)
+			go func() {
+				_ = serveBootstrapHandshake(bootstrapSide, secret, bootstrapScript{
+					capabilities:    tc.capabilities,
+					onReadyVerified: func(err error) { verified <- err },
+				})
+				// Keep the peer alive until the Relay side closes it: the
+				// handshake clears its deadline only after writing ready.
+			}()
+			capabilities, err := handshakeExecutionChannel(
+				context.Background(), relaySide, secret)
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			if err := <-verified; err != nil {
+				t.Fatalf("bootstrap side: %v", err)
+			}
+			if capabilities.shutdownGrace != tc.want {
+				t.Errorf("shutdownGrace capability = %v, want %v",
+					capabilities.shutdownGrace, tc.want)
+			}
+		})
 	}
 }
 
@@ -315,7 +374,7 @@ func TestConnectExecutionChannelAuthenticatesLoopback(t *testing.T) {
 		onReadyVerified: func(err error) { verified <- err },
 		afterHandshake:  probe,
 	})
-	conn, err := connectExecutionChannel(context.Background(), []string{addr}, secret)
+	conn, _, err := connectExecutionChannel(context.Background(), []string{addr}, secret)
 	if err != nil {
 		t.Fatalf("connectExecutionChannel: %v", err)
 	}
@@ -347,7 +406,7 @@ func TestConnectExecutionChannelHandshakeFailureIsNotRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	start := time.Now()
-	conn, err := connectExecutionChannel(ctx, []string{addr}, secret)
+	conn, _, err := connectExecutionChannel(ctx, []string{addr}, secret)
 	if err == nil {
 		conn.Close()
 		t.Fatal("a wrong-MAC bootstrap must fail the start")
@@ -383,7 +442,7 @@ func TestConnectExecutionChannelRefusedRetriesUntilDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	conn, err := connectExecutionChannel(ctx, []string{addr}, secret)
+	conn, _, err := connectExecutionChannel(ctx, []string{addr}, secret)
 	if err == nil {
 		conn.Close()
 		t.Fatal("dialing a closed port must fail")
@@ -404,7 +463,7 @@ func TestConnectExecutionChannelCancelledContextFailsFast(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	start := time.Now()
-	conn, err := connectExecutionChannel(ctx, []string{"127.0.0.1:1"}, secret)
+	conn, _, err := connectExecutionChannel(ctx, []string{"127.0.0.1:1"}, secret)
 	if err == nil {
 		conn.Close()
 		t.Fatal("a cancelled context must fail the connect")
@@ -422,7 +481,7 @@ func TestConnectExecutionChannelRejectsEmptyAddressList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("credential: %v", err)
 	}
-	conn, err := connectExecutionChannel(context.Background(), nil, secret)
+	conn, _, err := connectExecutionChannel(context.Background(), nil, secret)
 	if err == nil {
 		conn.Close()
 		t.Fatal("an empty candidate list must fail closed")
@@ -456,7 +515,7 @@ func TestConnectExecutionChannelFailsOverAcrossAddresses(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := connectExecutionChannel(ctx, []string{refused, live}, secret)
+	conn, _, err := connectExecutionChannel(ctx, []string{refused, live}, secret)
 	if err != nil {
 		t.Fatalf("connectExecutionChannel: %v", err)
 	}

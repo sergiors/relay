@@ -873,6 +873,92 @@ func TestLoadInvalidWarmContainerIdleTimeoutReturnsError(t *testing.T) {
 	}
 }
 
+// TestLoadRuntimeShutdownGraceDefault pins that an unset/empty
+// RUNTIME_SHUTDOWN_GRACE_PERIOD resolves to the documented 30s default.
+func TestLoadRuntimeShutdownGraceDefault(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("RUNTIME_SHUTDOWN_GRACE_PERIOD", "")
+	cfg := mustLoad(t)
+	if cfg.RuntimeShutdownGrace != DefaultShutdownGrace {
+		t.Fatalf("RuntimeShutdownGrace = %v, want default %v",
+			cfg.RuntimeShutdownGrace, DefaultShutdownGrace)
+	}
+	if DefaultShutdownGrace != 30*time.Second {
+		t.Fatalf("DefaultShutdownGrace = %v, want 30s", DefaultShutdownGrace)
+	}
+}
+
+// TestLoadRuntimeShutdownGraceExplicit pins that an explicit Go duration is
+// honored exactly, including compound forms.
+func TestLoadRuntimeShutdownGraceExplicit(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"45s":   45 * time.Second,
+		"1m30s": 90 * time.Second,
+	} {
+		t.Run(value, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("RUNTIME_SHUTDOWN_GRACE_PERIOD", value)
+			cfg := mustLoad(t)
+			if cfg.RuntimeShutdownGrace != want {
+				t.Fatalf("RuntimeShutdownGrace = %v, want %v",
+					cfg.RuntimeShutdownGrace, want)
+			}
+		})
+	}
+}
+
+// TestLoadRuntimeShutdownGraceAcceptsMinimum pins the documented lower bound: a
+// 1s window is meaningful enough to load, while anything shorter is rejected
+// rather than silently clamped.
+func TestLoadRuntimeShutdownGraceAcceptsMinimum(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("RUNTIME_SHUTDOWN_GRACE_PERIOD", MinRuntimeShutdownGrace.String())
+	cfg := mustLoad(t)
+	if cfg.RuntimeShutdownGrace != MinRuntimeShutdownGrace {
+		t.Fatalf("RuntimeShutdownGrace = %v, want the %v minimum",
+			cfg.RuntimeShutdownGrace, MinRuntimeShutdownGrace)
+	}
+}
+
+// TestLoadInvalidRuntimeShutdownGraceReturnsError pins the invalid contract:
+// Load returns an error naming the variable and logs nothing. Malformed,
+// zero, negative, bare-number, and too-small values all fail startup instead of
+// silently disabling or clamping the cleanup window.
+func TestLoadInvalidRuntimeShutdownGraceReturnsError(t *testing.T) {
+	tests := []struct {
+		value string
+		want  string
+	}{
+		{"0", "positive duration"},
+		{"0s", "positive duration"},
+		{"-5s", "positive duration"},
+		{"bogus", "positive duration"},
+		{"30", "positive duration"},
+		{"1ns", "at least " + MinRuntimeShutdownGrace.String()},
+		{"500ms", "at least " + MinRuntimeShutdownGrace.String()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("RUNTIME_SHUTDOWN_GRACE_PERIOD", tc.value)
+
+			logger, buf := testLogger()
+			_, err := Load(logger)
+			if err == nil {
+				t.Fatalf("Load returned nil error for invalid RUNTIME_SHUTDOWN_GRACE_PERIOD=%q; want an error", tc.value)
+			}
+			for _, want := range []string{"RUNTIME_SHUTDOWN_GRACE_PERIOD", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not mention %q", err, want)
+				}
+			}
+			if buf.Len() != 0 {
+				t.Fatalf("Load logged %q for a returned config error; want no fatal log", buf.String())
+			}
+		})
+	}
+}
+
 // TestLoadMaxEventBytesDefault pins that an unset/empty MAX_EVENT_BYTES
 // resolves to the documented 256 KiB default, and that the hard limit is the
 // documented 1 MiB.

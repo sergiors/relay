@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:net";
+import { performance } from "node:perf_hooks";
 
 let executionSecret;
 const MAX_HANDSHAKE_BYTES = 4 * 1024;
@@ -7,8 +8,7 @@ const MAX_INVOKE_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 2000;
 const MAX_PENDING_HANDSHAKES = 8;
-const PROCESS_SHUTDOWN_TIMEOUT_MS = 9500;
-const PROCESS_EXIT_FLUSH_TIMEOUT_MS = 250;
+const PROCESS_SHUTDOWN_TIMEOUT_MS = 10000;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 class ProtocolError extends Error {}
@@ -154,6 +154,25 @@ function validMac(candidate, expected) {
   return timingSafeEqual(Buffer.from(candidate, "hex"), expected);
 }
 
+function parseShutdown(value) {
+  const fields = ["type", "version", "graceMs", "mac"];
+  if (
+    !isObject(value) ||
+    Object.keys(value).length !== fields.length ||
+    fields.some((field) => !Object.hasOwn(value, field)) ||
+    value.type !== "shutdown" ||
+    value.version !== 1 ||
+    !Number.isSafeInteger(value.graceMs) ||
+    value.graceMs < 0 ||
+    !validMac(
+      value.mac,
+      macFor("relay-shutdown-v1:", String(value.graceMs)),
+    )
+  ) {
+    throw new ProtocolError("invalid shutdown frame");
+  }
+}
+
 export async function runProtocol(invoke, onShutdown = () => {}) {
   const executionSecretValue = process.env.RELAY_EXECUTION_SECRET;
   const executionPortValue = process.env.RELAY_EXECUTION_PORT;
@@ -184,6 +203,8 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
   let exitFlushTimer = null;
   let exitFlushStarted = false;
   let processExitRequested = false;
+  let shutdownDeadline = null;
+  let shutdownHardDeadline = null;
   const sockets = new Set();
 
   function terminateProcess() {
@@ -210,7 +231,7 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
     };
     exitFlushTimer = setTimeout(
       terminateProcess,
-      PROCESS_EXIT_FLUSH_TIMEOUT_MS,
+      Math.max(0, shutdownHardDeadline.at - performance.now()),
     );
     for (const stream of [process.stdout, process.stderr]) {
       let callbackCalled = false;
@@ -228,13 +249,15 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
     }
   }
 
-  function finishShutdown() {
+  function finishShutdown(interruptedInvocation = false) {
     if (shutdownPromise !== null) return shutdownPromise;
     shutdownPromise = (async () => {
       const invocation = activeInvocation;
-      if (invocation !== null) await invocation.catch(() => {});
+      if (!interruptedInvocation && invocation !== null) {
+        await invocation.catch(() => {});
+      }
       try {
-        await onShutdown();
+        await onShutdown(shutdownDeadline);
       } catch {
         // Telemetry shutdown is best-effort and must not change termination.
       }
@@ -243,10 +266,31 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
     return shutdownPromise;
   }
 
-  function stop(exitCode) {
+  function stop(
+    exitCode,
+    graceMs,
+    reserveFlushMargin = false,
+    interruptedInvocation = false,
+  ) {
     if (shuttingDown) return;
     shuttingDown = true;
     process.exitCode = exitCode;
+    const now = performance.now();
+    const budgetMs = graceMs ?? PROCESS_SHUTDOWN_TIMEOUT_MS;
+    const expiresAt = now + budgetMs;
+    // Keep a small part of Relay's hard grace for flushing native output.
+    const flushMarginMs = reserveFlushMargin
+      ? Math.min(1000, Math.floor(budgetMs / 10))
+      : 0;
+    shutdownHardDeadline = Object.freeze({
+      at: expiresAt,
+      remainingMs: () => Math.max(0, expiresAt - performance.now()),
+    });
+    const workExpiresAt = expiresAt - flushMarginMs;
+    shutdownDeadline = Object.freeze({
+      at: workExpiresAt,
+      remainingMs: () => Math.max(0, workExpiresAt - performance.now()),
+    });
     shutdownTimer = setTimeout(() => {
       try {
         process.stderr.write(
@@ -254,10 +298,10 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
         );
       } catch {}
       exitProcess(true);
-    }, PROCESS_SHUTDOWN_TIMEOUT_MS);
+    }, shutdownHardDeadline.remainingMs());
     if (server.listening) server.close();
     for (const socket of sockets) socket.destroy();
-    void finishShutdown();
+    void finishShutdown(interruptedInvocation);
   }
 
   process.once("SIGTERM", () => stop(143));
@@ -289,6 +333,7 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
           version: 1,
           mac: macFor("relay-bootstrap-auth-v1:", hello.nonce).toString("hex"),
           nonce,
+          capabilities: ["shutdown-grace-v1"],
         },
         MAX_HANDSHAKE_BYTES,
       );
@@ -313,13 +358,18 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
         if (pendingSocket !== socket) pendingSocket.destroy();
       }
       socket.once("close", () => {
-        if (activeSocket === socket) stop(0);
+        if (activeSocket === socket) stop(0, undefined, false, true);
       });
 
       while (!socket.destroyed) {
         const raw = await readFrame(reader, MAX_INVOKE_BYTES, true);
         if (raw === null) return;
         if (shuttingDown) return;
+        if (isObject(raw) && raw.type === "shutdown") {
+          parseShutdown(raw);
+          stop(0, raw.graceMs, true);
+          return;
+        }
         const req = parseInvoke(raw);
         const invocation = Promise.resolve().then(() => invoke(req));
         activeInvocation = invocation;

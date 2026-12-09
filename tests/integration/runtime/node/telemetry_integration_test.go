@@ -1644,11 +1644,10 @@ func TestNodeRuntimeSamplerArgAbsentIsSilentAndInvalidWarns(t *testing.T) {
 // TestNodeRuntimeProviderShutdownBoundedOnExporterOutage pins the Node half of
 // the cross-language shutdown budget against a STALLED collector: a black-hole
 // OTLP endpoint (accepts, never answers) keeps the batch export hanging, so
-// channel-close shutdown must abandon the flush at the coordinated 7.5s
-// provider bound — announced on stderr — and the process must still exit 0
-// within its 9.5s process-shutdown deadline, strictly inside Go's 10s
-// container grace. Telemetry stays best-effort: the invocation during the
-// outage succeeds.
+// shutdown must abandon the flush at the deadline Relay announces in its
+// authenticated frame — announced on stderr — and the process must exit 0
+// within that same grace. Telemetry stays best-effort: the invocation during
+// the outage succeeds.
 func TestNodeRuntimeProviderShutdownBoundedOnExporterOutage(t *testing.T) {
 	pinOtelEnv(t)
 
@@ -1695,14 +1694,17 @@ func TestNodeRuntimeProviderShutdownBoundedOnExporterOutage(t *testing.T) {
 		t.Fatalf("an exporter outage must never fail the invocation: %s", r.Err)
 	}
 
-	// when Relay closes the authenticated channel with the export still hung
+	// Relay announces a 9s effective grace while the export is still hung.
+	if err := p.sendShutdown(t, 9*time.Second); err != nil {
+		t.Fatalf("write shutdown frame: %v", err)
+	}
 	if err := p.closeChannel(); err != nil {
 		t.Fatalf("close channel: %v", err)
 	}
 
-	// then the flush is abandoned at the coordinated 7.5s provider bound...
-	if err := p.waitExit(t, 9500*time.Millisecond); err != nil {
-		t.Fatalf("bootstrap did not exit 0 within the 9.5s process-shutdown bound: %v; stderr:\n%s",
+	// then the flush is abandoned before that grace expires...
+	if err := p.waitExit(t, 10*time.Second); err != nil {
+		t.Fatalf("bootstrap did not exit 0 within the announced grace: %v; stderr:\n%s",
 			err, p.stderrString())
 	}
 	if !strings.Contains(p.stderrString(),

@@ -26,7 +26,12 @@ working version available.
 Shutdown is graceful and ordered. Relay stops accepting work and waits for
 operations that still use shared dependencies before closing them. A stuck
 dependency-using operation can extend shutdown beyond the cleanup timeout rather
-than allowing its dependencies to close underneath it.
+than allowing its dependencies to close underneath it. The worker's manager
+step reserves the configured execution grace plus a termination allowance for
+force-kill and removal, so an idle runtime image can actually use its window;
+the aggregate shutdown budget still shortens the effective time when earlier
+steps take too long. See
+[Runtime shutdown grace](configuration.md#runtime-shutdown-grace).
 
 ### Node identity loss
 
@@ -195,16 +200,22 @@ so its process-lifetime provider starts with the new configuration.
 The provider is process-lifetime: Relay can detect provider inputs supplied
 through the application environment, but not a provider registered later in
 application code or configuration changed through a source Relay cannot observe;
-those changes take effect only in a new container. At shutdown Relay closes an
-idle container's execution channel first, giving the bootstrap a bounded grace
-to clean up and flush before the container is killed. The grace is capped to
-half of the remaining manager shutdown budget. Node bounds its provider shutdown
-to 7.5 seconds; Python bounds it to 8 seconds and first waits at most 1 second
-for application container-dependency cleanup, so its combined shutdown wait
-stays inside that grace. A shorter container shutdown
-window or a timed-out export may abandon an unfinished flush, and a busy
-container (an invocation still in flight) keeps the immediate teardown, so it
-is not flushed.
+those changes take effect only in a new container. At shutdown Relay sends an
+idle, capable execution bootstrap an authenticated notice carrying the actual
+remaining grace, then closes the execution channel and waits before
+force-killing the container. The window is the configured
+`RUNTIME_SHUTDOWN_GRACE_PERIOD` capped by the remaining manager shutdown
+context minus the termination allowance; it is never half of that context.
+Python and Node use one monotonic local deadline for shutdown work: Python
+closes application container-dependency resources first, then flushes its
+provider, and the flush gets only the time cleanup did not use; Node flushes
+its provider within the same deadline. Older images that do not advertise the
+extension only observe channel close and use their local fallback, so a
+configured grace shorter than that fallback can truncate their cleanup. A
+shorter window or a timed-out export may abandon an unfinished flush, and a
+busy container (an invocation still in flight) keeps the immediate teardown, so
+it is not flushed. See
+[Runtime shutdown grace](configuration.md#runtime-shutdown-grace).
 
 Execution containers join Relay's internal control network plus any configured
 `NETWORKS`; the bundled Compose collector network is not attached automatically.

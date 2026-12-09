@@ -33,6 +33,33 @@ var (
 // config); the worker always passes config's resolved value explicitly.
 const DefaultWarmContainerIdleTimeout = 5 * time.Minute
 
+// DefaultShutdownGrace is the graceful cleanup window applied to an idle
+// execution container during Manager shutdown when no WithShutdownGrace option
+// is given. It mirrors config.DefaultShutdownGrace (this leaf package cannot
+// import config); the worker always passes config's resolved value explicitly.
+const DefaultShutdownGrace = 30 * time.Second
+
+// ShutdownTerminationMargin is reserved after the graceful cleanup window for
+// the Manager to force-kill and remove a container that did not exit in time.
+// The worker derives the Manager shutdown-step cap from the configured grace
+// plus this margin, so the configured window can actually be offered to an idle
+// bootstrap instead of being halved by the step deadline. It is not part of the
+// grace communicated to the bootstrap.
+const ShutdownTerminationMargin = 10 * time.Second
+
+// ShutdownStepTimeout returns the Manager shutdown-step cap for a configured
+// graceful cleanup window: the window plus the termination margin. A
+// non-positive grace uses DefaultShutdownGrace. The worker's aggregate shutdown
+// budget still caps the effective step, and the remaining context deadline is
+// the authoritative bound; this helper only prevents the step's own cap from
+// truncating a configured grace that the aggregate can still accommodate.
+func ShutdownStepTimeout(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		grace = DefaultShutdownGrace
+	}
+	return grace + ShutdownTerminationMargin
+}
+
 // DefaultMaxConcurrentInvocations is the worker-global concurrency cap applied by
 // NewManager when no WithMaxConcurrentInvocations option is given. It mirrors
 // config.DefaultMaxConcurrentInvocations and runner.DefaultMaxConcurrentInvocations (this leaf
@@ -154,6 +181,12 @@ type Manager struct {
 	// "unbounded". It bounds the pooled execution-container population, not
 	// invocation concurrency; persistent service containers are outside it.
 	maxWarmContainers int
+	// shutdownGrace is the configured RUNTIME_SHUTDOWN_GRACE_PERIOD cleanup
+	// window offered to an idle execution container during the final cache
+	// teardown. It is set once at construction (WithShutdownGrace; the worker
+	// wires config's resolved value) and is bounded at use by the remaining
+	// shutdown context. A zero value falls back to DefaultShutdownGrace.
+	shutdownGrace time.Duration
 	// buildLimit is the per-Manager build semaphore shared by every Prepare
 	// caller (startup and live reconcile). It is created by NewManager; a
 	// Manager constructed directly by tests lazily initializes it on first use
@@ -434,6 +467,10 @@ type managerOptions struct {
 	// containers (MAX_WARM_CONTAINERS). Zero means the package default
 	// (DefaultMaxWarmContainers), never "unbounded".
 	maxWarmContainers int
+	// shutdownGrace is the graceful cleanup window for idle execution
+	// containers (RUNTIME_SHUTDOWN_GRACE_PERIOD). Zero means the package default
+	// (DefaultShutdownGrace).
+	shutdownGrace time.Duration
 	// networks is the OPTIONAL worker-global Docker network set (NETWORKS) every
 	// execution container joins at create time in addition to the managed
 	// control network (see WithNetworks). Nil/empty means no extra application
@@ -522,6 +559,17 @@ func WithMaxConcurrentBuilds(n int) ManagerOption {
 // DefaultMaxWarmContainers.
 func WithMaxWarmContainers(n int) ManagerOption {
 	return func(o *managerOptions) { o.maxWarmContainers = n }
+}
+
+// WithShutdownGrace sets how long an idle execution container may finish its
+// own cleanup during the Manager's final cache teardown. A non-positive value
+// is treated as DefaultShutdownGrace, never "no grace". The value is only an
+// opportunity: the remaining shutdown context (including the worker's
+// aggregate budget) is authoritative, and the container is force-killed after
+// the effective grace. Busy containers are still torn down immediately, and
+// persistent service containers are unaffected.
+func WithShutdownGrace(grace time.Duration) ManagerOption {
+	return func(o *managerOptions) { o.shutdownGrace = grace }
 }
 
 // WithNetworks sets the OPTIONAL worker-global Docker network set (NETWORKS)
@@ -690,6 +738,7 @@ func NewManager(
 		maxConcurrentInvocations: resolved.maxConcurrentInvocations,
 		maxConcurrentBuilds:      resolved.maxConcurrentBuilds,
 		maxWarmContainers:        resolved.maxWarmContainers,
+		shutdownGrace:            resolved.shutdownGrace,
 		networks:                 resolved.networks,
 		done:                     make(chan struct{}),
 		maintDone:                make(chan struct{}),
@@ -837,6 +886,9 @@ func resolveManagerOptions(opts []ManagerOption) managerOptions {
 	}
 	if resolved.maxWarmContainers < 1 {
 		resolved.maxWarmContainers = DefaultMaxWarmContainers
+	}
+	if resolved.shutdownGrace <= 0 {
+		resolved.shutdownGrace = DefaultShutdownGrace
 	}
 	return resolved
 }

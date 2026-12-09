@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"relay/internal/config"
+	"relay/internal/runtime"
 	"relay/internal/state"
 )
 
@@ -92,4 +94,32 @@ func repeatWorkerHex(c byte) string {
 		out[i] = c
 	}
 	return string(out)
+}
+
+// TestManagerShutdownStepBudgetIncludesConfigGrace pins the worker wiring rule:
+// the manager shutdown step is capped at the configured RUNTIME_SHUTDOWN_GRACE_PERIOD
+// plus the runtime termination allowance, so the step's own deadline cannot
+// truncate the window offered to an idle bootstrap. The registry's aggregate
+// budget may still shorten the effective remaining grace at run time, which is
+// exactly the value the bootstrap is told over the authenticated channel.
+func TestManagerShutdownStepBudgetIncludesConfigGrace(t *testing.T) {
+	for _, grace := range []time.Duration{
+		config.MinRuntimeShutdownGrace,
+		config.DefaultShutdownGrace,
+		90 * time.Second,
+	} {
+		got := runtime.ShutdownStepTimeout(grace)
+		want := grace + runtime.ShutdownTerminationMargin
+		if got != want {
+			t.Errorf("manager step for grace %v = %v, want %v (grace plus termination margin)",
+				grace, got, want)
+		}
+		if got <= grace {
+			t.Errorf("manager step for grace %v = %v, want strictly above the grace", grace, got)
+		}
+	}
+	if config.DefaultShutdownGrace != runtime.DefaultShutdownGrace {
+		t.Errorf("config default grace %v != runtime default %v",
+			config.DefaultShutdownGrace, runtime.DefaultShutdownGrace)
+	}
 }

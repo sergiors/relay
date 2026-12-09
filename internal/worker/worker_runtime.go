@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"log/slog"
-	"time"
 
 	"relay/internal/config"
 	"relay/internal/observability/metrics"
@@ -43,6 +42,10 @@ func openRuntimeManager(
 		metricsInstance,
 		cfg.NodeID,
 		runtime.WithWarmContainerIdleTimeout(cfg.WarmContainerIdleTimeout),
+		// RUNTIME_SHUTDOWN_GRACE_PERIOD is the cleanup opportunity offered to an
+		// idle execution bootstrap during Manager shutdown. The shutdown step's
+		// own cap is derived below, so this window is not halved by the step.
+		runtime.WithShutdownGrace(cfg.RuntimeShutdownGrace),
 		// The SAME MAX_CONCURRENT_INVOCATIONS the runner's global semaphore uses:
 		// the runtime clips each app's effective per-app
 		// concurrency to it, so a template asking for more than the
@@ -129,10 +132,13 @@ func openRuntimeManager(
 	// Manager cleanup is context-aware, so the Docker client is only
 	// closed after every worker-owned goroutine has stopped and every
 	// warm container has been torn down (in parallel, bounded) or the
-	// step's finite bound expires.
+	// step's finite bound expires. The cap includes the configured idle
+	// graceful window plus a termination margin; the registry's aggregate
+	// budget can still shorten the effective window, which is exactly what
+	// the bootstrap is told over the authenticated channel.
 	shutdown.register(shutdownStep{
 		name:    shutdownStepManager,
-		timeout: 30 * time.Second,
+		timeout: runtime.ShutdownStepTimeout(cfg.RuntimeShutdownGrace),
 		run:     manager.CloseContext,
 	})
 	return manager, nil

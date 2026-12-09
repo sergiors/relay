@@ -1011,8 +1011,8 @@ def serve(event, context, res=Depends(provide_resource, scope="container")):
 
 // TestPythonProviderShutdownBoundedOnExporterOutage proves the bounded flush:
 // when the collector accepts connections but never answers, an invocation
-// still succeeds (telemetry is best-effort), and the graceful channel close
-// abandons the stuck export at the fixed shutdown bound instead of hanging the
+// still succeeds (telemetry is best-effort), and the graceful shutdown abandons
+// the stuck export at the deadline Relay announced instead of hanging the
 // container's exit on the exporter's own timeout.
 func TestPythonProviderShutdownBoundedOnExporterOutage(t *testing.T) {
 	otelDir := requireOtelPython(t)
@@ -1063,19 +1063,16 @@ func TestPythonProviderShutdownBoundedOnExporterOutage(t *testing.T) {
 		t.Fatalf("an exporter outage must never fail the invocation: %s", r.Err)
 	}
 
-	// The flush is bounded: the process exits well before the exporter's
-	// 60-second transport timeout could elapse.
-	closeAndWait(t, p, 30*time.Second)
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(p.stderrString(), "provider shutdown exceeded 8s") {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	// The flush is bounded by the effective shutdown grace Relay announces in
+	// its authenticated frame (4s, of which the helper reserves 1s for exit),
+	// not by the exporter's 60-second transport timeout.
+	elapsed := closeWithShutdown(t, p, 4*time.Second, 30*time.Second)
+	if elapsed > 8*time.Second {
+		t.Errorf("shutdown took %v, want the stuck export abandoned at the announced budget", elapsed)
 	}
-	if !strings.Contains(p.stderrString(), "provider shutdown exceeded 8s") {
-		t.Errorf("the stuck flush must be abandoned at the coordinated 8s shutdown bound; stderr:\n%s",
+
+	if !strings.Contains(p.stderrString(), "provider shutdown exceeded the shutdown deadline") {
+		t.Errorf("the stuck flush must be abandoned at the announced shutdown deadline; stderr:\n%s",
 			p.stderrString())
 	}
 }

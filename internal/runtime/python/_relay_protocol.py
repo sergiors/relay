@@ -12,15 +12,30 @@ Wire format (both directions):
 Handshake (once per connection, before any invocation):
   Relay    -> {"type":"hello","version":1,"nonce":"<64 lowercase hex>"}
   bootstrap-> {"type":"auth","version":1,"mac":"<64 lowercase hex>",
-               "nonce":"<64 lowercase hex>"}
+               "nonce":"<64 lowercase hex>",
+               "capabilities":["shutdown-grace-v1"]}
   Relay    -> {"type":"ready","version":1,"mac":"<64 lowercase hex>"}
   Both MACs are HMAC-SHA256 keyed by the ASCII bytes of RELAY_EXECUTION_SECRET
   (64 lowercase hex chars): auth signs "relay-bootstrap-auth-v1:" plus the
   Relay nonce, ready signs "relay-client-auth-v1:" plus the bootstrap nonce.
   The bootstrap sends auth only once it is ready to read invocations and
   verifies ready with hmac.compare_digest before accepting an invoke frame.
+  Capabilities is optional; advertising "shutdown-grace-v1" tells Relay this
+  bootstrap understands the authenticated shutdown frame below.
   Unauthenticated peers are closed by the server after a short deadline without
   running a handler; the listener stays available for Relay.
+
+Shutdown (at most once, after the last invocation, before the channel closes):
+  Relay    -> {"type":"shutdown","version":1,"graceMs":30000,
+               "mac":"<64 lowercase hex>"}
+  Relay sends this only to a bootstrap that advertised the capability and only
+  for an idle container. graceMs is the effective remaining grace in
+  milliseconds, measured from receipt. Its MAC signs "relay-shutdown-v1:" plus
+  decimal(graceMs) with the same secret. A malformed frame, wrong fields or
+  version, non-safe-integer or negative graceMs, or bad MAC is a protocol
+  violation and must not influence the local shutdown deadline. A legacy
+  bootstrap that does not advertise the capability still observes channel EOF
+  and keeps its local fallback.
 
 Invocation:
   Relay    -> {"type":"invoke","id":"<id>","handler":"mod.func",
@@ -55,6 +70,15 @@ MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 BOOTSTRAP_AUTH_CONTEXT = "relay-bootstrap-auth-v1:"
 CLIENT_AUTH_CONTEXT = "relay-client-auth-v1:"
+SHUTDOWN_AUTH_CONTEXT = "relay-shutdown-v1:"
+SHUTDOWN_GRACE_CAPABILITY = "shutdown-grace-v1"
+
+# Relay and the bootstrap use the same safe-integer range for graceMs, so a
+# value outside it is malformed. A larger value is also unsafe to convert to a
+# float deadline.
+MAX_SHUTDOWN_GRACE_MS = 2**53 - 1
+
+_SHUTDOWN_FIELDS = frozenset({"type", "version", "graceMs", "mac"})
 
 
 class ProtocolError(Exception):
@@ -187,6 +211,43 @@ def challenge_mac(secret, auth_context, nonce):
     return hmac.new(secret.encode("ascii"), message, hashlib.sha256).hexdigest()
 
 
+def shutdown_mac(secret, grace_ms):
+    """Compute the shutdown frame MAC over the decimal millisecond grace."""
+    message = (SHUTDOWN_AUTH_CONTEXT + str(grace_ms)).encode("ascii")
+    return hmac.new(secret.encode("ascii"), message, hashlib.sha256).hexdigest()
+
+
+def validate_shutdown_frame(frame, secret):
+    """Validate one authenticated shutdown frame and return its graceMs.
+
+    The frame is final and not an invocation. Strict validation (exact fields,
+    version, nonnegative safe integer, and MAC) keeps a malformed or
+    unauthenticated frame from influencing the local shutdown deadline.
+    """
+    if not isinstance(frame, dict):
+        raise ProtocolError("shutdown frame is not a JSON object")
+    if set(frame) != _SHUTDOWN_FIELDS:
+        raise ProtocolError("shutdown frame has unexpected fields")
+    if frame.get("type") != "shutdown":
+        raise ProtocolError("unexpected execution-channel frame type")
+    if not is_protocol_version(frame.get("version")):
+        raise ProtocolError("unexpected shutdown protocol version")
+    grace_ms = frame.get("graceMs")
+    if not isinstance(grace_ms, int) or isinstance(grace_ms, bool):
+        raise ProtocolError("shutdown graceMs must be an integer")
+    if grace_ms < 0 or grace_ms > MAX_SHUTDOWN_GRACE_MS:
+        raise ProtocolError(
+            "shutdown graceMs is not a nonnegative safe integer"
+        )
+    mac = frame.get("mac")
+    if not is_lower_hex_64(mac):
+        raise ProtocolError("shutdown authentication failed")
+    expected = shutdown_mac(secret, grace_ms)
+    if not hmac.compare_digest(mac, expected):
+        raise ProtocolError("shutdown authentication failed")
+    return grace_ms
+
+
 async def handshake(reader, writer, secret):
     """Authenticate Relay and leave the connection ready for invoke frames.
 
@@ -212,6 +273,7 @@ async def handshake(reader, writer, secret):
         "version": PROTOCOL_VERSION,
         "mac": challenge_mac(secret, BOOTSTRAP_AUTH_CONTEXT, relay_nonce),
         "nonce": bootstrap_nonce,
+        "capabilities": [SHUTDOWN_GRACE_CAPABILITY],
     }
     await write_frame(writer, dumps(auth).encode("utf-8"), MAX_HANDSHAKE_BYTES)
 

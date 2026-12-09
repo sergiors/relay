@@ -48,6 +48,7 @@ const (
 
 	bootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	clientAuthContext    = "relay-client-auth-v1:"
+	shutdownAuthContext  = "relay-shutdown-v1:"
 )
 
 // reserveLoopbackPort reserves an ephemeral port bound on ALL interfaces (the
@@ -211,6 +212,45 @@ func (p *pyProc) closeChannel() error {
 		return nil
 	}
 	return p.conn.Close()
+}
+
+// sendShutdown writes Relay's final authenticated shutdown frame with the
+// grace the bootstrap should use for cleanup, measured from receipt.
+func (p *pyProc) sendShutdown(t *testing.T, grace time.Duration) error {
+	t.Helper()
+	return p.sendShutdownFrame(t, grace.Milliseconds(), "")
+}
+
+// sendShutdownFrame writes one shutdown frame. An empty mac computes the
+// correct HMAC; a non-empty mac overrides it so a test can prove the frame is
+// authenticated rather than merely parsed.
+func (p *pyProc) sendShutdownFrame(t *testing.T, graceMS int64, mac string) error {
+	t.Helper()
+	if p.conn == nil {
+		t.Fatal("shutdown on a process without a channel")
+	}
+	if mac == "" {
+		mac = channelChallengeMAC(
+			p.secret, shutdownAuthContext, strconv.FormatInt(graceMS, 10))
+	}
+	frame, err := json.Marshal(map[string]any{
+		"type": "shutdown", "version": 1,
+		"graceMs": graceMS, "mac": mac,
+	})
+	if err != nil {
+		t.Fatalf("build shutdown frame: %v", err)
+	}
+	return channelWriteFrame(p.conn, frame)
+}
+
+// closeWithShutdown announces an explicit cleanup grace, then closes the
+// channel and waits for a clean exit, returning the elapsed time.
+func closeWithShutdown(t *testing.T, p *pyProc, grace, bound time.Duration) time.Duration {
+	t.Helper()
+	if err := p.sendShutdown(t, grace); err != nil {
+		t.Fatalf("write shutdown frame: %v", err)
+	}
+	return closeAndWait(t, p, bound)
 }
 
 // waitExit waits for the process to exit within bound and returns its error
@@ -1282,6 +1322,34 @@ func TestPythonRuntimeChannelCloseExitsZero(t *testing.T) {
 	}
 	if err := p.waitExit(t, 10*time.Second); err != nil {
 		t.Fatalf("bootstrap did not exit 0 on channel close: %v; stderr:\n%s", err, p.stderrString())
+	}
+}
+
+// TestPythonRuntimeShutdownFrameRequiresAuthentication pins that the final
+// shutdown frame is authenticated before it can influence local cleanup: a
+// frame with a valid shape but the wrong MAC is a protocol violation, closes
+// the channel, and never runs a handler or extends the process lifetime.
+func TestPythonRuntimeShutdownFrameRequiresAuthentication(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	writeHandler(t, dir, "handler", "def f(event, context):\n    pass\n")
+	p := startPython(t, dir)
+	r := p.invoke(t, "handler.f", `{}`, nil)
+	if !r.OK {
+		t.Fatalf("invoke failed: %s", r.Err)
+	}
+
+	if err := p.sendShutdownFrame(t, 3000, strings.Repeat("0", 64)); err != nil {
+		t.Fatalf("write forged shutdown frame: %v", err)
+	}
+	p.expectChannelClosed(t, 5*time.Second)
+	if err := p.waitExit(t, 10*time.Second); err != nil {
+		t.Fatalf("bootstrap did not exit 0 after rejecting the frame: %v; stderr:\n%s",
+			err, p.stderrString())
+	}
+	if !strings.Contains(p.stderrString(), "shutdown authentication failed") {
+		t.Errorf("stderr = %q, want the shutdown authentication rejection",
+			p.stderrString())
 	}
 }
 

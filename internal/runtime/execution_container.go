@@ -59,6 +59,10 @@ type containerOps struct {
 	lifecycle      context.Context
 	gate           *managerOps
 	controlNetwork string
+	// shutdownGrace is the Manager's configured graceful cleanup window for an
+	// idle execution container during the final cache teardown. Zero means the
+	// package default, matching a directly constructed test container.
+	shutdownGrace time.Duration
 }
 
 // opCtx returns the container's operation lifecycle, or context.Background when
@@ -121,6 +125,13 @@ type executionContainer struct {
 	meta RunMeta
 	id   string
 	conn net.Conn
+	// supportsShutdownGrace records that the bootstrap advertised the
+	// authenticated shutdown-frame capability. Legacy bootstraps keep the
+	// FIN-only shutdown behavior.
+	supportsShutdownGrace bool
+	// credential is the per-container execution-channel secret, retained only
+	// while the container lives so the shutdown frame can be authenticated.
+	credential string
 
 	// fail carries container-death events for a pending Invoke. The monitor
 	// sends only when an invocation is pending; an idle container's death is
@@ -368,7 +379,7 @@ func connectExecutionContainer(
 			ops.controlNetwork, err,
 		)
 	}
-	conn, err := connectExecutionChannel(ctx, addresses, credential)
+	conn, capabilities, err := connectExecutionChannel(ctx, addresses, credential)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"docker run: execution control network %q is unreachable from this Relay process "+
@@ -377,22 +388,24 @@ func connectExecutionContainer(
 		)
 	}
 	c := &executionContainer{
-		cli:         cli,
-		log:         log,
-		fn:          fn,
-		image:       image,
-		ops:         ops,
-		meta:        meta,
-		id:          id,
-		conn:        conn,
-		fail:        make(chan failEvent, 4),
-		exitInfo:    make(chan exitInfo, 1),
-		connErr:     make(chan error, 1),
-		protoErr:    make(chan error, 1),
-		closed:      make(chan struct{}),
-		readerDone:  make(chan struct{}),
-		monitorDone: make(chan struct{}),
-		watchDone:   make(chan struct{}),
+		cli:                   cli,
+		log:                   log,
+		fn:                    fn,
+		image:                 image,
+		ops:                   ops,
+		supportsShutdownGrace: capabilities.shutdownGrace,
+		credential:            credential,
+		meta:                  meta,
+		id:                    id,
+		conn:                  conn,
+		fail:                  make(chan failEvent, 4),
+		exitInfo:              make(chan exitInfo, 1),
+		connErr:               make(chan error, 1),
+		protoErr:              make(chan error, 1),
+		closed:                make(chan struct{}),
+		readerDone:            make(chan struct{}),
+		monitorDone:           make(chan struct{}),
+		watchDone:             make(chan struct{}),
 	}
 	go c.readResponses()
 	// Exit watcher: the container is expected to keep running between
@@ -954,22 +967,13 @@ func (c *executionContainer) claimDiscard(reason string) bool {
 	return true
 }
 
-// executionShutdownFlushGrace bounds how long a shutdown discard lets an idle
-// managed bootstrap clean up after its authenticated channel closes. The
-// bootstrap runs its container-scoped cleanup (including a Python OpenTelemetry
-// provider flush) only after channel EOF, so killing first would skip it. The
-// value leaves headroom above the bootstrap's own bounded provider shutdown
-// (the bootstrap also runs container-scoped dependency cleanup first). The
-// grace is additionally capped by the shutdown context's remaining budget, and
-// a container that has not exited by then is force-killed exactly as before.
-const executionShutdownFlushGrace = 10 * time.Second
-
 // teardown performs an already-claimed teardown. A shutdown discard of an IDLE
-// container first closes the authenticated execution channel and waits
-// (bounded) for the bootstrap to exit, so a process-lifetime provider can flush;
-// every other reason, and a busy shutdown container, keeps the historical
-// kill-then-remove order. Removing, publishing the discard, and joining the
-// reader follow on both paths. Only a claimDiscard winner may call it.
+// container first sends the authenticated shutdown frame (when the bootstrap
+// advertised support), closes the execution channel, and waits (bounded) for the
+// bootstrap to exit, so a process-lifetime provider can flush; every other
+// reason, and a busy shutdown container, keeps the historical kill-then-remove
+// order. Removing, publishing the discard, and joining the reader follow on both
+// paths. Only a claimDiscard winner may call it.
 func (c *executionContainer) teardown(ctx context.Context, reason string) bool {
 	graceful := reason == reasonShutdown && c.drainShutdownChannel(ctx)
 	if !graceful {
@@ -1010,6 +1014,13 @@ func (c *executionContainer) teardown(ctx context.Context, reason string) bool {
 // is free: a busy container keeps the historical immediate-interrupt teardown,
 // so shutdown never waits out an in-flight handler. Closing the channel happens
 // under ioMu's try-lock, so no new exchange can start on it afterwards.
+//
+// The effective grace is computed ONCE from the configured window and the
+// remaining shutdown deadline. A capable bootstrap receives the same value in
+// an authenticated shutdown frame before the channel closes; a legacy bootstrap
+// only observes FIN. Relay always keeps the authoritative deadline: the frame
+// write is itself bounded, and the subsequent process wait uses what remains of
+// the same grace.
 func (c *executionContainer) drainShutdownChannel(ctx context.Context) bool {
 	if c.cli == nil || c.id == "" || c.ops.gate == nil {
 		return false
@@ -1022,29 +1033,70 @@ func (c *executionContainer) drainShutdownChannel(ctx context.Context) bool {
 	if !c.ioMu.TryLock() {
 		return false
 	}
+	grace := shutdownFlushGrace(ctx, c.ops.shutdownGrace)
+	if grace <= 0 {
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+		c.ioMu.Unlock()
+		return false
+	}
+	start := time.Now()
+	if c.supportsShutdownGrace {
+		c.sendShutdownFrame(ctx, grace)
+	}
 	if c.conn != nil {
 		_ = c.conn.Close()
 	}
 	c.ioMu.Unlock()
-	return c.waitProcessExit(ctx, shutdownFlushGrace(ctx))
+	remaining := grace - time.Since(start)
+	return c.waitProcessExit(ctx, remaining)
 }
 
-// shutdownFlushGrace returns the grace for one shutdown drain: the fixed grace,
-// capped to half the shutdown context's remaining budget so the subsequent
-// kill/remove still have time to run within the same bound. An already-expired
-// context yields zero (force-kill immediately).
-func shutdownFlushGrace(ctx context.Context) time.Duration {
-	grace := executionShutdownFlushGrace
+// sendShutdownFrame tells a capable bootstrap how much of the graceful window
+// actually remains. The write is bounded by the remaining shutdown deadline and
+// the grace it advertises, so a wedged peer cannot consume the termination
+// margin. A write failure is not fatal: the channel close still starts the
+// bootstrap's legacy EOF shutdown path.
+func (c *executionContainer) sendShutdownFrame(ctx context.Context, grace time.Duration) {
+	if c.conn == nil {
+		return
+	}
+	graceMS := int64(grace / time.Millisecond)
+	frame, err := encodeShutdownFrame(c.credential, graceMS)
+	if err != nil {
+		return
+	}
+	deadline := time.Now().Add(grace)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return
+	}
+	_ = writeFrame(c.conn, frame, maxHandshakeFrame)
+}
+
+// shutdownFlushGrace returns the effective graceful cleanup window for one
+// shutdown drain. The configured window is capped by the shutdown context's
+// remaining budget minus ShutdownTerminationMargin, so the subsequent
+// force-kill/remove can still run inside the same authoritative bound. An
+// already-expired (or too-short) context yields zero, which force-kills
+// immediately. It never extends the configured window.
+func shutdownFlushGrace(ctx context.Context, configured time.Duration) time.Duration {
+	if configured <= 0 {
+		configured = DefaultShutdownGrace
+	}
 	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
+		remaining := time.Until(deadline) - ShutdownTerminationMargin
 		if remaining <= 0 {
 			return 0
 		}
-		if half := remaining / 2; half < grace {
-			grace = half
+		if remaining < configured {
+			return remaining
 		}
 	}
-	return grace
+	return configured
 }
 
 // waitProcessExit issues one context-aware exit wait and reports whether the

@@ -214,6 +214,20 @@ type Config struct {
 	// style (a typo in a container-warmth knob must not silently change runtime
 	// behavior). It is always positive after Load.
 	WarmContainerIdleTimeout time.Duration
+	// RuntimeShutdownGrace is the RUNTIME_SHUTDOWN_GRACE_PERIOD value: how long
+	// an idle warm execution container may take to finish its own cleanup after
+	// Relay closes its authenticated execution channel. It applies ONLY to the
+	// runtime Manager's final execution-container cache teardown; busy
+	// containers keep the immediate interrupt, and persistent service
+	// containers keep Docker's own stop grace. Unset/empty defaults to
+	// DefaultShutdownGrace (30s); it must be a positive Go duration of at least
+	// MinRuntimeShutdownGrace (1s). The configured value is a best-effort
+	// opportunity, never a promise: the
+	// worker's shutdown step budget and aggregate budget can leave less, so Go
+	// remains the authoritative deadline and communicates the actual remaining
+	// grace to a capable bootstrap over the authenticated channel. It is always
+	// positive after Load.
+	RuntimeShutdownGrace time.Duration
 	// HotReload is the optional HOT_RELOAD value (default false): whether a
 	// runtime whose dependency layout permits it (Python and Node) builds a
 	// source-independent app image and bind-mounts the app's live source tree
@@ -264,6 +278,17 @@ const (
 	// default is only a fallback for direct NewManager callers; the worker
 	// always passes config's resolved value.
 	DefaultWarmContainerIdleTimeout = 5 * time.Minute
+	// DefaultShutdownGrace is the graceful cleanup window applied to an idle
+	// execution container when RUNTIME_SHUTDOWN_GRACE_PERIOD is unset/empty. The
+	// runtime package keeps a mirroring default for direct NewManager callers;
+	// the worker always passes config's resolved value.
+	DefaultShutdownGrace = 30 * time.Second
+	// MinRuntimeShutdownGrace is the smallest accepted
+	// RUNTIME_SHUTDOWN_GRACE_PERIOD. A shorter window cannot cover a meaningful
+	// bootstrap cleanup and would make the advertised grace indistinguishable
+	// from an immediate kill, so startup rejects it instead of silently
+	// clamping the operator's value.
+	MinRuntimeShutdownGrace = time.Second
 	// DefaultStreamRetention is the source-stream retention window applied when
 	// REDIS_STREAM_RETENTION is UNSET. An explicitly empty value still disables
 	// retention (see StreamRetention), preserving the historical opt-out. The
@@ -371,6 +396,13 @@ const (
 // MAX_WARM_CONTAINERS defaults to 8; an invalid (zero, negative, non-integer,
 // or above-limit) value is a returned configuration error. The retention
 // windows instead log-and-disable rather than failing startup.
+//
+// RUNTIME_SHUTDOWN_GRACE_PERIOD defaults to DefaultShutdownGrace (30s) and must
+// be a positive duration of at least MinRuntimeShutdownGrace (1s); it is the
+// best-effort cleanup window for an idle execution container's bootstrap during
+// runtime shutdown. It does not extend persistent service-container stop
+// behavior, and the worker's authoritative shutdown budgets may reduce the
+// effective remaining grace communicated to the bootstrap.
 //
 // SECRETS_PROVIDER defaults to "local". Selecting "infisical" additionally
 // requires INFISICAL_PROJECT_ID, INFISICAL_ENVIRONMENT, INFISICAL_CLIENT_ID,
@@ -519,6 +551,23 @@ func Load(logger *slog.Logger) (Config, error) {
 		return Config{}, err
 	}
 	cfg.WarmContainerIdleTimeout = warmTimeout
+
+	shutdownGraceValue := getEnv(
+		"RUNTIME_SHUTDOWN_GRACE_PERIOD", DefaultShutdownGrace.String(),
+	)
+	shutdownGrace, err := ParsePositiveDuration(
+		"RUNTIME_SHUTDOWN_GRACE_PERIOD", shutdownGraceValue,
+	)
+	if err != nil {
+		return Config{}, err
+	}
+	if shutdownGrace < MinRuntimeShutdownGrace {
+		return Config{}, fmt.Errorf(
+			"invalid RUNTIME_SHUTDOWN_GRACE_PERIOD %q: must be at least %s",
+			shutdownGraceValue, MinRuntimeShutdownGrace,
+		)
+	}
+	cfg.RuntimeShutdownGrace = shutdownGrace
 
 	hotReload, err := ParseBool("HOT_RELOAD", getEnv("HOT_RELOAD", "false"))
 	if err != nil {

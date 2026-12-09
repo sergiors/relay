@@ -200,6 +200,7 @@ func (m *Manager) containerOps() containerOps {
 		lifecycle:      gate.context(),
 		gate:           gate,
 		controlNetwork: m.controlNetwork,
+		shutdownGrace:  m.shutdownGrace,
 	}
 }
 

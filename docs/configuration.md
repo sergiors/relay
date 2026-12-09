@@ -28,6 +28,7 @@ fallback. See [Operations](operations.md#node-identity-loss).
 | `MAX_BUFFERED_EVENTS`         | `16`                                                      | Positive integer; maximum messages held locally by one worker.                                  |
 | `MAX_EVENT_BYTES`             | `256KiB`                                                  | Raw Redis `value` size limit; accepts binary sizes up to `1MiB`.                                |
 | `WARM_CONTAINER_IDLE_TIMEOUT` | `5m`                                                      | Positive Go duration.                                                                           |
+| `RUNTIME_SHUTDOWN_GRACE_PERIOD` | `30s`                                                   | Positive Go duration of at least `1s`; idle execution-container cleanup window at shutdown.     |
 | `HOT_RELOAD`                  | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.          |
 | `PYTHON_ZUVLOOP`              | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                                  |
 | `METRICS_ADDR`                | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                                  |
@@ -105,6 +106,43 @@ invocation stays pending until capacity is available. Persistent service
 containers are outside this limit. Changing the setting requires a worker
 restart.
 
+### Runtime shutdown grace
+
+`RUNTIME_SHUTDOWN_GRACE_PERIOD` is the best-effort cleanup window for an idle
+execution container when the worker stops. Relay first stops admitting work and
+waits for operations that use shared dependencies, then closes idle execution
+channels and gives their bootstraps a chance to finish provider cleanup before
+force-killing the container. The default is `30s`; values must be positive Go
+durations of at least `1s`. Shorter or malformed values fail startup rather than
+being silently clamped.
+
+The configured value is an upper bound, not a promise. Relay always keeps its
+own hard deadline: a nearly exhausted worker shutdown budget can shorten the
+window, and busy containers are still torn down immediately. Capable Node and
+Python bootstraps receive the actual remaining window over the authenticated
+execution channel; older images only observe channel close and use their local
+fallback. Persistent service containers use Docker's own stop behavior and are
+unaffected by this setting. Lowering the value below the app's telemetry flush
+needs may truncate an in-flight export. Changing it requires a worker restart.
+
+Python container-scoped dependencies are finalized during this graceful
+shutdown, before Relay shuts down its managed telemetry provider:
+
+```python
+async def get_client():
+    client = create_client()
+
+    try:
+        yield client
+    finally:
+        await client.aclose()
+```
+
+Cleanup receives the time remaining in the effective shutdown window, not a
+separate fixed allocation. It should still use reasonable application-level
+timeouts. Cleanup is not guaranteed during immediate or forced termination;
+applications must not rely on it as their only mechanism for durable writes.
+
 ### Hot reload
 
 `HOT_RELOAD` controls how source reaches runtime-backed containers:
@@ -120,7 +158,7 @@ reload only for source trees the app may read. Changing the setting requires a
 worker restart. Recursive read-only binds require Docker API 1.44 or newer and
 daemon/kernel/runtime support (Moby requires Linux kernel 5.12 or newer). Relay
 asks Docker to fail container creation if it cannot enforce that mode.
-HOT_RELOAD does not make the source tree private from the host or from the
+`HOT_RELOAD` does not make the source tree private from the host or from the
 privileged Relay control plane.
 
 ### Python event loop

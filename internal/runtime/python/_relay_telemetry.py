@@ -69,26 +69,28 @@ Shutdown semantics (verified against installed SDK sources, not assumed):
   - The batch processor flushes its remaining queue and joins the export
     worker, but the join bound is SDK-version dependent: newer releases cap it
     at a fixed default, while older ones join without a timeout.
-  - Relay therefore runs the SDK shutdown on a daemon thread and waits a fixed
-    ``SHUTDOWN_TIMEOUT_SECONDS``. If the SDK is still exporting at that point,
-    the process exits and the daemon thread/export is abandoned; if the daemon
-    cannot be started, the flush is abandoned rather than run unbounded in
-    place. This bounds the flush opportunity; it cannot guarantee delivery to an
-    unreachable collector. The container's own lifecycle must still give the
-    process a moment to run this before it is killed.
+  - Relay therefore runs the SDK shutdown on a daemon thread and waits only
+    until the bootstrap's shared monotonic shutdown deadline. If the SDK is
+    still exporting at that point, the process exits and the daemon
+    thread/export is abandoned; if the daemon cannot be started, the flush is
+    abandoned rather than run unbounded in place. This bounds the flush
+    opportunity; it cannot guarantee delivery to an unreachable collector. The
+    container's own lifecycle must still give the process a moment to run this
+    before it is killed.
   - Application container-dependency cleanup runs first, while this provider is
-    still active, and is itself bounded by
-    ``DEPENDENCY_CLEANUP_TIMEOUT_SECONDS`` in ``_relay_server``. That budget plus
-    this one stays below the worker's 10s shutdown drain grace, leaving room for
-    interpreter exit. Neither bound can stop a synchronous or blocking
-    application callback; such a callback can still delay exit until the worker
-    kills the container.
+    still active, and draws from the SAME deadline. A slow cleanup reduces the
+    time left for the flush instead of each phase getting an independent fixed
+    timeout. Neither bound can stop a synchronous or blocking application
+    callback; such a callback can still delay exit until the worker kills the
+    container.
 """
 
 import logging
 import os
 import threading
 from urllib.parse import urlsplit
+
+from _relay_shutdown import ShutdownDeadline
 
 _LOGGER = logging.getLogger("relay.telemetry")
 
@@ -107,16 +109,10 @@ PROTOCOL_GRPC = "grpc"
 PROTOCOL_HTTP_PROTOBUF = "http/protobuf"
 DEFAULT_PROTOCOL = PROTOCOL_HTTP_PROTOBUF
 
-# The SDK's own shutdown join is not configurable through the public provider
-# or batch-processor API, so Relay bounds the whole call on a daemon thread.
-# The runtime's shutdown drain allows 10s for this process to exit after its
-# channel closes (capped to half the remaining manager shutdown budget). The
-# bootstrap spends at most _relay_server.DEPENDENCY_CLEANUP_TIMEOUT_SECONDS (1s)
-# waiting for application container-dependency cleanup BEFORE this flush, so
-# this bound plus that one stays below the drain grace with margin for
-# interpreter exit. Both are named constants so the Go tests can pin the
-# combined budget.
-SHUTDOWN_TIMEOUT_SECONDS = 8.0
+# Construction-failure cleanup is not part of the process shutdown deadline:
+# it keeps a local bound so a failed provider setup cannot block an invocation
+# indefinitely.
+PROVIDER_DISCARD_TIMEOUT_SECONDS = 8.0
 
 _started = False
 _stopped = False
@@ -144,14 +140,14 @@ def ensure_started():
         _provider = None
 
 
-def shutdown():
+def shutdown(deadline):
     """Flush and shut down Relay's provider exactly once, if Relay owns one.
 
-    Never raises. The SDK call is bounded: an exporter that is still retrying
-    at the deadline is abandoned to process exit instead of extending the
-    container's shutdown indefinitely. An application-owned provider (a
-    pre-existing global provider, or ``RELAY_OTEL_PROVIDER=application``) is
-    never touched here.
+    Never raises. The SDK call is bounded by the remaining shared shutdown
+    deadline: an exporter still retrying at that point is abandoned to process
+    exit instead of extending the container's shutdown indefinitely. An
+    application-owned provider (a pre-existing global provider, or
+    ``RELAY_OTEL_PROVIDER=application``) is never touched here.
     """
     global _stopped, _provider
     if _stopped:
@@ -160,7 +156,7 @@ def shutdown():
     provider = _provider
     _provider = None
     if provider is not None:
-        _bounded_shutdown(provider)
+        _bounded_shutdown(provider, deadline)
 
 
 def _start():
@@ -430,34 +426,47 @@ def _discard_provider(
     """Bound cleanup to one Relay-owned component.
 
     Provider shutdown owns an attached processor; otherwise clean up the
-    unattached processor or the exporter created before it.
+    unattached processor or the exporter created before it. Construction-failure
+    cleanup keeps its own local bound; it is not part of the process shutdown
+    deadline.
     """
+    deadline = ShutdownDeadline(PROVIDER_DISCARD_TIMEOUT_SECONDS)
     if processor_attached and provider is not None:
-        _bounded_shutdown(provider)
+        _bounded_shutdown(provider, deadline)
     elif processor is not None:
-        _run_bounded_shutdown(processor.shutdown, "span processor shutdown")
+        _run_bounded_shutdown(
+            processor.shutdown, "span processor shutdown", deadline
+        )
     elif exporter is not None:
-        _run_bounded_shutdown(exporter.shutdown, "exporter shutdown")
+        _run_bounded_shutdown(exporter.shutdown, "exporter shutdown", deadline)
 
 
-def _bounded_shutdown(provider):
-    """Run the SDK's synchronous provider shutdown within a fixed window.
+def _bounded_shutdown(provider, deadline):
+    """Run the SDK's synchronous provider shutdown within the shared deadline.
 
     ``TracerProvider.shutdown()`` has no timeout and joins the batch worker
     with the SDK's own fixed default, so it runs on a daemon thread. If it is
     still exporting at the deadline, process exit abandons the daemon. Never
     raises, including when the daemon thread cannot start.
     """
-    _run_bounded_shutdown(provider.shutdown, "provider shutdown")
+    _run_bounded_shutdown(provider.shutdown, "provider shutdown", deadline)
 
 
-def _run_bounded_shutdown(close, label):
+def _run_bounded_shutdown(close, label, deadline):
     """Run one synchronous SDK shutdown call boundedly and never raise.
 
-    If the daemon thread cannot start, the call has no timeout and cannot be
-    run safely in place, so it is abandoned: a failed flush must not block
-    container exit.
+    The wait uses only the remaining shared shutdown budget. An exhausted budget
+    abandons the call before starting a thread. If the daemon thread cannot
+    start, the call has no timeout and cannot be run safely in place, so it is
+    abandoned: a failed flush must not block container exit.
     """
+    remaining = deadline.remaining()
+    if remaining <= 0.0:
+        _LOGGER.warning(
+            "telemetry: %s skipped; the shutdown deadline is exhausted", label
+        )
+        return
+
     finished = threading.Event()
 
     def run():
@@ -478,9 +487,9 @@ def _run_bounded_shutdown(close, label):
         )
         return
 
-    if not finished.wait(SHUTDOWN_TIMEOUT_SECONDS):
+    if not finished.wait(deadline.remaining()):
         _LOGGER.warning(
-            "telemetry: %s exceeded %gs; abandoning the flush",
+            "telemetry: %s exceeded the shutdown deadline; "
+            "abandoning the flush",
             label,
-            SHUTDOWN_TIMEOUT_SECONDS,
         )

@@ -112,9 +112,16 @@ func usableExecutionAddress(addr netip.Addr, wantIPv4 bool) bool {
 	return addr.Is6() && !addr.Is4In6()
 }
 
+// bootstrapCapabilities records optional protocol extensions the container's
+// bootstrap advertised during the authenticated handshake.
+type bootstrapCapabilities struct {
+	shutdownGrace bool
+}
+
 // connectExecutionChannel dials the container's bootstrap and authenticates the
 // first reachable candidate. The returned connection is ready for invocation
-// frames; the caller owns it for the container's lifetime.
+// frames; the caller owns it for the container's lifetime. The returned
+// capabilities describe optional extensions the bootstrap advertised.
 //
 // Candidates are tried in deterministic order on every pass. Connection-refused
 // is the normal transient result while the container entrypoint is still binding,
@@ -124,9 +131,13 @@ func usableExecutionAddress(addr netip.Addr, wantIPv4 bool) bool {
 // that completes dialing but fails authentication fails the start rather than
 // being retried, because another pass cannot repair a wrong credential or
 // protocol.
-func connectExecutionChannel(ctx context.Context, addresses []string, secret string) (net.Conn, error) {
+func connectExecutionChannel(
+	ctx context.Context, addresses []string, secret string,
+) (net.Conn, bootstrapCapabilities, error) {
 	if len(addresses) == 0 {
-		return nil, errors.New("execution channel: no candidate addresses")
+		return nil, bootstrapCapabilities{}, errors.New(
+			"execution channel: no candidate addresses",
+		)
 	}
 	readyCtx, cancel := context.WithTimeout(ctx, executionReadyTimeout)
 	defer cancel()
@@ -137,7 +148,9 @@ func connectExecutionChannel(ctx context.Context, addresses []string, secret str
 		var authErr error
 		for _, address := range addresses {
 			if err := readyCtx.Err(); err != nil {
-				return nil, executionChannelError(err, addresses, lastErr)
+				return nil, bootstrapCapabilities{}, executionChannelError(
+					err, addresses, lastErr,
+				)
 			}
 			dialCtx, dialCancel := context.WithTimeout(readyCtx, executionConnectTimeout)
 			conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", address)
@@ -149,34 +162,43 @@ func connectExecutionChannel(ctx context.Context, addresses []string, secret str
 				}
 				continue
 			}
-			if err := handshakeExecutionChannel(readyCtx, conn, secret); err != nil {
+			capabilities, err := handshakeExecutionChannel(readyCtx, conn, secret)
+			if err != nil {
 				_ = conn.Close()
 				authErr = fmt.Errorf("%s: %w", address, err)
 				continue
 			}
 			if ctxErr := readyCtx.Err(); ctxErr != nil {
 				_ = conn.Close()
-				return nil, executionChannelError(ctxErr, addresses, lastErr)
+				return nil, bootstrapCapabilities{}, executionChannelError(
+					ctxErr, addresses, lastErr,
+				)
 			}
-			return conn, nil
+			return conn, capabilities, nil
 		}
 		if authErr != nil {
 			if ctxErr := readyCtx.Err(); ctxErr != nil {
-				return nil, executionChannelError(ctxErr, addresses, lastErr)
+				return nil, bootstrapCapabilities{}, executionChannelError(
+					ctxErr, addresses, lastErr,
+				)
 			}
-			return nil, executionChannelError(authErr, addresses, lastErr)
+			return nil, bootstrapCapabilities{}, executionChannelError(
+				authErr, addresses, lastErr,
+			)
 		}
 		if !retryable {
 			if lastErr == nil {
 				lastErr = errors.New("no candidate could be dialed")
 			}
-			return nil, executionChannelError(lastErr, addresses, nil)
+			return nil, bootstrapCapabilities{}, executionChannelError(lastErr, addresses, nil)
 		}
 		timer := time.NewTimer(executionDialRetryDelay)
 		select {
 		case <-readyCtx.Done():
 			timer.Stop()
-			return nil, executionChannelError(readyCtx.Err(), addresses, lastErr)
+			return nil, bootstrapCapabilities{}, executionChannelError(
+				readyCtx.Err(), addresses, lastErr,
+			)
 		case <-timer.C:
 		}
 	}
@@ -195,18 +217,23 @@ func executionChannelError(cause error, addresses []string, lastErr error) error
 // handshakeExecutionChannel performs the nonce/HMAC challenge-response and
 // leaves the connection with no read/write deadline. The bootstrap only reports
 // auth once it is ready to read invocation frames, so a verified response is also
-// the readiness check.
-func handshakeExecutionChannel(ctx context.Context, conn net.Conn, secret string) error {
+// the readiness check. Optional capabilities are returned for the caller to
+// gate extensions; unknown capabilities are ignored.
+func handshakeExecutionChannel(
+	ctx context.Context, conn net.Conn, secret string,
+) (bootstrapCapabilities, error) {
 	nonce, err := newHandshakeNonce()
 	if err != nil {
-		return err
+		return bootstrapCapabilities{}, err
 	}
 	deadline := time.Now().Add(executionHandshakeTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
 	if err := conn.SetDeadline(deadline); err != nil {
-		return fmt.Errorf("execution channel handshake: set deadline: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: set deadline: %w", err,
+		)
 	}
 	// Cancellation closes the connection so a blocked handshake read returns
 	// immediately. stop() reporting false means the callback started (or will),
@@ -219,38 +246,54 @@ func handshakeExecutionChannel(ctx context.Context, conn net.Conn, secret string
 	})
 	if err != nil {
 		stop()
-		return fmt.Errorf("execution channel handshake: encode hello: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: encode hello: %w", err,
+		)
 	}
 	if err := writeFrame(conn, payload, maxHandshakeFrame); err != nil {
 		stop()
-		return fmt.Errorf("execution channel handshake: write hello: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: write hello: %w", err,
+		)
 	}
 	raw, err := readFrame(conn, maxHandshakeFrame)
 	if err != nil {
 		stop()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("execution channel handshake: %w", ctxErr)
+			return bootstrapCapabilities{}, fmt.Errorf(
+				"execution channel handshake: %w", ctxErr,
+			)
 		}
-		return fmt.Errorf("execution channel handshake: read auth: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: read auth: %w", err,
+		)
 	}
 	var response handshakeResponse
 	if err := json.Unmarshal(raw, &response); err != nil {
 		stop()
-		return fmt.Errorf("execution channel handshake: malformed auth frame: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: malformed auth frame: %w", err,
+		)
 	}
 	if response.Type != frameTypeAuth || response.Version != executionProtocolVersion {
 		stop()
-		return errors.New("execution channel handshake: unexpected auth frame")
+		return bootstrapCapabilities{}, errors.New(
+			"execution channel handshake: unexpected auth frame",
+		)
 	}
 	if len(response.Nonce) != 64 {
 		stop()
-		return errors.New("execution channel handshake: malformed bootstrap nonce")
+		return bootstrapCapabilities{}, errors.New(
+			"execution channel handshake: malformed bootstrap nonce",
+		)
 	}
 	if !verifyExecutionChallenge(
 		secret, executionBootstrapAuthContext, nonce, response.MAC,
 	) {
 		stop()
-		return errors.New("execution channel handshake: bootstrap authentication failed")
+		return bootstrapCapabilities{}, errors.New(
+			"execution channel handshake: bootstrap authentication failed",
+		)
 	}
 	// Answer the bootstrap's challenge. The bootstrap verifies this before it
 	// accepts invocation frames, so an unauthenticated sibling container cannot
@@ -262,17 +305,27 @@ func handshakeExecutionChannel(ctx context.Context, conn net.Conn, secret string
 	})
 	if err != nil {
 		stop()
-		return fmt.Errorf("execution channel handshake: encode ready: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: encode ready: %w", err,
+		)
 	}
 	if err := writeFrame(conn, ready, maxHandshakeFrame); err != nil {
 		stop()
-		return fmt.Errorf("execution channel handshake: write ready: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: write ready: %w", err,
+		)
 	}
 	if !stop() {
-		return fmt.Errorf("execution channel handshake: %w", ctx.Err())
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: %w", ctx.Err(),
+		)
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
-		return fmt.Errorf("execution channel handshake: clear deadline: %w", err)
+		return bootstrapCapabilities{}, fmt.Errorf(
+			"execution channel handshake: clear deadline: %w", err,
+		)
 	}
-	return nil
+	return bootstrapCapabilities{
+		shutdownGrace: response.supportsShutdownGrace(),
+	}, nil
 }

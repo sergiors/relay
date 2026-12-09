@@ -4,12 +4,15 @@ Embedded beside the bootstrap and written to ``/relay/_relay_server.py`` in the
 runtime image.
 
 Relay owns exactly one long-lived connection per container and exchanges one
-invocation/result at a time over it. A malformed frame, wrong frame type, bad
-authentication, or EOF after the channel is authenticated closes that connection
-and the bootstrap exits cleanly, so Relay detects the loss and discards the
-container. The listener starts before any handler module is imported, so Relay's
-handshake is also the container's readiness signal. Relay and the workload share
-a private container network; this port is never published.
+invocation/result at a time over it. After the last invocation Relay may send
+one authenticated shutdown frame carrying the effective cleanup grace and then
+closes the channel; a legacy Relay closes it without a frame. Either way the
+bootstrap exits cleanly after its bounded cleanup, so Relay detects the loss and
+discards the container. A malformed frame, wrong frame type, bad authentication,
+or unexpected EOF closes that connection without running a handler. The listener
+starts before any handler module is imported, so Relay's handshake is also the
+container's readiness signal. Relay and the workload share a private container
+network; this port is never published.
 """
 
 import asyncio
@@ -22,6 +25,7 @@ import _relay_lifecycle as lifecycle
 import _relay_memory as memory
 import _relay_protocol as protocol
 import _relay_report as report
+import _relay_shutdown as shutdown_deadline
 import _relay_telemetry as telemetry
 from _relay_config import ExecutionConfig
 from _relay_context import REQUIRED_CONTEXT_FIELDS
@@ -30,19 +34,17 @@ from _relay_invocation import invoke
 HANDSHAKE_TIMEOUT_SECONDS = 2.0
 MAX_CONCURRENT_HANDSHAKES = 8
 
-# The worker allows this process up to 10s after its authenticated channel
-# closes before it kills the container (executionShutdownFlushGrace in the
-# runtime package, capped to half the remaining manager budget). Shutdown keeps
-# the managed tracer provider active while application container dependencies
-# close, and only then spends the provider's own bounded flush. This budget
-# bounds the wait for that cleanup; together with
-# _relay_telemetry.SHUTDOWN_TIMEOUT_SECONDS it stays below the worker grace
-# with room for interpreter exit. Both are named constants so the Go tests can
-# pin the combined budget. A synchronous, blocking, or cancellation-resistant
-# cleanup cannot be stopped safely from here: the budget bounds only this wait,
-# and such a callback can still delay exit until the worker kills the
-# container.
-DEPENDENCY_CLEANUP_TIMEOUT_SECONDS = 1.0
+# The worker allows this process a bounded grace after its authenticated channel
+# closes before it kills the container. A capable bootstrap learns the effective
+# grace from Relay's authenticated shutdown frame and converts it to one
+# monotonic deadline at receipt; a legacy channel close falls back to the
+# conservative local budget (see _relay_shutdown). Cleanup phases draw from
+# that same deadline: application container dependencies close first while the
+# managed tracer provider is still active, then the provider gets whatever
+# remains for its bounded flush. No phase has an independent fixed timeout. A
+# synchronous, blocking, or cancellation-resistant cleanup cannot be stopped
+# safely from here: the deadline bounds only this wait, and such a callback can
+# still delay exit until the worker kills the container.
 
 
 class ConnectionAdmission:
@@ -61,6 +63,34 @@ class ConnectionAdmission:
     def __init__(self):
         self.handshakes = 0
         self.authenticated = False
+
+
+class ShutdownState:
+    """The cleanup opportunity Relay communicated on the authenticated channel.
+
+    Relay may send one final shutdown frame after the last invocation. Its
+    graceMs is converted to a monotonic deadline at receipt, so the cleanup
+    window starts when the bootstrap learns it, not when the socket later
+    reports EOF. A legacy channel close leaves no deadline; ``deadline`` then
+    falls back to the conservative local default.
+    """
+
+    __slots__ = ("_deadline",)
+
+    def __init__(self):
+        self._deadline = None
+
+    def receive(self, grace_ms):
+        if self._deadline is not None:
+            raise protocol.ProtocolError("duplicate shutdown frame")
+        self._deadline = shutdown_deadline.ShutdownDeadline(
+            shutdown_deadline.budget_from_grace_ms(grace_ms)
+        )
+
+    def deadline(self):
+        if self._deadline is not None:
+            return self._deadline
+        return shutdown_deadline.ShutdownDeadline()
 
 
 def validate_invoke_request(request):
@@ -134,7 +164,7 @@ def validate_invoke_request(request):
     return req_id, handler, env, context, trace
 
 
-async def serve_invocations(reader, writer):
+async def serve_invocations(reader, writer, secret, shutdown_state):
     """Serve invoke/result exchanges sequentially on one authenticated
     connection.
 
@@ -142,6 +172,11 @@ async def serve_invocations(reader, writer):
     invocation in flight. The handler runs on this process's one event loop;
     reading awaits the connection, never a worker thread. Any protocol or
     transport failure propagates so the channel is closed and the process exits.
+
+    A final authenticated shutdown frame is validated strictly, recorded as the
+    local monotonic deadline, and ends the exchange; it never runs a handler. A
+    legacy Relay closes the channel instead and the caller falls back to the
+    conservative local budget.
 
     START is written once the frame is accepted, before its environment or
     handler runs; END is written only after the invocation completes. A
@@ -154,6 +189,11 @@ async def serve_invocations(reader, writer):
         request = protocol.decode_json(
             await protocol.read_frame(reader, protocol.MAX_REQUEST_BYTES)
         )
+        if isinstance(request, dict) and request.get("type") == "shutdown":
+            shutdown_state.receive(
+                protocol.validate_shutdown_frame(request, secret)
+            )
+            return
         req_id, handler, env, context, trace = validate_invoke_request(request)
         request_id = context["requestId"]
 
@@ -193,7 +233,9 @@ async def serve_invocations(reader, writer):
 # active, an extra connection is closed immediately instead of being left queued
 # behind the long-lived handler. Handshakes are bounded for the same reason; an
 # unauthorized peer can only occupy a slot until HANDSHAKE_TIMEOUT_SECONDS.
-async def _handle_connection(reader, writer, admission, shutdown, secret):
+async def _handle_connection(
+    reader, writer, admission, shutdown, secret, shutdown_state
+):
     try:
         if admission.authenticated or admission.handshakes >= MAX_CONCURRENT_HANDSHAKES:
             return
@@ -225,7 +267,9 @@ async def _handle_connection(reader, writer, admission, shutdown, secret):
         admission.authenticated = True
         try:
             try:
-                await serve_invocations(reader, writer)
+                await serve_invocations(
+                    reader, writer, secret, shutdown_state
+                )
             except asyncio.IncompleteReadError:
                 # Relay closed the channel: a clean, expected end.
                 pass
@@ -247,7 +291,7 @@ async def _handle_connection(reader, writer, admission, shutdown, secret):
             pass
 
 
-async def _shutdown_optional_dependencies():
+async def _shutdown_optional_dependencies(deadline):
     """Best-effort cleanup for the optional Python SDK's container resources.
 
     The SDK is not a runtime dependency, so an import failure simply means the
@@ -256,8 +300,8 @@ async def _shutdown_optional_dependencies():
     spans and records it produces still export; an individual provider failure
     is reported and never prevents the remaining cleanup or the provider flush.
 
-    The wait is bounded by DEPENDENCY_CLEANUP_TIMEOUT_SECONDS: cleanup that is
-    still running then is cancelled and abandoned so the provider flush and
+    The wait consumes only the remaining shared shutdown deadline: cleanup that
+    is still running then is cancelled and abandoned so the provider flush and
     process exit still fit inside the worker's drain grace. Cancelling cannot
     stop a synchronous, blocking, or cancellation-resistant cleanup, which can
     still delay exit until the worker kills the container.
@@ -284,7 +328,7 @@ async def _shutdown_optional_dependencies():
 
     cleanup = asyncio.create_task(shutdown_cleanup())
     try:
-        await asyncio.wait({cleanup}, timeout=DEPENDENCY_CLEANUP_TIMEOUT_SECONDS)
+        await asyncio.wait({cleanup}, timeout=deadline.remaining())
     except asyncio.CancelledError:
         # Cancellation is control flow: stop the abandoned cleanup best effort
         # and let the caller's finally still attempt the bounded provider flush.
@@ -296,8 +340,8 @@ async def _shutdown_optional_dependencies():
         cleanup.cancel()
         cleanup.add_done_callback(_consume_abandoned_cleanup)
         print(
-            "execution channel: dependency cleanup abandoned after "
-            f"{DEPENDENCY_CLEANUP_TIMEOUT_SECONDS:g}s",
+            "execution channel: dependency cleanup abandoned at the "
+            "shutdown deadline",
             file=sys.stderr,
         )
         return
@@ -333,16 +377,30 @@ async def runtime_loop(config: ExecutionConfig):
     handshake is also the container's readiness signal. Container-scoped SDK
     dependencies are closed after the channel ends, while the container's event
     loop that created them is still running and the managed OpenTelemetry
-    provider is still active; that cleanup is waited for at most
-    DEPENDENCY_CLEANUP_TIMEOUT_SECONDS. The provider is flushed afterwards,
-    before the loop exits. Cleanup is best-effort but ordered: a cancelled or
-    abandoned cleanup still leaves the provider one bounded shutdown attempt.
+    provider is still active. One monotonic deadline bounds both that cleanup
+    and the provider flush that follows: cleanup consumes the budget it needs
+    and the flush gets only what remains. Cleanup is best-effort but ordered: a
+    cancelled or abandoned cleanup still leaves the provider one bounded
+    shutdown attempt.
+
+    The deadline comes from Relay's authenticated shutdown frame when one was
+    received; a legacy channel close falls back to the conservative local
+    budget in _relay_shutdown. Relay remains authoritative and may kill the
+    container before the local deadline if its own grace expires.
     """
     admission = ConnectionAdmission()
     shutdown = asyncio.Event()
+    shutdown_state = ShutdownState()
 
     async def handle_connection(reader, writer):
-        await _handle_connection(reader, writer, admission, shutdown, config.secret)
+        await _handle_connection(
+            reader,
+            writer,
+            admission,
+            shutdown,
+            config.secret,
+            shutdown_state,
+        )
 
     server = await asyncio.start_server(
         handle_connection, host="0.0.0.0", port=config.port
@@ -351,7 +409,8 @@ async def runtime_loop(config: ExecutionConfig):
         async with server:
             await shutdown.wait()
     finally:
+        deadline = shutdown_state.deadline()
         try:
-            await _shutdown_optional_dependencies()
+            await _shutdown_optional_dependencies(deadline)
         finally:
-            telemetry.shutdown()
+            telemetry.shutdown(deadline)

@@ -1,9 +1,8 @@
 import { createRequire } from "node:module";
+import { performance } from "node:perf_hooks";
 
 const BAKED_ROOT = "/app";
 const OTEL_ROOT = "/relay/otel";
-// Leave shutdown headroom within Relay's 10-second execution drain grace.
-const SHUTDOWN_TIMEOUT_MS = 7500;
 const PROVIDER_OWNER = "RELAY_OTEL_PROVIDER";
 
 const appRequire = createRequire(BAKED_ROOT + "/package.json");
@@ -384,13 +383,19 @@ function warnContextUnavailable(error) {
   diagnostic("warning", `context unavailable (${errorName(error)})`);
 }
 
-function shutdownOwnedProvider(managedProvider) {
-  return shutdownOwnedComponent(managedProvider, "provider");
+function shutdownOwnedProvider(managedProvider, shutdownDeadline) {
+  return shutdownOwnedComponent(managedProvider, "provider", shutdownDeadline);
 }
 
-function shutdownOwnedComponent(component, kind) {
+function shutdownOwnedComponent(component, kind, shutdownDeadline) {
   let shutdown = ownedShutdowns.get(component);
   if (shutdown !== undefined) return shutdown;
+  if (shutdownDeadline === undefined) {
+    const expiresAt = performance.now() + 10000;
+    shutdownDeadline = {
+      remainingMs: () => Math.max(0, expiresAt - performance.now()),
+    };
+  }
 
   // The pending set stores this bounded promise so final shutdown joins the
   // existing deadline instead of starting another wait for the same component.
@@ -400,16 +405,16 @@ function shutdownOwnedComponent(component, kind) {
     .catch((error) => {
       diagnostic("warning", `${kind} shutdown failed (${errorName(error)})`);
     });
-  const deadline = new Promise((resolve) => {
+  const expired = new Promise((resolve) => {
     timer = setTimeout(() => {
       diagnostic(
         "warning",
         `${kind} shutdown timed out; abandoning pending export`,
       );
       resolve();
-    }, SHUTDOWN_TIMEOUT_MS);
+    }, shutdownDeadline.remainingMs());
   });
-  shutdown = Promise.race([cleanup, deadline]).finally(() =>
+  shutdown = Promise.race([cleanup, expired]).finally(() =>
     clearTimeout(timer),
   );
   ownedShutdowns.set(component, shutdown);
@@ -421,20 +426,20 @@ function shutdownOwnedComponent(component, kind) {
   return shutdown;
 }
 
-function boundedFinalShutdown(managedProvider) {
+function boundedFinalShutdown(managedProvider, shutdownDeadline) {
   const pending = new Set(pendingProviderShutdowns);
   if (managedProvider !== null) {
-    pending.add(shutdownOwnedProvider(managedProvider));
+    pending.add(shutdownOwnedProvider(managedProvider, shutdownDeadline));
   }
 
   return Promise.all(pending);
 }
 
-export function shutdown() {
+export function shutdown(shutdownDeadline = { remainingMs: () => 10000 }) {
   if (shutdownPromise !== null) return shutdownPromise;
   stopped = true;
   const managedProvider = provider;
   provider = null;
-  shutdownPromise = boundedFinalShutdown(managedProvider);
+  shutdownPromise = boundedFinalShutdown(managedProvider, shutdownDeadline);
   return shutdownPromise;
 }

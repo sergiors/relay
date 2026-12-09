@@ -19,6 +19,7 @@ source mount), so application files cannot shadow them:
   _relay_lifecycle    INIT_START/START/END lines on the native stdout
   _relay_memory       once-per-process cgroup memory discovery and sampling
   _relay_report       per-invocation duration and memory REPORT line
+  _relay_shutdown     one monotonic deadline shared by shutdown cleanup phases
   _relay_server       listener, connection admission, invoke/result exchange
 
 Application stdout/stderr stay native container logs: no protocol traffic uses

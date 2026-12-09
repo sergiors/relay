@@ -347,6 +347,69 @@ func TestVerifyExecutionChallenge(t *testing.T) {
 	}
 }
 
+// TestEncodeShutdownFrameAuthenticatesEffectiveGrace pins the shutdown-frame
+// contract: one authenticated frame carrying the effective window in decimal
+// milliseconds, keyed by the same per-container credential as the handshake
+// under the relay-shutdown-v1 direction context. A bootstrap validates the MAC
+// before honoring graceMs, so the composition must match byte for byte; a
+// frame must authenticate exactly ONE window under exactly ONE credential and
+// direction, so a captured frame can never shorten (or extend) another
+// teardown, and neither handshake direction may accept it.
+func TestEncodeShutdownFrameAuthenticatesEffectiveGrace(t *testing.T) {
+	secret, err := newExecutionCredential()
+	if err != nil {
+		t.Fatalf("credential: %v", err)
+	}
+	raw, err := encodeShutdownFrame(secret, 45000)
+	if err != nil {
+		t.Fatalf("encodeShutdownFrame: %v", err)
+	}
+	var frame shutdownFrame
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatalf("frame is not valid JSON: %v", err)
+	}
+	if frame.Type != frameTypeShutdown {
+		t.Errorf("type = %q, want %q", frame.Type, frameTypeShutdown)
+	}
+	if frame.Version != executionProtocolVersion {
+		t.Errorf("version = %d, want %d", frame.Version, executionProtocolVersion)
+	}
+	if frame.GraceMS != 45000 {
+		t.Errorf("graceMs = %d, want 45000", frame.GraceMS)
+	}
+	if !isLowerHex64(frame.MAC) {
+		t.Errorf("mac %q is not 64 lowercase hex chars", frame.MAC)
+	}
+
+	// The exact cross-language composition: HMAC-SHA256 keyed with the ASCII
+	// bytes of the credential over "relay-shutdown-v1:" + decimal graceMs.
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("relay-shutdown-v1:45000"))
+	if want := hex.EncodeToString(mac.Sum(nil)); frame.MAC != want {
+		t.Errorf("mac = %s, want %s (HMAC over \"relay-shutdown-v1:\" + decimal graceMs)",
+			frame.MAC, want)
+	}
+	if !verifyExecutionChallenge(secret, executionShutdownAuthContext, "45000", frame.MAC) {
+		t.Error("the frame's own MAC must verify under the shutdown context")
+	}
+	if verifyExecutionChallenge(secret, executionShutdownAuthContext, "44999", frame.MAC) {
+		t.Error("a frame must not authenticate a different grace window")
+	}
+	if verifyExecutionChallenge(secret, executionBootstrapAuthContext, "45000", frame.MAC) {
+		t.Error("the bootstrap handshake context must not accept a shutdown MAC")
+	}
+	if verifyExecutionChallenge(secret, executionClientAuthContext, "45000", frame.MAC) {
+		t.Error("the client handshake context must not accept a shutdown MAC")
+	}
+	otherSecret, err := newExecutionCredential()
+	if err != nil {
+		t.Fatalf("credential: %v", err)
+	}
+	if verifyExecutionChallenge(otherSecret, executionShutdownAuthContext, "45000", frame.MAC) {
+		t.Error("a MAC under a different container credential must not verify")
+	}
+}
+
 func TestEncodeInvokeRequestShape(t *testing.T) {
 	event := []byte(`{"event_name":"INSERT","id":9}`)
 	env := map[string]string{"TOKEN": "v1"}

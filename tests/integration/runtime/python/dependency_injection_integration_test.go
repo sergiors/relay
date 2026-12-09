@@ -323,12 +323,53 @@ async def serve(event, context, conn=Depends(provide_conn, scope="container")):
 	}
 }
 
-// TestPythonRuntimeDependencyCleanupIsBoundedAtShutdown pins the cleanup half
-// of the combined shutdown budget: a container-scoped cleanup that never
-// completes is abandoned at the coordinated 1s bound (announced on stderr) so
-// the process still exits 0 far inside the worker's 10s drain grace instead of
-// waiting out the application's own sleep. The static budget pin lives in
-// internal/runtime; this is the behavioral half.
+// TestPythonRuntimeDependencyCleanupUsesShutdownGrace pins that a container-
+// scoped cleanup may use the authenticated shutdown budget rather than a fixed
+// one-second slice: cleanup that takes longer than one second still completes
+// and prints its teardown before the process exits.
+func TestPythonRuntimeDependencyCleanupUsesShutdownGrace(t *testing.T) {
+	requirePython(t)
+	src := relayRuntimeSrc(t)
+	dir := t.TempDir()
+	writeOtelStub(t, dir)
+	writeHandler(t, dir, "handler", `
+import asyncio
+
+from relay_runtime import Depends, bind
+
+
+async def provide_conn():
+    yield "conn"
+    await asyncio.sleep(1.6)
+    print("cleanup=finished")
+
+
+@bind
+async def serve(event, context, conn=Depends(provide_conn, scope="container")):
+    print("serve %s" % conn)
+`)
+	p := startEmbeddedBootstrap(t, dir, python.Bootstrap,
+		dependencyInjectionEnv(t, dir, src))
+
+	r := p.invoke(t, "handler.serve", `{}`, nil)
+	if !r.OK {
+		t.Fatalf("invoke failed: %s", r.Err)
+	}
+
+	elapsed := closeWithShutdown(t, p, 6*time.Second, 8*time.Second)
+	if elapsed < 1500*time.Millisecond {
+		t.Errorf("shutdown took %v, want cleanup to run past the former 1s bound", elapsed)
+	}
+	if !strings.Contains(p.stdoutString(), "cleanup=finished") {
+		t.Errorf("stdout = %q, want cleanup that took over one second to complete",
+			p.stdoutString())
+	}
+}
+
+// TestPythonRuntimeDependencyCleanupIsBoundedAtShutdown pins that the
+// authenticated shutdown grace bounds cleanup: a container-scoped cleanup that
+// never completes is abandoned when the frame's budget (minus the exit margin)
+// is spent, so the process exits well inside Relay's own wait.
 func TestPythonRuntimeDependencyCleanupIsBoundedAtShutdown(t *testing.T) {
 	requirePython(t)
 	src := relayRuntimeSrc(t)
@@ -361,15 +402,15 @@ async def serve(event, context, conn=Depends(provide_conn, scope="container")):
 		t.Fatalf("handler did not run: %q", r.Out)
 	}
 
-	// when Relay is done while the stuck cleanup is still running
-	elapsed := closeAndWait(t, p, 5*time.Second)
+	// Relay grants 3s; the helper reserves a 1s process exit margin, so the
+	// stuck cleanup is abandoned after about 2s.
+	elapsed := closeWithShutdown(t, p, 3*time.Second, 8*time.Second)
 
-	// then the process exits 0 promptly: the 3600s sleep never delays exit
-	if elapsed > 3*time.Second {
-		t.Errorf("shutdown took %v, want the stuck cleanup abandoned at the 1s bound", elapsed)
+	if elapsed > 5*time.Second {
+		t.Errorf("shutdown took %v, want the stuck cleanup abandoned at the 2s budget", elapsed)
 	}
 	if !strings.Contains(p.stderrString(),
-		"dependency cleanup abandoned after 1s") {
+		"dependency cleanup abandoned at the shutdown deadline") {
 		t.Errorf("stderr = %q, want the bounded-cleanup abandonment line",
 			p.stderrString())
 	}
