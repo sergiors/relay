@@ -154,10 +154,10 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 // longer consults the current template for execution.
 //
 // The handler timeout is capped at the configured maximum exactly like Handle
-// caps rule timeouts, and the CAPPED value is passed BOTH to admission (persisted
-// as the running deadline) and to context.WithTimeout so the persisted deadline
-// matches the local kill timer. The capped value is what the descriptor pins, so
-// it stays stable across attempts.
+// caps rule timeouts. Admission persists a separate protection horizon that
+// includes bounded Relay preparation and teardown; the runtime starts the
+// handler timeout immediately before dispatch. The capped handler timeout is
+// what the descriptor pins, so it stays stable across attempts.
 //
 // It reuses the exact event execution path: registry snapshot lookup, the global
 // + per-app concurrency slots, per-invocation secret resolution, the panic
@@ -471,7 +471,7 @@ func (r *Runner) invokeHandler(
 	// pinned descriptor is adopted and the admission retried, so the winning
 	// handler/timeout/retries is what executes and no second invocation field is
 	// ever claimed.
-	admission, err := invState.TryStartScheduled(desc, rejection, func(d stream.ScheduleDescriptor) string {
+	admission, err := invState.TryStartScheduled(desc, runtime.InvocationProtectionMargin(), rejection, func(d stream.ScheduleDescriptor) string {
 		return fnName + "/" + d.Handler
 	})
 	if err != nil {

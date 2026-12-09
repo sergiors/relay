@@ -43,7 +43,11 @@
 //     and charges no retry or DLQ. The claim itself (stream.InvocationState.TryStart)
 //     is the persisted attempt boundary: a crash after a confirmed claim but
 //     before the handler starts spends that attempt when its running deadline
-//     later elapses. A worker-shutdown cancellation changes no persisted
+//     later elapses. That deadline is the handler timeout PLUS Relay's bounded
+//     infrastructure preparation and teardown windows (container acquire, image
+//     resolution, create/start, channel readiness), so it also protects an
+//     invocation whose container is still being prepared; it does not extend the
+//     handler's own timeout. A worker-shutdown cancellation changes no persisted
 //     retry/exhaustion state: if it lands before the claim no attempt is claimed
 //     at all, and if it lands after a confirmed claim that attempt is spent but
 //     no retry backoff or exhausted/DLQ marker is written (recordFailure refuses
@@ -81,7 +85,10 @@
 //     (startup, reconciler, Redis client) are not recovered and stay fatal
 //   - Secrets: a template's secret references are resolved to values immediately
 //     before each execution (via the provider set with SetSecretProvider) and
-//     passed to the executor as extra env. The executor carries those values (and
+//     passed to the executor as extra env. Resolution runs inside the
+//     invocation's bounded wall scope under its own preparation deadline, so a
+//     stalled provider cannot outlive the claim horizon or consume the handler's
+//     clock. The executor carries those values (and
 //     the template's literal env values) in the per-invocation request frame to
 //     the reused bootstrap process; they are never written into an execution
 //     container's Docker Config.Env, never cached on Prepared, never baked into

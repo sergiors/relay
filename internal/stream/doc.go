@@ -191,7 +191,14 @@
 // claim-before-execute window: a crash (or a create-time warm-budget race) AFTER a
 // confirmed claim but BEFORE the handler starts leaves the running marker
 // persisted, so its deadline simply elapses and the next delivery claims the NEXT
-// attempt. The unexecuted attempt is therefore spent — the configured retry budget
+// attempt. That deadline is the invocation's claim-protection horizon: the
+// handler timeout plus Relay's bounded infrastructure preparation and teardown
+// windows (the runner derives it; the stream persists it verbatim). It therefore
+// also protects a claimed invocation whose container is still being acquired or
+// started, which is why a container cold start cannot be mistaken for an expired
+// claim. The handler's own timeout remains a separate, shorter bound applied by
+// the runtime at dispatch. The unexecuted attempt is therefore spent — the
+// configured retry budget
 // bounds normal failing executions but does NOT cap admitted claims across
 // repeated crashes, so the persisted count can exceed 1+retries before any real
 // failure. Crucially, TryStart CLAIMS but does NOT itself EXHAUST: it carries no

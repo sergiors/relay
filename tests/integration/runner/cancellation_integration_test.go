@@ -6,6 +6,7 @@ package runner_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,8 +71,22 @@ func TestIntegrationEventShutdownCancellationLeavesRecoverablePending(t *testing
 		t.Fatalf("invocation marker = %q, want a running:<deadline> marker (shutdown must make no retry/exhaustion transition)", v)
 	}
 
-	// A fresh consumer in the same group reclaims the message after the running
-	// deadline elapses and completes attempt 2.
+	// The running deadline is the claim-protection horizon (handler timeout plus
+	// Relay's bounded preparation/teardown), far longer than a test can wait out.
+	// Rewrite ONLY its deadline to an elapsed one — the wire-format equivalent of
+	// that horizon elapsing — keeping attempt and token intact, exactly like the
+	// package-local past-deadline rewrites. A fresh consumer in the same group
+	// then reclaims the message and completes attempt 2.
+	rest, hasPrefix := strings.CutPrefix(v, "running:")
+	msStr, tail, hasCut := strings.Cut(rest, ":")
+	if !hasPrefix || !hasCut || msStr == "" {
+		t.Fatalf("invocation marker = %q, want running:<deadline_ms>:<attempt>:<token>", v)
+	}
+	elapsed := strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)
+	if err := e.client.HSet(context.Background(), e.invocationKey(id),
+		"fn/index.run", "running:"+elapsed+":"+tail).Err(); err != nil {
+		t.Fatalf("expire running marker: %v", err)
+	}
 	c2 := stream.NewConsumer(stream.ConsumerConfig{
 		Client:          e.client,
 		Stream:          e.stream,

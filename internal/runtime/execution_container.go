@@ -268,16 +268,17 @@ func startExecutionContainer(
 	createImage, err := validateImageDeclaredVolumes(
 		ctx, cli, image, tmpVolumeTarget)
 	if err != nil {
-		return nil, fmt.Errorf("docker run: %w", err)
+		return nil, infrastructureError(PhaseCreate, fmt.Errorf("docker run: %w", err))
 	}
 	if err := validateRecursiveReadOnlyMountSupport(cli, mounts); err != nil {
-		return nil, fmt.Errorf("docker run: unsafe container configuration: %w", err)
+		return nil, infrastructureError(PhaseCreate,
+			fmt.Errorf("docker run: unsafe container configuration: %w", err))
 	}
 	// The credential is fresh for every container create, so a replacement
 	// container can never be authenticated with a previous container's secret.
 	credential, err := newExecutionCredential()
 	if err != nil {
-		return nil, fmt.Errorf("docker run: %w", err)
+		return nil, infrastructureError(PhaseCreate, fmt.Errorf("docker run: %w", err))
 	}
 	createOps := client.ContainerCreateOptions{
 		Config: &container.Config{
@@ -311,7 +312,8 @@ func startExecutionContainer(
 	}
 	createResp, err := cli.ContainerCreate(ctx, createOps)
 	if err != nil {
-		return nil, fmt.Errorf("docker run: create container: %w", err)
+		return nil, infrastructureError(PhaseCreate,
+			fmt.Errorf("docker run: create container: %w", err))
 	}
 	id := createResp.ID
 
@@ -324,7 +326,8 @@ func startExecutionContainer(
 
 	if _, err := cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
 		removeFailedContainer()
-		return nil, fmt.Errorf("docker run: start: %w", err)
+		return nil, infrastructureError(PhaseStart,
+			fmt.Errorf("docker run: start: %w", err))
 	}
 
 	c, err := connectExecutionContainer(
@@ -332,7 +335,7 @@ func startExecutionContainer(
 	)
 	if err != nil {
 		removeFailedContainer()
-		return nil, err
+		return nil, infrastructureError(PhaseReadiness, err)
 	}
 
 	c.log.Debug("Runtime container: started",

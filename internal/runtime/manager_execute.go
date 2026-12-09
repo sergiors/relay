@@ -223,9 +223,15 @@ func (m *Manager) containerOps() containerOps {
 // when the pool is at capacity, Execute blocks until a lease is released, ctx
 // is done, or the Manager is closed (errPoolClosed).
 //
-// The context must carry the per-invocation timeout; a timeout discards the
-// container (kill + remove, reason "timeout") and is treated as an invocation
-// failure. The invocation's diagnostic RunMeta is read from ctx (see
+// The context is the invocation's overall wall-clock scope. When it carries a
+// handler timeout (WithExecutionTimeout, set by the runner), Relay bounds
+// infrastructure preparation separately and applies the handler timeout only
+// immediately before the request frame is dispatched, so capacity waits, image
+// resolution, container create/start, and channel readiness never consume it. A
+// handler timeout discards the container (kill + remove, reason "timeout") and
+// is treated as an invocation failure. A direct caller that supplies no handler
+// timeout keeps the historical behavior: the context's own deadline bounds the
+// whole execution. The invocation's diagnostic RunMeta is read from ctx (see
 // WithRunMeta); when absent the labels are empty except the nodeID fallback
 // below, which is harmless (labels are diagnostic-only beyond the sweep
 // predicate).
@@ -282,6 +288,16 @@ func (m *Manager) Execute(
 	// added by the frame encoder from the context at write time.
 	ctx = WithHandlerContext(ctx, HandlerContextFrom(ctx).normalized(prepared.Name, handler))
 
+	// Split Relay-owned preparation from handler execution. Everything below up
+	// to the protocol exchange runs under prepCtx, whose bounded deadline is
+	// independent of the handler timeout (a slow daemon or cold start must not
+	// consume handler wall time). The handler's own deadline is derived from ctx
+	// at dispatch (see containerCache.executeVersion) from the timeout value the
+	// runner carries.
+	handlerTimeout, _ := ExecutionTimeoutFrom(ctx)
+	prepCtx, prepCancel := invocationPreparationContext(ctx, handlerTimeout)
+	defer prepCancel()
+
 	// Pin the image for the whole execution. An execution admitted before the
 	// image's retirement carries that admitted lease on ctx (the runner passes a
 	// registry snapshot's publication lease), so it holds admitted authority
@@ -293,7 +309,7 @@ func (m *Manager) Execute(
 	// one, which a retirement in progress rejects with a retryable
 	// ErrImageRetiring rather than letting the execution race ImageRemove. A nil
 	// lease (no-runtime image, fake executor) is transparent.
-	owned, err := m.admitLease(ctx, prepared.Image)
+	owned, err := m.admitLease(prepCtx, prepared.Image)
 	if err != nil {
 		return fmt.Errorf("execute %s: %w", prepared.Name, err)
 	}
@@ -348,7 +364,7 @@ func (m *Manager) Execute(
 	// inspect-then-create TOCTOU window. The mutable reference stays
 	// prepared.Image for labels, spans, and image retirement. Resolution failure
 	// degrades to the reference identity, never failing the invocation.
-	img := m.resolveImageIdentity(ctx, prepared.Image, prepared.Fingerprint)
+	img := m.resolveImageIdentity(prepCtx, prepared.Image, prepared.Fingerprint)
 	// Execution containers use the plan env plus Relay's worker-inherited
 	// tracing defaults; services stay on the plan-only Env. Application-specific
 	// OTEL values stay on the invocation frame. Standard precedence needs two
@@ -382,7 +398,7 @@ func (m *Manager) Execute(
 		// disappears between verification and create surfaces as a create error
 		// here; Relay never creates operator networks (its own control network is
 		// provisioned during startup preflight).
-		return m.startContainer(ctx, prepared.Name, img, containerEnv, limits, idMeta)
+		return m.startContainer(prepCtx, prepared.Name, img, containerEnv, limits, idMeta)
 	}
 	// Prepared.Concurrency is populated by Prepare as the effective bound
 	// (template concurrency clipped to MAX_CONCURRENT_INVOCATIONS). A hand-built Prepared
@@ -393,7 +409,8 @@ func (m *Manager) Execute(
 	// a stricter limiter than the runner's per-app semaphore.
 	max := m.clipConcurrency(prepared.Concurrency)
 	return m.containers.executeVersion(
-		ctx, prepared.Name, img.identity(), config, max, start, handler,
+		prepCtx, ctx, handlerTimeout,
+		prepared.Name, img.identity(), config, max, start, handler,
 		eventJSON, frameEnv,
 	)
 }

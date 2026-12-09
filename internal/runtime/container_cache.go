@@ -913,7 +913,7 @@ func (cc *containerCache) execute(
 	eventJSON []byte,
 	env map[string]string,
 ) (retErr error) {
-	return cc.executeVersion(ctx, fnName, image, cc.appConfig(fnName), max, start, handler, eventJSON, env)
+	return cc.executeVersion(ctx, ctx, 0, fnName, image, cc.appConfig(fnName), max, start, handler, eventJSON, env)
 }
 
 // executeVersion is execute with an explicit resource-config fingerprint: the
@@ -922,8 +922,17 @@ func (cc *containerCache) execute(
 // it was created with. image is the version's image identity (the resolved
 // content identity in production; a bare reference from direct callers). It is
 // the production path (Manager.Execute).
+//
+// infraCtx bounds the pool acquire (capacity wait plus cold create/start and
+// readiness); invokeParent is the invocation's overall wall-clock scope from
+// which the handler's own deadline is derived immediately before dispatch.
+// handlerTimeout is the handler wall time to grant at that dispatch point; a
+// non-positive value preserves the historical behavior for direct callers that
+// pass only one context.
 func (cc *containerCache) executeVersion(
-	ctx context.Context,
+	infraCtx context.Context,
+	invokeParent context.Context,
+	handlerTimeout time.Duration,
 	fnName, image, config string,
 	max int,
 	start func() (reusableContainer, error),
@@ -937,11 +946,11 @@ func (cc *containerCache) executeVersion(
 	// reference (identityRef), not the content key's NUL-separated identity, so
 	// the attribute stays low-cardinality and greppable.
 	spanImage := identityRef(image)
-	acquireCtx, acquireSpan := startRuntimeSpan(ctx, "runtime.acquire", fnName, spanImage)
+	acquireCtx, acquireSpan := startRuntimeSpan(infraCtx, "runtime.acquire", fnName, spanImage)
 	lease, err := cc.acquireVersion(acquireCtx, fnName, image, config, max, start)
 	if err != nil {
 		finishRuntimeSpan(acquireSpan, err)
-		return err
+		return infrastructureError(PhaseAcquire, err)
 	}
 	acquireSpan.End()
 	// The lease is always returned, even if the invocation panics: a panic
@@ -949,9 +958,16 @@ func (cc *containerCache) executeVersion(
 	// panics, so release discards rather than reuses a possibly-corrupt one.
 	defer lease.release()
 	// The invocation protocol exchange: one request/response frame over the
-	// leased container's persistent authenticated execution channel.
-	invokeCtx, invokeSpan := startRuntimeSpan(ctx, "runtime.invoke", fnName, spanImage)
+	// leased container's persistent authenticated execution channel. The
+	// handler's own deadline starts HERE, immediately before dispatch, so the
+	// acquire above (and a cold container start) never consumes it.
+	invokeCtx, invokeSpan := startRuntimeSpan(invokeParent, "runtime.invoke", fnName, spanImage)
 	defer func() { finishRuntimeSpan(invokeSpan, retErr) }()
+	if handlerTimeout > 0 {
+		handlerCtx, cancel := context.WithTimeout(invokeCtx, handlerTimeout)
+		defer cancel()
+		invokeCtx = handlerCtx
+	}
 	return lease.invoke(invokeCtx, handler, eventJSON, env)
 }
 

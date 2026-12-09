@@ -58,7 +58,7 @@ func TestScheduleAdmissionRejectionReservedRefusesLaterAdmission(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	// A rejects (invalid) with no proposal: the reservation is written.
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation)
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled (reject): %v", err)
 	}
@@ -78,7 +78,7 @@ func TestScheduleAdmissionRejectionReservedRefusesLaterAdmission(t *testing.T) {
 
 	// B proposes a valid descriptor: refused, never claims, never pins.
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: 30 * time.Second, Retries: 4}
-	admB, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	admB, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled (proposal): %v", err)
 	}
@@ -103,7 +103,7 @@ func TestScheduleAdmissionRejectionObsoleteReserved(t *testing.T) {
 	store := newFakeInvocationStore(nil)
 	p := consumerForStore(t, store)
 
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, seamInvocation)
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestScheduleAdmissionRejectionObsoleteReserved(t *testing.T) {
 		t.Fatalf("admission = %+v, want rejected(obsolete)", adm)
 	}
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Minute, Retries: 0}
-	admB, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	admB, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -128,12 +128,12 @@ func TestScheduleAdmissionReservedKindAuthoritativeOnRetry(t *testing.T) {
 	store := newFakeInvocationStore(nil)
 	p := consumerForStore(t, store)
 
-	if _, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation); err != nil {
+	if _, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation); err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
 	// A retry whose current template would call the occurrence obsolete still sees
 	// the reserved INVALID kind.
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, seamInvocation)
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, seamInvocation)
 	if err != nil {
 		t.Fatalf("retry (obsolete proposal): %v", err)
 	}
@@ -142,7 +142,7 @@ func TestScheduleAdmissionReservedKindAuthoritativeOnRetry(t *testing.T) {
 	}
 	// A retry that could now admit (valid proposal) is refused with the same kind.
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Minute, Retries: 2}
-	adm2, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	adm2, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("retry (valid proposal): %v", err)
 	}
@@ -164,7 +164,7 @@ func TestScheduleAdmissionRejectionAdoptsAdmittedFirst(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour, Retries: 4}
-	b, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	b, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil || !b.Started {
 		t.Fatalf("admission = (%+v,%v), want started", b, err)
 	}
@@ -172,7 +172,7 @@ func TestScheduleAdmissionRejectionAdoptsAdmittedFirst(t *testing.T) {
 	// A rejection with no proposal arrives AFTER the admission: it must be refused
 	// and the pinned descriptor adopted; the caller is pending (protected), never
 	// rejected, never ACKed/DLQ'd as a rejection.
-	a, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation)
+	a, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled (rejection): %v", err)
 	}
@@ -243,7 +243,7 @@ func TestReserveScheduleRejectionTerminalRetainedIsInert(t *testing.T) {
 	}
 	// The handle reports terminal (not rejected) so the stream ACKs idempotently.
 	p := consumerForStore(t, store)
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation)
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestReserveScheduleRejectionAdmittedElsewhereStaysPending(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour, Retries: 4}
-	if started, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation); err != nil || !started.Started {
+	if started, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation); err != nil || !started.Started {
 		t.Fatalf("admission = (%+v,%v), want started", started, err)
 	}
 
@@ -442,7 +442,7 @@ func TestReserveScheduleRejectionPinnedMarker(t *testing.T) {
 	t.Run("active pending", func(t *testing.T) {
 		store := newFakeInvocationStore(nil)
 		p := consumerForStore(t, store)
-		if _, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation); err != nil {
+		if _, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation); err != nil {
 			t.Fatalf("TryStartScheduled: %v", err)
 		}
 		adm, err := p.ReserveScheduleRejection(ScheduleRejectionObsolete)
@@ -458,7 +458,7 @@ func TestReserveScheduleRejectionPinnedMarker(t *testing.T) {
 	t.Run("complete acks", func(t *testing.T) {
 		store := newFakeInvocationStore(nil)
 		p := consumerForStore(t, store)
-		started, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+		started, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 		if err != nil {
 			t.Fatalf("TryStartScheduled: %v", err)
 		}
@@ -478,7 +478,7 @@ func TestReserveScheduleRejectionPinnedMarker(t *testing.T) {
 	t.Run("exhausted dlq", func(t *testing.T) {
 		store := newFakeInvocationStore(nil)
 		p := consumerForStore(t, store)
-		started, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+		started, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 		if err != nil {
 			t.Fatalf("TryStartScheduled: %v", err)
 		}
@@ -505,7 +505,7 @@ func TestReserveScheduleRejectionPinnedMarker(t *testing.T) {
 	t.Run("pinned no marker pending", func(t *testing.T) {
 		store := newFakeInvocationStore(nil)
 		p := consumerForStore(t, store)
-		if _, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation); err != nil {
+		if _, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation); err != nil {
 			t.Fatalf("TryStartScheduled: %v", err)
 		}
 		// Drop the invocation marker, leaving only the pinned descriptor.
@@ -525,14 +525,14 @@ func TestReserveScheduleRejectionPinnedMarker(t *testing.T) {
 		// (terminal) invocation, never a rejection.
 		store := newFakeInvocationStore(nil)
 		p := consumerForStore(t, store)
-		started, err := p.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+		started, err := p.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 		if err != nil {
 			t.Fatalf("TryStartScheduled: %v", err)
 		}
 		if !p.MarkComplete("fn/jobs.old", started.Claim) {
 			t.Fatal("MarkComplete = false, want true")
 		}
-		adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, seamInvocation)
+		adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, seamInvocation)
 		if err != nil {
 			t.Fatalf("TryStartScheduled (rejection): %v", err)
 		}

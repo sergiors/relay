@@ -103,7 +103,7 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	busyDone := make(chan error, 1)
 	ff.build = func() *fakeContainer { return busy }
 	go func() {
-		busyDone <- cc.executeVersion(context.Background(), "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil)
+		busyDone <- cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil)
 	}()
 	<-busy.entered
 
@@ -115,7 +115,7 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	if got := busy.reasons(); len(got) != 0 {
 		t.Fatalf("busy old-config container discarded mid-invocation: %v", got)
 	}
-	if err := cc.executeVersion(context.Background(), "fn-a", "img-1", newConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", newConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
 		t.Fatalf("execute under new config: %v", err)
 	}
 
@@ -135,7 +135,7 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	throwaway := &fakeContainer{}
 	ff.build = func() *fakeContainer { return throwaway }
 	before := ff.count()
-	if err := cc.executeVersion(context.Background(), "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
 		t.Fatalf("stale old-config execute: %v", err)
 	}
 	if ff.count() != before+1 {

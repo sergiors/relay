@@ -95,6 +95,55 @@ func (r *Runner) admitWarm(ctx context.Context) (context.Context, bool) {
 	return runtime.WithWarmPermit(ctx, permit), true
 }
 
+// invocationExecutionContext builds the context handed to the executor. It is
+// created immediately after an invocation is claimed, before Relay resolves the
+// per-invocation env/secrets, so its deadline is the invocation's single bounded
+// WALL horizon (handler timeout plus bounded infrastructure preparation and
+// teardown) and secret resolution cannot outlive it. It also carries the handler
+// timeout the runtime applies immediately before dispatch. The runtime therefore
+// owns the handler deadline and never spends it on secret resolution, capacity,
+// image, create/start, or channel-readiness work. The returned cancel must
+// always be called; runInvocation defers it and the claiming path defers it too
+// so pre-dispatch failures release the timer.
+func invocationExecutionContext(
+	parent context.Context, handlerTimeout time.Duration,
+) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(
+		parent, runtime.InvocationWallTimeout(handlerTimeout))
+	return runtime.WithExecutionTimeout(ctx, handlerTimeout), cancel
+}
+
+// resolveInvocationExtraEnv resolves the template's env and secret references
+// within the invocation wall scope, under an additional bounded preparation
+// deadline. A provider that does not return is cancelled at that bound or when
+// the wall scope (or the delivery) ends, and the failure is reported as an
+// infrastructure timeout rather than a handler timeout; a delivery cancellation
+// is left as context.Canceled so the caller's lifecycle guard treats it as a
+// shutdown rather than a failed attempt.
+func (r *Runner) resolveInvocationExtraEnv(
+	wallCtx context.Context, tmpl *app.Template,
+) ([]string, error) {
+	timeout := r.secretWait
+	if timeout <= 0 {
+		timeout = secretWaitTimeout
+	}
+	ctx, cancel := context.WithTimeout(wallCtx, timeout)
+	defer cancel()
+	extraEnv, err := r.resolveExtraEnv(ctx, tmpl)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("%w: %w", runtime.ErrInfrastructureTimeout, err)
+	}
+	return extraEnv, err
+}
+
+// claimProtectionHorizon is the running-marker window persisted at TryStart: the
+// handler timeout plus Relay's bounded preparation/teardown windows, matching the
+// executor context's wall horizon. It keeps a reclaim from redelivering an
+// invocation whose container is still being prepared or torn down.
+func claimProtectionHorizon(handlerTimeout time.Duration) time.Duration {
+	return runtime.InvocationWallTimeout(handlerTimeout)
+}
+
 // executeWithRefs runs one rule's handler while holding a reference to the
 // app's image for the duration of the invocation, so a concurrent
 // RetireImage cannot remove the image an in-flight execution still needs
@@ -126,9 +175,10 @@ func (r *Runner) executeWithRefs(
 }
 
 // invokeOnce is the smallest reusable single-handler execution core shared by
-// InvokeHandler (with or without invocation state): it resolves the per-invocation
-// template env/secrets, runs the handler inside the panic boundary and the
-// caller-provided capped timeout, and emits the handler success/failure metrics.
+// InvokeHandler (with or without invocation state): it opens the bounded
+// invocation wall scope, resolves the per-invocation template env/secrets inside
+// it, runs the handler inside the panic boundary and the caller-provided capped
+// timeout, and emits the handler success/failure metrics.
 // A create-time warm-budget saturation is the one executor error that is NOT a
 // failed execution: it is backpressure, so no failure metric is emitted and the
 // caller maps the sentinel to its pending (or synchronous error) contract.
@@ -158,9 +208,15 @@ func (r *Runner) invokeOnce(
 	// included.
 	r.metrics.SetAppTimestamp(pf.fn.Name, metrics.AppTimestampExecution, time.Now().Unix())
 
+	// Open the bounded wall scope before resolving secrets, so a stalled
+	// provider is cancelled inside the invocation's infrastructure allowance
+	// instead of outliving the persisted claim horizon.
+	invokeCtx, cancel := invocationExecutionContext(ctx, timeout)
+	defer cancel()
+
 	// Resolve the template's env values and secret references immediately before
 	// container creation, mirroring Handle's rule path.
-	extraEnv, err := r.resolveExtraEnv(ctx, pf.fn.Template)
+	extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
 	if err != nil {
 		// Counted as a handler failure with a zero duration (no execution
 		// happened), mirroring how Handle attributes a resolution failure.
@@ -173,7 +229,6 @@ func (r *Runner) invokeOnce(
 		"handler", handler,
 	)
 
-	invokeCtx, cancel := context.WithTimeout(ctx, timeout)
 	// Stamp the invocation's diagnostic metadata. MessageID is the schedule
 	// occurrence's real Redis stream message ID, stamped on relay.message_id;
 	// EventID/EventName are empty. Type: containerTypeSchedule is the strict

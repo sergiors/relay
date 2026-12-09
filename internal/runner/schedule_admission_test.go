@@ -216,8 +216,9 @@ func TestInvokeHandlerPinnedTimeoutSurvivesTemplateChange(t *testing.T) {
 	if !ok {
 		t.Fatal("executor never observed a running deadline")
 	}
-	if remaining := dl.Sub(prog.now()); remaining < 29*time.Second || remaining > 31*time.Second {
-		t.Fatalf("persisted running deadline = %s out, want ~30s (pinned, not the new 1ms)", remaining)
+	want := claimProtectionHorizon(30 * time.Second)
+	if remaining := dl.Sub(prog.now()); remaining < want-time.Second || remaining > want+time.Second {
+		t.Fatalf("persisted running deadline = %s out, want ~%s (pinned handler timeout plus the bounded preparation horizon, not the new 1ms)", remaining, want)
 	}
 }
 

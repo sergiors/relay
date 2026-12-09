@@ -85,6 +85,10 @@
 //     app's resolved concurrency, and by the worker-global MAX_WARM_CONTAINERS
 //     bound across all apps), event JSON in one length-prefixed request frame
 //     over that container's persistent, authenticated TCP execution channel.
+//     Relay-owned preparation (capacity wait, image resolution, create/start,
+//     channel readiness/authentication) runs under its own bounded
+//     InfrastructurePreparationTimeout; the app's handler timeout starts only at
+//     the dispatch of the request frame, so a cold start never consumes it.
 //     Application stdout/stderr stay inside the container and are never
 //     forwarded by Relay. Healthy idle containers are evicted by a single
 //     maintenance loop once idle longer than the configured timeout, and a

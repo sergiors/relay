@@ -110,7 +110,13 @@ type deadlineExecutor struct {
 }
 
 func (e *deadlineExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+	// The executor context's own deadline is the wider wall-clock backstop; the
+	// handler deadline is the timeout carried by the runner and applied by the
+	// runtime at dispatch. Prefer the latter so these assertions stay exact.
 	dl, ok := ctx.Deadline()
+	if timeout, hasTimeout := runtime.ExecutionTimeoutFrom(ctx); hasTimeout {
+		dl, ok = time.Now().Add(timeout), true
+	}
 	e.mu.Lock()
 	e.deadline, e.has = dl, ok
 	e.mu.Unlock()
@@ -329,7 +335,7 @@ func (n *noopInvocationState) ScheduleDescriptor() (stream.ScheduleDescriptor, b
 	n.touch()
 	return stream.ScheduleDescriptor{}, false
 }
-func (n *noopInvocationState) TryStartScheduled(desc stream.ScheduleDescriptor, _ stream.ScheduleRejection, _ func(stream.ScheduleDescriptor) string) (stream.ScheduleAdmission, error) {
+func (n *noopInvocationState) TryStartScheduled(desc stream.ScheduleDescriptor, _ time.Duration, _ stream.ScheduleRejection, _ func(stream.ScheduleDescriptor) string) (stream.ScheduleAdmission, error) {
 	n.touch()
 	return stream.ScheduleAdmission{Started: true, Claim: stream.InvocationClaim{Attempt: 1, Token: "noop"}, Descriptor: desc}, nil
 }

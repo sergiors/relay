@@ -153,12 +153,13 @@ return {1, 1, '0'}
 	//	                reserved kind instead.
 	//
 	// The claim is made ONLY when the caller supplies the exact descriptor it will
-	// execute (proposed == pinned, or it is the first to pin proposed). This keeps
-	// the persisted running deadline consistent with the descriptor: Go derives
-	// the deadline from the descriptor it executes, so the caller must know it
-	// before claiming. A caller that only knows the pinned descriptor by adopting
-	// it re-enters with it, which terminates because the pinned descriptor is
-	// immutable while the message is recoverable.
+	// execute (proposed == pinned, or it is the first to pin proposed). The
+	// persisted running deadline is the caller-supplied claim protection horizon
+	// (handler timeout plus bounded preparation), so the caller must know the
+	// descriptor before claiming; the descriptor itself pins the handler, retry
+	// budget, and handler timeout. A caller that only knows the pinned descriptor
+	// by adopting it re-enters with it, which terminates because the pinned
+	// descriptor is immutable while the message is recoverable.
 	tryStartScheduledScript = redis.NewScript(luaInvocationHelpers + `
 local function claim(v, now)
   -- Shared eligibility/claim decision over the caller's invocation field value.

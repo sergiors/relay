@@ -55,8 +55,10 @@
 // Key Features:
 //   - A rule that omits a timeout resolves to DefaultTimeout; zero, negative,
 //     unparseable, or over-MaxTimeout values are rejected. MaxTimeout caps every
-//     rule's handler timeout; it bounds the running deadline an invocation may
-//     persist (stream layer) and the message-reclaim backstop derived from it.
+//     rule's handler timeout (the wall time the handler itself may run). Relay's
+//     bounded infrastructure preparation and teardown are separate internal
+//     windows and do not consume it, so a claim's persisted protection horizon
+//     can exceed MaxTimeout by that fixed allowance.
 //   - A rule that omits `retries` resolves to DefaultRetries (4): the number of
 //     additional executions attempted after the initial one, so a failing
 //     invocation is attempted 1 + Retries times in total. `retries` must be an

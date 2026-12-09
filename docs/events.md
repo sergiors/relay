@@ -110,6 +110,12 @@ events:
     retries: 2
 ```
 
+`timeout` bounds the handler itself (default `6s`, max `5m`), including the
+app's lazy imports and initialization once the request is dispatched. Relay
+bounds container preparation separately, so a cold start does not consume it
+and the invocation's total wall time can exceed `timeout`. See
+[Apps](apps.md#timeouts-and-retries) for details.
+
 A pattern is a tree of field conditions. Alternatives in a field's list are
 **OR**; sibling fields and nested conditions are **AND**. A bare value means
 equality, and nested maps match object fields:

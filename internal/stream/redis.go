@@ -50,8 +50,16 @@ const (
 // MaxRuleTimeout is the upper bound on any rule's handler timeout. It is the
 // same value as app.MaxTimeout (kept in sync; app is a leaf package
 // and stream may import it, not the reverse). It feeds the runner's runtime cap
-// (see runner.SetMaxHandlerTimeout, wired in internal/worker), which becomes
-// the maximum persisted running deadline an invocation can carry.
+// (see runner.SetMaxHandlerTimeout, wired in internal/worker), which bounds the
+// handler wall time an invocation may request.
+//
+// It deliberately does NOT bound the persisted running-marker horizon: a claim
+// is protected for the handler timeout PLUS the runner's bounded infrastructure
+// preparation and teardown windows (see InvocationState.TryStart), because
+// container acquisition, image resolution, create/start, and channel readiness
+// happen after the claim but before the handler runs. The persisted horizon may
+// therefore exceed MaxRuleTimeout by that fixed internal allowance; the public
+// handler timeout limit stays MaxRuleTimeout.
 const MaxRuleTimeout = 5 * time.Minute
 
 // ConsumerConfig configures the Consumer. Field-zero defaults are applied in
@@ -73,9 +81,8 @@ type ConsumerConfig struct {
 	// zero. It is a message-level recovery-pacing backstop: it only delays
 	// MESSAGE re-delivery, never defines retry timing. Per-invocation execution
 	// eligibility (including retry backoff) is decided separately at run time
-	// from the invocation's persisted running/next-attempt deadline (see
-	// InvocationState.TryStart), so MinPendingIdle no longer needs to be the
-	// oversized 3*MaxRuleTimeout guard against in-flight reclamation.
+	// from the invocation's persisted deadline, so MinPendingIdle does not need
+	// to guard in-flight reclamation.
 	MinPendingIdle time.Duration
 	Log            *slog.Logger
 	// Metrics is an optional metrics registry. A nil registry disables all
@@ -220,12 +227,12 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 		cfg.ReclaimInterval = DefaultReclaimInterval
 	}
 
-	// MinPendingIdle defaults to DefaultReclaimInterval (1m): it is a
+	// minPendingIdle defaults to DefaultReclaimInterval (1m): it is a
 	// message-level recovery-pacing backstop that only delays MESSAGE
 	// re-delivery. Per-invocation execution eligibility (including retry
 	// backoff) is decided separately at run time from the invocation's
-	// persisted deadline, so MinPendingIdle no longer needs to be the oversized
-	// 3*MaxRuleTimeout guard against in-flight reclamation.
+	// persisted deadline, so MinPendingIdle is not an in-flight reclamation
+	// guard.
 	if cfg.MinPendingIdle == 0 {
 		cfg.MinPendingIdle = DefaultReclaimInterval
 	}

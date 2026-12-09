@@ -49,6 +49,14 @@ const slotWaitTimeout = 30 * time.Second
 // overlap without ever charging a handler attempt.
 const warmAdmitWait = 5 * time.Second
 
+// secretWaitTimeout bounds Relay's per-invocation env/secret resolution. It is
+// Relay-owned preparation, so it runs inside the invocation's wall scope and is
+// bounded on its own: a stalled provider cannot consume the handler's clock or
+// the runtime's preparation window. It is part of the same infrastructure
+// allowance the claim protection horizon covers, so it never extends the wall
+// attempt.
+const secretWaitTimeout = 30 * time.Second
+
 // Manual-invocation sentinel errors. They let the worker socket map a manual
 // invocation failure onto a stable wire code without inspecting error strings
 // (see internal/worker/socket.go). They are returned (wrapped) by
@@ -125,9 +133,9 @@ type Runner struct {
 	// as nanoseconds in an atomic.Int64. It is defense in depth: template
 	// validation enforces the cap at load, and this runtime cap guarantees a
 	// misconfigured or hot-swapped template can never run a handler longer than
-	// the stream layer's MaxRuleTimeout. The capped value is also what TryStart
-	// persists as the invocation's running deadline, so the persisted deadline
-	// matches the local timer by construction.
+	// the stream layer's MaxRuleTimeout. It caps the handler wall time only; the
+	// claim protection horizon adds Relay's bounded preparation/teardown windows
+	// (see claimProtectionHorizon).
 	maxHandlerTimeout atomic.Int64
 	// secrets resolves secret references to values immediately before each
 	// execution. It is nil when no provider is configured (a template that
@@ -168,6 +176,13 @@ type Runner struct {
 	// defaults to warmAdmitWait and is overridable by tests (package-internal
 	// tests set r.warmWait directly to keep the warm-admission tests fast).
 	warmWait time.Duration
+	// secretWait is how long an invocation may spend resolving its
+	// per-invocation env and secret references before the resolution is
+	// abandoned as an infrastructure timeout. It defaults to secretWaitTimeout
+	// and is overridable by tests (package-internal tests set r.secretWait
+	// directly so a stalled-provider test does not wait for the production
+	// bound).
+	secretWait time.Duration
 	// imageCleanupRetryDelays is the bounded backoff between retries of an image
 	// removal that was skipped because a relay-owned container still references
 	// it. It defaults to the production ~60s horizon (2+4+8+16+30s across 5
@@ -205,6 +220,7 @@ func NewWithMetrics(prepared []*PreparedApp, logger *slog.Logger, registry *metr
 		fnSems:                  map[string]*semaphore{},
 		slotWait:                slotWaitTimeout,
 		warmWait:                warmAdmitWait,
+		secretWait:              secretWaitTimeout,
 		imageCleanupRetryDelays: defaultImageCleanupRetryDelays,
 	}
 	// maxConcurrentInvocations defaults to DefaultMaxConcurrentInvocations so an uncalled
@@ -238,9 +254,10 @@ func (r *Runner) SetNodeID(nodeID string) {
 // of 0 (the default) leaves rule timeouts uncapped. It takes effect on the next
 // Handle. It is defense in depth: template validation enforces the cap at load,
 // and this runtime cap guarantees a misconfigured or hot-swapped template can
-// never run a handler longer than the stream layer's MaxRuleTimeout. The capped
-// value is also what TryStart persists as the invocation's running deadline, so
-// the persisted deadline matches the local timer by construction.
+// never run a handler longer than the stream layer's MaxRuleTimeout. It caps the
+// handler wall time only; Relay's bounded infrastructure preparation and
+// teardown are excluded from it and included separately in the persisted claim
+// protection horizon.
 func (r *Runner) SetMaxHandlerTimeout(timeout time.Duration) {
 	r.maxHandlerTimeout.Store(int64(timeout))
 }

@@ -108,7 +108,7 @@ func TestIntegrationScheduleRejectionRaceAdmissionFirstStaysPending(t *testing.T
 	aCh := make(chan admResult, 1)
 	go func() {
 		invA := NewInvocationState(ctx, bs, stream, group, msgID, log)
-		adm, err := invA.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation)
+		adm, err := invA.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation)
 		aCh <- admResult{adm, err}
 	}()
 
@@ -118,7 +118,7 @@ func TestIntegrationScheduleRejectionRaceAdmissionFirstStaysPending(t *testing.T
 	// B admits first (a valid proposal) while A is paused.
 	invB := NewInvocationState(ctx, realStore, stream, group, msgID, log)
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour, Retries: 4}
-	admB, err := invB.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	admB, err := invB.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("B TryStartScheduled: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestIntegrationScheduleRejectionFirstRefusesAdmission(t *testing.T) {
 	inv := NewInvocationState(ctx, store, stream, group, msgID, testutil.DiscardLogger())
 
 	// A rejects (invalid) with no proposal: the reservation is written.
-	adm, err := inv.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, seamInvocation)
+	adm, err := inv.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, seamInvocation)
 	if err != nil {
 		t.Fatalf("A TryStartScheduled: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestIntegrationScheduleRejectionFirstRefusesAdmission(t *testing.T) {
 
 	// B proposes a valid descriptor: refused, never claims, never pins.
 	desc := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour, Retries: 4}
-	admB, err := inv.TryStartScheduled(desc, ScheduleRejectionNone, seamInvocation)
+	admB, err := inv.TryStartScheduled(desc, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("B TryStartScheduled: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestIntegrationScheduleReservedObsoleteAckedOnRetry(t *testing.T) {
 	if _, err := store.reserveScheduleRejection(ctx, stream, group, msgID, ScheduleRejectionObsolete); err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
-	adm, err := inv.TryStartScheduled(ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour}, ScheduleRejectionNone, seamInvocation)
+	adm, err := inv.TryStartScheduled(ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: time.Hour}, 0, ScheduleRejectionNone, seamInvocation)
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}

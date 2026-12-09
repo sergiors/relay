@@ -456,10 +456,11 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 			}
 			// Cap the rule timeout at the configured maximum (defense in depth;
 			// template validation enforces the cap at load). This guarantees a
-			// handler can never run longer than the stream layer's MaxRuleTimeout,
-			// and the same capped value is what TryStart persists as the running
-			// deadline, so the persisted deadline matches the local timer by
-			// construction.
+			// handler can never run longer than the stream layer's MaxRuleTimeout.
+			// The capped value is the handler's own wall time; the claim's
+			// persisted protection horizon additionally covers Relay's bounded
+			// preparation/teardown (see claimProtectionHorizon), so a reclaim never
+			// redelivers while a container is still being prepared.
 			timeout := rule.Timeout
 			if cap := time.Duration(r.maxHandlerTimeout.Load()); cap > 0 && timeout > cap {
 				timeout = cap
@@ -568,7 +569,8 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				}
 				// Claim the invocation for this execution before running it.
 				// TryStart atomically persists an absolute running deadline
-				// (now + timeout), the attempt, and a fresh claim token, and
+				// (the claim protection horizon: handler timeout plus Relay's
+				// bounded preparation), the attempt, and a fresh claim token, and
 				// returns started=false when the invocation is already complete
 				// (handled above), exhausted, or protected by an active attempt
 				// deadline or a retry backoff — this or another replica may be
@@ -578,7 +580,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// own read also covers "ok" and the same case, so the two are
 				// consistent.
 				if hasState {
-					started, startClaim, wait, startErr := invState.TryStart(invocation, timeout)
+					started, startClaim, wait, startErr := invState.TryStart(invocation, claimProtectionHorizon(timeout))
 					if startErr != nil {
 						// The claim outcome is unknown (Redis/transport or
 						// token-generation error): do NOT run the handler (an
@@ -643,6 +645,15 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					claim = startClaim
 				}
 				handlerAttempt := claim.Attempt
+				// Start the invocation's single bounded wall scope immediately
+				// after the confirmed claim, BEFORE Relay resolves the
+				// per-invocation env/secrets. Secret resolution is Relay-owned
+				// preparation and runs inside this scope's infrastructure
+				// allowance, so a stalled provider is cancelled by the same
+				// horizon the claim protects; the handler's own clock still
+				// starts only at dispatch.
+				invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
+				defer cancel()
 				// The claimed attempt has begun: the TryStart above (or the
 				// absence of invocation state, for direct callers) claimed it and
 				// the slots are held. The persisted attempt advances at that
@@ -678,16 +689,19 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					return outcomeRetryable, fmt.Errorf("app %q handler %q: marshal event: %w", pf.fn.Name, rule.Handler, err)
 				}
 				// Resolve the template's env values and secret references into the
-				// per-invocation extra env, immediately before container creation.
-				// Secret values are resolved per execution (never cached on
-				// Prepared, never in the fingerprint), so rotating a secret value
-				// never requires a rebuild. A resolution failure is a failed
-				// attempt (the invocation was already claimed by TryStart), so it
-				// flows through the same retry/exhaustion machinery as an
-				// execution failure and, like marshal failures, does not
-				// short-circuit the remaining rules. The error names the secret
-				// REFERENCE only — never any value.
-				extraEnv, err := r.resolveExtraEnv(ctx, pf.fn.Template)
+				// per-invocation extra env, immediately before container creation
+				// and inside the invocation wall scope. Secret values are resolved
+				// per execution (never cached on Prepared, never in the
+				// fingerprint), so rotating a secret value never requires a
+				// rebuild. The resolution has its own bounded preparation deadline
+				// (cancelled with the wall scope), so a stalled provider cannot
+				// outlive the claim horizon or consume the handler's clock. A
+				// resolution failure is a failed attempt (the invocation was
+				// already claimed by TryStart), so it flows through the same
+				// retry/exhaustion machinery as an execution failure and, like
+				// marshal failures, does not short-circuit the remaining rules.
+				// The error names the secret REFERENCE only — never any value.
+				extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
 				if err != nil {
 					// A claimed attempt that cannot resolve its env/secret
 					// references is a failed attempt with zero execution time:
@@ -703,7 +717,6 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					}
 					return outcomeRetryable, fmt.Errorf("app %q handler %q: %w", pf.fn.Name, rule.Handler, err)
 				}
-				invokeCtx, cancel := context.WithTimeout(ctx, timeout)
 				// Carry the pre-admitted warm-budget permit into Execute so a
 				// newly created container owns the counted slot. The permit is
 				// released by Execute (unused, on a warm lease) or by the

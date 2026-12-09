@@ -165,7 +165,8 @@ func connectExecutionChannel(
 			capabilities, err := handshakeExecutionChannel(readyCtx, conn, secret)
 			if err != nil {
 				_ = conn.Close()
-				authErr = fmt.Errorf("%s: %w", address, err)
+				authErr = infrastructureError(PhaseHandshake,
+					fmt.Errorf("%s: %w", address, err))
 				continue
 			}
 			if ctxErr := readyCtx.Err(); ctxErr != nil {

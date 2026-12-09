@@ -141,13 +141,18 @@ func (r *Runner) InvokeApp(
 			// (it is not an execution).
 			r.metrics.SetAppTimestamp(name, metrics.AppTimestampExecution, time.Now().Unix())
 
-			extraEnv, err := r.resolveExtraEnv(ctx, pf.fn.Template)
+			// Open the bounded wall scope before resolving secrets: a manual
+			// invocation has no persisted claim, but it still must not let a
+			// stalled provider run unbounded or consume the handler's timeout.
+			invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
+			defer cancel()
+
+			extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
 			if err != nil {
 				r.recordHandlerFailure(name, rule.Handler, 0)
 				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, err)
 			}
 
-			invokeCtx, cancel := context.WithTimeout(warmCtx, timeout)
 			// Stamp the invocation's diagnostic metadata so the execution
 			// container carries its owner and identity labels. The type is the
 			// event one-shot type: a manual invocation runs an event rule against

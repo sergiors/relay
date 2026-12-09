@@ -4,9 +4,60 @@ package stream
 
 import (
 	"context"
+	"log/slog"
 	"testing"
 	"time"
 )
+
+// TestScheduleAdmissionHorizonUsesAdoptedDescriptorTimeout pins that the
+// persisted running marker is derived from the descriptor that actually
+// executes, not the losing proposal: when a replica adopts a pinned descriptor
+// with a different timeout, the protection horizon uses the adopted timeout plus
+// the caller's preparation margin. Otherwise an under-protected claim could be
+// reclaimed while its container is still being prepared.
+func TestScheduleAdmissionHorizonUsesAdoptedDescriptorTimeout(t *testing.T) {
+	store := newFakeInvocationStore(nil)
+	log := slog.New(slog.DiscardHandler)
+	base := time.Now()
+	p := NewInvocationState(
+		context.Background(), store, "s", "g", "m-0", log,
+		WithClock(func() time.Time { return base }),
+	)
+	const margin = 2 * time.Minute
+	seam := func(d ScheduleDescriptor) string { return "fn/" + d.Handler }
+
+	pinned := ScheduleDescriptor{
+		Schedule: "cleanup", Handler: "jobs.old", Timeout: 10 * time.Second, Retries: 4,
+	}
+	first, err := p.TryStartScheduled(pinned, margin, ScheduleRejectionNone, seam)
+	if err != nil || !first.Started {
+		t.Fatalf("first admission = %+v, %v; want started", first, err)
+	}
+
+	// Let the first claim's horizon elapse, then a losing proposal with a much
+	// longer timeout adopts the pinned descriptor.
+	base = base.Add(10*time.Second + margin + time.Second)
+	proposal := ScheduleDescriptor{
+		Schedule: "cleanup", Handler: "jobs.new", Timeout: time.Hour, Retries: 0,
+	}
+	adopted, err := p.TryStartScheduled(proposal, margin, ScheduleRejectionNone, seam)
+	if err != nil || !adopted.Started {
+		t.Fatalf("adopting admission = %+v, %v; want started", adopted, err)
+	}
+	if adopted.Descriptor.Handler != "jobs.old" {
+		t.Fatalf("adopted handler = %q, want the pinned jobs.old", adopted.Descriptor.Handler)
+	}
+
+	kind, deadline, _, ok := parseInvocationState(store.fields["fn/jobs.old"])
+	if !ok || kind != kindRunning {
+		t.Fatalf("persisted marker = %q, want a running marker", store.fields["fn/jobs.old"])
+	}
+	want := base.Add(pinned.Timeout + margin).Truncate(time.Millisecond)
+	if !deadline.Equal(want) {
+		t.Fatalf("persisted horizon deadline = %s, want %s (adopted timeout + margin, not the losing proposal)",
+			deadline, want)
+	}
+}
 
 // TestScheduleDescriptorCodecRoundTrip pins the reserved scheduleField codec:
 // an encoded descriptor decodes back exactly, including names with separators or
@@ -55,7 +106,7 @@ func TestScheduleAdmissionFirstPinWinsAndAdopts(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	old := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: 30 * time.Second, Retries: 4}
-	first, err := p.TryStartScheduled(old, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	first, err := p.TryStartScheduled(old, 0, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("first TryStartScheduled: %v", err)
 	}
@@ -66,7 +117,7 @@ func TestScheduleAdmissionFirstPinWinsAndAdopts(t *testing.T) {
 	// A second replica proposes a different descriptor: it adopts jobs.old and,
 	// because the first attempt is still protected, is not started.
 	other := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.new", Timeout: 10 * time.Second, Retries: 0}
-	second, err := p.TryStartScheduled(other, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	second, err := p.TryStartScheduled(other, 0, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("second TryStartScheduled: %v", err)
 	}
@@ -92,7 +143,7 @@ func TestScheduleAdmissionNoDescriptorAndNoProposalIsObsolete(t *testing.T) {
 	store := newFakeInvocationStore(nil)
 	p := consumerForStore(t, store)
 
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -121,7 +172,7 @@ func TestScheduleAdmissionRejectionRefusedWhenAdmittedFirst(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	pinned := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: 30 * time.Second, Retries: 4}
-	first, err := p.TryStartScheduled(pinned, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	first, err := p.TryStartScheduled(pinned, 0, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil || !first.Started {
 		t.Fatalf("first admission = (%+v,%v), want started", first, err)
 	}
@@ -130,7 +181,7 @@ func TestScheduleAdmissionRejectionRefusedWhenAdmittedFirst(t *testing.T) {
 	if !p.MarkComplete("fn/jobs.old", first.Claim) {
 		t.Fatal("MarkComplete = false, want true")
 	}
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionInvalid, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionInvalid, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -151,7 +202,7 @@ func TestScheduleAdmissionPinnedDescriptorSurvivesNoProposal(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	pinned := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: 30 * time.Second, Retries: 4}
-	first, err := p.TryStartScheduled(pinned, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	first, err := p.TryStartScheduled(pinned, 0, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil || !first.Started {
 		t.Fatalf("first admission = (%+v,%v), want started", first, err)
 	}
@@ -161,7 +212,7 @@ func TestScheduleAdmissionPinnedDescriptorSurvivesNoProposal(t *testing.T) {
 	// and re-claim under the SAME handler.
 	store.fields["fn/jobs.old"] = runningValue(
 		time.Now().Add(-time.Hour), InvocationClaim{Attempt: 1, Token: "ab"})
-	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	adm, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("TryStartScheduled: %v", err)
 	}
@@ -191,7 +242,7 @@ func TestScheduleDescriptorLifecycleThroughTerminalRetention(t *testing.T) {
 	p := consumerForStore(t, store)
 
 	pinned := ScheduleDescriptor{Schedule: "cleanup", Handler: "jobs.old", Timeout: 30 * time.Second, Retries: 4}
-	adm, err := p.TryStartScheduled(pinned, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	adm, err := p.TryStartScheduled(pinned, 0, ScheduleRejectionNone, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil || !adm.Started {
 		t.Fatalf("admission = (%+v,%v), want started", adm, err)
 	}
@@ -213,7 +264,7 @@ func TestScheduleDescriptorLifecycleThroughTerminalRetention(t *testing.T) {
 		t.Fatalf("descriptor after retention = (%+v,%v), want the pinned one", got, ok)
 	}
 	// A stale in-memory delivery can neither re-pin nor re-open the invocation.
-	adm2, err := p.TryStartScheduled(ScheduleDescriptor{}, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
+	adm2, err := p.TryStartScheduled(ScheduleDescriptor{}, 0, ScheduleRejectionObsolete, func(d ScheduleDescriptor) string { return "fn/" + d.Handler })
 	if err != nil {
 		t.Fatalf("TryStartScheduled after retention: %v", err)
 	}

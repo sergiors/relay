@@ -752,7 +752,7 @@ func TestExecutionContainerCancelledInvocationNotReusedByPool(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.executeVersion(ctx, "fn", "img", cc.appConfig("fn"), 1,
+		firstDone <- cc.executeVersion(ctx, ctx, 0, "fn", "img", cc.appConfig("fn"), 1,
 			start, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
 	}()
 	waitRead(t, readRequestAsync(first.peer))
@@ -770,7 +770,7 @@ func TestExecutionContainerCancelledInvocationNotReusedByPool(t *testing.T) {
 	// is required.
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.executeVersion(context.Background(), "fn", "img", cc.appConfig("fn"), 1,
+		secondDone <- cc.executeVersion(context.Background(), context.Background(), 0, "fn", "img", cc.appConfig("fn"), 1,
 			start, "index.run", []byte(`{}`), nil)
 	}()
 	second.serveOne(t)

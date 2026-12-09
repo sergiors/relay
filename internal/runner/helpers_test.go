@@ -80,6 +80,10 @@ func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ s
 	hold := f.hold
 	f.mu.Unlock()
 	if hold > 0 {
+		if bounded, cancel := handlerDeadlineContext(ctx); cancel != nil {
+			defer cancel()
+			ctx = bounded
+		}
 		select {
 		case <-time.After(hold):
 		case <-ctx.Done():
@@ -344,13 +348,30 @@ func (f *blockingExecutor) removedImages() []string {
 	return append([]string(nil), f.removed...)
 }
 
-// ctxAwareExecutor blocks until the invocation context is done and returns its
-// error, so a test can observe the deadline the runner actually imposed.
+// ctxAwareExecutor blocks until the handler timeout carried on the invocation
+// context elapses (or the context itself is done) and returns that error, so a
+// test can observe the handler deadline the runtime would enforce at dispatch.
 type ctxAwareExecutor struct{}
 
 func (ctxAwareExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+	if bounded, cancel := handlerDeadlineContext(ctx); cancel != nil {
+		defer cancel()
+		ctx = bounded
+	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// handlerDeadlineContext models the runtime's dispatch-time handler deadline
+// from the execution timeout value, so a fake executor observes the handler
+// timeout rather than the invocation's wider wall-clock backstop. A nil cancel
+// means no handler timeout was carried and ctx is returned unchanged.
+func handlerDeadlineContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout, ok := runtime.ExecutionTimeoutFrom(ctx)
+	if !ok {
+		return ctx, nil
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // --- prepared-app builders ---
@@ -689,6 +710,7 @@ func (p *fakeInvocationState) ScheduleDescriptor() (stream.ScheduleDescriptor, b
 // path, so runner tests exercise the same single-winner semantics.
 func (p *fakeInvocationState) TryStartScheduled(
 	desc stream.ScheduleDescriptor,
+	protectionMargin time.Duration,
 	rejection stream.ScheduleRejection,
 	invocationFor func(stream.ScheduleDescriptor) string,
 ) (stream.ScheduleAdmission, error) {
@@ -748,7 +770,7 @@ func (p *fakeInvocationState) TryStartScheduled(
 	p.tokenSeq++
 	token := fmt.Sprintf("tok-%d", p.tokenSeq)
 	p.claimTokens[invocation] = token
-	p.running[invocation] = p.now().Add(desc.Timeout)
+	p.running[invocation] = p.now().Add(desc.Timeout + protectionMargin)
 	return stream.ScheduleAdmission{
 		Started:    true,
 		Claim:      stream.InvocationClaim{Attempt: attempt, Token: token},

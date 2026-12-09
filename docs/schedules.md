@@ -24,6 +24,11 @@ schedules:
     retries: 2 # additional attempts; defaults to 4, maximum 100
 ```
 
+Schedule handler timeouts follow the same rules as event handlers: `timeout`
+(default `6s`, max `5m`) bounds the handler itself after dispatch, while Relay's
+container preparation is bounded separately and does not consume it. See
+[Apps](apps.md#timeouts-and-retries).
+
 Relay accepts standard five-field cron expressions and the descriptors
 `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`, and
 `@yearly`/`@annually`. Schedules have minute granularity. Seconds-based

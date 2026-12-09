@@ -229,9 +229,10 @@ func quotedList(names []string) string {
 
 // MaxTimeout is the upper bound on any rule's handler timeout. It is the same
 // value as stream.MaxRuleTimeout (kept in sync; app is a leaf package and
-// stream may import it, not the reverse). The stream layer derives its
-// MinPendingIdle reclaim threshold from this cap so a handler that legitimately
-// runs up to the cap is never reclaimed mid-flight.
+// stream may import it, not the reverse). It bounds the handler's own wall
+// time; Relay's bounded infrastructure preparation and container teardown are
+// separate internal windows, so an invocation's persisted claim-protection
+// horizon can exceed this cap by that fixed allowance.
 const MaxTimeout = 5 * time.Minute
 
 // conditionOperators are the single-key operator maps allowed as an

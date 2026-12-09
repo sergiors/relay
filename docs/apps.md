@@ -298,15 +298,36 @@ trailing dot). See [Schedules](schedules.md) and [Services](services.md).
 
 ### Timeouts and retries
 
-- `timeout` bounds one function invocation (default `6s`). It must be
+- `timeout` bounds the handler's own execution (default `6s`). It must be
   positive and at most `5m`; a larger, zero, negative, or unparseable value
-  fails template validation.
+  fails template validation. The handler's clock starts when Relay dispatches
+  the request, so app imports, dependency/module initialization, the handler
+  body, asynchronous result handling, and finalization all count against it.
+- Relay's own infrastructure work is bounded separately and does **not**
+  consume `timeout`: waiting for capacity, resolving per-invocation env/secrets,
+  resolving the image, starting or resuming the execution container, and
+  establishing/authenticating the execution channel. A cold start can therefore
+  make the total wall time
+  longer than `timeout` without shortening the handler's budget. If that
+  preparation cannot finish within its internal bound, the invocation fails
+  before the handler runs, and the error names the preparation phase rather
+  than reporting a handler timeout. That failure spends the claimed attempt and
+  follows the normal retry rules; it is not a cancellation.
+- Cancellation (for example a worker shutdown) stops the invocation without
+  charging the retry budget or dead-lettering it; a handler timeout is a
+  normal failed attempt and follows the retry rules below.
 - `retries` is the number of **additional** executions after the initial one
   (default `4`, so `1 + retries = 5` total attempts; maximum `100`, so at most
   `101` total attempts). It must be an integer between `0` and `100`; a
   negative, non-integer, or greater-than-`100` value fails template
   validation. The backoff schedule is fixed (1m/2m/5m/10m capped) and not
   template-configurable.
+
+For example, a handler with `timeout: 6s` may spend several seconds on a cold
+container start before the handler begins; the handler still gets its full
+`6s`, so the observed invocation wall time can exceed `6s`. This applies to
+event, schedule, and manual handler invocations. Persistent services keep their
+existing startup, request, and healthcheck timeout behavior.
 
 ### Concurrency
 

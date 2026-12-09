@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 )
@@ -57,6 +58,13 @@ type InvocationState interface {
 	// another replica), and wait == 0 means it is terminal (complete or
 	// exhausted) and will never be eligible again.
 	//
+	// protectionHorizon is the running-marker horizon persisted for a winning
+	// claim: it must cover the handler timeout PLUS Relay's bounded
+	// infrastructure preparation (and teardown) window, so a reclaim cannot
+	// consider the invocation eligible while its container is still being
+	// prepared or its handler is executing. It is a claim-protection window, not
+	// the handler timeout the handler itself observes.
+	//
 	// It is the persisted handler-attempt boundary: the runner calls it only after
 	// the concurrency and warm-budget capacity gates, so a pre-claim capacity
 	// rejection spends no attempt. A crash after a confirmed claim but before the
@@ -72,7 +80,7 @@ type InvocationState interface {
 	// pending and MUST NOT execute the handler on this delivery. It is
 	// deliberately not failed open, because an ambiguous claim could run a
 	// duplicate of an invocation another replica just claimed.
-	TryStart(invocation string, timeout time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error)
+	TryStart(invocation string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error)
 	// ScheduleDescriptor returns the immutable admission descriptor pinned for
 	// this message's schedule occurrence, or ok=false when none is pinned yet.
 	// While no descriptor is pinned the occurrence resolves the CURRENT template
@@ -86,6 +94,14 @@ type InvocationState interface {
 	// atomically pins the caller's proposed descriptor (only when none is pinned)
 	// and claims the invocation, so the descriptor, the attempt, and the claim
 	// token become visible together and exactly one of two racing proposals wins.
+	//
+	// protectionMargin is the Relay-owned allowance added to the descriptor's
+	// handler timeout to form the persisted running-marker horizon. It covers
+	// bounded infrastructure preparation and teardown, so a reclaim cannot
+	// consider the invocation eligible while its container is still being
+	// prepared or its handler is executing. It is a margin, not the handler
+	// timeout itself, so it stays correct when a lost descriptor race adopts
+	// another replica's timeout.
 	//
 	// rejection==ScheduleRejectionNone means the caller has a PROPOSAL (desc
 	// resolved from the CURRENT template by schedule NAME). A non-none rejection
@@ -113,7 +129,7 @@ type InvocationState interface {
 	// stream ACKs). An error is a Redis/transport failure (or token-generation
 	// failure): the claim outcome is unknown, so the caller leaves the message
 	// pending and does not execute.
-	TryStartScheduled(desc ScheduleDescriptor, rejection ScheduleRejection, invocationFor func(ScheduleDescriptor) string) (ScheduleAdmission, error)
+	TryStartScheduled(desc ScheduleDescriptor, protectionMargin time.Duration, rejection ScheduleRejection, invocationFor func(ScheduleDescriptor) string) (ScheduleAdmission, error)
 	// ReserveScheduleRejection is the RESERVE-ONLY pre-admission rejection
 	// boundary for a replica that can neither propose a descriptor nor execute an
 	// adopted one (its app is absent from the registry). Unlike
@@ -498,8 +514,9 @@ func (state *invocationState) MarkComplete(invocation string, claim InvocationCl
 }
 
 // TryStart attempts to claim the invocation for a new execution, persisting the
-// claim's absolute deadline (now + timeout), attempt, and fresh opaque token as
-// the running marker via one atomic script. It returns started true (with the
+// claim's absolute deadline (now + protectionHorizon), attempt, and fresh
+// opaque token as the running marker via one atomic script. It returns started
+// true (with the
 // confirmed InvocationClaim) when the caller should execute, false when the
 // invocation is already complete, exhausted, or protected by an active attempt
 // deadline or retry backoff (this or another replica). When not started,
@@ -512,9 +529,9 @@ func (state *invocationState) MarkComplete(invocation string, claim InvocationCl
 // on this delivery. Running an ambiguous duplicate could race another replica
 // that won the same claim. The returned claim is the zero value on the error
 // path and must not be used to advance handler-attempt accounting.
-func (state *invocationState) TryStart(invocation string, timeout time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
+func (state *invocationState) TryStart(invocation string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
 	now := state.now()
-	started, claim, wait, err = state.store.tryStart(state.ctx, state.stream, state.group, state.msgID, invocation, now, now.Add(timeout))
+	started, claim, wait, err = state.store.tryStart(state.ctx, state.stream, state.group, state.msgID, invocation, now, now.Add(protectionHorizon))
 	if err != nil {
 		state.log.Debug("Invocation state: try-start failed; claim not confirmed; leaving pending",
 			"invocation", invocation, "error", err)
@@ -547,6 +564,7 @@ func (state *invocationState) ScheduleDescriptor() (ScheduleDescriptor, bool) {
 // for the contract.
 func (state *invocationState) TryStartScheduled(
 	desc ScheduleDescriptor,
+	protectionMargin time.Duration,
 	rejection ScheduleRejection,
 	invocationFor func(ScheduleDescriptor) string,
 ) (ScheduleAdmission, error) {
@@ -596,9 +614,12 @@ func (state *invocationState) TryStartScheduled(
 
 		invocation := invocationFor(desc)
 		now := state.now()
+		// Derive the horizon from the descriptor that will actually execute
+		// (which an adoption may have replaced), so a pinned timeout change on
+		// another replica cannot leave the claim under-protected.
 		res, err := state.store.tryStartScheduled(
 			state.ctx, state.stream, state.group, state.msgID, invocation,
-			now, now.Add(desc.Timeout), desc, true,
+			now, now.Add(saturatingDurationAdd(desc.Timeout, protectionMargin)), desc, true,
 		)
 		if err != nil {
 			// The claim outcome is unknown: do NOT execute and leave the message
@@ -784,4 +805,21 @@ func (state *invocationState) MarkExhausted(invocation string, claim InvocationC
 			"invocation", invocation, "attempt", claim.Attempt)
 	}
 	return ok
+}
+
+// saturatingDurationAdd adds two non-negative durations without overflowing.
+// Handler timeouts and the Relay-owned protection margin are far below the
+// overflow point, but admission derives a persisted deadline from them, so the
+// arithmetic is defensive.
+func saturatingDurationAdd(a, b time.Duration) time.Duration {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > time.Duration(math.MaxInt64)-b {
+		return time.Duration(math.MaxInt64)
+	}
+	return a + b
 }
