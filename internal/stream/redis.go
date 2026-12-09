@@ -60,7 +60,7 @@ const (
 // happen after the claim but before the handler runs. The persisted horizon may
 // therefore exceed MaxRuleTimeout by that fixed internal allowance; the public
 // handler timeout limit stays MaxRuleTimeout.
-const MaxRuleTimeout = 5 * time.Minute
+const MaxRuleTimeout = 15 * time.Minute
 
 // ConsumerConfig configures the Consumer. Field-zero defaults are applied in
 // NewConsumer.

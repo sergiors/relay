@@ -233,7 +233,7 @@ func quotedList(names []string) string {
 // time; Relay's bounded infrastructure preparation and container teardown are
 // separate internal windows, so an invocation's persisted claim-protection
 // horizon can exceed this cap by that fixed allowance.
-const MaxTimeout = 5 * time.Minute
+const MaxTimeout = 15 * time.Minute
 
 // conditionOperators are the single-key operator maps allowed as an
 // alternative inside a field's condition list. Every operator takes a scalar

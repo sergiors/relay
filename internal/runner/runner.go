@@ -49,6 +49,13 @@ const slotWaitTimeout = 30 * time.Second
 // overlap without ever charging a handler attempt.
 const warmAdmitWait = 5 * time.Second
 
+// MaxManualAdmissionWait is the bounded pre-claim admission a manual invocation
+// can spend for one handler: the two sequential concurrency-slot waits (global
+// then per-app) plus the warm-container budget wait. The control socket sizes
+// its end-to-end manual-invocation deadline from it so admission cannot consume
+// the handler's wall budget.
+const MaxManualAdmissionWait = 2*slotWaitTimeout + warmAdmitWait
+
 // secretWaitTimeout bounds Relay's per-invocation env/secret resolution. It is
 // Relay-owned preparation, so it runs inside the invocation's wall scope and is
 // bounded on its own: a stalled provider cannot consume the handler's clock or

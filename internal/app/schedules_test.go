@@ -403,7 +403,7 @@ schedules:
 }
 
 // Timeout resolution mirrors event rules: omitted -> 6s; valid -> the value;
-// zero/negative/unparseable/over-5m rejected.
+// zero/negative/unparseable/over-MaxTimeout rejected.
 func TestParseScheduleTimeout(t *testing.T) {
 	tmpl := mustParse(t, `
 runtime: python3.14
@@ -419,6 +419,10 @@ schedules:
     handler: jobs.b.handler
     cron: "0 4 * * *"
     timeout: 20s
+  - name: jobs.c.handler
+    handler: jobs.c.handler
+    cron: "0 5 * * *"
+    timeout: 15m
 `)
 	if tmpl.Schedules[0].Timeout != 6*time.Second {
 		t.Fatalf("omitted timeout = %s, want 6s", tmpl.Schedules[0].Timeout)
@@ -426,8 +430,11 @@ schedules:
 	if tmpl.Schedules[1].Timeout != 20*time.Second {
 		t.Fatalf("explicit timeout = %s, want 20s", tmpl.Schedules[1].Timeout)
 	}
+	if tmpl.Schedules[2].Timeout != MaxTimeout {
+		t.Fatalf("boundary timeout = %s, want MaxTimeout %s", tmpl.Schedules[2].Timeout, MaxTimeout)
+	}
 
-	for _, bad := range []string{"0", "-1s", "abc", "20m"} {
+	for _, bad := range []string{"0", "-1s", "abc", "15m1s"} {
 		_, err := ParseTemplate([]byte(`
 runtime: python3.14
 events:

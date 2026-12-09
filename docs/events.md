@@ -110,7 +110,7 @@ events:
     retries: 2
 ```
 
-`timeout` bounds the handler itself (default `6s`, max `5m`), including the
+`timeout` bounds the handler itself (default `6s`, max `15m`), including the
 app's lazy imports and initialization once the request is dispatched. Relay
 bounds container preparation separately, so a cold start does not consume it
 and the invocation's total wall time can exceed `timeout`. See

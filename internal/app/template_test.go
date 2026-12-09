@@ -476,7 +476,7 @@ func TestParseEventRuleTimeoutRejected(t *testing.T) {
 		{"zero", "0s"},
 		{"negative", "-5s"},
 		{"unparseable", "soon"},
-		{"above max", "6m"},
+		{"above max", "16m"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -505,7 +505,7 @@ events:
   - handler: handler.main
     pattern:
       status: [COMPLETED]
-    timeout: 5m
+    timeout: 15m
 `)
 	if got := tmpl.Events[0].Timeout; got != MaxTimeout {
 		t.Errorf("timeout = %s, want MaxTimeout %s", got, MaxTimeout)
@@ -518,7 +518,7 @@ events:
   - handler: handler.main
     pattern:
       status: [COMPLETED]
-    timeout: 5m1s
+    timeout: 15m1s
 `))
 	if err == nil {
 		t.Fatal("expected error for timeout above MaxTimeout")

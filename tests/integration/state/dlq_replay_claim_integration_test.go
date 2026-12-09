@@ -4,7 +4,7 @@
 // leases one settled entry at a time under a real row lock, the fencing token
 // is monotonic, a stale claimant can neither release nor delete a newer
 // claimant's row, admin removal and retention preserve an active claim, and
-// lease expiry (test-time short leases, never the 10m production value) is the
+// lease expiry (test-time short leases, never the production value) is the
 // recovery path. Real PostgreSQL is required so the row-lock serialization and
 // the database-time lease comparison are exercised, not simulated. Raw row
 // inspection and the external locking transaction run through an independent
@@ -25,7 +25,7 @@ import (
 )
 
 // shortLease is the test-time lease used where the tests must observe expiry
-// without waiting out dlq.ReplayLease (10m).
+// without waiting out dlq.ReplayLease.
 const shortLease = 40 * time.Millisecond
 
 // claimFixture persists one settled, replayable entry and returns it: exactly
@@ -275,11 +275,11 @@ func waitForLeaseExpiry(t *testing.T, db *sql.DB, leaseUntil time.Time) {
 	}
 }
 
-// TestDLQReplayClaimStampsTenMinuteProductionLeaseInDatabaseTime pins the
-// production lease the CLI passes: storing dlq.ReplayLease leaves roughly ten
-// minutes of lease measured on the DATABASE clock (milliseconds), and the
-// claim's LeaseUntil equals that exact row value.
-func TestDLQReplayClaimStampsTenMinuteProductionLeaseInDatabaseTime(t *testing.T) {
+// TestDLQReplayClaimStampsProductionLeaseInDatabaseTime pins the production
+// lease the CLI passes: storing dlq.ReplayLease leaves roughly the production
+// lease measured on the DATABASE clock (milliseconds), and the claim's LeaseUntil
+// equals that exact row value.
+func TestDLQReplayClaimStampsProductionLeaseInDatabaseTime(t *testing.T) {
 	ctx := context.Background()
 	dsn := newTestDSN(t)
 	c := openTestStateOn(t, dsn)

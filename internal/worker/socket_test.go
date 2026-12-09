@@ -1184,13 +1184,17 @@ func TestRuntimeSocketReplayDLQNoReplayer(t *testing.T) {
 }
 
 // TestInvokeTimeoutPinnedBelowReplayLease pins the constants the replay-claim
-// contract leans on: the worker-side invocation bound stays app.MaxTimeout plus
-// the two-minute container-start margin (seven minutes today), and the store's
-// replay lease outlives that bound plus the short exchange margin, so a
-// legitimate in-flight handler can always finish inside its claimant's lease.
+// contract leans on: the worker-side manual invocation bound covers the largest
+// invocation wall horizon (handler timeout plus Relay's preparation/teardown
+// margin), and the store's replay lease outlives that bound plus the short
+// exchange margin, so a legitimate in-flight handler can always finish inside
+// its claimant's lease.
 func TestInvokeTimeoutPinnedBelowReplayLease(t *testing.T) {
-	if want := app.MaxTimeout + 2*time.Minute; invokeTimeout != want {
-		t.Fatalf("invokeTimeout = %v, want app.MaxTimeout + 2m = %v", invokeTimeout, want)
+	if want := app.MaxTimeout + runtime.InvocationProtectionMargin() + runner.MaxManualAdmissionWait; invokeTimeout != want {
+		t.Fatalf("invokeTimeout = %v, want app.MaxTimeout + invocation protection margin + manual admission wait = %v", invokeTimeout, want)
+	}
+	if wall := runtime.InvocationWallTimeout(app.MaxTimeout) + runner.MaxManualAdmissionWait; invokeTimeout < wall {
+		t.Fatalf("manual invoke timeout %v is shorter than the max admission-plus-wall horizon %v", invokeTimeout, wall)
 	}
 	if dlq.ReplayLease <= invokeTimeout+runtimeStateRequestTimeout {
 		t.Fatalf("replay lease %v must exceed the invocation bound %v plus the exchange margin %v",

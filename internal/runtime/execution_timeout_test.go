@@ -48,6 +48,22 @@ func (c *deadlineRecordingContainer) observed() (invokeAt, deadline time.Time, o
 	return c.invokeAt, c.deadline, c.has
 }
 
+// TestInvocationWallTimeoutSupportsMaxHandlerTimeout pins the wall formula at
+// the largest configurable handler timeout: exactly 15m plus the fixed 2m
+// preparation and 10s teardown allowance (17m10s), not a saturated value. A
+// shorter rule timeout keeps the same fixed allowance.
+func TestInvocationWallTimeoutSupportsMaxHandlerTimeout(t *testing.T) {
+	if got, want := InvocationProtectionMargin(), 2*time.Minute+10*time.Second; got != want {
+		t.Fatalf("InvocationProtectionMargin() = %s, want %s", got, want)
+	}
+	if got, want := InvocationWallTimeout(15*time.Minute), 17*time.Minute+10*time.Second; got != want {
+		t.Fatalf("InvocationWallTimeout(15m) = %s, want %s", got, want)
+	}
+	if got, want := InvocationWallTimeout(6*time.Second), 2*time.Minute+16*time.Second; got != want {
+		t.Fatalf("InvocationWallTimeout(6s) = %s, want %s", got, want)
+	}
+}
+
 // TestExecuteVersionSlowPreparationKeepsHandlerTimeout proves Relay-owned
 // preparation (capacity acquire plus container create/start) can outlast the
 // configured handler timeout without shortening the handler's own deadline: the

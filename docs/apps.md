@@ -57,7 +57,7 @@ events: # rules that consume stream events
     pattern:
       recordType: [INSERT]
       collectionName: [users]
-    timeout: 6s # optional, default 6s, max 5m
+    timeout: 6s # optional, default 6s, max 15m
     retries: 4 # optional, additional attempts, default 4, max 100
 
 schedules: # triggers that publish uniquely identified occurrences
@@ -299,7 +299,7 @@ trailing dot). See [Schedules](schedules.md) and [Services](services.md).
 ### Timeouts and retries
 
 - `timeout` bounds the handler's own execution (default `6s`). It must be
-  positive and at most `5m`; a larger, zero, negative, or unparseable value
+  positive and at most `15m`; a larger, zero, negative, or unparseable value
   fails template validation. The handler's clock starts when Relay dispatches
   the request, so app imports, dependency/module initialization, the handler
   body, asynchronous result handling, and finalization all count against it.

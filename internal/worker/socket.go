@@ -7,6 +7,8 @@ import (
 
 	"relay/internal/app"
 	"relay/internal/processlock"
+	"relay/internal/runner"
+	"relay/internal/runtime"
 )
 
 // This file declares the worker control-socket wire protocol shared by the
@@ -45,15 +47,19 @@ const (
 	// serviceEndpointsMaxResponse bounds the service-endpoint response, which
 	// can carry one row per replica of every published service.
 	serviceEndpointsMaxResponse = 256 << 10
-	// invokeTimeout bounds one manual invocation end to end on the WORKER side:
-	// it is the context deadline the runner's executor runs under, so a wedged
-	// container cannot hold the socket handler (and the CLI's dial) open
-	// indefinitely. It deliberately exceeds the largest allowed rule timeout
-	// (app.MaxTimeout, 5m) plus a margin for container start/model load, so
-	// a legitimate long-running handler is never cut short by the socket itself;
-	// the per-rule timeout still bounds the actual execution.
-	invokeTimeout = app.MaxTimeout + 2*time.Minute
 )
+
+// invokeTimeout bounds one manual invocation end to end on the WORKER side:
+// it is the context deadline the runner's executor runs under, so a wedged
+// container cannot hold the socket handler (and the CLI's dial) open
+// indefinitely. It covers the bounded pre-claim admission waits (the two
+// concurrency-slot waits plus warm admission) AND the largest invocation wall
+// horizon (the handler timeout at app.MaxTimeout plus Relay's infrastructure
+// preparation and teardown margin), so the socket itself never cuts a legitimate
+// long-running handler short; the per-rule timeout still bounds the actual
+// execution. This is the manual invocation deadline only, not a shutdown or idle
+// bound.
+var invokeTimeout = app.MaxTimeout + runtime.InvocationProtectionMargin() + runner.MaxManualAdmissionWait
 
 // Wire error codes. They are stable strings (not prose) so the CLI can
 // distinguish "the worker has no pool for this app" from any other

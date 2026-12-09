@@ -193,11 +193,12 @@ func InvokeApp(ctx context.Context, path, name string, event json.RawMessage) (i
 		return 0, fmt.Errorf("%w: %v", ErrInvokeUnavailable, err)
 	}
 	defer conn.Close()
-	// A manual invocation can legitimately run a handler up to the rule timeout
-	// (capped at app.MaxTimeout), which can exceed the short query deadline.
-	// The CLI must not cut off a live handler mid-flight, so the client deadline
-	// is the worker-side invocation bound plus the short exchange margin; the
-	// worker enforces its own independent bound regardless.
+	// A manual invocation can spend its bounded pre-claim admission waits and
+	// then legitimately run a handler up to the rule timeout (capped at
+	// app.MaxTimeout), which can exceed the short query deadline. The CLI must
+	// not cut off a live handler mid-flight, so the client deadline mirrors the
+	// worker-side invocation bound plus the short exchange margin; the worker
+	// enforces its own independent bound regardless.
 	_ = conn.SetDeadline(time.Now().Add(invokeTimeout + runtimeStateRequestTimeout))
 	// A cancelled ctx (Ctrl-C) closes the connection, unblocking the response
 	// read so the command exits promptly instead of waiting out the deadline.
@@ -273,11 +274,14 @@ func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, tr
 // request before failing, and a read failure or cancellation may happen after
 // execution began. Those errors therefore keep the plain ErrInvokeUnavailable
 // classification so a caller holding a replay lease retains it until expiry.
-func replayDLQConn(ctx context.Context, conn net.Conn, name, handler string, event []byte, trace, sourceMessageID string) error {
-	// A replay can legitimately run a handler up to the rule timeout, which can
-	// exceed the short query deadline, so the client deadline is the worker-side
-	// invocation bound plus the short exchange margin. The worker enforces its
-	// own bound regardless.
+func replayDLQConn(
+	ctx context.Context, conn net.Conn, name, handler string, event []byte,
+	trace, sourceMessageID string,
+) error {
+	// A replay can spend its bounded pre-claim admission waits and then run a
+	// handler up to the rule timeout, which can exceed the short query deadline,
+	// so the client deadline mirrors the worker-side invocation bound plus the
+	// short exchange margin. The worker enforces its own bound regardless.
 	_ = conn.SetDeadline(time.Now().Add(invokeTimeout + runtimeStateRequestTimeout))
 	// A cancelled ctx (Ctrl-C) closes the connection, unblocking the response
 	// read so the command exits promptly instead of waiting out the deadline.
@@ -305,7 +309,10 @@ func replayDLQConn(ctx context.Context, conn net.Conn, name, handler string, eve
 		if resp.Error == errCodeInvokeUnavailable {
 			// The server sends this only when it has no replayer, before any
 			// handler dispatch.
-			return fmt.Errorf("%w: %w: %s", ErrInvokeUnavailable, ErrInvokeNotStarted, messageOr(resp.Message, resp.Error))
+			return fmt.Errorf(
+				"%w: %w: %s", ErrInvokeUnavailable, ErrInvokeNotStarted,
+				messageOr(resp.Message, resp.Error),
+			)
 		}
 		return fmt.Errorf("%w: %s", ErrInvokeFailed, messageOr(resp.Message, resp.Error))
 	}

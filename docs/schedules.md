@@ -25,7 +25,7 @@ schedules:
 ```
 
 Schedule handler timeouts follow the same rules as event handlers: `timeout`
-(default `6s`, max `5m`) bounds the handler itself after dispatch, while Relay's
+(default `6s`, max `15m`) bounds the handler itself after dispatch, while Relay's
 container preparation is bounded separately and does not consume it. See
 [Apps](apps.md#timeouts-and-retries).
 

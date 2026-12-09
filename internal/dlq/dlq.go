@@ -62,12 +62,12 @@ var ErrReplayClaimLost = errors.New("DLQ replay claim is no longer held")
 
 // ReplayLease is how long a replay admission claim is held before another
 // claimant may take it over. It deliberately exceeds the worker's longest
-// control-socket invocation bound (the largest app timeout plus container
-// start/model-load margin, currently seven minutes) plus the client exchange
-// margin, so a legitimate handler can finish before the lease expires. It is
-// still bounded: a claimant that dies or loses contact must not block replay
-// forever, and expiry is the only recovery once an outcome is ambiguous.
-const ReplayLease = 10 * time.Minute
+// control-socket invocation bound (the largest app timeout plus Relay's
+// preparation/teardown and bounded pre-claim admission margins) plus the client
+// exchange margin, so a legitimate handler can finish before the lease expires.
+// It is still bounded: a claimant that dies or loses contact must not block
+// replay forever, and expiry is the only recovery once an outcome is ambiguous.
+const ReplayLease = 20 * time.Minute
 
 // DeliveryRef identifies one logical source delivery whose DLQ rows exist but
 // are not yet known to be settled. It is the bounded reconciliation input: the

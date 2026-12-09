@@ -85,45 +85,58 @@ func assertHorizonContext(t *testing.T, exec *horizonCaptureExecutor, handlerTim
 // path (Handle), the schedule path (InvokeHandler), and manual invocation
 // (InvokeApp): each derives the same split context, so a regression on any one
 // path (for example falling back to a bare handler-timeout context, which
-// would let preparation eat handler wall time) fails here.
+// would let preparation eat handler wall time) fails here. Every path runs at
+// BOTH a short rule timeout and MaxTimeout: the max case proves no path clamps
+// the handler timeout below MaxTimeout, so the executor observes the full 15m
+// carried for dispatch and the 17m10s wall horizon derived from it.
 func TestExecutorContextCarriesWallHorizonAndHandlerTimeoutOnEveryPath(t *testing.T) {
-	const handlerTimeout = 2 * time.Second
+	timeouts := []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"short rule timeout", 2 * time.Second},
+		{"max rule timeout", app.MaxTimeout},
+	}
+	for _, tc := range timeouts {
+		handlerTimeout := tc.timeout
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("event", func(t *testing.T) {
+				exec := &horizonCaptureExecutor{}
+				r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", handlerTimeout, exec)},
+					testutil.DiscardLogger(), nil)
+				if err := r.Handle(context.Background(), "m-1", map[string]any{"status": "ok"}); err != nil {
+					t.Fatalf("Handle: %v", err)
+				}
+				assertHorizonContext(t, exec, handlerTimeout)
+			})
 
-	t.Run("event", func(t *testing.T) {
-		exec := &horizonCaptureExecutor{}
-		r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", handlerTimeout, exec)},
-			testutil.DiscardLogger(), nil)
-		if err := r.Handle(context.Background(), "m-1", map[string]any{"status": "ok"}); err != nil {
-			t.Fatalf("Handle: %v", err)
-		}
-		assertHorizonContext(t, exec, handlerTimeout)
-	})
+			t.Run("schedule", func(t *testing.T) {
+				exec := &horizonCaptureExecutor{}
+				r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, handlerTimeout, 1)},
+					testutil.DiscardLogger(), nil)
+				prog := newFakeInvocationState()
+				ctx := stream.WithInvocationState(context.Background(), prog)
+				if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
+					t.Fatalf("InvokeHandler: %v", err)
+				}
+				assertHorizonContext(t, exec, handlerTimeout)
+			})
 
-	t.Run("schedule", func(t *testing.T) {
-		exec := &horizonCaptureExecutor{}
-		r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, handlerTimeout, 1)},
-			testutil.DiscardLogger(), nil)
-		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(context.Background(), prog)
-		if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
-			t.Fatalf("InvokeHandler: %v", err)
-		}
-		assertHorizonContext(t, exec, handlerTimeout)
-	})
-
-	t.Run("manual", func(t *testing.T) {
-		exec := &horizonCaptureExecutor{}
-		r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", handlerTimeout, exec)},
-			testutil.DiscardLogger(), nil)
-		invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"})
-		if err != nil {
-			t.Fatalf("InvokeApp: %v", err)
-		}
-		if invoked != 1 {
-			t.Fatalf("invoked = %d, want 1", invoked)
-		}
-		assertHorizonContext(t, exec, handlerTimeout)
-	})
+			t.Run("manual", func(t *testing.T) {
+				exec := &horizonCaptureExecutor{}
+				r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", handlerTimeout, exec)},
+					testutil.DiscardLogger(), nil)
+				invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"})
+				if err != nil {
+					t.Fatalf("InvokeApp: %v", err)
+				}
+				if invoked != 1 {
+					t.Fatalf("invoked = %d, want 1", invoked)
+				}
+				assertHorizonContext(t, exec, handlerTimeout)
+			})
+		})
+	}
 }
 
 // TestScheduleClaimHorizonOutlivesHandlerTimeout is the schedule path's claim
@@ -178,6 +191,28 @@ func TestScheduleClaimHorizonOutlivesHandlerTimeout(t *testing.T) {
 		t.Fatalf("first invocation: %v", err)
 	}
 	assertNoRunnerLeak(t, r)
+}
+
+// TestMaxManualAdmissionWaitPinsBoundedAdmission pins the pre-claim admission
+// budget the control socket adds to its manual-invocation deadline: the two
+// sequential 30s concurrency-slot waits plus the 5s warm-budget wait.
+func TestMaxManualAdmissionWaitPinsBoundedAdmission(t *testing.T) {
+	if got, want := MaxManualAdmissionWait, 65*time.Second; got != want {
+		t.Fatalf("MaxManualAdmissionWait = %s, want %s", got, want)
+	}
+}
+
+// TestClaimProtectionHorizonSupportsMaxHandlerTimeout pins the persisted claim
+// horizon for the largest allowed handler timeout: exactly the handler timeout
+// plus Relay's fixed preparation/teardown allowance (17m10s), not a saturated
+// value. Shorter rule timeouts keep the same fixed allowance.
+func TestClaimProtectionHorizonSupportsMaxHandlerTimeout(t *testing.T) {
+	if got, want := claimProtectionHorizon(app.MaxTimeout), 17*time.Minute+10*time.Second; got != want {
+		t.Fatalf("claimProtectionHorizon(MaxTimeout=%s) = %s, want %s", app.MaxTimeout, got, want)
+	}
+	if got, want := claimProtectionHorizon(6*time.Second), 2*time.Minute+16*time.Second; got != want {
+		t.Fatalf("claimProtectionHorizon(6s) = %s, want %s", got, want)
+	}
 }
 
 // fixedErrorExecutor returns a canned error on every execution.
