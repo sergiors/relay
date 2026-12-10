@@ -295,12 +295,14 @@ func TestIntegrationDependencyChangeProducesNewDepLayer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
+	appName := testutil.UniqueName(t, "dep-change")
+
 	// Register the app-image cleanup FIRST (before any Fatalf) so a mid-test
 	// failure can never leak this test's app image into sibling tests on the
 	// shared daemon. Dependency layers are content-addressed and shared: this
 	// test intentionally retains them rather than deleting everything a
 	// before/after delta observed.
-	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-dep-change:"))
+	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-"+appName+":"))
 
 	// One real Manager/State pair prepares BOTH manifests: the contract is that
 	// a manifest change invalidates the dependency FINGERPRINT, which is checked
@@ -321,10 +323,16 @@ events:
       status: [COMPLETED]
 `)
 	writeFile(t, dir, "handler.py", "def run(event, context):\n    print('ok')\n")
-	fn := app.App{Name: "dep-change", Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
+	fn := app.App{Name: appName, Dir: dir, Template: &app.Template{Runtime: "python3.14"}}
+
+	// The per-run comment makes both dependency manifests content-addressed
+	// uniquely to this invocation. Without it the canonical bare six layer is
+	// shared with concurrently running package binaries, whose own cleanup may
+	// remove it between the v1 build and the existence assertions below.
+	manifest := "# " + appName + "\n"
 
 	// v1 manifest.
-	writeFile(t, dir, "requirements.txt", "six==1.16.0\n")
+	writeFile(t, dir, "requirements.txt", manifest+"six==1.16.0\n")
 	p1, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v1: %v", err)
@@ -336,12 +344,16 @@ events:
 	if !imageExistsInDaemon(cli, ctx, dep1) {
 		t.Fatalf("dependency image %s must exist after v1 build", dep1)
 	}
+	inspV1, err := cli.ImageInspect(ctx, dep1)
+	if err != nil {
+		t.Fatalf("inspect v1 dependency image: %v", err)
+	}
 
 	// v2 manifest: add a package. The app source and template are unchanged,
 	// so only the dependencies differ. idna is a single tiny wheel with no
 	// transitive dependencies, so the added package proves the invalidation
 	// without pulling the multi-wheel `requests` tree.
-	writeFile(t, dir, "requirements.txt", "six==1.16.0\nidna==3.10\n")
+	writeFile(t, dir, "requirements.txt", manifest+"six==1.16.0\nidna==3.10\n")
 	p2, err := m.Prepare(ctx, fn)
 	if err != nil {
 		t.Fatalf("prepare v2: %v", err)
@@ -360,5 +372,13 @@ events:
 	}
 	if !imageExistsInDaemon(cli, ctx, dep2) {
 		t.Errorf("new dependency image %s must exist after the manifest change", dep2)
+	}
+	inspV2, err := cli.ImageInspect(ctx, dep1)
+	if err != nil {
+		t.Fatalf("inspect v1 dependency image after v2: %v", err)
+	}
+	if inspV2.ID != inspV1.ID {
+		t.Errorf("v1 dependency image was mutated by the v2 build (before %s after %s)",
+			inspV1.ID, inspV2.ID)
 	}
 }

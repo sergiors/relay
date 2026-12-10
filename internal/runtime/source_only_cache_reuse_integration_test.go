@@ -593,8 +593,8 @@ events:
 	writePythonHandler("py V1-" + nonce)
 
 	expectations := sourceOnlyReuseExpectations{
-		managedTrace:   []string{"uv pip install --system --no-cache", "opentelemetry"},
-		managedHistory: []string{"uv pip install --system --no-cache", "opentelemetry"},
+		managedTrace:   []string{"uv pip install --system", "opentelemetry"},
+		managedHistory: []string{"uv pip install --system", "opentelemetry"},
 		sourceHistory:  []string{"--chown=10001:10001 . /app"},
 		postSourceHistory: [][]string{
 			{"COPY", "relay/bootstrap.py"},

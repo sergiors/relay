@@ -41,6 +41,12 @@ func zuvloopPlans(t *testing.T, spec plan.Spec, dir string, handlers []string) (
 	if err != nil {
 		t.Fatalf("plan enabled: %v", err)
 	}
+	// Production prepare always stamps the resolved target architecture, and
+	// the renderer requires it to scope cache mount ids.
+	off.TargetArch = arch
+	on.TargetArch = arch
+	off.CacheNamespace = "test-cache-namespace"
+	on.CacheNamespace = "test-cache-namespace"
 	return off, on
 }
 
@@ -236,7 +242,7 @@ func TestPythonZuvloopSourceMountedTagIdentity(t *testing.T) {
 		}
 		// The renderer emits the managed install verbatim as a RUN step, so the
 		// pinned spec (single-quoted) must appear on its own RUN line.
-		if want := "RUN uv pip install --system --no-cache 'zuvloop==0.0.17'"; !strings.Contains(onDockerfile, want) {
+		if want := "uv pip install --system 'zuvloop==0.0.17'"; !strings.Contains(onDockerfile, want) {
 			t.Errorf("enabled-mode source-mounted Dockerfile must run the managed zuvloop install %q:\n%s", want, onDockerfile)
 		}
 

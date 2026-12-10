@@ -61,12 +61,17 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 			fmt.Fprintf(&b, "COPY%s %s %s/\n", copyOwnerFlag, planFileRels[i], path.Dir(f.Path))
 		}
 	}
-	renderCommands := func(commands []string) {
+	renderCommands := func(commands []string, mounts []plan.CacheMount) error {
+		flags, err := renderCommandCacheMounts(p, mounts)
+		if err != nil {
+			return err
+		}
 		for _, cmd := range commands {
 			if cmd != "" {
-				fmt.Fprintf(&b, "RUN %s\n", cmd)
+				fmt.Fprintf(&b, "RUN%s %s\n", flags, cmd)
 			}
 		}
+		return nil
 	}
 
 	if copySource {
@@ -86,7 +91,9 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 			fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
 		}
 		renderPlanFileCopies(func(f plan.File) bool { return f.BeforeSource })
-		renderCommands(p.BeforeSourceInstall)
+		if err := renderCommands(p.BeforeSourceInstall, p.InstallCacheMounts); err != nil {
+			return "", err
+		}
 
 		dest := p.WorkDir
 		if dest == "" {
@@ -95,7 +102,9 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		fmt.Fprintf(&b, "COPY%s . %s\n", copyOwnerFlag, dest)
 
 		renderPlanFileCopies(func(f plan.File) bool { return !f.BeforeSource })
-		renderCommands(p.Install)
+		if err := renderCommands(p.Install, p.InstallCacheMounts); err != nil {
+			return "", err
+		}
 	} else {
 		// Historical order for a source-mounted image, which has nothing to
 		// separate. Phase markers do not reorder its files or commands, so its
@@ -104,8 +113,12 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		if err := renderRuntimeTools(&b, p); err != nil {
 			return "", err
 		}
-		renderCommands(p.BeforeSourceInstall)
-		renderCommands(p.Install)
+		if err := renderCommands(p.BeforeSourceInstall, p.InstallCacheMounts); err != nil {
+			return "", err
+		}
+		if err := renderCommands(p.Install, p.InstallCacheMounts); err != nil {
+			return "", err
+		}
 		if p.UserSetup != "" {
 			fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
 		}
@@ -116,6 +129,46 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 	}
 	if len(p.Entrypoint) > 0 {
 		fmt.Fprintf(&b, "ENTRYPOINT %s\n", quoteEntrypointJSON(p.Entrypoint))
+	}
+	return b.String(), nil
+}
+
+// renderCommandCacheMounts renders the deterministic RUN --mount flags shared by
+// every command in one install list. Each mount's id base gains the plan's
+// app-scoped cache namespace and its target architecture, so the same runtime and
+// package manager never share a cache across apps or architectures. The mounts
+// are performance-only: the flags are emitted on install command runs and nowhere
+// else, and they never participate in image identity or dependency fingerprints.
+func renderCommandCacheMounts(p plan.BuildPlan, mounts []plan.CacheMount) (string, error) {
+	if len(mounts) == 0 {
+		return "", nil
+	}
+	if p.CacheNamespace == "" {
+		return "", fmt.Errorf("cache mounts require a cache namespace")
+	}
+	if p.TargetArch == "" {
+		return "", fmt.Errorf("cache mounts require a target architecture")
+	}
+	seen := make(map[string]struct{}, len(mounts))
+	var b strings.Builder
+	for i, mount := range mounts {
+		if err := mount.Validate(); err != nil {
+			return "", fmt.Errorf("cache mount %d: %w", i, err)
+		}
+		if _, ok := seen[mount.Target]; ok {
+			return "", fmt.Errorf("cache mount %d: duplicate target %q", i, mount.Target)
+		}
+		seen[mount.Target] = struct{}{}
+		id := mount.ID
+		if p.CacheNamespace != "" {
+			id += "-" + p.CacheNamespace
+		}
+		id += "-" + p.TargetArch
+		if err := plan.ValidateCacheMountID(id); err != nil {
+			return "", fmt.Errorf("cache mount %d: %w", i, err)
+		}
+		fmt.Fprintf(&b, " --mount=type=cache,id=%s,target=%s,sharing=%s",
+			id, mount.Target, mount.Sharing)
 	}
 	return b.String(), nil
 }

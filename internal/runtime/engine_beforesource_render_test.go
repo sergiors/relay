@@ -60,6 +60,7 @@ func TestRenderPythonManagedInstallsRunBeforeBakedSource(t *testing.T) {
 				t.Fatalf("plan: %v", err)
 			}
 			p.TargetArch = arch
+			p.CacheNamespace = "test-cache-namespace"
 
 			df := mustRenderDockerfile(t, p)
 			setupIdx := strings.Index(df, "RUN groupadd")
@@ -70,7 +71,7 @@ func TestRenderPythonManagedInstallsRunBeforeBakedSource(t *testing.T) {
 				t.Fatalf("rendered dockerfile missing expected instructions:\n%s", df)
 			}
 
-			installIdxs := substringIndexes(df, "RUN uv pip install --system --no-cache")
+			installIdxs := substringIndexes(df, "uv pip install --system")
 			if len(installIdxs) != tc.wantInstalls {
 				t.Fatalf("managed install RUNs = %d, want %d:\n%s",
 					len(installIdxs), tc.wantInstalls, df)
@@ -79,6 +80,14 @@ func TestRenderPythonManagedInstallsRunBeforeBakedSource(t *testing.T) {
 				if toolIdx > idx || setupIdx > idx || idx > sourceIdx {
 					t.Errorf("expected tool (%d) < setup (%d) < managed install (%d) < source (%d):\n%s",
 						toolIdx, setupIdx, idx, sourceIdx, df)
+				}
+				// The managed install runs on the persistent uv cache mount,
+				// scoped to the plan's architecture.
+				line := lineAt(df, idx)
+				if !strings.Contains(line, "--mount=type=cache,id=") ||
+					!strings.Contains(line, "target=/root/.cache/uv,sharing=shared") ||
+					!strings.Contains(line, "-"+arch) {
+					t.Errorf("managed install RUN must carry the scoped uv cache mount:\n%s", line)
 				}
 			}
 			if sourceIdx > bootstrapIdx {
@@ -94,7 +103,7 @@ func TestRenderPythonManagedInstallsRunBeforeBakedSource(t *testing.T) {
 				t.Errorf("source-mounted render must omit the source COPY:\n%s", mounted)
 			}
 			mountedTool := strings.Index(mounted, "COPY --from=")
-			mountedInstall := substringIndexes(mounted, "RUN uv pip install --system --no-cache")
+			mountedInstall := substringIndexes(mounted, "uv pip install --system")
 			mountedSetup := strings.Index(mounted, "RUN groupadd")
 			if mountedTool < 0 || mountedSetup < 0 || len(mountedInstall) != tc.wantInstalls {
 				t.Fatalf("source-mounted render missing expected instructions:\n%s", mounted)
@@ -128,14 +137,15 @@ func TestRenderNodeSplitsPrivateInstallAndAPILinkAroundBakedSource(t *testing.T)
 		t.Fatalf("plan: %v", err)
 	}
 	p.TargetArch = arch
+	p.CacheNamespace = "test-cache-namespace"
 	df := mustRenderDockerfile(t, p)
 
 	setupIdx := strings.Index(df, "RUN addgroup")
 	otelFileIdx := strings.Index(df, "COPY --chown=10001:10001 relay/otel/package.json")
-	privateInstallIdx := strings.Index(df, "RUN pnpm install -C /relay/otel")
+	privateInstallIdx := strings.Index(df, "pnpm install -C /relay/otel")
 	sourceIdx := strings.Index(df, "COPY --chown=10001:10001 . /app")
 	bootstrapIdx := strings.Index(df, "COPY --chown=10001:10001 relay/bootstrap.mjs")
-	apiLinkIdx := strings.Index(df, "RUN mkdir -p /app/node_modules/@opentelemetry")
+	apiLinkIdx := strings.Index(df, "mkdir -p /app/node_modules/@opentelemetry")
 	if setupIdx < 0 || otelFileIdx < 0 || privateInstallIdx < 0 ||
 		sourceIdx < 0 || bootstrapIdx < 0 || apiLinkIdx < 0 {
 		t.Fatalf("rendered dockerfile missing expected instructions:\n%s", df)
@@ -181,12 +191,13 @@ func TestRenderNodeTypeScriptCompileRunsAfterBakedSource(t *testing.T) {
 		t.Fatalf("plan: %v", err)
 	}
 	p.TargetArch = arch
+	p.CacheNamespace = "test-cache-namespace"
 	df := mustRenderDockerfile(t, p)
 
 	sourceIdx := strings.Index(df, "COPY --chown=10001:10001 . /app")
-	apiLinkIdx := strings.Index(df, "RUN mkdir -p /app/node_modules/@opentelemetry")
+	apiLinkIdx := strings.Index(df, "mkdir -p /app/node_modules/@opentelemetry")
 	esbuildIdx := strings.Index(df, "pnpm add -C /tmp/relay-esbuild")
-	privateInstallIdx := strings.Index(df, "RUN pnpm install -C /relay/otel")
+	privateInstallIdx := strings.Index(df, "pnpm install -C /relay/otel")
 	if sourceIdx < 0 || apiLinkIdx < 0 || esbuildIdx < 0 || privateInstallIdx < 0 {
 		t.Fatalf("rendered dockerfile missing expected instructions:\n%s", df)
 	}
@@ -202,11 +213,12 @@ func TestRenderNodeTypeScriptCompileRunsAfterBakedSource(t *testing.T) {
 		t.Fatalf("mounted plan: %v", err)
 	}
 	mounted.TargetArch = arch
+	mounted.CacheNamespace = "test-cache-namespace"
 	mdf := mustRenderDockerfileWithSource(t, mounted, false)
 	if strings.Contains(mdf, "COPY --chown=10001:10001 . /app") {
 		t.Errorf("source-mounted render must omit the source COPY:\n%s", mdf)
 	}
-	combinedIdx := strings.Index(mdf, "RUN pnpm install -C /relay/otel")
+	combinedIdx := strings.Index(mdf, "pnpm install -C /relay/otel")
 	if combinedIdx < 0 {
 		t.Fatalf("source-mounted render missing the managed install RUN:\n%s", mdf)
 	}

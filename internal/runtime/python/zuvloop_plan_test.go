@@ -91,7 +91,7 @@ func TestPlanZuvloopEnabledWithHandlersSwitchesBootstrapAndInstall(t *testing.T)
 				}
 			}
 			// The install is the managed uv path with the EXACT pinned release.
-			if want := "uv pip install --system --no-cache 'zuvloop==0.0.17'"; zuvloopInstall != want {
+			if want := uvCacheEnv + " uv pip install --system 'zuvloop==0.0.17'"; zuvloopInstall != want {
 				t.Errorf("zuvloopInstall = %q, want the managed uv pin %q", zuvloopInstall, want)
 			}
 		})

@@ -8,6 +8,9 @@ package plan
 import (
 	"fmt"
 	"io/fs"
+	"path"
+	"strings"
+	"unicode"
 )
 
 type Engine string
@@ -61,6 +64,36 @@ type Spec struct {
 	// BaseImage (not from the app image) and still needs the tool to run its
 	// install. Empty when the runtime needs no external tool.
 	RuntimeTools []RuntimeTool
+	// CacheCompatibility is the runtime's package-manager build-cache identity:
+	// runtime version, package manager and its pinned version, and the base
+	// image's libc. It names the per-runtime part of a cache mount id so a uv
+	// cache, a pnpm cache, and a cache produced by a different runtime version
+	// can never be mixed. It is performance-only and never part of an image
+	// identity or a dependency fingerprint.
+	CacheCompatibility string
+	// CacheNamespace is the app-scoped build-cache namespace for this
+	// preparation, derived by the caller from the app name. The renderer appends
+	// it to every cache mount id, so one app's dependency and managed-install
+	// caches cannot be read or written by another app. It is performance-only
+	// and never part of an image identity or a dependency fingerprint.
+	CacheNamespace string
+}
+
+// CacheIDBase returns the app-independent BuildKit cache id base for a build
+// role (e.g. "deps" or "install"). The plan renderer appends the app cache
+// namespace and target architecture; the base itself must contain only runtime
+// identity so a changed runtime, package manager, or version never reuses an
+// incompatible cache. A spec without a compatibility identity falls back to its
+// runtime name.
+func (s Spec) CacheIDBase(role string) string {
+	compat := s.CacheCompatibility
+	if compat == "" {
+		compat = s.Name
+	}
+	if compat == "" {
+		compat = "runtime"
+	}
+	return "relay-" + compat + "-" + role
 }
 
 // File is a file the builder mirrors into the build context: Path is the
@@ -192,6 +225,82 @@ func (a *RuntimeArtifact) VariantForArch(arch string) (ArtifactVariant, bool) {
 	return ArtifactVariant{}, false
 }
 
+// CacheMount is one BuildKit cache mount a dependency or managed-install RUN
+// uses. The cache is a build-time performance optimization only: it never
+// changes the produced layer, so its contents and availability are deliberately
+// excluded from image identity and dependency fingerprints.
+type CacheMount struct {
+	// ID is the app-independent cache identity base (see Spec.CacheIDBase). The
+	// renderer appends the plan's CacheNamespace and TargetArch, so the resolved
+	// id is scoped to the app and architecture even though this base is shared.
+	ID string
+	// Target is the absolute in-container directory the cache is mounted at
+	// (e.g. "/root/.cache/uv"). It must be a clean absolute path.
+	Target string
+	// Sharing is BuildKit's sharing mode: "shared", "private", or "locked". A
+	// package manager whose cache is safe for concurrent use is shared; one with
+	// no lock-free format is locked.
+	Sharing string
+}
+
+// Validate rejects a cache mount whose data could break the rendered RUN flag or
+// silently mount an unintended path.
+func (c CacheMount) Validate() error {
+	if err := ValidateCacheMountID(c.ID); err != nil {
+		return err
+	}
+	if err := validateCacheMountTarget(c.Target); err != nil {
+		return err
+	}
+	switch c.Sharing {
+	case "shared", "private", "locked":
+	default:
+		return fmt.Errorf(
+			"cache mount %q: sharing %q must be shared, private, or locked", c.ID, c.Sharing,
+		)
+	}
+	return nil
+}
+
+// ValidateCacheMountID rejects an empty id or one containing bytes that could
+// terminate the Dockerfile RUN flag or its comma-separated options.
+func ValidateCacheMountID(id string) error {
+	if id == "" {
+		return fmt.Errorf("cache mount id is empty")
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.', c == '_', c == '-':
+		default:
+			return fmt.Errorf("cache mount id %q contains unsafe character %q", id, c)
+		}
+	}
+	return nil
+}
+
+// validateCacheMountTarget requires a clean absolute path whose bytes cannot
+// split the Dockerfile RUN or the comma-separated mount options.
+func validateCacheMountTarget(target string) error {
+	if target == "" {
+		return fmt.Errorf("cache mount target is empty")
+	}
+	if !path.IsAbs(target) || path.Clean(target) != target {
+		return fmt.Errorf("cache mount target %q must be an absolute clean path", target)
+	}
+	if target == "/" {
+		return fmt.Errorf("cache mount target %q must not be the container root", target)
+	}
+	if strings.IndexFunc(target, unicode.IsControl) >= 0 {
+		return fmt.Errorf("cache mount target %q must not contain control characters", target)
+	}
+	if strings.ContainsAny(target, " \t,\"'`\\") {
+		return fmt.Errorf("cache mount target %q contains unsafe characters", target)
+	}
+	return nil
+}
+
 // BuildPlan is how an app directory becomes an image. Engines answer "what
 // does this runtime need?" by producing a plan; the Docker builder answers "how
 // do I build the image?" by rendering it into a single generic Dockerfile.
@@ -209,6 +318,11 @@ type Deps struct {
 	// payload; e.g. /app). It must equal the app image's WorkDir so a
 	// FROM of the dependency image inherits everything in place.
 	Dir string
+	// CacheMounts are the BuildKit cache mounts the Install command uses. They
+	// are performance-only: the dependency fingerprint and the produced layer do
+	// not depend on them, so a missing or empty cache reuses the same image
+	// identity.
+	CacheMounts []CacheMount
 }
 
 // IsZero reports whether no dependency layer is declared. Files is the driving
@@ -222,11 +336,17 @@ func (d Deps) IsZero() bool {
 // because Deps contains slices, which Go cannot compare with ==; tests and
 // callers use it instead.
 func (d Deps) Equal(o Deps) bool {
-	if d.Install != o.Install || d.Dir != o.Dir || len(d.Files) != len(o.Files) {
+	if d.Install != o.Install || d.Dir != o.Dir ||
+		len(d.Files) != len(o.Files) || len(d.CacheMounts) != len(o.CacheMounts) {
 		return false
 	}
 	for i := range d.Files {
 		if d.Files[i] != o.Files[i] {
+			return false
+		}
+	}
+	for i := range d.CacheMounts {
+		if d.CacheMounts[i] != o.CacheMounts[i] {
 			return false
 		}
 	}
@@ -247,10 +367,11 @@ type BuildPlan struct {
 	// synthetic plans keep their historical root-owned content).
 	CopyOwner string
 	// TargetArch is the GOARCH the image is built for (e.g. "amd64", "arm64").
-	// It selects a RuntimeTool's artifact variant and is passed to the Docker
-	// build as the target platform, so an arch-specific tool and the image it is
-	// baked into can never disagree. Empty only for plans that carry no artifact
-	// tool (the renderer needs it only to resolve one).
+	// It selects a RuntimeTool's artifact variant, scopes cache mount ids, and is
+	// passed to the Docker build as the target platform, so an arch-specific tool,
+	// cache, and the image it is baked into can never disagree. Empty is allowed
+	// only for plans that carry neither an artifact tool nor cache mounts (the
+	// renderer needs it only to resolve an artifact or scope a cache).
 	TargetArch string
 	// Files are additional files for the builder to write (the bootstrap, an
 	// injected package.json, etc.).
@@ -261,6 +382,16 @@ type BuildPlan struct {
 	// and the app image's Dockerfile builds FROM that dependency image
 	// instead of BaseImage. Zero value = no dependency layer.
 	Deps Deps
+	// CacheNamespace is the app-scoped build-cache namespace set on the plan's
+	// value copy by the caller. The renderer appends it to every cache mount id,
+	// so an app's caches are stable across revisions but isolated from another
+	// app's. It is performance-only: no image identity or dependency fingerprint
+	// includes it. Empty leaves cache ids without an app scope.
+	CacheNamespace string
+	// InstallCacheMounts are the BuildKit cache mounts applied to the app
+	// image's BeforeSourceInstall and Install command runs (the managed runtime
+	// installs). Like Deps.CacheMounts they never affect image identity.
+	InstallCacheMounts []CacheMount
 	// Install are shell commands run inside the image at build time after the
 	// baked app source (if any) is copied. With the dependency install moved
 	// into Deps, engines that have no dependency stage leave this empty; it

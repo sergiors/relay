@@ -2,12 +2,16 @@
 
 // Node dependency integration tests for the pnpm-only install path: the pinned
 // pnpm CLI is present even with no dependencies, a committed
-// pnpm-lock.yaml installs the dependency tree frozen, and a missing or
-// unsupported lock fails Prepare with an actionable error (no npm fallback).
+// pnpm-lock.yaml installs the dependency tree frozen, a missing or
+// unsupported lock fails Prepare with an actionable error (no npm fallback),
+// and a description-only manifest edit rotates the dependency layer so the
+// frozen install runs again.
 package runtime_test
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
@@ -184,4 +188,125 @@ func TestIntegrationNodeRejectsPackageLock(t *testing.T) {
 	if !strings.Contains(err.Error(), "package-lock.json") {
 		t.Errorf("error = %v, want it to name package-lock.json", err)
 	}
+}
+
+// depTagSetHasRepo reports whether a dep-tag snapshot names the given bare
+// repository: RepoTags are "repo:tag" while Prepared.Dependency is the bare
+// repo, so the tag suffix is cut before comparing.
+func depTagSetHasRepo(set map[string]bool, repo string) bool {
+	for tag := range set {
+		if name, _, _ := strings.Cut(tag, ":"); name == repo {
+			return true
+		}
+	}
+	return false
+}
+
+// TestIntegrationNodePnpmManifestEditForcesDependencyReinstall measures the
+// incremental Node dependency install path: a first Prepare builds the frozen
+// picocolors lock into a fresh dependency image, then a description-only
+// package.json edit — identical dependency set, byte-identical pnpm-lock.yaml —
+// advances both the source fingerprint and the dependency fingerprint, so a
+// rotated relay-dep-* layer must run the pnpm install again. A per-run unique
+// description keeps both dependency refs disjoint from every shared
+// relay-dep-* fixture in the daemon, so neither Prepare can be satisfied by an
+// already-present image. Per-Prepare elapsed durations are logged for
+// baseline/after comparison; no wall-clock threshold is asserted.
+func TestIntegrationNodePnpmManifestEditForcesDependencyReinstall(t *testing.T) {
+	cli := testutil.RequireDocker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	runID := rand.Uint32()
+	appName := fmt.Sprintf("pnpm-incr-%08x", runID)
+	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-"+appName+":"))
+
+	beforeFirst := depTagSet(ctx, cli)
+
+	fn := newPnpmNodeApp(t, appName, map[string]string{
+		"package.json": fmt.Sprintf(
+			`{"type":"module","description":"pnpm-incr-%08x baseline","dependencies":{"picocolors":"^1.0.0"}}`,
+			runID,
+		),
+		"pnpm-lock.yaml": nodePnpmLockPicocolors,
+	})
+	m, _ := newCoordinatedManager(t)
+
+	prepareStart := time.Now()
+	first, err := m.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare baseline: %v", err)
+	}
+	t.Logf("Prepare #1 baseline (frozen picocolors lock) elapsed: %s",
+		time.Since(prepareStart))
+
+	if !strings.HasPrefix(first.Dependency, depRepoPrefix) {
+		t.Fatalf("dependency = %q, want a relay-dep-* layer", first.Dependency)
+	}
+	if depTagSetHasRepo(beforeFirst, first.Dependency) {
+		t.Fatalf(
+			"unique dependency content collided with existing image %q; the baseline install would be skipped",
+			first.Dependency,
+		)
+	}
+	if !imageExistsInDaemon(cli, ctx, first.Dependency) {
+		t.Fatalf("baseline dependency image %q was not built", first.Dependency)
+	}
+	firstImg, err := cli.ImageInspect(ctx, first.Image)
+	if err != nil {
+		t.Fatalf("inspect baseline image: %v", err)
+	}
+	assertBuiltPlatform(t, firstImg.Os, firstImg.Architecture)
+
+	writeFile(t, fn.Dir, "package.json", fmt.Sprintf(
+		`{"type":"module","description":"pnpm-incr-%08x after-edit","dependencies":{"picocolors":"^1.0.0"}}`,
+		runID,
+	))
+
+	beforeSecond := depTagSet(ctx, cli)
+
+	prepareStart = time.Now()
+	second, err := m.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare after description-only edit: %v", err)
+	}
+	t.Logf("Prepare #2 after description-only package.json edit elapsed: %s",
+		time.Since(prepareStart))
+
+	if second.Fingerprint == first.Fingerprint {
+		t.Fatal("a package.json edit must advance the source fingerprint")
+	}
+	if second.Dependency == first.Dependency {
+		t.Fatalf(
+			"dependency ref must rotate on a manifest edit: both %q",
+			first.Dependency,
+		)
+	}
+	if depTagSetHasRepo(beforeSecond, second.Dependency) {
+		t.Fatalf(
+			"rotated dependency ref %q pre-existed; the dependency install would not run again",
+			second.Dependency,
+		)
+	}
+	if !imageExistsInDaemon(cli, ctx, second.Dependency) {
+		t.Fatalf("rotated dependency image %q was not built", second.Dependency)
+	}
+	if second.Image == first.Image {
+		t.Fatalf(
+			"source fingerprint advanced but the app image ref did not rotate: %q",
+			first.Image,
+		)
+	}
+	secondImg, err := cli.ImageInspect(ctx, second.Image)
+	if err != nil {
+		t.Fatalf("inspect rebuilt image: %v", err)
+	}
+	assertBuiltPlatform(t, secondImg.Os, secondImg.Architecture)
+
+	if err := m.Execute(ctx, second, "handler.run",
+		[]byte(`{"status":"COMPLETED","event_id":"99"}`), nil,
+	); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 99")
 }

@@ -1346,3 +1346,278 @@ func TestCaptureSourceSnapshotHonorsSelection(t *testing.T) {
 		t.Errorf("applicable .gitignore must be staged so the policy travels: %v", err)
 	}
 }
+
+// cacheMountTestPlan returns the shared synthetic plan for the cache-mount
+// render tests: one source-independent install, one post-source install, and
+// two cache mounts with distinct targets so flag order is observable.
+func cacheMountTestPlan() plan.BuildPlan {
+	return plan.BuildPlan{
+		BaseImage: "python:3.14-slim",
+		WorkDir:   "/app",
+		CopyOwner: "10001:10001",
+		Files: []plan.File{
+			{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)},
+		},
+		BeforeSourceInstall: []string{"uv pip install --system 'opentelemetry-api>=1.16,<2'"},
+		Install:             []string{"second install step"},
+		InstallCacheMounts: []plan.CacheMount{
+			{ID: "relay-fake-install", Target: "/root/.cache/uv", Sharing: "shared"},
+			{ID: "relay-fake-extra", Target: "/var/cache/extra", Sharing: "locked"},
+		},
+		TargetArch:     "arm64",
+		CacheNamespace: "ns-a1b2c3d4e5f60718",
+		UserSetup:      pythonUserSetup,
+		User:           "10001:10001",
+		Entrypoint:     []string{"python", "/relay/bootstrap.py"},
+	}
+}
+
+// TestRenderCacheMountScopeOrderAndSyntax pins the renderer's cache-mount
+// contract on a synthetic plan: every install command RUN carries each declared
+// mount in declaration order as `RUN --mount=type=cache,id=<base>-<namespace>-<arch>,...`,
+// no non-install instruction carries a cache mount, ids are scoped by BOTH the
+// cache namespace and the target architecture (the same base under another
+// namespace or arch renders a different id), and rendering is deterministic.
+func TestRenderCacheMountScopeOrderAndSyntax(t *testing.T) {
+	p := cacheMountTestPlan()
+	df := mustRenderDockerfile(t, p)
+
+	flags := " --mount=type=cache,id=relay-fake-install-" + p.CacheNamespace +
+		"-arm64,target=/root/.cache/uv,sharing=shared" +
+		" --mount=type=cache,id=relay-fake-extra-" + p.CacheNamespace +
+		"-arm64,target=/var/cache/extra,sharing=locked"
+	for _, cmd := range []string{
+		"RUN" + flags + " uv pip install --system 'opentelemetry-api>=1.16,<2'",
+		"RUN" + flags + " second install step",
+	} {
+		if !strings.Contains(df, cmd) {
+			t.Errorf("rendered dockerfile missing exact install RUN %q:\n%s", cmd, df)
+		}
+	}
+	// Mounts belong only to install RUNs, never to COPY, USER setup, or USER.
+	for _, line := range strings.Split(df, "\n") {
+		if strings.Contains(line, "--mount=type=cache") &&
+			!strings.HasPrefix(line, "RUN"+flags) {
+			t.Errorf("cache mount flag outside an install RUN: %q\n%s", line, df)
+		}
+	}
+	if n := strings.Count(df, "--mount=type=cache"); n != 4 {
+		t.Errorf("cache mount flags = %d, want 2 mounts x 2 install RUNs:\n%s", n, df)
+	}
+
+	// A different namespace or architecture must scope every id differently.
+	other := p
+	other.CacheNamespace = "ns-0000000000000000"
+	other.TargetArch = "amd64"
+	dfOther := mustRenderDockerfile(t, other)
+	if !strings.Contains(dfOther, "relay-fake-install-ns-0000000000000000-amd64") ||
+		strings.Contains(dfOther, "relay-fake-install-"+p.CacheNamespace) {
+		t.Errorf("cache ids must be scoped by namespace AND arch:\n%s", dfOther)
+	}
+	bare := p
+	bare.CacheNamespace = ""
+	if _, err := renderDockerfile(bare); err == nil || !strings.Contains(err.Error(), "cache namespace") {
+		t.Errorf("empty namespace error = %v, want missing cache namespace error", err)
+	}
+
+	// The render is a pure function of the plan: identical bytes every time,
+	// and the source-mounted shape carries the same scoped flags.
+	if again := mustRenderDockerfile(t, p); again != df {
+		t.Errorf("render not deterministic:\n--- first ---\n%s\n--- second ---\n%s", df, again)
+	}
+	mounted := mustRenderDockerfileWithSource(t, p, false)
+	if !strings.Contains(mounted, "RUN"+flags+" uv pip install --system") {
+		t.Errorf("source-mounted render must keep the scoped mount flags:\n%s", mounted)
+	}
+}
+
+func TestRenderCacheMountsRequireNamespace(t *testing.T) {
+	p := cacheMountTestPlan()
+	p.CacheNamespace = ""
+	if _, err := renderDockerfile(p); err == nil || !strings.Contains(err.Error(), "cache namespace") {
+		t.Fatalf("renderDockerfile error = %v, want missing cache namespace error", err)
+	}
+}
+
+// TestRenderCacheMountValidation pins the renderer's fail-closed behavior: a
+// plan whose cache mounts cannot be rendered safely is rejected with an
+// explicit error instead of emitting a broken or wrongly-scoped RUN flag.
+func TestRenderCacheMountValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*plan.BuildPlan)
+		wantErr string
+	}{
+		{
+			name: "no target architecture",
+			mutate: func(p *plan.BuildPlan) {
+				p.TargetArch = ""
+			},
+			wantErr: "cache mounts require a target architecture",
+		},
+		{
+			name: "no cache namespace",
+			mutate: func(p *plan.BuildPlan) {
+				p.CacheNamespace = ""
+			},
+			wantErr: "cache mounts require a cache namespace",
+		},
+		{
+			name: "duplicate mount target",
+			mutate: func(p *plan.BuildPlan) {
+				p.InstallCacheMounts[1].Target = p.InstallCacheMounts[0].Target
+			},
+			wantErr: "duplicate target",
+		},
+		{
+			name: "invalid sharing mode",
+			mutate: func(p *plan.BuildPlan) {
+				p.InstallCacheMounts[0].Sharing = "sometimes"
+			},
+			wantErr: "must be shared, private, or locked",
+		},
+		{
+			name: "unsafe cache namespace bytes",
+			mutate: func(p *plan.BuildPlan) {
+				p.CacheNamespace = "ns,evil"
+			},
+			wantErr: "unsafe character",
+		},
+		{
+			name: "unsafe mount id",
+			mutate: func(p *plan.BuildPlan) {
+				p.InstallCacheMounts[0].ID = "relay fake"
+			},
+			wantErr: "unsafe character",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := cacheMountTestPlan()
+			tc.mutate(&p)
+			_, err := renderDockerfile(p)
+			if err == nil {
+				t.Fatalf("render succeeded, want an error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestDependencyIdentityExcludesCacheMetadata pins the identity boundary:
+// cache mount metadata (mounts, namespace) never enters the dependency
+// fingerprint, the dependency image ref derived from it, or the bootstrap
+// label hash — cache population is performance-only — while a changed install
+// command or manifest byte still invalidates the dependency identity.
+func TestDependencyIdentityExcludesCacheMetadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "requirements.txt"),
+		[]byte("six==1.16.0\n"), 0o644); err != nil {
+		t.Fatalf("write requirements: %v", err)
+	}
+	spec := pythonSpec()
+	deps := pythonRequirementsDeps()
+
+	baseline, err := DependencyFingerprint("arm64", "linux", spec, dir, deps)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+
+	cachedDeps := deps
+	cachedDeps.CacheMounts = []plan.CacheMount{{
+		ID: spec.CacheIDBase("deps"), Target: "/root/.cache/uv", Sharing: "shared",
+	}}
+	scopedSpec := spec
+	scopedSpec.CacheNamespace = "ns-a1b2c3d4e5f60718"
+	for name, tc := range map[string]struct {
+		spec plan.Spec
+		deps plan.Deps
+	}{
+		"cache mounts only":    {spec, cachedDeps},
+		"cache namespace only": {scopedSpec, deps},
+		"mounts and namespace": {scopedSpec, cachedDeps},
+	} {
+		fp, err := DependencyFingerprint("arm64", "linux", tc.spec, dir, tc.deps)
+		if err != nil {
+			t.Fatalf("%s: fingerprint: %v", name, err)
+		}
+		if fp != baseline {
+			t.Errorf("%s changed the dependency fingerprint (%s != %s); "+
+				"cache metadata must be excluded", name, fp, baseline)
+		}
+	}
+	// The dependency image ref is a pure function of the fingerprint: recomputing
+	// identical inputs yields the same fingerprint and therefore the same ref.
+	recomputed, err := DependencyFingerprint("arm64", "linux", spec, dir, deps)
+	if err != nil {
+		t.Fatalf("recompute fingerprint: %v", err)
+	}
+	if recomputed != baseline || depImageRef(recomputed) != depImageRef(baseline) {
+		t.Errorf("dependency image ref is not a pure function of the fingerprint (%s != %s)",
+			depImageRef(recomputed), depImageRef(baseline))
+	}
+
+	// The install command and manifest bytes remain identity inputs: a flag
+	// change rotates the ref once, and a manifest edit rotates it again.
+	changedInstall := deps
+	changedInstall.Install = deps.Install + " --extra-flag"
+	fpInstall, err := DependencyFingerprint("arm64", "linux", spec, dir, changedInstall)
+	if err != nil {
+		t.Fatalf("fingerprint changed install: %v", err)
+	}
+	if fpInstall == baseline {
+		t.Error("a changed install command must change the dependency fingerprint")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "requirements.txt"),
+		[]byte("six==1.16.0\n# edit\n"), 0o644); err != nil {
+		t.Fatalf("edit requirements: %v", err)
+	}
+	fpManifest, err := DependencyFingerprint("arm64", "linux", spec, dir, deps)
+	if err != nil {
+		t.Fatalf("fingerprint edited manifest: %v", err)
+	}
+	if fpManifest == baseline {
+		t.Error("a manifest edit must change the dependency fingerprint")
+	}
+	if depImageRef(fpManifest) == depImageRef(baseline) {
+		t.Error("a manifest edit must rotate the dependency image ref")
+	}
+
+	// The bootstrap label hash covers install commands but not cache mount
+	// metadata, so mounting never forces an app-image rebuild by itself.
+	basePlan := plan.BuildPlan{
+		Files:               []plan.File{{Path: "/relay/bootstrap.py", Content: []byte("x")}},
+		BeforeSourceInstall: []string{"uv pip install --system 'opentelemetry-api>=1.16,<2'"},
+		Install:             []string{"post step"},
+		CopyOwner:           "10001:10001",
+		Entrypoint:          []string{"python", "/relay/bootstrap.py"},
+	}
+	baseHash, err := bootstrapHash(basePlan, "arm64")
+	if err != nil {
+		t.Fatalf("bootstrapHash: %v", err)
+	}
+	cachedPlan := basePlan
+	cachedPlan.CacheNamespace = "ns-a1b2c3d4e5f60718"
+	cachedPlan.InstallCacheMounts = []plan.CacheMount{
+		{ID: "relay-fake-install", Target: "/root/.cache/uv", Sharing: "shared"},
+	}
+	cachedHash, err := bootstrapHash(cachedPlan, "arm64")
+	if err != nil {
+		t.Fatalf("bootstrapHash cached: %v", err)
+	}
+	if cachedHash != baseHash {
+		t.Errorf("cache metadata changed the bootstrap hash (%s != %s); "+
+			"it must be excluded from image identity", cachedHash, baseHash)
+	}
+	changedPlan := basePlan
+	changedPlan.Install = []string{"post step --changed"}
+	changedHash, err := bootstrapHash(changedPlan, "arm64")
+	if err != nil {
+		t.Fatalf("bootstrapHash changed install: %v", err)
+	}
+	if changedHash == baseHash {
+		t.Error("a changed install command must change the bootstrap hash")
+	}
+}

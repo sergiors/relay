@@ -166,11 +166,34 @@ func TestPlanWithRequirements(t *testing.T) {
 			}
 			want := plan.Deps{
 				Files:   []string{"requirements.txt"},
-				Install: "uv pip install --system --no-cache -r requirements.txt",
+				Install: "UV_CACHE_DIR=/root/.cache/uv UV_LINK_MODE=copy uv pip install --system -r requirements.txt",
 				Dir:     "/app",
+				CacheMounts: []plan.CacheMount{{
+					ID:      spec.CacheIDBase("deps"),
+					Target:  "/root/.cache/uv",
+					Sharing: "shared",
+				}},
 			}
 			if !p.Deps.Equal(want) {
 				t.Errorf("deps = %+v, want %+v", p.Deps, want)
+			}
+			// The persistent uv cache replaces --no-cache: wheels resolve into
+			// the mount, UV_LINK_MODE=copy keeps installs mount-safe, and the
+			// app image's managed installs get their own role-distinct mount.
+			if strings.Contains(p.Deps.Install, "--no-cache") {
+				t.Errorf("deps install %q must use the cache mount, not --no-cache", p.Deps.Install)
+			}
+			wantPlanMount := []plan.CacheMount{{
+				ID:      spec.CacheIDBase("install"),
+				Target:  "/root/.cache/uv",
+				Sharing: "shared",
+			}}
+			if len(p.InstallCacheMounts) != 1 || p.InstallCacheMounts[0] != wantPlanMount[0] {
+				t.Errorf("InstallCacheMounts = %+v, want %+v", p.InstallCacheMounts, wantPlanMount)
+			}
+			if p.InstallCacheMounts[0].ID == p.Deps.CacheMounts[0].ID {
+				t.Errorf("dep and managed-install cache ids must be role-distinct, both %q",
+					p.InstallCacheMounts[0].ID)
 			}
 		})
 	}
@@ -190,8 +213,13 @@ func TestPlanRequirementsBesideUnrelatedPyproject(t *testing.T) {
 	}
 	want := plan.Deps{
 		Files:   []string{"requirements.txt"},
-		Install: "uv pip install --system --no-cache -r requirements.txt",
+		Install: "UV_CACHE_DIR=/root/.cache/uv UV_LINK_MODE=copy uv pip install --system -r requirements.txt",
 		Dir:     "/app",
+		CacheMounts: []plan.CacheMount{{
+			ID:      testSpecs[0].CacheIDBase("deps"),
+			Target:  "/root/.cache/uv",
+			Sharing: "shared",
+		}},
 	}
 	if !p.Deps.Equal(want) {
 		t.Errorf("deps = %+v, want the requirements path %+v", p.Deps, want)
@@ -217,9 +245,18 @@ func TestPlanNativeUvProject(t *testing.T) {
 		Files:   []string{"pyproject.toml", "uv.lock"},
 		Install: nativeInstall,
 		Dir:     "/app",
+		CacheMounts: []plan.CacheMount{{
+			ID:      testSpecs[0].CacheIDBase("deps"),
+			Target:  "/root/.cache/uv",
+			Sharing: "shared",
+		}},
 	}
 	if !p.Deps.Equal(want) {
 		t.Errorf("deps = %+v, want the native uv path %+v", p.Deps, want)
+	}
+	// Both uv invocations run against the persistent cache (no --no-cache).
+	if strings.Contains(p.Deps.Install, "--no-cache") {
+		t.Errorf("native install must use the cache mount, not --no-cache: %q", p.Deps.Install)
 	}
 	for _, banned := range []string{" -r requirements.txt", "pip install --no-cache-dir"} {
 		if strings.Contains(p.Deps.Install, banned) {
@@ -333,8 +370,11 @@ func TestPlanInstallsManagedOtelAPI(t *testing.T) {
 		t.Fatalf("BeforeSourceInstall = %v, want exactly the managed OTel API install", p.BeforeSourceInstall)
 	}
 	cmd := p.BeforeSourceInstall[0]
-	if !strings.HasPrefix(cmd, "uv pip install --system") {
-		t.Errorf("managed install must use uv --system, got %q", cmd)
+	if !strings.HasPrefix(cmd, uvCacheEnv+" uv pip install --system") {
+		t.Errorf("managed install must use uv --system on the persistent cache, got %q", cmd)
+	}
+	if strings.Contains(cmd, "--no-cache") {
+		t.Errorf("managed install must use the cache mount, not --no-cache: %q", cmd)
 	}
 	if !strings.Contains(cmd, "opentelemetry-api") {
 		t.Errorf("managed install must install the OpenTelemetry API, got %q", cmd)

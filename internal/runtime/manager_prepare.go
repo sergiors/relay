@@ -532,6 +532,12 @@ func (m *Manager) prepare(
 	if runtimeSelection.pinned() {
 		buildSpec.BaseImage = runtimeSelection.baseImage()
 	}
+	// The build-cache namespace is app-scoped and stable across revisions, so an
+	// app's dependency and managed-install caches are isolated from every other
+	// app's. It is performance-only: no image identity or dependency fingerprint
+	// hashes it. It is carried on the spec so the synthetic dependency plan
+	// builder in buildDependencyImage can use the same value.
+	buildSpec.CacheNamespace = cacheNamespace(fn.Name)
 
 	// sourceHostPath is the path the Docker daemon must be given for the live
 	// source bind. Under the bundled Compose layout Relay runs in a container
@@ -584,6 +590,7 @@ func (m *Manager) prepare(
 	// (see the bootstrap hash and the renderer, which both resolve the tools)
 	// rather than baking a wrong-architecture tool.
 	planResult.TargetArch = arch
+	planResult.CacheNamespace = buildSpec.CacheNamespace
 
 	// mountTarget is the in-container path the live source is mounted at. An
 	// engine may place it OUTSIDE the workdir when dependencies or generated
@@ -670,7 +677,7 @@ func (m *Manager) prepare(
 	imageFingerprint := imageIdentityWithSelection(fp, runtimeSelection, depRef)
 	switch {
 	case mountSource:
-		rendered, rerr := renderDockerfileWithSource(planResult, false)
+		rendered, rerr := renderSourceMountIdentityDockerfile(planResult)
 		if rerr != nil {
 			return nil, fmt.Errorf("app %q: render dockerfile: %w", fn.Name, rerr)
 		}
@@ -682,7 +689,9 @@ func (m *Manager) prepare(
 		// the real source identity while making the two builds distinct images.
 		// The pin fold is applied to the mode hash so a pinned zuvloop image also
 		// changes identity with the selected digest.
-		imageFingerprint = imageIdentityWithSelection(zuvloopImageFingerprint(fp), runtimeSelection, depRef)
+		imageFingerprint = imageIdentityWithSelection(
+			zuvloopImageFingerprint(fp), runtimeSelection, depRef,
+		)
 	}
 	image := ImageRef(fn.Name, imageFingerprint)
 
@@ -873,7 +882,8 @@ func (m *Manager) prepare(
 			return nil, fmt.Errorf("app %q: dependency %s: %w", fn.Name, depRef, err)
 		}
 		depRef, err = m.ensureDependencyImage(
-			ctx, fn, buildSpec, planResult.Deps, depSnap, depFingerprint, depRef, runtimeSelection,
+			ctx, fn, buildSpec, planResult.Deps, depSnap, depFingerprint, depRef,
+			runtimeSelection,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("app %q: %w", fn.Name, err)

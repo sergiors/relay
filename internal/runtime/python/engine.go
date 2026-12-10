@@ -141,6 +141,13 @@ const (
 	// the locked requirements to before installing them. Relay owns the name;
 	// the install command removes it again.
 	exportedRequirements = "/tmp/uv-requirements.txt"
+	// uvCacheDir is the persistent BuildKit cache mount target for uv. The
+	// install RUNs mount a cache here instead of committing it to an image layer,
+	// so a rebuild reuses resolved wheels and metadata. UV_LINK_MODE=copy makes
+	// uv copy files out of the cache instead of hardlinking across the mount
+	// filesystem (which differs from the layered site-packages filesystem).
+	uvCacheDir = "/root/.cache/uv"
+	uvCacheEnv = "UV_CACHE_DIR=" + uvCacheDir + " UV_LINK_MODE=copy"
 )
 
 // Managed OpenTelemetry packages installed into every Python runtime image (see
@@ -178,13 +185,14 @@ const zuvloopVersion = "0.0.17"
 // image's FROM-inheritance unchanged.
 const (
 	// requirementsInstall installs a plain requirements.txt with uv's pip
-	// interface. --no-cache keeps the layer small.
-	requirementsInstall = "uv pip install --system --no-cache -r " + requirementsFile
+	// interface. The persistent cache mount keeps resolved wheels across builds
+	// without committing the cache to the image layer.
+	requirementsInstall = uvCacheEnv + " uv pip install --system -r " + requirementsFile
 
 	// otelAPIInstall installs only the OpenTelemetry API. It runs in EVERY
 	// Python app image, preserving the long-standing per-invocation trace-context
 	// propagation floor for both invocation and service images.
-	otelAPIInstall = "uv pip install --system --no-cache '" + otelAPIFloor + "'"
+	otelAPIInstall = uvCacheEnv + " uv pip install --system '" + otelAPIFloor + "'"
 
 	// otelInstall installs the full managed OpenTelemetry set (API, SDK, and
 	// both OTLP exporters) for an image that actually serves event/schedule
@@ -198,7 +206,7 @@ const (
 	// they never enter the content-addressed dependency fingerprint; being build
 	// Install commands, they are covered by the relay.bootstrap label, so images
 	// pick them up on the next reconcile.
-	otelInstall = "uv pip install --system --no-cache '" + otelAPIFloor + "' '" +
+	otelInstall = uvCacheEnv + " uv pip install --system '" + otelAPIFloor + "' '" +
 		otelSDKFloor + "' '" + otelGRPCExporterFloor + "' '" + otelHTTPExporterFloor + "'"
 
 	// zuvloopPackage is the exact package spec installed for PYTHON_ZUVLOOP,
@@ -209,7 +217,7 @@ const (
 	// install. The spec is single-quoted like otelInstall (the pin is exact,
 	// but the quoting keeps the managed-install form consistent).
 	zuvloopPackage = "zuvloop==" + zuvloopVersion
-	zuvloopInstall = "uv pip install --system --no-cache '" + zuvloopPackage + "'"
+	zuvloopInstall = uvCacheEnv + " uv pip install --system '" + zuvloopPackage + "'"
 
 	// nativeInstall exports the locked dependency set from the native uv project
 	// and installs it, without re-resolving: `--locked` asserts the committed
@@ -218,9 +226,10 @@ const (
 	// (Relay only installs the project's dependencies into the base layer; the
 	// app's own source is copied by the app image). The export goes to
 	// a file (not a pipe) and is chained with && so an export failure aborts the
-	// build instead of silently installing an empty set.
-	nativeInstall = "uv export --locked --no-dev --no-emit-project -o " + exportedRequirements +
-		" && uv pip install --system --no-cache -r " + exportedRequirements +
+	// build instead of silently installing an empty set. Both uv invocations use
+	// the same persistent cache mount.
+	nativeInstall = uvCacheEnv + " uv export --locked --no-dev --no-emit-project -o " + exportedRequirements +
+		" && " + uvCacheEnv + " uv pip install --system -r " + exportedRequirements +
 		" && rm -f " + exportedRequirements
 )
 
@@ -293,7 +302,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	}
 	files = append(files, metadata)
 
-	deps, err := dependencyPlan(fnDir)
+	deps, err := dependencyPlan(spec, fnDir)
 	if err != nil {
 		return plan.BuildPlan{}, err
 	}
@@ -332,6 +341,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 		CopyOwner:           userID,
 		Files:               files,
 		Deps:                deps,
+		InstallCacheMounts:  uvCacheMounts(spec, "install"),
 		BeforeSourceInstall: install,
 		RuntimeTools:        spec.RuntimeTools,
 		UserSetup:           userSetup,
@@ -341,11 +351,23 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	}, nil
 }
 
+// uvCacheMounts returns the persistent uv cache mount for one build role. The
+// dependency layer and the app image's managed installs use distinct id bases so
+// an app's dependency cache is never mixed with Relay-managed install caches;
+// uv's cache is safe for concurrent use, so both share it.
+func uvCacheMounts(spec plan.Spec, role string) []plan.CacheMount {
+	return []plan.CacheMount{{
+		ID:      spec.CacheIDBase(role),
+		Target:  uvCacheDir,
+		Sharing: "shared",
+	}}
+}
+
 // dependencyPlan resolves fnDir's dependency manifests into a Deps value (zero
 // when the app declares none) or a detection error. It is split out so the
 // detection rules above are readable in one place and unit-testable without a
 // plan.Spec.
-func dependencyPlan(fnDir string) (plan.Deps, error) {
+func dependencyPlan(spec plan.Spec, fnDir string) (plan.Deps, error) {
 	hasLock, err := fileExists(fnDir, uvLockFile)
 	if err != nil {
 		return plan.Deps{}, err
@@ -364,9 +386,10 @@ func dependencyPlan(fnDir string) (plan.Deps, error) {
 		// A native uv project: both files are listed so a change to either the
 		// declared dependencies or the resolved lock re-fingerprints the layer.
 		return plan.Deps{
-			Files:   []string{pyprojectFile, uvLockFile},
-			Install: nativeInstall,
-			Dir:     workDir,
+			Files:       []string{pyprojectFile, uvLockFile},
+			Install:     nativeInstall,
+			Dir:         workDir,
+			CacheMounts: uvCacheMounts(spec, "deps"),
 		}, nil
 	case hasLock:
 		return plan.Deps{}, fmt.Errorf(
@@ -378,9 +401,10 @@ func dependencyPlan(fnDir string) (plan.Deps, error) {
 		// pyproject.toml (e.g. tool configuration), which is left to the
 		// app's source.
 		return plan.Deps{
-			Files:   []string{requirementsFile},
-			Install: requirementsInstall,
-			Dir:     workDir,
+			Files:       []string{requirementsFile},
+			Install:     requirementsInstall,
+			Dir:         workDir,
+			CacheMounts: uvCacheMounts(spec, "deps"),
 		}, nil
 	case hasPyproject:
 		return plan.Deps{}, fmt.Errorf(

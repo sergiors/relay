@@ -13,6 +13,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
+
+	"relay/internal/runtime/plan"
 )
 
 // SourceMount describes a read-only bind mount of an app's live source tree into
@@ -115,6 +117,11 @@ func sourceMountImageFingerprint(runtimeName, dependency, dockerfile string) str
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func renderSourceMountIdentityDockerfile(p plan.BuildPlan) (string, error) {
+	p.InstallCacheMounts = nil
+	return renderDockerfileWithSource(p, false)
 }
 
 // setSourceMount records the live source mount for an app. It is published by a

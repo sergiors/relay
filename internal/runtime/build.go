@@ -129,11 +129,17 @@ func buildDependencyImage(
 		BaseImage:  spec.BaseImage,
 		WorkDir:    deps.Dir,
 		TargetArch: targetArch,
+		// The app cache namespace scopes the install cache to the app whose
+		// dependency layer is being built. It is performance-only and is
+		// deliberately absent from the dependency fingerprint, so the
+		// content-addressed tag stays shared across apps with identical deps.
+		CacheNamespace: spec.CacheNamespace,
 		// The dependency base is built FROM the raw runtime base, not the app
 		// image, so it must materialize the runtime's tools itself; the app image
 		// inherits them through FROM.
-		RuntimeTools: spec.RuntimeTools,
-		Install:      []string{deps.Install},
+		RuntimeTools:       spec.RuntimeTools,
+		Install:            []string{deps.Install},
+		InstallCacheMounts: deps.CacheMounts,
 	}
 	if depPlan.Install[0] == "" {
 		return fmt.Errorf("dependency %s: empty install command", depRef)

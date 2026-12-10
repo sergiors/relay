@@ -199,18 +199,31 @@ func TestPlanWithPnpmLock(t *testing.T) {
 				t.Fatalf("plan: %v", err)
 			}
 			requireOTelInstall(t, p)
-			want := plan.Deps{Files: []string{"package.json", "pnpm-lock.yaml"}, Install: pnpmInstall, Dir: "/app"}
+			want := plan.Deps{
+				Files:   []string{"package.json", "pnpm-lock.yaml"},
+				Install: pnpmInstall,
+				Dir:     "/app",
+				CacheMounts: []plan.CacheMount{{
+					ID:      spec.CacheIDBase("deps"),
+					Target:  pnpmStoreDir,
+					Sharing: "locked",
+				}},
+			}
 			if !p.Deps.Equal(want) {
 				t.Errorf("deps = %+v, want %+v", p.Deps, want)
 			}
 			// The dependency image invokes the standalone pnpm binary directly
 			// (materialized by the runtime artifact tool), frozen and
 			// production-only, with dependency lifecycle scripts re-enabled.
+			// The store lives on the locked cache mount, so node_modules entries
+			// are real copies out of it rather than hardlinks into it.
 			for _, want := range []string{
 				pnpmBin + " install",
 				"--prod",
 				"--frozen-lockfile",
 				"--config.dangerouslyAllowAllBuilds=true",
+				"--store-dir " + pnpmStoreDir,
+				"--package-import-method=copy",
 			} {
 				if !strings.Contains(p.Deps.Install, want) {
 					t.Errorf("install = %q, want %q", p.Deps.Install, want)
@@ -733,7 +746,8 @@ func TestPlanJSHandlersNoBuild(t *testing.T) {
 // TestPlanTSHandlerBuilds pins the TypeScript build command: one RUN that installs
 // the pinned esbuild with pnpm, bundles the .ts source to a sibling .mjs with the
 // managed Node major as --target, keeps packages external, and removes the
-// tooling and the pnpm store in the same layer.
+// tooling in the same layer. The pnpm store stays on the persistent cache mount,
+// so it is imported by copy and never deleted here.
 func TestPlanTSHandlerBuilds(t *testing.T) {
 	dir := t.TempDir()
 	writeSource(t, dir, "src/order.ts", "export function handler(e, context) {}\n")
@@ -757,11 +771,17 @@ func TestPlanTSHandlerBuilds(t *testing.T) {
 		"--target=node24",
 		"--packages=external",
 		"--log-level=warning",
-		"rm -rf /tmp/relay-esbuild /tmp/relay-pnpm-store",
+		"--package-import-method=copy",
+		"rm -rf /tmp/relay-esbuild",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("Install command missing %q:\n%s", want, cmd)
 		}
+	}
+	// The store lives on the persistent cache mount: deleting it would wipe the
+	// very cache the mount persists across builds.
+	if strings.Contains(cmd, "rm -rf /tmp/relay-pnpm-store") {
+		t.Errorf("Install command must not delete the cached pnpm store:\n%s", cmd)
 	}
 	// The esbuild tooling must be installed with pnpm, never npm.
 	if strings.Contains(cmd, "npm install") || strings.Contains(cmd, "npm ci") {
@@ -995,16 +1015,20 @@ func TestPlanSourceMountedPersistsEsbuildAndMountsSource(t *testing.T) {
 		"pnpm add -C /relay/esbuild",
 		"esbuild@" + esbuildVersion,
 		"--store-dir /tmp/relay-pnpm-store",
+		"--package-import-method=copy",
 		"--allow-build=esbuild",
-		"rm -rf /tmp/relay-pnpm-store",
 	} {
 		if !strings.Contains(esb, want) {
 			t.Errorf("persistent esbuild install missing %q:\n%s", want, esb)
 		}
 	}
-	// The persistent prefix must NOT be removed (the runtime needs the tool).
+	// The persistent prefix must NOT be removed (the runtime needs the tool),
+	// and the pnpm store stays on the cache mount outside the image layer.
 	if strings.Contains(esb, "rm -rf /relay/esbuild") {
 		t.Errorf("persistent esbuild must survive the build:\n%s", esb)
+	}
+	if strings.Contains(esb, "rm -rf /tmp/relay-pnpm-store") {
+		t.Errorf("persistent esbuild install must not delete the cached pnpm store:\n%s", esb)
 	}
 	// The tooling must be installed with pnpm, never npm.
 	if strings.Contains(esb, "npm install") {
@@ -1364,7 +1388,7 @@ func TestPlanShellQuoteNestedJSAndTSUnchanged(t *testing.T) {
 		"--outfile=/app/src/deep/order.mjs",
 		"pnpm add -C /tmp/relay-esbuild",
 		"--store-dir /tmp/relay-pnpm-store",
-		"rm -rf /tmp/relay-esbuild /tmp/relay-pnpm-store",
+		"rm -rf /tmp/relay-esbuild",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("command missing unchanged %q:\n%s", want, cmd)

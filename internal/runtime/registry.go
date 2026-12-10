@@ -9,11 +9,16 @@ import (
 	"relay/internal/runtime/plan"
 )
 
+// UvVersion is the pinned uv release Relay copies into every Python image. It
+// is also part of the package-manager cache compatibility identity, so a uv
+// upgrade starts with a fresh cache instead of reusing one in an older format.
+const UvVersion = "0.12.17"
+
 // UvImageTag is the pinned official uv distroless image tag Relay takes the uv
 // binary from. It is a package constant (and a test asserts it) so the version
 // is explicit, deterministic, and upgrades are a one-line change — never a
 // floating "latest".
-const UvImageTag = "ghcr.io/astral-sh/uv:0.12.17"
+const UvImageTag = "ghcr.io/astral-sh/uv:" + UvVersion
 
 // uvTool is the external tool the Python runtime requires: the pinned uv binary.
 // The distroless uv image contains only the binaries, so a single copy of /uv
@@ -95,15 +100,19 @@ var specs = map[string]plan.Spec{
 		Engine:       plan.EnginePython,
 		BaseImage:    "python:3.14-slim",
 		RuntimeTools: []plan.RuntimeTool{uvTool},
+		// A uv cache is only reusable by the same Python runtime on the same
+		// libc; the Debian slim base supplies glibc.
+		CacheCompatibility: "uv-" + UvVersion + "-python3.14-glibc",
 		// Python installs dependencies in system site-packages, outside /app,
 		// so mounting live source at /app does not hide runtime dependencies.
 		MountableSource: true,
 	},
 	"python3.15": {
-		Name:         "python3.15",
-		Engine:       plan.EnginePython,
-		BaseImage:    "python:3.15-slim",
-		RuntimeTools: []plan.RuntimeTool{uvTool},
+		Name:               "python3.15",
+		Engine:             plan.EnginePython,
+		BaseImage:          "python:3.15-slim",
+		RuntimeTools:       []plan.RuntimeTool{uvTool},
+		CacheCompatibility: "uv-" + UvVersion + "-python3.15-glibc",
 		// See python3.14: dependencies live outside the mounted source.
 		MountableSource: true,
 	},
@@ -112,18 +121,21 @@ var specs = map[string]plan.Spec{
 		Engine:    plan.EngineNode,
 		BaseImage: "node:24-alpine",
 		// Node installs dependencies with the pinned standalone pnpm binary
-		// (see pnpmTool).
-		RuntimeTools: []plan.RuntimeTool{pnpmTool},
+		// (see pnpmTool). The musl artifact and the Alpine base fix the cache's
+		// libc compatibility.
+		RuntimeTools:       []plan.RuntimeTool{pnpmTool},
+		CacheCompatibility: "pnpm-" + PnpmVersion + "-nodejs24.x-musl",
 		// Node keeps dependencies under /app, so live source is mounted at
 		// /app/src to keep /app/node_modules available.
 		MountableSource: true,
 	},
 	"nodejs26.x": {
-		Name:            "nodejs26.x",
-		Engine:          plan.EngineNode,
-		BaseImage:       "node:26-alpine",
-		RuntimeTools:    []plan.RuntimeTool{pnpmTool},
-		MountableSource: true,
+		Name:               "nodejs26.x",
+		Engine:             plan.EngineNode,
+		BaseImage:          "node:26-alpine",
+		RuntimeTools:       []plan.RuntimeTool{pnpmTool},
+		CacheCompatibility: "pnpm-" + PnpmVersion + "-nodejs26.x-musl",
+		MountableSource:    true,
 	},
 }
 

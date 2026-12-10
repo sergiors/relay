@@ -174,6 +174,10 @@ export function run() {
 	}
 	baselinePlan.BaseImage = prepared.Dependency
 	baselinePlan.TargetArch = arch
+	// The baseline reuses the engine's cache mounts, which the renderer only
+	// emits with an app-scoped namespace; use the same namespace production
+	// derives so the baseline differs from the optimized image only in ownership.
+	baselinePlan.CacheNamespace = cacheNamespace(appName)
 	baselinePlan.RuntimeTools = nil
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(
@@ -390,6 +394,10 @@ def run(event, context):
 	}
 	baselinePlan.BaseImage = prepared.Dependency
 	baselinePlan.TargetArch = arch
+	// The baseline reuses the engine's cache mounts, which the renderer only
+	// emits with an app-scoped namespace; use the same namespace production
+	// derives so the baseline differs from the optimized image only in ownership.
+	baselinePlan.CacheNamespace = cacheNamespace(appName)
 	baselinePlan.RuntimeTools = nil
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(

@@ -17,6 +17,9 @@ func TestDepsIsZero(t *testing.T) {
 		{"zero value", Deps{}, true},
 		{"install only", Deps{Install: "pip install", Dir: "/app"}, true},
 		{"files present", Deps{Files: []string{"requirements.txt"}}, false},
+		{"mounts without files", Deps{
+			CacheMounts: []CacheMount{{ID: "relay-x-deps", Target: "/root/.cache/uv", Sharing: "shared"}},
+		}, true},
 		{"full", Deps{Files: []string{"package.json"}, Install: "pnpm install --prod --frozen-lockfile", Dir: "/app"}, false},
 	}
 	for _, tc := range cases {
@@ -29,8 +32,8 @@ func TestDepsIsZero(t *testing.T) {
 }
 
 // TestDepsEqualSymmetryAndFieldSensitivity verifies Equal is symmetric and that
-// each distinct field (Install, Dir, file name, file order) makes two Deps
-// unequal, while identical values compare equal.
+// each distinct field (Install, Dir, file name, file order, cache mounts) makes
+// two Deps unequal, while identical values compare equal.
 func TestDepsEqualSymmetryAndFieldSensitivity(t *testing.T) {
 	base := Deps{Files: []string{"package.json", "pnpm-lock.yaml"}, Install: "pnpm install --prod --frozen-lockfile", Dir: "/app"}
 
@@ -55,6 +58,16 @@ func TestDepsEqualSymmetryAndFieldSensitivity(t *testing.T) {
 		{"file reordered", Deps{Files: []string{"pnpm-lock.yaml", "package.json"},
 			Install: "pnpm install --prod --frozen-lockfile", Dir: "/app"}},
 		{"file count differs", Deps{Files: []string{"package.json"}, Install: "pnpm install --prod --frozen-lockfile", Dir: "/app"}},
+		{"cache mount added", func() Deps {
+			o := base
+			o.CacheMounts = []CacheMount{{ID: "relay-x-deps", Target: "/root/.cache/uv", Sharing: "shared"}}
+			return o
+		}()},
+		{"cache mount sharing differs", func() Deps {
+			o := base
+			o.CacheMounts = []CacheMount{{ID: "relay-x-deps", Target: "/root/.cache/uv", Sharing: "locked"}}
+			return o
+		}()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -75,6 +75,41 @@ func TestSourceMountImageFingerprint(t *testing.T) {
 	}
 }
 
+func TestSourceMountImageIdentityExcludesCacheMountMetadata(t *testing.T) {
+	p := plan.BuildPlan{
+		BaseImage: "python:3.14-slim",
+		WorkDir:   "/app",
+		Install:   []string{"pip install example==1"},
+		InstallCacheMounts: []plan.CacheMount{
+			{ID: "python", Target: "/root/.cache/pip", Sharing: "shared"},
+		},
+		TargetArch:     "arm64",
+		CacheNamespace: "app-one",
+	}
+	render := func(p plan.BuildPlan) string {
+		t.Helper()
+		dockerfile, err := renderSourceMountIdentityDockerfile(p)
+		if err != nil {
+			t.Fatalf("render source-mount identity Dockerfile: %v", err)
+		}
+		return dockerfile
+	}
+	base := sourceMountImageFingerprint("python3.14", "", render(p))
+
+	p.CacheNamespace = "app-two"
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
+		t.Fatal("cache namespace change changed source-mount image identity")
+	}
+	p.InstallCacheMounts[0].ID = "different-cache"
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
+		t.Fatal("cache mount ID change changed source-mount image identity")
+	}
+	p.Install[0] = "pip install example==2"
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got == base {
+		t.Fatal("install command change did not change source-mount image identity")
+	}
+}
+
 // TestBindMountsReadOnly pins that a source mount is one read-only bind, and
 // that a nil/zero mount yields no Docker mount at all (the exact pre-HOT_RELOAD
 // shape).
