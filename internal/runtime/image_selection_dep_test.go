@@ -114,8 +114,8 @@ func TestPrepareGitignoredManifestChangeRotatesUnpinnedAppImage(t *testing.T) {
 	if appBuild1.tag != p1.Image {
 		t.Fatalf("first app build tagged %q, want the prepared image %q", appBuild1.tag, p1.Image)
 	}
-	if want := "FROM " + depV1 + "\n"; !strings.HasPrefix(appBuild1.dockerfile(t), want) {
-		t.Fatalf("first app Dockerfile = %q, want FROM %q", appBuild1.dockerfile(t), want)
+	if want := depV1; dockerfileWorkloadFrom(t, appBuild1.dockerfile(t)) != want {
+		t.Fatalf("first app Dockerfile = %q, want workload FROM %q", appBuild1.dockerfile(t), want)
 	}
 	if p1.Fingerprint != fp {
 		t.Fatalf("first fingerprint = %q, want the source identity %q", p1.Fingerprint, fp)
@@ -164,8 +164,8 @@ func TestPrepareGitignoredManifestChangeRotatesUnpinnedAppImage(t *testing.T) {
 	if appBuild2.tag != p2.Image {
 		t.Fatalf("second app build tagged %q, want the rotated image %q", appBuild2.tag, p2.Image)
 	}
-	if want := "FROM " + depV2 + "\n"; !strings.HasPrefix(appBuild2.dockerfile(t), want) {
-		t.Fatalf("second app Dockerfile = %q, want FROM the new dependency %q", appBuild2.dockerfile(t), want)
+	if want := depV2; dockerfileWorkloadFrom(t, appBuild2.dockerfile(t)) != want {
+		t.Fatalf("second app Dockerfile = %q, want workload FROM %q", appBuild2.dockerfile(t), want)
 	}
 	if got := appBuild2.labels[labelDependency]; got != depV2 {
 		t.Fatalf("second app build relay.dependency = %q, want %q", got, depV2)
@@ -173,8 +173,8 @@ func TestPrepareGitignoredManifestChangeRotatesUnpinnedAppImage(t *testing.T) {
 	// The scenario stays unpinned throughout: both dependency builds are FROM
 	// the historical runtime base, never a pinned ref@digest.
 	for which, b := range map[string]capturedBuild{"first": depBuild1, "second": depBuild2} {
-		if want := "FROM python:3.14-slim\n"; !strings.HasPrefix(b.dockerfile(t), want) {
-			t.Fatalf("%s dependency Dockerfile = %q, want the unpinned base FROM %q", which, b.dockerfile(t), want)
+		if got := dockerfileWorkloadFrom(t, b.dockerfile(t)); got != "python:3.14-slim" {
+			t.Fatalf("%s dependency Dockerfile = %q, want the unpinned workload FROM python:3.14-slim", which, b.dockerfile(t))
 		}
 	}
 }

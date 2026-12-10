@@ -248,7 +248,7 @@ func TestPrepareSourceMountReusesImageAcrossSourceOnlyChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	boot := mustBootstrapHash(t, builtPlan)
+	boot := preparedBootstrapHash(t, builtPlan)
 
 	builds := 0
 	cli := newBuildPathScriptedDockerClient(t,
@@ -808,7 +808,7 @@ func TestPrepareSourceMountSourceOnlyChangeDoesNotBuildDependency(t *testing.T) 
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	present := fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`, labelBootstrap, mustBootstrapHash(t, builtPlan))
+	present := fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`, labelBootstrap, preparedBootstrapHash(t, builtPlan))
 
 	var second buildCounts
 	cli2 := newBuildPathScriptedDockerClient(t,

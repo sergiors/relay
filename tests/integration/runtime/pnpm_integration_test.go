@@ -93,7 +93,9 @@ events:
 		t.Errorf("a function with no deps must have no dependency layer, got %q", p.Dependency)
 	}
 
-	out, err := runImageCommand(ctx, t, p.Image, []string{"sh", "-c", "test -x /usr/local/bin/pnpm && pnpm --version"})
+	out, err := runImageCommand(ctx, t, p.Image, []string{
+		"sh", "-c", "test -x /usr/local/bin/pnpm && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && pnpm --version",
+	})
 	if err != nil {
 		t.Fatalf("run pnpm --version: %v", err)
 	}
@@ -145,6 +147,18 @@ func TestIntegrationNodePnpmInstallsDependencyAndExecutes(t *testing.T) {
 		t.Fatalf("execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 42")
+
+	// The dependency image materializes pnpm in its toolchain stage; the app
+	// image inherits the finished binary via FROM and exposes it directly.
+	pnpmOut, err := runImageCommand(ctx, t, prepared.Image, []string{
+		"sh", "-c", "test -x /usr/local/bin/pnpm && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && pnpm --version",
+	})
+	if err != nil {
+		t.Fatalf("probe inherited pnpm: %v", err)
+	}
+	if !strings.Contains(pnpmOut, PnpmVersion) {
+		t.Errorf("inherited pnpm output = %q, want the pinned pnpm %s", pnpmOut, PnpmVersion)
+	}
 }
 
 // TestIntegrationNodeMissingPnpmLockFailsPrepare pins the actionable

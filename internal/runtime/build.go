@@ -138,6 +138,7 @@ func buildDependencyImage(
 		// image, so it must materialize the runtime's tools itself; the app image
 		// inherits them through FROM.
 		RuntimeTools:       spec.RuntimeTools,
+		ToolchainStage:     len(spec.RuntimeTools) > 0,
 		Install:            []string{deps.Install},
 		InstallCacheMounts: deps.CacheMounts,
 	}

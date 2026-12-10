@@ -13,6 +13,8 @@ import (
 // renderDockerfile is the only Dockerfile renderer, shared by every engine; an
 // engine expresses its needs as plan data rather than generating a Dockerfile.
 // The app source is copied into WorkDir (the historical baked-source image).
+// A plan with ToolchainStage emits the runtime tools in a leading
+// content-addressed stage and copies the finished binaries into this image.
 func renderDockerfile(p plan.BuildPlan) (string, error) {
 	return renderDockerfileWithSource(p, true)
 }
@@ -44,6 +46,22 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 	}
 
 	var b strings.Builder
+
+	// A toolchain plan emits the tools in a leading, content-addressed stage
+	// and copies the finished tools into the image below. The stage is defined
+	// before the image's own FROM so its cache is shared by every plan with the
+	// same base, architecture, and tools; it is not part of the workload image
+	// (only each tool's final bytes are copied).
+	toolchainStage, err := toolchainStageName(p)
+	if err != nil {
+		return "", err
+	}
+	if toolchainStage != "" {
+		fmt.Fprintf(&b, "FROM %s AS %s\n", p.BaseImage, toolchainStage)
+		if err := renderRuntimeTools(&b, p); err != nil {
+			return "", err
+		}
+	}
 
 	fmt.Fprintf(&b, "FROM %s\n", p.BaseImage)
 	if p.WorkDir != "" {
@@ -84,7 +102,7 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		// Source-independent work runs first so a source-only edit leaves these
 		// layers cached. UserSetup only provisions the runtime identity and
 		// must not read copied app content (see plan.BuildPlan.UserSetup).
-		if err := renderRuntimeTools(&b, p); err != nil {
+		if err := renderImageRuntimeTools(&b, p, toolchainStage); err != nil {
 			return "", err
 		}
 		if p.UserSetup != "" {
@@ -110,7 +128,7 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		// separate. Phase markers do not reorder its files or commands, so its
 		// rendered identity is unchanged.
 		renderPlanFileCopies(func(plan.File) bool { return true })
-		if err := renderRuntimeTools(&b, p); err != nil {
+		if err := renderImageRuntimeTools(&b, p, toolchainStage); err != nil {
 			return "", err
 		}
 		if err := renderCommands(p.BeforeSourceInstall, p.InstallCacheMounts); err != nil {
@@ -229,6 +247,47 @@ func numericID(s string) bool {
 	return true
 }
 
+// validateRuntimeToolDestination requires the absolute, control-free path the
+// renderer writes into a COPY or RUN. Plan data is registry-declared; the check
+// is defense-in-depth so a future tool cannot terminate the instruction or
+// install outside the image.
+func validateRuntimeToolDestination(destination string) error {
+	if destination == "" || !strings.HasPrefix(destination, "/") {
+		return fmt.Errorf("runtime tool destination %q must be an absolute path", destination)
+	}
+	if strings.IndexFunc(destination, unicode.IsControl) >= 0 {
+		return fmt.Errorf(
+			"runtime tool destination %q must not contain control characters",
+			destination,
+		)
+	}
+	return nil
+}
+
+// renderImageRuntimeTools writes the tool materialization in the workload image.
+// A toolchain plan copies each finished tool out of its content-addressed stage;
+// a legacy plan materializes the tool directly, exactly as before. The COPY from
+// the stage is root-owned by default, matching the historical tool layers.
+func renderImageRuntimeTools(
+	b *strings.Builder,
+	p plan.BuildPlan,
+	stage string,
+) error {
+	if stage == "" {
+		return renderRuntimeTools(b, p)
+	}
+	for i, tool := range p.RuntimeTools {
+		if err := tool.ValidateForm(); err != nil {
+			return fmt.Errorf("runtime tool %d: %w", i, err)
+		}
+		if err := validateRuntimeToolDestination(tool.Destination); err != nil {
+			return fmt.Errorf("runtime tool %d: %w", i, err)
+		}
+		fmt.Fprintf(b, "COPY --from=%s %s %s\n", stage, tool.Destination, tool.Destination)
+	}
+	return nil
+}
+
 // renderRuntimeTools writes the Dockerfile instructions for every runtime tool,
 // in plan order. An image-copy tool becomes a COPY --from; an artifact tool
 // becomes one fail-closed RUN. An artifact with no variant for the target
@@ -266,19 +325,8 @@ func renderRuntimeTools(b *strings.Builder, p plan.BuildPlan) error {
 		if err := validateArtifactVariant(variant); err != nil {
 			return fmt.Errorf("runtime tool %q: %w", tool.Destination, err)
 		}
-		if tool.Destination == "" || !strings.HasPrefix(tool.Destination, "/") {
-			return fmt.Errorf(
-				"runtime tool: artifact destination %q must be an absolute path",
-				tool.Destination,
-			)
-		}
-		// The destination is emitted into the heredoc body; a control character
-		// such as a newline could terminate the heredoc or split the RUN.
-		if strings.IndexFunc(tool.Destination, unicode.IsControl) >= 0 {
-			return fmt.Errorf(
-				"runtime tool: artifact destination %q must not contain control characters",
-				tool.Destination,
-			)
+		if err := validateRuntimeToolDestination(tool.Destination); err != nil {
+			return fmt.Errorf("runtime tool %q: %w", tool.Destination, err)
 		}
 		b.WriteString(renderArtifactTool(i, tool.Destination, variant))
 	}

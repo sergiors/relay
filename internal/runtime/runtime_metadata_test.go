@@ -33,8 +33,8 @@ func TestBootstrapHashCoversRuntimeMetadataFile(t *testing.T) {
 		}
 		return p
 	}
-	unpinned := mustBootstrapHash(t, planFor("node:24-alpine"))
-	pinned := mustBootstrapHash(t, planFor("node:24-alpine@sha256:"+strings.Repeat("a", 64)))
+	unpinned := preparedBootstrapHash(t, planFor("node:24-alpine"))
+	pinned := preparedBootstrapHash(t, planFor("node:24-alpine@sha256:"+strings.Repeat("a", 64)))
 	if unpinned == pinned {
 		t.Error("a runtime metadata content change (pin) must change the relay.bootstrap label hash")
 	}
@@ -244,7 +244,7 @@ func hotReloadBootstrapHash(t *testing.T, dir, digest string) string {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	return mustBootstrapHash(t, p)
+	return preparedBootstrapHash(t, p)
 }
 
 // prepareAndStage prepares the app on a fresh pinned-or-unpinned manager and
@@ -282,15 +282,24 @@ func prepareAndStage(t *testing.T, fn app.App, digest string) (string, []byte) {
 		stagedFileBytes(t, contextTar, "relay/runtime-metadata.json")
 }
 
-// dockerfileFromLine returns the rendered Dockerfile's first FROM base.
+// dockerfileFromLine returns the rendered Dockerfile's workload FROM base: the
+// last FROM stage, ignoring a leading toolchain stage.
 func dockerfileFromLine(t *testing.T, dockerfile string) string {
 	t.Helper()
+	from := ""
 	for _, line := range strings.Split(dockerfile, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "FROM ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
+		if !strings.HasPrefix(line, "FROM ") {
+			continue
 		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			t.Fatalf("malformed FROM instruction %q", line)
+		}
+		from = fields[1]
 	}
-	t.Fatalf("Dockerfile carries no FROM instruction:\n%s", dockerfile)
-	return ""
+	if from == "" {
+		t.Fatalf("Dockerfile carries no FROM instruction:\n%s", dockerfile)
+	}
+	return from
 }

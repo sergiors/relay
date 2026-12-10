@@ -160,6 +160,16 @@ func mustBootstrapHash(t *testing.T, p plan.BuildPlan) string {
 	return h
 }
 
+// preparedBootstrapHash returns the label hash the Manager computes for an
+// engine plan: stamp the resolved target architecture and toolchain-stage
+// representation exactly as Manager.prepare does before hashing.
+func preparedBootstrapHash(t *testing.T, p plan.BuildPlan) string {
+	t.Helper()
+	p.TargetArch = arch
+	p.ToolchainStage = len(p.RuntimeTools) > 0
+	return mustBootstrapHash(t, p)
+}
+
 // TestBootstrapHashArtifactUnsupportedArch pins that an artifact runtime tool
 // with no variant for the target architecture is an error, never a hash of an
 // unresolved tool: an unsupported target must fail rather than produce an image

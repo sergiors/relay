@@ -121,11 +121,7 @@ func bootstrapForTest(t *testing.T, fn app.App) string {
 	if err != nil {
 		t.Fatalf("plan: %v", err)
 	}
-	h, err := bootstrapHash(p, arch)
-	if err != nil {
-		t.Fatalf("bootstrap hash: %v", err)
-	}
-	return h
+	return preparedBootstrapHash(t, p)
 }
 
 // imageInspectJSON renders a minimal ImageInspect response whose Config.Labels

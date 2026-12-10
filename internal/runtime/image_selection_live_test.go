@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
-	"strings"
 	"sync"
 	"testing"
 
@@ -250,7 +249,7 @@ func TestPrepareCapturesOneRuntimeSelectionAcrossRefresh(t *testing.T) {
 	if got := m.RuntimeImageSelectionIdentity("nodejs24.x"); got != "node:24-alpine@"+pinnedDigestB {
 		t.Fatalf("manager selection after refresh = %q, want digest B", got)
 	}
-	if len(builds) != 1 || !strings.HasPrefix(builds[0].dockerfile(t), "FROM node:24-alpine@"+pinnedDigestA+"\n") {
+	if len(builds) != 1 || dockerfileWorkloadFrom(t, builds[0].dockerfile(t)) != "node:24-alpine@"+pinnedDigestA {
 		t.Fatalf("build did not use its captured digest A: %+v", builds)
 	}
 }

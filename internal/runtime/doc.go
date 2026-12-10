@@ -198,10 +198,16 @@
 //     external tools the runtime requires via plan.Spec.RuntimeTools (the
 //     pinned uv binary for Python and the pinned pnpm standalone binary for
 //     Node, the latter acquired as a checksum-pinned per-architecture remote
-//     archive); the
-//     renderer materializes each tool (a COPY --from for an image copy, or a
-//     download/verify/extract RUN for a remote archive) and the dependency
-//     image inherits the tool. The dependency images
+//     archive). A toolchain-stage plan materializes those tools once in a
+//     leading stage named by their content address (base reference,
+//     architecture, and resolved tools), then copies the finished binaries into
+//     the workload image. Every app and dependency build with the same inputs
+//     therefore shares the same cached stage, while the workload image still
+//     exposes uv/pnpm and the stage itself carries no plan files, managed
+//     installs, user setup, or entrypoint. A legacy plan without the stage keeps
+//     the per-image materialization (a COPY --from for an image copy, or a
+//     download/verify/extract RUN for a remote archive). The dependency image
+//     inherits the tool for an app built FROM it. The dependency images
 //     and their content-addressed
 //     `relay-dep-*` references live entirely here. An UNPINNED dependency
 //     fingerprint keys on the base image TAG, not its digest (a documented

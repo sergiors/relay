@@ -397,6 +397,53 @@ func (b capturedBuild) dockerfile(t *testing.T) string {
 	return string(stagedFileBytes(t, b.tar, "Dockerfile"))
 }
 
+// dockerfileWorkloadFrom returns the base reference of the LAST FROM stage: the
+// workload image. A toolchain plan prefixes one or more intermediate stages, so
+// the first FROM is not necessarily the image under test.
+func dockerfileWorkloadFrom(t *testing.T, dockerfile string) string {
+	t.Helper()
+	ref := ""
+	for _, line := range strings.Split(dockerfile, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "FROM ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			t.Fatalf("malformed FROM instruction %q", line)
+		}
+		ref = fields[1]
+	}
+	if ref == "" {
+		t.Fatalf("Dockerfile carries no FROM instruction:\n%s", dockerfile)
+	}
+	return ref
+}
+
+// assertDockerfileWorkloadFrom pins the workload image's FROM base while
+// ignoring a leading toolchain stage.
+func assertDockerfileWorkloadFrom(t *testing.T, dockerfile, want string) {
+	t.Helper()
+	if got := dockerfileWorkloadFrom(t, dockerfile); got != want {
+		t.Fatalf("workload FROM = %q, want %q\nDockerfile:\n%s", got, want, dockerfile)
+	}
+}
+
+// assertTwoStageToolchain pins a tool-bearing Dockerfile's two-stage shape: a
+// leading content-addressed toolchain stage over baseRef, then exactly the
+// workload image's own FROM. Workload-FROM checks alone cannot observe whether
+// the manager or the dependency builder materialized the stage at all.
+func assertTwoStageToolchain(t *testing.T, dockerfile, baseRef string) {
+	t.Helper()
+	first, _, _ := strings.Cut(dockerfile, "\n")
+	if want := "FROM " + baseRef + " AS " + toolchainStagePrefix; !strings.HasPrefix(first, want) {
+		t.Fatalf("leading stage = %q, want it to start with %q\nDockerfile:\n%s", first, want, dockerfile)
+	}
+	if got := strings.Count(dockerfile, "FROM "); got != 2 {
+		t.Fatalf("FROM instructions = %d, want the toolchain stage and the workload image:\n%s", got, dockerfile)
+	}
+}
+
 // newBuildCaptureScripts scripts a daemon whose images are all absent and whose
 // builds all succeed, recording every build in call order.
 // imageInspectRef extracts the image ref from a daemon ImageInspect path
@@ -609,10 +656,12 @@ func TestPreparePinnedBakedAppBuildsFromSelectionRef(t *testing.T) {
 			b := builds[0]
 
 			// The Dockerfile is FROM the selected ref@digest, or the historical
-			// tag when unpinned.
-			if df := b.dockerfile(t); !strings.HasPrefix(df, sc.wantFrom) {
-				t.Fatalf("Dockerfile = %q, want it to start with %q", df, sc.wantFrom)
-			}
+			// tag when unpinned. The workload stage is the final FROM; a
+			// tool-bearing prepare must lead with its toolchain stage.
+			wantBase := strings.TrimSuffix(strings.TrimPrefix(sc.wantFrom, "FROM "), "\n")
+			df := b.dockerfile(t)
+			assertDockerfileWorkloadFrom(t, df, wantBase)
+			assertTwoStageToolchain(t, df, wantBase)
 			// The explicit target platform remains on every build.
 			if want := targetPlatformLabel(); b.platform() != want {
 				t.Fatalf("build platform param = %q, want the explicit target %q", b.platform(), want)
@@ -707,14 +756,18 @@ func TestPreparePinnedDependencyBuildFromSelectionRef(t *testing.T) {
 	if want := pinnedRef; depBuild.tag != want {
 		t.Fatalf("dependency build tag = %q, want the content-addressed %q", depBuild.tag, want)
 	}
-	if want := "FROM python:3.14-slim@" + pinnedDigestA + "\n"; !strings.HasPrefix(depBuild.dockerfile(t), want) {
-		t.Fatalf("dependency Dockerfile = %q, want FROM %q", depBuild.dockerfile(t), want)
+	depDF := depBuild.dockerfile(t)
+	if want := "python:3.14-slim@" + pinnedDigestA; dockerfileWorkloadFrom(t, depDF) != want {
+		t.Fatalf("dependency Dockerfile = %q, want workload FROM %q", depDF, want)
 	}
+	// The dependency builder materializes the runtime's tools in the same
+	// leading content-addressed stage, not only in the workload layers.
+	assertTwoStageToolchain(t, depDF, "python:3.14-slim@"+pinnedDigestA)
 	if depBuild.platform() != targetPlatformLabel() {
 		t.Fatalf("dependency build platform = %q, want %q", depBuild.platform(), targetPlatformLabel())
 	}
-	if want := "FROM " + pinnedRef + "\n"; !strings.HasPrefix(appBuild.dockerfile(t), want) {
-		t.Fatalf("app Dockerfile = %q, want FROM the dependency %q", appBuild.dockerfile(t), want)
+	if want := pinnedRef; dockerfileWorkloadFrom(t, appBuild.dockerfile(t)) != want {
+		t.Fatalf("app Dockerfile = %q, want workload FROM the dependency %q", appBuild.dockerfile(t), want)
 	}
 	if appBuild.platform() != targetPlatformLabel() {
 		t.Fatalf("app build platform = %q, want %q", appBuild.platform(), targetPlatformLabel())
@@ -804,8 +857,8 @@ func TestPreparePinnedHOTReloadImageBuildsFromSelectionRef(t *testing.T) {
 			if len(builds) != 1 {
 				t.Fatalf("builds = %d, want exactly the source-mounted app build", len(builds))
 			}
-			if df := builds[0].dockerfile(t); !strings.HasPrefix(df, sc.wantFrom) {
-				t.Fatalf("Dockerfile = %q, want it to start with %q", df, sc.wantFrom)
+			if df := builds[0].dockerfile(t); dockerfileWorkloadFrom(t, df) != strings.TrimSuffix(strings.TrimPrefix(sc.wantFrom, "FROM "), "\n") {
+				t.Fatalf("Dockerfile = %q, want workload FROM %q", df, sc.wantFrom)
 			}
 			if want := fpOf(t, dir); got.Fingerprint != want {
 				t.Fatalf("Prepared.Fingerprint = %q, want the source identity %q", got.Fingerprint, want)
@@ -868,8 +921,8 @@ func TestPreparePinnedZuvloopImageSeparatesByDigest(t *testing.T) {
 			if len(builds) != 1 {
 				t.Fatalf("builds = %d, want exactly the zuvloop app build", len(builds))
 			}
-			if df := builds[0].dockerfile(t); !strings.HasPrefix(df, sc.wantFrom) {
-				t.Fatalf("Dockerfile = %q, want it to start with %q", df, sc.wantFrom)
+			if df := builds[0].dockerfile(t); dockerfileWorkloadFrom(t, df) != strings.TrimSuffix(strings.TrimPrefix(sc.wantFrom, "FROM "), "\n") {
+				t.Fatalf("Dockerfile = %q, want workload FROM %q", df, sc.wantFrom)
 			}
 			if want := fpOf(t, dir); got.Fingerprint != want {
 				t.Fatalf("Prepared.Fingerprint = %q, want the source identity %q", got.Fingerprint, want)

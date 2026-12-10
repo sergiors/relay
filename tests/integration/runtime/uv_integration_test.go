@@ -107,6 +107,19 @@ func TestIntegrationRequirementsInstalledWithUvAndExecutes(t *testing.T) {
 		t.Fatalf("execute: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
+
+	// The dependency image materializes uv in its toolchain stage; the app
+	// image inherits the finished binary via FROM. Probe it through the app
+	// image and assert the build-only toolchain stage root is absent.
+	uvOut, err := runImageCommand(ctx, t, prepared.Image, []string{
+		"sh", "-c", "test -x /usr/local/bin/uv && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && uv --version",
+	})
+	if err != nil {
+		t.Fatalf("probe inherited uv: %v", err)
+	}
+	if !strings.Contains(uvOut, "uv 0.12.17") {
+		t.Errorf("inherited uv output = %q, want the pinned uv 0.12.17", uvOut)
+	}
 }
 
 // TestIntegrationNativeUvProjectExecutes verifies the native uv path end to end:
@@ -170,8 +183,11 @@ events:
 	}
 
 	// Run the built app image with a uv version probe as the command; the
-	// image's own ENTRYPOINT must be overridden so the probe runs.
-	out, err := runImageCommand(ctx, t, p.Image, []string{"uv", "--version"})
+	// image's own ENTRYPOINT must be overridden so the probe runs. The
+	// build-only toolchain stage must not leave its root in the workload image.
+	out, err := runImageCommand(ctx, t, p.Image, []string{
+		"sh", "-c", "test -x /usr/local/bin/uv && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && uv --version",
+	})
 	if err != nil {
 		t.Fatalf("run uv --version: %v", err)
 	}

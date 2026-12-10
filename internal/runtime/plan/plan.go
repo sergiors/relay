@@ -426,6 +426,18 @@ type BuildPlan struct {
 	// source COPY and the dependency install so both can use them. Empty when
 	// the image needs no external tool.
 	RuntimeTools []RuntimeTool
+	// ToolchainStage materializes RuntimeTools in a leading, content-addressed
+	// Dockerfile stage and copies the finished tools into the image, instead of
+	// materializing each tool directly in the image's own layers. The stage is
+	// identical for every plan with the same base reference, target
+	// architecture, and resolved tools, so BuildKit reuses its cached layers
+	// across app and dependency builds; its name embeds that content address.
+	// It carries ONLY the tools: no plan files, install commands, user setup, or
+	// entrypoint. False keeps the historical per-image materialization
+	// (byte-for-byte), which callers that need no separate stage may still use.
+	// It requires at least one RuntimeTool and a non-empty BaseImage and
+	// TargetArch.
+	ToolchainStage bool
 	// Entrypoint is the container entrypoint as a JSON-array ENTRYPOINT.
 	Entrypoint []string
 	// SourceMountTarget, when non-empty, is the in-container path a HOT_RELOAD

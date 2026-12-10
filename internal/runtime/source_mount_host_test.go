@@ -270,7 +270,7 @@ func TestPrepareRecordsDaemonVisibleSourcePath(t *testing.T) {
 		t.Fatalf("plan: %v", err)
 	}
 	present := fmt.Sprintf(`{"Id":"sha256:deadbeef","Config":{"Labels":{%q:%q}}}`,
-		labelBootstrap, mustBootstrapHash(t, builtPlan))
+		labelBootstrap, preparedBootstrapHash(t, builtPlan))
 
 	const hostname = "abcdef012345"
 	cli := newScriptedDockerClient(t,

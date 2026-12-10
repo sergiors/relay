@@ -591,6 +591,12 @@ func (m *Manager) prepare(
 	// rather than baking a wrong-architecture tool.
 	planResult.TargetArch = arch
 	planResult.CacheNamespace = buildSpec.CacheNamespace
+	// Materialize the runtime's external tools in a leading content-addressed
+	// stage so every app and dependency build with the same base, architecture,
+	// and tools shares the stage's BuildKit cache. The workload image receives
+	// only the finished tool binaries; the stage never carries app files or
+	// managed installs.
+	planResult.ToolchainStage = len(planResult.RuntimeTools) > 0
 
 	// mountTarget is the in-container path the live source is mounted at. An
 	// engine may place it OUTSIDE the workdir when dependencies or generated
@@ -899,6 +905,7 @@ func (m *Manager) prepare(
 		// again.
 		planResult.BaseImage = depRef
 		planResult.RuntimeTools = nil
+		planResult.ToolchainStage = false
 	}
 
 	// The build runs on an independent, lifecycle-rooted buildTimeout context,

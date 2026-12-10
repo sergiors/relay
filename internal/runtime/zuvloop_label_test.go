@@ -307,14 +307,8 @@ func zuvloopReuseApp(t *testing.T) (app.App, string, string) {
 	if err != nil {
 		t.Fatalf("plan enabled: %v", err)
 	}
-	offHash, err := bootstrapHash(offPlan, arch)
-	if err != nil {
-		t.Fatalf("bootstrap hash disabled: %v", err)
-	}
-	onHash, err := bootstrapHash(onPlan, arch)
-	if err != nil {
-		t.Fatalf("bootstrap hash enabled: %v", err)
-	}
+	offHash := preparedBootstrapHash(t, offPlan)
+	onHash := preparedBootstrapHash(t, onPlan)
 	return fn, offHash, onHash
 }
 

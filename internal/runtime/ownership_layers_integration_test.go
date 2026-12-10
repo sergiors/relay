@@ -179,6 +179,7 @@ export function run() {
 	// derives so the baseline differs from the optimized image only in ownership.
 	baselinePlan.CacheNamespace = cacheNamespace(appName)
 	baselinePlan.RuntimeTools = nil
+	baselinePlan.ToolchainStage = false
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(
 		baselinePlan.Install,
@@ -399,6 +400,7 @@ def run(event, context):
 	// derives so the baseline differs from the optimized image only in ownership.
 	baselinePlan.CacheNamespace = cacheNamespace(appName)
 	baselinePlan.RuntimeTools = nil
+	baselinePlan.ToolchainStage = false
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(
 		baselinePlan.Install,
