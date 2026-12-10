@@ -2,15 +2,15 @@
 
 // Phase 4 toolchain integration coverage: two applications of the same managed
 // runtime prepared concurrently share one content-addressed toolchain stage.
-// Both workload images must end up with the pinned tool even though the stage
-// is built (and cached) once.
+// Both workload images must end up tool-free even though the stage is built
+// (and cached) once — the stage is only ever mounted read-only during the
+// install RUNs.
 package runtime_test
 
 import (
 	"context"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,8 +36,9 @@ events:
 // TestIntegrationToolchainStageSharedAcrossConcurrentAppPrepares prepares two
 // distinct apps of the same runtime concurrently. Their Dockerfiles define the
 // identical content-addressed toolchain stage, so BuildKit must reuse it (or
-// build it once under concurrency), and both final images must expose the
-// pinned uv binary with no build-only stage root leaked into the workload.
+// build it once under concurrency), and both final workload images must be
+// tool-free: the stage is only ever mounted read-only during install RUNs, so
+// no Relay-provided tool or stage path leaks into the image.
 func TestIntegrationToolchainStageSharedAcrossConcurrentAppPrepares(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -79,14 +80,16 @@ func TestIntegrationToolchainStageSharedAcrossConcurrentAppPrepares(t *testing.T
 	}
 
 	for _, p := range prepared {
+		// The toolchain is build-only: uv must be absent from PATH and every
+		// Relay toolchain path, while the image still runs (prepared above
+		// through the real build path).
 		out, err := runImageCommand(ctx, t, p.Image, []string{
-			"sh", "-c", "test -x /usr/local/bin/uv && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && uv --version",
+			"sh", "-c",
+			"test ! -x /usr/local/bin/uv && test ! -e /relay-tools &&" +
+				" test ! -e /run/relay-tools && ! command -v uv",
 		})
 		if err != nil {
-			t.Fatalf("probe %s: %v", p.Name, err)
-		}
-		if !strings.Contains(out, "uv 0.12.17") {
-			t.Errorf("%s uv output = %q, want the pinned uv 0.12.17", p.Name, out)
+			t.Fatalf("tool-absence probe %s failed: %v (output: %q)", p.Name, err, out)
 		}
 	}
 }

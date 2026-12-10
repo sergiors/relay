@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"relay/internal/runtime/node"
+	"relay/internal/runtime/plan"
 	"relay/internal/runtime/python"
 )
 
@@ -82,12 +83,18 @@ func TestRenderPythonManagedInstallsRunBeforeBakedSource(t *testing.T) {
 						toolIdx, setupIdx, idx, sourceIdx, df)
 				}
 				// The managed install runs on the persistent uv cache mount,
-				// scoped to the plan's architecture.
+				// scoped to the plan's architecture, AND with the build-only
+				// toolchain stage mounted read-only on PATH (every Python
+				// managed install is a declared tool command).
 				line := lineAt(df, idx)
 				if !strings.Contains(line, "--mount=type=cache,id=") ||
 					!strings.Contains(line, "target=/root/.cache/uv,sharing=shared") ||
 					!strings.Contains(line, "-"+arch) {
 					t.Errorf("managed install RUN must carry the scoped uv cache mount:\n%s", line)
+				}
+				if !strings.Contains(line, "--mount=type=bind,from="+toolchainStagePrefix) ||
+					!strings.Contains(line, "PATH="+plan.ToolchainMountDir+":$PATH") {
+					t.Errorf("managed install RUN must carry the read-only toolchain mount:\n%s", line)
 				}
 			}
 			if sourceIdx > bootstrapIdx {
@@ -170,6 +177,18 @@ func TestRenderNodeSplitsPrivateInstallAndAPILinkAroundBakedSource(t *testing.T)
 		t.Errorf("private install runs before the source COPY and must not carry the API link:\n%s",
 			installLine)
 	}
+	// The private install invokes pnpm: it is a declared tool command and must
+	// carry the read-only toolchain mount with pnpm on PATH.
+	if !strings.Contains(installLine, "--mount=type=bind,from="+toolchainStagePrefix) ||
+		!strings.Contains(installLine, "PATH="+plan.ToolchainMountDir+":$PATH") {
+		t.Errorf("private OTel install must run with the toolchain mount:\n%s", installLine)
+	}
+	// The API link is plain ln -s: it must NOT be mounted or wrapped, even
+	// though the same plan declares tools.
+	if strings.Contains(linkLine, "--mount=type=bind") ||
+		strings.Contains(linkLine, "PATH="+plan.ToolchainMountDir) {
+		t.Errorf("the tool-free API link must keep its plain RUN form:\n%s", linkLine)
+	}
 }
 
 // TestRenderNodeTypeScriptCompileRunsAfterBakedSource renders the REAL Node
@@ -205,6 +224,18 @@ func TestRenderNodeTypeScriptCompileRunsAfterBakedSource(t *testing.T) {
 		t.Errorf("expected order private install (%d) < source (%d) < API link (%d) < esbuild (%d):\n%s",
 			privateInstallIdx, sourceIdx, apiLinkIdx, esbuildIdx, df)
 	}
+	// The combined esbuild install/compile invokes pnpm, so its RUN carries the
+	// read-only toolchain mount; the plain API link between source and esbuild
+	// must not.
+	esbuildLine := lineAt(df, esbuildIdx)
+	if !strings.Contains(esbuildLine, "--mount=type=bind,from="+toolchainStagePrefix) ||
+		!strings.Contains(esbuildLine, "PATH="+plan.ToolchainMountDir+":$PATH") {
+		t.Errorf("esbuild compile RUN must run with the toolchain mount:\n%s", esbuildLine)
+	}
+	apiLinkLine := lineAt(df, apiLinkIdx)
+	if strings.Contains(apiLinkLine, "--mount=type=bind") {
+		t.Errorf("the tool-free API link must keep its plain RUN form:\n%s", apiLinkLine)
+	}
 
 	mountedSpec := spec
 	mountedSpec.SourceMounted = true
@@ -227,6 +258,12 @@ func TestRenderNodeTypeScriptCompileRunsAfterBakedSource(t *testing.T) {
 		t.Errorf("source-mounted install must keep the historical combined install+link RUN:\n%s",
 			combinedLine)
 	}
+	// The combined command invokes pnpm (install half), so the source-mounted
+	// form mounts the toolchain even though it also contains the link step.
+	if !strings.Contains(combinedLine, "--mount=type=bind,from="+toolchainStagePrefix) ||
+		!strings.Contains(combinedLine, "PATH="+plan.ToolchainMountDir+":$PATH") {
+		t.Errorf("source-mounted combined install must run with the toolchain mount:\n%s", combinedLine)
+	}
 	persistedEsbuildIdx := strings.Index(mdf, "pnpm add -C /relay/esbuild")
 	mountedSetupIdx := strings.Index(mdf, "RUN addgroup")
 	if persistedEsbuildIdx < 0 || mountedSetupIdx < 0 {
@@ -235,6 +272,11 @@ func TestRenderNodeTypeScriptCompileRunsAfterBakedSource(t *testing.T) {
 	if !(combinedIdx < persistedEsbuildIdx && persistedEsbuildIdx < mountedSetupIdx) {
 		t.Errorf("expected order combined install (%d) < persisted esbuild (%d) < user setup (%d):\n%s",
 			combinedIdx, persistedEsbuildIdx, mountedSetupIdx, mdf)
+	}
+	// The persisted esbuild install also invokes pnpm: mounted like the rest.
+	mountedEsbuildLine := lineAt(mdf, persistedEsbuildIdx)
+	if !strings.Contains(mountedEsbuildLine, "--mount=type=bind,from="+toolchainStagePrefix) {
+		t.Errorf("persisted esbuild install must run with the toolchain mount:\n%s", mountedEsbuildLine)
 	}
 }
 
@@ -246,4 +288,164 @@ func lineAt(df string, idx int) string {
 		return df[start:]
 	}
 	return df[start : idx+end]
+}
+
+// pnpmMountFlag renders the expected scoped cache-mount flag for one pnpm
+// cache role: id base + app cache namespace + target architecture, exactly as
+// the renderer scopes it.
+func pnpmMountFlag(spec plan.Spec, role, target, ns string) string {
+	return " --mount=type=cache,id=" + spec.CacheIDBase(role) + "-" + ns +
+		"-" + arch + ",target=" + target + ",sharing=locked"
+}
+
+// TestRenderNodePnpmRunsCarryStoreAndCacheMounts pins the pnpm cache-mount
+// rendering for real Node plans: every install-list RUN carries BOTH locked
+// mounts — the store and the package (metadata) cache — scoped by the app
+// cache namespace and the target architecture, and every pnpm invocation pins
+// --config.cache-dir onto its mount so registry metadata can never commit to a
+// layer. The user setup stays mount-free, and Python plans never gain a pnpm
+// mount. The dependency-shaped plan carries the deps-role ids.
+func TestRenderNodePnpmRunsCarryStoreAndCacheMounts(t *testing.T) {
+	spec, err := lookup("nodejs24.x")
+	if err != nil {
+		t.Fatalf("lookup nodejs24.x: %v", err)
+	}
+	const ns = "test-cache-namespace"
+	storeTarget := "/tmp/relay-pnpm-store"
+	cacheTarget := "/tmp/relay-pnpm-cache"
+	installStoreFlag := pnpmMountFlag(spec, "install", storeTarget, ns)
+	installCacheFlag := pnpmMountFlag(spec, "install-cache", cacheTarget, ns)
+
+	// Every command of an install list carries the scoped flags (cache mounts
+	// are list-wide, performance-only); pnpm commands additionally pin the
+	// relocated cache dir in their argv.
+	assertInstallRun := func(t *testing.T, df, needle string) string {
+		t.Helper()
+		idx := strings.Index(df, needle)
+		if idx < 0 {
+			t.Fatalf("rendered Dockerfile missing %q:\n%s", needle, df)
+		}
+		line := lineAt(df, idx)
+		for _, want := range []string{installStoreFlag, installCacheFlag} {
+			if !strings.Contains(line, want) {
+				t.Errorf("RUN %q missing mount flag %q:\n%s", needle, want, line)
+			}
+		}
+		return line
+	}
+
+	t.Run("baked TypeScript image", func(t *testing.T) {
+		dir := t.TempDir()
+		writeHandlerSource(t, dir, "handler.ts", "export function run(event, context) {}\n")
+
+		p, err := (node.Engine{}).Plan(spec, dir, []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		p.TargetArch = arch
+		p.CacheNamespace = ns
+		df := mustRenderDockerfile(t, p)
+
+		privateInstall := assertInstallRun(t, df, "pnpm install -C /relay/otel")
+		if !strings.Contains(privateInstall, "--config.cache-dir="+cacheTarget) {
+			t.Errorf("private OTel install must pin the package cache dir: %s", privateInstall)
+		}
+		esbuild := assertInstallRun(t, df, "pnpm add -C /tmp/relay-esbuild")
+		if !strings.Contains(esbuild, "--config.cache-dir="+cacheTarget) {
+			t.Errorf("esbuild install must pin the package cache dir: %s", esbuild)
+		}
+		// The pnpm mounts ride every install-list RUN (store-args and plain
+		// link alike) — one occurrence per command — and nowhere else.
+		if want := len(p.BeforeSourceInstall) + len(p.Install); strings.Count(df, "target="+cacheTarget) != want {
+			t.Errorf("package-cache mount occurrences = %d, want one per install command (%d):\n%s",
+				strings.Count(df, "target="+cacheTarget), want, df)
+		}
+		// User setup never carries a cache mount.
+		setupIdx := strings.Index(df, "RUN addgroup")
+		if setupIdx < 0 {
+			t.Fatalf("rendered Dockerfile missing user setup:\n%s", df)
+		}
+		if setupLine := lineAt(df, setupIdx); strings.Contains(setupLine, "--mount=type=cache") {
+			t.Errorf("user setup must not carry cache mounts: %s", setupLine)
+		}
+	})
+
+	t.Run("source-mounted TypeScript image", func(t *testing.T) {
+		dir := t.TempDir()
+		writeHandlerSource(t, dir, "handler.ts", "export function run(event, context) {}\n")
+		mounted := spec
+		mounted.SourceMounted = true
+
+		p, err := (node.Engine{}).Plan(mounted, dir, []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		p.TargetArch = arch
+		p.CacheNamespace = ns
+		df := mustRenderDockerfileWithSource(t, p, false)
+
+		combined := assertInstallRun(t, df, "pnpm install -C /relay/otel")
+		if !strings.Contains(combined, "--config.cache-dir="+cacheTarget) {
+			t.Errorf("combined install must pin the package cache dir: %s", combined)
+		}
+		persisted := assertInstallRun(t, df, "pnpm add -C /relay/esbuild")
+		if !strings.Contains(persisted, "--config.cache-dir="+cacheTarget) {
+			t.Errorf("persisted esbuild install must pin the package cache dir: %s", persisted)
+		}
+	})
+
+	t.Run("dependency install carries deps-role ids", func(t *testing.T) {
+		install := "pnpm install --prod --frozen-lockfile --config.dangerouslyAllowAllBuilds=true" +
+			" --store-dir " + storeTarget + " --config.cache-dir=" + cacheTarget +
+			" --package-import-method=copy"
+		depPlan := plan.BuildPlan{
+			BaseImage:          spec.BaseImage,
+			ToolchainBaseImage: spec.BaseImage,
+			WorkDir:            "/app",
+			TargetArch:         arch,
+			CacheNamespace:     ns,
+			RuntimeTools:       spec.RuntimeTools,
+			ToolCommands:       []string{install},
+			Install:            []string{install},
+			InstallCacheMounts: []plan.CacheMount{
+				{ID: spec.CacheIDBase("deps"), Target: storeTarget, Sharing: "locked"},
+				{ID: spec.CacheIDBase("deps-cache"), Target: cacheTarget, Sharing: "locked"},
+			},
+		}
+		df := mustRenderDockerfile(t, depPlan)
+		idx := strings.Index(df, install)
+		if idx < 0 {
+			t.Fatalf("dependency Dockerfile missing its install:\n%s", df)
+		}
+		line := lineAt(df, idx)
+		for _, want := range []string{
+			pnpmMountFlag(spec, "deps", storeTarget, ns),
+			pnpmMountFlag(spec, "deps-cache", cacheTarget, ns),
+			"--config.cache-dir=" + cacheTarget,
+		} {
+			if !strings.Contains(line, want) {
+				t.Errorf("dependency install line missing %q:\n%s", want, line)
+			}
+		}
+		if strings.Contains(df, pnpmMountFlag(spec, "install", storeTarget, ns)) {
+			t.Errorf("dependency image must not carry install-role cache ids:\n%s", df)
+		}
+	})
+
+	t.Run("Python plans never gain pnpm mounts", func(t *testing.T) {
+		pySpec, err := lookup("python3.14")
+		if err != nil {
+			t.Fatalf("lookup python3.14: %v", err)
+		}
+		p, err := (python.Engine{}).Plan(pySpec, t.TempDir(), []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		p.TargetArch = arch
+		p.CacheNamespace = ns
+		df := mustRenderDockerfile(t, p)
+		if strings.Contains(df, "relay-pnpm") || strings.Contains(df, cacheTarget) {
+			t.Errorf("Python plan rendered pnpm cache mounts:\n%s", df)
+		}
+	})
 }

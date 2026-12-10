@@ -95,7 +95,8 @@ func TestPlanBootstrapAndBase(t *testing.T) {
 			}
 
 			// The uv runtime tool is carried through even with no dependencies,
-			// so uv is always present in a Python runtime image.
+			// so every Python build (dependency or managed install) can mount it
+			// read-only; the tool itself never enters the workload image.
 			if len(p.RuntimeTools) != 1 || p.RuntimeTools[0].Destination != "/usr/local/bin/uv" {
 				t.Errorf("runtime tools = %+v, want the uv tool", p.RuntimeTools)
 			}
@@ -269,6 +270,27 @@ func TestPlanNativeUvProject(t *testing.T) {
 			t.Errorf("native install %q missing %q", p.Deps.Install, wantFlag)
 		}
 	}
+	// Clean extraction: the locked set is exported to Relay's transient file,
+	// chained with && so an export failure aborts the build instead of
+	// installing an empty set, installed into the system site-packages the
+	// entrypoint reads, and the transient file is removed in the SAME RUN so
+	// the finished layer carries the packages and nothing else.
+	export := "uv export --locked --no-dev --no-emit-project -o " + exportedRequirements
+	exportIdx := strings.Index(p.Deps.Install, export)
+	installIdx := strings.Index(p.Deps.Install, "uv pip install --system -r "+exportedRequirements)
+	remove := "&& rm -f " + exportedRequirements
+	removeIdx := strings.Index(p.Deps.Install, remove)
+	if exportIdx < 0 || installIdx < 0 || removeIdx < 0 {
+		t.Fatalf("native install %q must export, install, and remove %s",
+			p.Deps.Install, exportedRequirements)
+	}
+	if !(exportIdx < installIdx && installIdx < removeIdx) {
+		t.Errorf("native install order must be export (%d) < install (%d) < cleanup (%d): %q",
+			exportIdx, installIdx, removeIdx, p.Deps.Install)
+	}
+	if !strings.Contains(p.Deps.Install, export+" && ") {
+		t.Errorf("native install must chain the export with && to fail closed: %q", p.Deps.Install)
+	}
 }
 
 // TestPlanNativeIncompleteErrors pins the deterministic incomplete-native
@@ -387,4 +409,62 @@ func TestPlanInstallsManagedOtelAPI(t *testing.T) {
 	if strings.Contains(p.Deps.Install, "opentelemetry") {
 		t.Errorf("managed OTel install must not enter the dependency layer, got %q", p.Deps.Install)
 	}
+}
+
+// TestPlanToolCommandsDeclareManagedInstalls pins the per-command tool
+// selection: every Python managed install runs uv (the OTel API floor, the
+// full invocation set, the optional zuvloop pin), so the whole
+// BeforeSourceInstall list is declared as tool commands — exactly what the
+// renderer mounts the read-only toolchain on. The dependency install itself is
+// declared by the builder's synthetic dependency plan, never here (it lives in
+// Deps, not in an image command list).
+func TestPlanToolCommandsDeclareManagedInstalls(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		zuvloop bool
+	}{
+		{name: "otel only"},
+		{name: "otel and zuvloop", zuvloop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testSpecs[0]
+			spec.PythonZuvloop = tc.zuvloop
+
+			p, err := Engine{}.Plan(spec, t.TempDir(), []string{"handler"})
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if len(p.BeforeSourceInstall) == 0 {
+				t.Fatalf("fixture must produce managed installs, got none")
+			}
+			if len(p.ToolCommands) != len(p.BeforeSourceInstall) {
+				t.Fatalf("ToolCommands = %v, want every managed install %v",
+					p.ToolCommands, p.BeforeSourceInstall)
+			}
+			for i, cmd := range p.ToolCommands {
+				if cmd != p.BeforeSourceInstall[i] {
+					t.Errorf("ToolCommands[%d] = %q, want %q", i, cmd, p.BeforeSourceInstall[i])
+				}
+				if !strings.Contains(cmd, " uv ") && !strings.HasSuffix(cmd, " uv") &&
+					!strings.Contains(cmd, uvCacheEnv+" uv") {
+					t.Errorf("declared tool command must invoke uv: %q", cmd)
+				}
+			}
+			// The dependency install is plan data (Deps), not an image
+			// command, so it is not duplicated into ToolCommands.
+			if len(p.Deps.Files) > 0 && containsString(p.ToolCommands, p.Deps.Install) {
+				t.Errorf("the dependency install must not appear in ToolCommands: %v", p.ToolCommands)
+			}
+		})
+	}
+}
+
+// containsString reports whether cmds holds want exactly.
+func containsString(cmds []string, want string) bool {
+	for _, cmd := range cmds {
+		if cmd == want {
+			return true
+		}
+	}
+	return false
 }

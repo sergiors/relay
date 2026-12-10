@@ -178,8 +178,10 @@ export function run() {
 	// emits with an app-scoped namespace; use the same namespace production
 	// derives so the baseline differs from the optimized image only in ownership.
 	baselinePlan.CacheNamespace = cacheNamespace(appName)
-	baselinePlan.RuntimeTools = nil
-	baselinePlan.ToolchainStage = false
+	// The dependency image no longer carries uv/pnpm, so the baseline keeps the
+	// engine's tool declarations (and their toolchain stage) exactly as
+	// production does; it differs from the optimized image only in ownership.
+	baselinePlan.ToolchainBaseImage = spec.BaseImage
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(
 		baselinePlan.Install,
@@ -399,8 +401,10 @@ def run(event, context):
 	// emits with an app-scoped namespace; use the same namespace production
 	// derives so the baseline differs from the optimized image only in ownership.
 	baselinePlan.CacheNamespace = cacheNamespace(appName)
-	baselinePlan.RuntimeTools = nil
-	baselinePlan.ToolchainStage = false
+	// The dependency image no longer carries uv/pnpm, so the baseline keeps the
+	// engine's tool declarations (and their toolchain stage) exactly as
+	// production does; it differs from the optimized image only in ownership.
+	baselinePlan.ToolchainBaseImage = spec.BaseImage
 	baselinePlan.CopyOwner = ""
 	baselinePlan.Install = append(
 		baselinePlan.Install,

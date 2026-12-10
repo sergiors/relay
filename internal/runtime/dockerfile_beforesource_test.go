@@ -13,12 +13,20 @@ import (
 // beforeSourceFixturePlan exercises every phase marker the renderer partitions
 // on: a runtime tool, a BeforeSource plan file, a regular plan file,
 // BeforeSourceInstall and Install commands, user setup, the runtime user, and
-// the entrypoint.
+// the entrypoint. Only the uv command is a declared tool command; the bare
+// esbuild step is not, so it keeps its plain RUN form.
 func beforeSourceFixturePlan() plan.BuildPlan {
+	uvInstall := "uv pip install --system --no-cache 'opentelemetry-api>=1.16,<2'"
 	return plan.BuildPlan{
-		BaseImage: "python:3.14-slim",
-		WorkDir:   "/app",
-		CopyOwner: "10001:10001",
+		BaseImage:  "python:3.14-slim",
+		WorkDir:    "/app",
+		TargetArch: "amd64",
+		CopyOwner:  "10001:10001",
+		RuntimeTools: []plan.RuntimeTool{{
+			From:        "ghcr.io/astral-sh/uv:0.12.17",
+			Source:      "/uv",
+			Destination: "/usr/local/bin/uv",
+		}},
 		Files: []plan.File{
 			{Path: "/relay/bootstrap.py", Content: []byte("boot"), Mode: fs.FileMode(0o644)},
 			{
@@ -29,41 +37,67 @@ func beforeSourceFixturePlan() plan.BuildPlan {
 			},
 			{Path: "/relay/runtime-metadata.json", Content: []byte("{}"), Mode: fs.FileMode(0o644)},
 		},
-		RuntimeTools: []plan.RuntimeTool{{
-			From:        "ghcr.io/astral-sh/uv:0.12.17",
-			Source:      "/uv",
-			Destination: "/usr/local/bin/uv",
-		}},
-		BeforeSourceInstall: []string{"uv pip install --system --no-cache 'opentelemetry-api>=1.16,<2'"},
+		BeforeSourceInstall: []string{uvInstall},
 		Install:             []string{"esbuild --bundle /app/src/order.ts"},
+		ToolCommands:        []string{uvInstall},
 		UserSetup:           "groupadd -g 10001 app && echo setup-runtime-user",
 		User:                "10001:10001",
 		Entrypoint:          []string{"python", "-u", "/relay/bootstrap.py"},
 	}
 }
 
+// beforeSourceFixtureStage renders the fixture's expected toolchain stage
+// header lines: the stage declaration plus uv materialized at its toolchain
+// path, and the workload FROM that follows.
+func beforeSourceFixtureStageLines(t *testing.T) (stageHeader, toolLine, workloadFrom string) {
+	t.Helper()
+	p := beforeSourceFixturePlan()
+	stage, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
+	}
+	return "FROM python:3.14-slim AS " + stage + "\n",
+		"COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv " + plan.ToolchainDir + "/uv\n",
+		"FROM python:3.14-slim\n"
+}
+
+// beforeSourceFixtureMount is the read-only toolchain mount flag plus PATH
+// wrapper the fixture's declared uv command renders with.
+func beforeSourceFixtureMount(t *testing.T) string {
+	t.Helper()
+	p := beforeSourceFixturePlan()
+	stage, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
+	}
+	return "RUN --mount=type=bind,from=" + stage +
+		",source=" + plan.ToolchainDir + ",target=" + plan.ToolchainMountDir + ",readonly" +
+		" PATH=" + plan.ToolchainMountDir + ":$PATH" +
+		" sh -c 'uv pip install --system --no-cache '\\''opentelemetry-api>=1.16,<2'\\'''"
+}
+
 // TestRenderDockerfileBakedRunsSourceIndependentWorkBeforeCopy pins the baked
-// partition byte-for-byte: runtime tool and user setup first, then the
-// BeforeSource plan file, then the BeforeSourceInstall command, then the whole
-// source COPY, and only then the remaining plan files and the Install command,
-// closing with USER and ENTRYPOINT. Only a source-only edit invalidates the
-// source COPY and everything after it; every earlier layer stays cached.
+// partition: the toolchain stage declares the tool, user setup runs first,
+// then the BeforeSource plan file, then the declared tool command mounted
+// read-only, then the whole source COPY, and only then the remaining plan
+// files and the plain (unmounted) esbuild step, closing with USER and
+// ENTRYPOINT. Only a source-only edit invalidates the source COPY and
+// everything after it; every earlier layer stays cached.
 func TestRenderDockerfileBakedRunsSourceIndependentWorkBeforeCopy(t *testing.T) {
 	p := beforeSourceFixturePlan()
+	stageHeader, toolLine, workloadFrom := beforeSourceFixtureStageLines(t)
 
-	want := `FROM python:3.14-slim
-WORKDIR /app
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
-RUN groupadd -g 10001 app && echo setup-runtime-user
-COPY --chown=10001:10001 relay/otel/package.json /relay/otel/
-RUN uv pip install --system --no-cache 'opentelemetry-api>=1.16,<2'
-COPY --chown=10001:10001 . /app
-COPY --chown=10001:10001 relay/bootstrap.py /relay/
-COPY --chown=10001:10001 relay/runtime-metadata.json /relay/
-RUN esbuild --bundle /app/src/order.ts
-USER 10001:10001
-ENTRYPOINT ["python", "-u", "/relay/bootstrap.py"]
-`
+	want := stageHeader + toolLine + workloadFrom +
+		"WORKDIR /app\n" +
+		"RUN groupadd -g 10001 app && echo setup-runtime-user\n" +
+		"COPY --chown=10001:10001 relay/otel/package.json /relay/otel/\n" +
+		beforeSourceFixtureMount(t) + "\n" +
+		"COPY --chown=10001:10001 . /app\n" +
+		"COPY --chown=10001:10001 relay/bootstrap.py /relay/\n" +
+		"COPY --chown=10001:10001 relay/runtime-metadata.json /relay/\n" +
+		"RUN esbuild --bundle /app/src/order.ts\n" +
+		"USER 10001:10001\n" +
+		"ENTRYPOINT [\"python\", \"-u\", \"/relay/bootstrap.py\"]\n"
 	if got := mustRenderDockerfile(t, p); got != want {
 		t.Errorf("baked dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
@@ -73,27 +107,26 @@ ENTRYPOINT ["python", "-u", "/relay/bootstrap.py"]
 }
 
 // TestRenderDockerfileSourceMountedKeepsHistoricalOrderWithPhaseMarkers pins
-// the source-mounted (HOT_RELOAD) rendering of the SAME plan byte-for-byte:
-// there is no source COPY, so the phase markers may not reorder anything —
-// every plan file keeps its plan order, the runtime tool follows them, the
-// commands run in their historical position, and user setup stays last before
-// USER. This is what keeps a source-mounted image's rendered identity stable
-// when a plan gains BeforeSource markers.
+// the source-mounted (HOT_RELOAD) rendering of the SAME plan: there is no
+// source COPY, so the phase markers may not reorder anything — every plan file
+// keeps its plan order, the declared tool command runs mounted read-only, the
+// plain esbuild step stays unmounted, and user setup stays last before USER.
+// This is what keeps a source-mounted image's rendered identity stable when a
+// plan gains BeforeSource markers.
 func TestRenderDockerfileSourceMountedKeepsHistoricalOrderWithPhaseMarkers(t *testing.T) {
 	p := beforeSourceFixturePlan()
+	stageHeader, toolLine, workloadFrom := beforeSourceFixtureStageLines(t)
 
-	want := `FROM python:3.14-slim
-WORKDIR /app
-COPY --chown=10001:10001 relay/bootstrap.py /relay/
-COPY --chown=10001:10001 relay/otel/package.json /relay/otel/
-COPY --chown=10001:10001 relay/runtime-metadata.json /relay/
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
-RUN uv pip install --system --no-cache 'opentelemetry-api>=1.16,<2'
-RUN esbuild --bundle /app/src/order.ts
-RUN groupadd -g 10001 app && echo setup-runtime-user
-USER 10001:10001
-ENTRYPOINT ["python", "-u", "/relay/bootstrap.py"]
-`
+	want := stageHeader + toolLine + workloadFrom +
+		"WORKDIR /app\n" +
+		"COPY --chown=10001:10001 relay/bootstrap.py /relay/\n" +
+		"COPY --chown=10001:10001 relay/otel/package.json /relay/otel/\n" +
+		"COPY --chown=10001:10001 relay/runtime-metadata.json /relay/\n" +
+		beforeSourceFixtureMount(t) + "\n" +
+		"RUN esbuild --bundle /app/src/order.ts\n" +
+		"RUN groupadd -g 10001 app && echo setup-runtime-user\n" +
+		"USER 10001:10001\n" +
+		"ENTRYPOINT [\"python\", \"-u\", \"/relay/bootstrap.py\"]\n"
 	if got := mustRenderDockerfileWithSource(t, p, false); got != want {
 		t.Errorf("source-mounted dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}

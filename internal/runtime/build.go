@@ -126,19 +126,20 @@ func buildDependencyImage(
 	// zero so the renderer emits the plain COPY . <workdir> path, not a nested
 	// dependency base. No User/UserSetup/Env/Entrypoint: it is a base image.
 	depPlan := plan.BuildPlan{
-		BaseImage:  spec.BaseImage,
-		WorkDir:    deps.Dir,
-		TargetArch: targetArch,
+		BaseImage:          spec.BaseImage,
+		ToolchainBaseImage: spec.BaseImage,
+		WorkDir:            deps.Dir,
+		TargetArch:         targetArch,
 		// The app cache namespace scopes the install cache to the app whose
 		// dependency layer is being built. It is performance-only and is
 		// deliberately absent from the dependency fingerprint, so the
 		// content-addressed tag stays shared across apps with identical deps.
 		CacheNamespace: spec.CacheNamespace,
-		// The dependency base is built FROM the raw runtime base, not the app
-		// image, so it must materialize the runtime's tools itself; the app image
-		// inherits them through FROM.
+		// The dependency base is built FROM the raw runtime base, so it uses the
+		// runtime's tools through the same build-only toolchain mount as the app
+		// image rather than inheriting them through FROM.
 		RuntimeTools:       spec.RuntimeTools,
-		ToolchainStage:     len(spec.RuntimeTools) > 0,
+		ToolCommands:       []string{deps.Install},
 		Install:            []string{deps.Install},
 		InstallCacheMounts: deps.CacheMounts,
 	}

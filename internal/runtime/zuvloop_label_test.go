@@ -65,11 +65,11 @@ func TestPythonZuvloopModeChangesBootstrapLabelIdentity(t *testing.T) {
 
 	// An app with invocation handlers: the mode is image identity.
 	off, on := zuvloopPlans(t, spec, dir, []string{"handler", "jobs.report"})
-	hOff, err := bootstrapHash(off, "amd64")
+	hOff, err := bootstrapHash(off, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash disabled: %v", err)
 	}
-	hOn, err := bootstrapHash(on, "amd64")
+	hOn, err := bootstrapHash(on, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash enabled: %v", err)
 	}
@@ -79,18 +79,18 @@ func TestPythonZuvloopModeChangesBootstrapLabelIdentity(t *testing.T) {
 
 	// The same app prepared in the reverse flip must land back on the original
 	// identity: the hash is a pure function of the plan's injected content.
-	if again, err := bootstrapHash(off, "amd64"); err != nil || again != hOff {
+	if again, err := bootstrapHash(off, arch); err != nil || again != hOff {
 		t.Fatalf("disabled hash not stable: %q vs %q (err %v)", again, hOff, err)
 	}
 
 	// A service-only app (no event/schedule handler): both modes plan an
 	// identical image, so flipping the setting must NOT rebuild its image.
 	svcOff, svcOn := zuvloopPlans(t, spec, dir, nil)
-	hSvcOff, err := bootstrapHash(svcOff, "amd64")
+	hSvcOff, err := bootstrapHash(svcOff, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash service-off: %v", err)
 	}
-	hSvcOn, err := bootstrapHash(svcOn, "amd64")
+	hSvcOn, err := bootstrapHash(svcOn, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash service-on: %v", err)
 	}
@@ -154,11 +154,11 @@ func TestBootstrapHashNeverCoversDependencyLayer(t *testing.T) {
 
 	depless := on
 	depless.Deps = plan.Deps{}
-	hWithDeps, err := bootstrapHash(on, "amd64")
+	hWithDeps, err := bootstrapHash(on, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash: %v", err)
 	}
-	hDepless, err := bootstrapHash(depless, "amd64")
+	hDepless, err := bootstrapHash(depless, arch)
 	if err != nil {
 		t.Fatalf("bootstrapHash depless: %v", err)
 	}
@@ -240,10 +240,14 @@ func TestPythonZuvloopSourceMountedTagIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("render enabled dockerfile: %v", err)
 		}
-		// The renderer emits the managed install verbatim as a RUN step, so the
-		// pinned spec (single-quoted) must appear on its own RUN line.
-		if want := "uv pip install --system 'zuvloop==0.0.17'"; !strings.Contains(onDockerfile, want) {
+		// The renderer emits the managed install verbatim inside the mounted
+		// RUN, so the pinned spec must appear on the install's RUN line.
+		if want := "zuvloop==0.0.17"; !strings.Contains(onDockerfile, want) {
 			t.Errorf("enabled-mode source-mounted Dockerfile must run the managed zuvloop install %q:\n%s", want, onDockerfile)
+		}
+		zuvloopIdx := strings.Index(onDockerfile, "zuvloop==0.0.17")
+		if zuvloopLine := lineAt(onDockerfile, zuvloopIdx); !strings.Contains(zuvloopLine, "uv pip install --system") {
+			t.Errorf("enabled-mode zuvloop pin must sit on a uv install RUN: %s", zuvloopLine)
 		}
 
 		offFp := sourceMountImageFingerprint(spec.Name, "", offDockerfile)

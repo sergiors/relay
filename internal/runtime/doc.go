@@ -198,21 +198,20 @@
 //     external tools the runtime requires via plan.Spec.RuntimeTools (the
 //     pinned uv binary for Python and the pinned pnpm standalone binary for
 //     Node, the latter acquired as a checksum-pinned per-architecture remote
-//     archive). A toolchain-stage plan materializes those tools once in a
-//     leading stage named by their content address (base reference,
-//     architecture, and resolved tools), then copies the finished binaries into
-//     the workload image. Every app and dependency build with the same inputs
-//     therefore shares the same cached stage, while the workload image still
-//     exposes uv/pnpm and the stage itself carries no plan files, managed
-//     installs, user setup, or entrypoint. A legacy plan without the stage keeps
-//     the per-image materialization (a COPY --from for an image copy, or a
-//     download/verify/extract RUN for a remote archive). The dependency image
-//     inherits the tool for an app built FROM it. The dependency images
-//     and their content-addressed
-//     `relay-dep-*` references live entirely here. An UNPINNED dependency
-//     fingerprint keys on the base image TAG, not its digest (a documented
-//     limitation); a pinned runtime hashes the selected ref@digest identity and
-//     is not exposed to that tag-movement limitation.
+//     archive). The builder materializes those tools once in a leading
+//     content-addressed stage named by their content address (runtime base
+//     reference, architecture, and resolved tools). Every app and dependency
+//     build with the same inputs shares the cached stage, and the install RUNs
+//     that need a tool mount it read-only at a fixed build-only directory on
+//     PATH. The tools therefore never become layers of the workload image: a
+//     built image exposes neither uv nor pnpm, while the dependency image and
+//     the app image (including one built FROM a dependency image) both use the
+//     same app-independent stage for their own installs. The stage carries no
+//     plan files, managed installs, user setup, or entrypoint. The dependency
+//     images and their content-addressed `relay-dep-*` references live entirely
+//     here. An UNPINNED dependency fingerprint keys on the base image TAG, not
+//     its digest (a documented limitation); a pinned runtime hashes the selected
+//     ref@digest identity and is not exposed to that tag-movement limitation.
 //   - The package knows nothing about matching or Redis
 //
 // Internal control networking: each node owns one persistent user-defined

@@ -3,6 +3,8 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sort"
@@ -629,4 +631,202 @@ func TestTypeScriptIgnoredFileChangesNeitherFingerprint(t *testing.T) {
 	if depAfter != depBefore {
 		t.Error("editing a .gitignored .ts file must not change the dependency fingerprint")
 	}
+}
+
+// legacyPhase4ADependencyFingerprintFrom reproduces the Phase 4A dependency
+// fingerprint: the same field sequence as dependencyFingerprintFrom WITHOUT
+// the build-mount scheme marker Phase 4B added for tool declarations. It lets
+// a test prove current identities can never collide with a dependency image
+// built by the materializing renderer (which carries uv/pnpm in its layers).
+func legacyPhase4ADependencyFingerprintFrom(
+	arch, platform string, spec plan.Spec, deps plan.Deps, snap dependencySnapshot,
+) (string, error) {
+	h := sha256.New()
+	hashField(h, spec.Name)
+	hashField(h, spec.BaseImage)
+	hashField(h, arch)
+	hashField(h, platform)
+	for _, tool := range spec.RuntimeTools {
+		if err := hashRuntimeTool(h, tool, arch); err != nil {
+			return "", err
+		}
+	}
+	hashField(h, deps.Install)
+	hashField(h, deps.Dir)
+	for _, f := range snap.files {
+		hashField(h, f.name)
+		if err := hashManifestBytes(h, snap.root, f.name); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// TestDependencyFingerprintRotatesLegacyToolchainScheme pins the dependency
+// identity rotation: a spec WITH runtime tools must fingerprint differently
+// from the Phase 4A scheme over identical inputs, so an existing relay-dep-*
+// image (built when the tools were materialized into its layers) is never
+// reused by the read-only-mount scheme. A toolless spec keeps the historical
+// fingerprint byte-for-byte: the scheme marker is conditional on tools.
+func TestDependencyFingerprintRotatesLegacyToolchainScheme(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "requirements.txt"),
+		[]byte("six==1.16.0\n"), 0o644); err != nil {
+		t.Fatalf("write requirements: %v", err)
+	}
+	deps := pythonRequirementsDeps()
+
+	toolSpec := pythonSpec()
+	current, err := DependencyFingerprint("arm64", "linux", toolSpec, dir, deps)
+	if err != nil {
+		t.Fatalf("fingerprint with tools: %v", err)
+	}
+	snap, err := snapshotDependency(dir, deps)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	defer snap.release()
+	legacy, err := legacyPhase4ADependencyFingerprintFrom("arm64", "linux", toolSpec, deps, snap)
+	if err != nil {
+		t.Fatalf("legacy fingerprint: %v", err)
+	}
+	if current == legacy {
+		t.Errorf("dependency fingerprint %s collides with the legacy Phase 4A scheme; "+
+			"a tool-bearing dependency image would be wrongly reused", current)
+	}
+
+	toollessSpec := pythonSpec()
+	toollessSpec.RuntimeTools = nil
+	currentToolless, err := DependencyFingerprint("arm64", "linux", toollessSpec, dir, deps)
+	if err != nil {
+		t.Fatalf("toolless fingerprint: %v", err)
+	}
+	legacyToolless, err := legacyPhase4ADependencyFingerprintFrom("arm64", "linux", toollessSpec, deps, snap)
+	if err != nil {
+		t.Fatalf("legacy toolless fingerprint: %v", err)
+	}
+	if currentToolless != legacyToolless {
+		t.Errorf("toolless dependency fingerprint rotated (%s != %s); "+
+			"the toolchain scheme marker must apply only when tools are declared",
+			currentToolless, legacyToolless)
+	}
+}
+
+// TestPnpmCacheMetadataExcludesDependencyAndBootstrapIdentity pins the identity
+// boundary of the pnpm package-cache (metadata) mount: cache mounts are
+// performance-only, so declaring, retargeting, re-iding, or namespacing them
+// must never rotate the content-addressed dependency fingerprint (and therefore
+// the shared relay-dep-* tag) nor the relay.bootstrap image label. Only real
+// install-payload inputs may move either identity.
+func TestPnpmCacheMetadataExcludesDependencyAndBootstrapIdentity(t *testing.T) {
+	spec, err := lookup("nodejs24.x")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"package.json":   `{"type":"module"}`,
+		"pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, content)
+		}
+	}
+	deps := plan.Deps{
+		Files:   []string{"package.json", "pnpm-lock.yaml"},
+		Install: "pnpm install --prod --frozen-lockfile",
+		Dir:     "/app",
+	}
+
+	storeMount := plan.CacheMount{
+		ID: spec.CacheIDBase("deps"), Target: "/tmp/relay-pnpm-store", Sharing: "locked",
+	}
+	cacheMount := plan.CacheMount{
+		ID: spec.CacheIDBase("deps-cache"), Target: "/tmp/relay-pnpm-cache", Sharing: "locked",
+	}
+	retargeted := cacheMount
+	retargeted.Target = "/tmp/elsewhere"
+	renamed := cacheMount
+	renamed.ID = "relay-other-cache"
+
+	scopedSpec := spec
+	scopedSpec.CacheNamespace = "ns-a1b2c3d4e5f60718"
+
+	baseline, err := DependencyFingerprint("arm64", "linux", spec, dir, deps)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		spec plan.Spec
+		deps plan.Deps
+	}{
+		"store mount only":       {spec, withCacheMounts(deps, storeMount)},
+		"store and cache mounts": {spec, withCacheMounts(deps, storeMount, cacheMount)},
+		"retargeted cache mount": {spec, withCacheMounts(deps, storeMount, retargeted)},
+		"renamed cache mount":    {spec, withCacheMounts(deps, storeMount, renamed)},
+		"cache namespace":        {scopedSpec, withCacheMounts(deps, storeMount, cacheMount)},
+	} {
+		fp, err := DependencyFingerprint("arm64", "linux", tc.spec, dir, tc.deps)
+		if err != nil {
+			t.Fatalf("%s: fingerprint: %v", name, err)
+		}
+		if fp != baseline {
+			t.Errorf("%s changed the dependency fingerprint (%s != %s); "+
+				"cache mount metadata must stay out of the dependency identity",
+				name, fp, baseline)
+		}
+	}
+
+	// The bootstrap label hashes the plan's semantic content only: the same
+	// plan with differing cache-mount metadata must keep its label, while a
+	// changed install command must rotate it.
+	basePlan := plan.BuildPlan{
+		BaseImage:          spec.BaseImage,
+		TargetArch:         "arm64",
+		RuntimeTools:       spec.RuntimeTools,
+		Install:            []string{"pnpm install --prod --frozen-lockfile"},
+		InstallCacheMounts: []plan.CacheMount{storeMount, cacheMount},
+	}
+	baseLabel, err := bootstrapHash(basePlan, "arm64")
+	if err != nil {
+		t.Fatalf("bootstrapHash: %v", err)
+	}
+	for name, mutated := range map[string]plan.BuildPlan{
+		"no cache mounts": func() plan.BuildPlan {
+			p := basePlan
+			p.InstallCacheMounts = nil
+			return p
+		}(),
+		"renamed cache mount": func() plan.BuildPlan {
+			p := basePlan
+			p.InstallCacheMounts = []plan.CacheMount{storeMount, renamed}
+			return p
+		}(),
+		"cache namespace": func() plan.BuildPlan {
+			p := basePlan
+			p.CacheNamespace = "ns-a1b2c3d4e5f60718"
+			return p
+		}(),
+	} {
+		got, err := bootstrapHash(mutated, "arm64")
+		if err != nil {
+			t.Fatalf("%s: bootstrapHash: %v", name, err)
+		}
+		if got != baseLabel {
+			t.Errorf("%s changed the bootstrap label (%s != %s)",
+				name, got, baseLabel)
+		}
+	}
+	changed := basePlan
+	changed.Install = []string{"pnpm install --prod --frozen-lockfile --extra"}
+	if got, err := bootstrapHash(changed, "arm64"); err != nil || got == baseLabel {
+		t.Errorf("install command change kept bootstrap label (%s == %s, err %v)",
+			got, baseLabel, err)
+	}
+}
+
+// withCacheMounts returns deps with the given cache mounts declared.
+func withCacheMounts(deps plan.Deps, mounts ...plan.CacheMount) plan.Deps {
+	deps.CacheMounts = mounts
+	return deps
 }

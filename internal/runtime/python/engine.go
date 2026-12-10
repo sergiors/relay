@@ -4,11 +4,11 @@
 // container entrypoint. It does NOT run docker build or generate Dockerfiles; it
 // produces a generic runtime.BuildPlan that the Docker builder renders.
 //
-// Dependencies are installed with the uv binary (copied into the runtime image
-// from the pinned official uv image; see the runtime registry) rather than with
-// pip, so both the classic requirements.txt path and a native uv project use the
-// same fast, locked installer and land in the system site-packages the runtime
-// entrypoint already uses.
+// Dependencies are installed with the uv binary (mounted read-only from the
+// pinned official uv image only for the install RUNs; see the runtime registry)
+// rather than with pip, so both the classic requirements.txt path and a native
+// uv project use the same fast, locked installer and land in the system
+// site-packages the runtime entrypoint already uses.
 //
 // The optional, worker-global PYTHON_ZUVLOOP setting is also build knowledge:
 // for an app image that serves event or schedule handlers the engine injects a
@@ -83,9 +83,13 @@ func bootstrapFor(zuvloop bool) ([]byte, error) {
 		return bootstrap, nil
 	}
 	if bytes.Count(bootstrap, []byte(zuvloopBootstrapMarker)) != 1 {
-		return nil, fmt.Errorf("python bootstrap: expected exactly one %q marker", zuvloopBootstrapMarker)
+		return nil, fmt.Errorf(
+			"python bootstrap: expected exactly one %q marker", zuvloopBootstrapMarker,
+		)
 	}
-	return bytes.Replace(bootstrap, []byte(zuvloopBootstrapMarker), []byte(zuvloopBootstrapEnabled), 1), nil
+	return bytes.Replace(
+		bootstrap, []byte(zuvloopBootstrapMarker), []byte(zuvloopBootstrapEnabled), 1,
+	), nil
 }
 
 // runtimeFiles returns the embedded Python runtime modules as plan files: the
@@ -178,7 +182,8 @@ const (
 // new release appears.
 const zuvloopVersion = "0.0.17"
 
-// install commands (run after uv has been copied into the image being built).
+// install commands (run with uv mounted read-only from the build-only toolchain
+// stage).
 // Dependency installs land in the SYSTEM site-packages (--system) so the
 // existing `python -u /relay/bootstrap.py` entrypoint sees the packages; no
 // project-local .venv is created, keeping runtime execution and the dependency
@@ -315,9 +320,9 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	// persistent service image does not pay for or imply function-invocation
 	// tracing support. Both commands run after the dependency image's FROM has
 	// already provided the user's packages, so a user SDK that pinned its own
-	// matching versions is not disturbed (see otelAPIFloor). uv is available:
-	// the no-deps app image copies it as a tool, and a deps app image inherits it
-	// from the dependency base.
+	// matching versions is not disturbed (see otelAPIFloor). uv is available to
+	// these RUNs through the build-only toolchain mount in both a no-deps app
+	// image and an app image built FROM a dependency image.
 	//
 	// They are source-independent: they install into the system site-packages
 	// without reading the app directory, so the builder runs them before the
@@ -344,10 +349,12 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 		InstallCacheMounts:  uvCacheMounts(spec, "install"),
 		BeforeSourceInstall: install,
 		RuntimeTools:        spec.RuntimeTools,
-		UserSetup:           userSetup,
-		User:                userID,
-		Env:                 []string{noBytecodeEnv},
-		Entrypoint:          entrypoint,
+		// Every Python managed install invokes uv; no other step needs it.
+		ToolCommands: install,
+		UserSetup:    userSetup,
+		User:         userID,
+		Env:          []string{noBytecodeEnv},
+		Entrypoint:   entrypoint,
 	}, nil
 }
 

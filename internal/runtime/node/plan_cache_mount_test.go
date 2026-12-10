@@ -22,12 +22,25 @@ func planCommands(p plan.BuildPlan, deps plan.Deps) []string {
 	return commands
 }
 
-// TestPlanManagedInstallsCarryRoleDistinctStoreCacheMounts pins the pnpm store
-// cache mounts every Node plan declares: the app image's managed installs mount
-// the store under the "install" role id and a dependency layer under the "deps"
-// role id of the same runtime compatibility base — same target, never the same
-// id — so an app's dependency store and its managed-install stores stay
-// distinct BuildKit caches.
+// pnpmRoleMounts returns the exact cache mounts one build role declares: the
+// content-addressable store under the role's base id and the package cache
+// (registry metadata / verification results) under the distinct role+"-cache"
+// id — both locked, never sharing an id or a target across caches.
+func pnpmRoleMounts(spec plan.Spec, role string) []plan.CacheMount {
+	return []plan.CacheMount{
+		{ID: spec.CacheIDBase(role), Target: pnpmStoreDir, Sharing: "locked"},
+		{ID: spec.CacheIDBase(role + "-cache"), Target: pnpmCacheDir, Sharing: "locked"},
+	}
+}
+
+// TestPlanManagedInstallsCarryRoleDistinctStoreCacheMounts pins the pnpm cache
+// cache mounts every Node plan declares: each pnpm-consuming build role mounts
+// BOTH the store and the package cache (the metadata cache would otherwise
+// commit ~5.6MB into the workload layer on a baked TypeScript build), under
+// distinct id bases so a store can never be reused as metadata or vice versa.
+// The app image's managed installs use the "install" role and a dependency
+// layer the "deps" role, so an app's dependency caches and its managed-install
+// caches stay distinct BuildKit caches.
 func TestPlanManagedInstallsCarryRoleDistinctStoreCacheMounts(t *testing.T) {
 	spec := specByName(t, "nodejs24.x")
 
@@ -39,12 +52,9 @@ func TestPlanManagedInstallsCarryRoleDistinctStoreCacheMounts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("plan: %v", err)
 		}
-		want := []plan.CacheMount{{
-			ID:      spec.CacheIDBase("install"),
-			Target:  pnpmStoreDir,
-			Sharing: "locked",
-		}}
-		if len(p.InstallCacheMounts) != 1 || p.InstallCacheMounts[0] != want[0] {
+		want := pnpmRoleMounts(spec, "install")
+		if len(p.InstallCacheMounts) != 2 || p.InstallCacheMounts[0] != want[0] ||
+			p.InstallCacheMounts[1] != want[1] {
 			t.Errorf("InstallCacheMounts = %+v, want %+v", p.InstallCacheMounts, want)
 		}
 		if !p.Deps.IsZero() {
@@ -65,30 +75,43 @@ func TestPlanManagedInstallsCarryRoleDistinctStoreCacheMounts(t *testing.T) {
 		if p.Deps.IsZero() {
 			t.Fatal("Deps is zero although a pnpm lock is committed")
 		}
-		wantDeps := []plan.CacheMount{{
-			ID:      spec.CacheIDBase("deps"),
-			Target:  pnpmStoreDir,
-			Sharing: "locked",
-		}}
-		if len(p.Deps.CacheMounts) != 1 || p.Deps.CacheMounts[0] != wantDeps[0] {
+		wantDeps := pnpmRoleMounts(spec, "deps")
+		if len(p.Deps.CacheMounts) != 2 || p.Deps.CacheMounts[0] != wantDeps[0] ||
+			p.Deps.CacheMounts[1] != wantDeps[1] {
 			t.Errorf("Deps.CacheMounts = %+v, want %+v", p.Deps.CacheMounts, wantDeps)
 		}
-		if len(p.InstallCacheMounts) != 1 {
-			t.Fatalf("InstallCacheMounts = %+v, want one managed-install mount",
+		wantInstall := pnpmRoleMounts(spec, "install")
+		if len(p.InstallCacheMounts) != 2 {
+			t.Fatalf("InstallCacheMounts = %+v, want the store and package-cache mounts",
 				p.InstallCacheMounts)
 		}
-		if p.InstallCacheMounts[0].ID == p.Deps.CacheMounts[0].ID {
-			t.Errorf("dep and managed-install roles share the cache id %q",
-				p.InstallCacheMounts[0].ID)
+		for i := range wantInstall {
+			if p.InstallCacheMounts[i] != wantInstall[i] {
+				t.Errorf("InstallCacheMounts[%d] = %+v, want %+v",
+					i, p.InstallCacheMounts[i], wantInstall[i])
+			}
 		}
-		if p.InstallCacheMounts[0].Target != p.Deps.CacheMounts[0].Target {
-			t.Errorf("roles mount different targets: %q vs %q",
-				p.InstallCacheMounts[0].Target, p.Deps.CacheMounts[0].Target)
+		// Both roles pair the same two targets under role-distinct ids, and
+		// within one list the targets never repeat (the renderer rejects
+		// duplicate targets).
+		for i := range p.InstallCacheMounts {
+			if p.InstallCacheMounts[i].ID == p.Deps.CacheMounts[i].ID {
+				t.Errorf("dep and managed-install roles share the cache id %q",
+					p.InstallCacheMounts[i].ID)
+			}
+			if p.InstallCacheMounts[i].Target != p.Deps.CacheMounts[i].Target {
+				t.Errorf("roles mount different targets at %d: %q vs %q",
+					i, p.InstallCacheMounts[i].Target, p.Deps.CacheMounts[i].Target)
+			}
 		}
 		for _, mount := range append(p.InstallCacheMounts, p.Deps.CacheMounts...) {
 			if err := mount.Validate(); err != nil {
 				t.Errorf("declared mount %+v is not renderable: %v", mount, err)
 			}
+		}
+		if p.InstallCacheMounts[0].Target == p.InstallCacheMounts[1].Target {
+			t.Errorf("store and package cache share target %q",
+				p.InstallCacheMounts[0].Target)
 		}
 	})
 }
@@ -173,6 +196,12 @@ func TestPlanStoreInvocationsImportByCopyAndNeverDeleteStore(t *testing.T) {
 				sawStoreUse = true
 				if !strings.Contains(cmd, "--package-import-method=copy") {
 					t.Errorf("store invocation must import by copy:\n%s", cmd)
+				}
+				// The package cache (registry metadata) is relocated onto its
+				// own mount too: --store-dir alone does not move it, and an
+				// unmoved cache would commit into the workload layer.
+				if !strings.Contains(cmd, "--config.cache-dir="+pnpmCacheDir) {
+					t.Errorf("store invocation must pin the package cache dir:\n%s", cmd)
 				}
 				if strings.Contains(cmd, "rm -rf "+pnpmStoreDir) {
 					t.Errorf("store invocation must not delete the persisted store:\n%s", cmd)

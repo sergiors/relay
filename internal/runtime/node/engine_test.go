@@ -203,26 +203,27 @@ func TestPlanWithPnpmLock(t *testing.T) {
 				Files:   []string{"package.json", "pnpm-lock.yaml"},
 				Install: pnpmInstall,
 				Dir:     "/app",
-				CacheMounts: []plan.CacheMount{{
-					ID:      spec.CacheIDBase("deps"),
-					Target:  pnpmStoreDir,
-					Sharing: "locked",
-				}},
+				CacheMounts: []plan.CacheMount{
+					{ID: spec.CacheIDBase("deps"), Target: pnpmStoreDir, Sharing: "locked"},
+					{ID: spec.CacheIDBase("deps-cache"), Target: pnpmCacheDir, Sharing: "locked"},
+				},
 			}
 			if !p.Deps.Equal(want) {
 				t.Errorf("deps = %+v, want %+v", p.Deps, want)
 			}
-			// The dependency image invokes the standalone pnpm binary directly
-			// (materialized by the runtime artifact tool), frozen and
-			// production-only, with dependency lifecycle scripts re-enabled.
-			// The store lives on the locked cache mount, so node_modules entries
-			// are real copies out of it rather than hardlinks into it.
+			// The dependency install runs the build-mounted pnpm (declared a
+			// tool command), frozen and production-only, with dependency
+			// lifecycle scripts re-enabled. The store AND the package cache
+			// live on locked cache mounts, so node_modules entries are real
+			// copies out of the store rather than hardlinks into it, and the
+			// registry metadata never commits to the layer.
 			for _, want := range []string{
-				pnpmBin + " install",
+				pnpmCommand + " install",
 				"--prod",
 				"--frozen-lockfile",
 				"--config.dangerouslyAllowAllBuilds=true",
 				"--store-dir " + pnpmStoreDir,
+				"--config.cache-dir=" + pnpmCacheDir,
 				"--package-import-method=copy",
 			} {
 				if !strings.Contains(p.Deps.Install, want) {
@@ -298,6 +299,8 @@ func TestPlanOtelInstallUsesPnpm(t *testing.T) {
 	for _, want := range []string{
 		"pnpm add -C " + otelProjectDir,
 		"@opentelemetry/api@" + otelAPIVersion,
+		"--store-dir " + pnpmStoreDir,
+		"--config.cache-dir=" + pnpmCacheDir,
 	} {
 		if !strings.Contains(otel, want) {
 			t.Errorf("managed OTel install missing %q:\n%s", want, otel)
@@ -762,6 +765,7 @@ func TestPlanTSHandlerBuilds(t *testing.T) {
 		"mkdir -p /tmp/relay-esbuild",
 		"pnpm add -C /tmp/relay-esbuild",
 		"--store-dir /tmp/relay-pnpm-store",
+		"--config.cache-dir=/tmp/relay-pnpm-cache",
 		"--allow-build=esbuild",
 		"esbuild@" + esbuildVersion,
 		"--bundle /app/src/order.ts",
@@ -1015,6 +1019,7 @@ func TestPlanSourceMountedPersistsEsbuildAndMountsSource(t *testing.T) {
 		"pnpm add -C /relay/esbuild",
 		"esbuild@" + esbuildVersion,
 		"--store-dir /tmp/relay-pnpm-store",
+		"--config.cache-dir=/tmp/relay-pnpm-cache",
 		"--package-import-method=copy",
 		"--allow-build=esbuild",
 	} {
@@ -1388,6 +1393,7 @@ func TestPlanShellQuoteNestedJSAndTSUnchanged(t *testing.T) {
 		"--outfile=/app/src/deep/order.mjs",
 		"pnpm add -C /tmp/relay-esbuild",
 		"--store-dir /tmp/relay-pnpm-store",
+		"--config.cache-dir=/tmp/relay-pnpm-cache",
 		"rm -rf /tmp/relay-esbuild",
 	} {
 		if !strings.Contains(cmd, want) {

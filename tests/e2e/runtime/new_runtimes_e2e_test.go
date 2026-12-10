@@ -7,12 +7,13 @@
 // the shared engines build and run the pinned NEW base images correctly:
 //
 //   - python3.15 image preparation from the official python:3.15-slim base,
-//     the pinned uv binary, a uv-installed dependency that imports at runtime,
-//     plus sync and async handler execution through one warm container.
+//     a uv-installed dependency that imports at runtime (uv itself staying
+//     out of the workload image), plus sync and async handler execution
+//     through one warm container.
 //   - nodejs26.x image preparation from the official node:26-alpine base whose
-//     interpreter is verified as Node 26, the pinned standalone pnpm binary, a
-//     pnpm-installed dependency, plus JS and TS execution through one warm
-//     container.
+//     interpreter is verified as Node 26, a pnpm-installed dependency (pnpm
+//     itself staying out of the workload image), plus JS and TS execution
+//     through one warm container.
 //   - runtime switching on an otherwise identical app: 3.14<->3.15 and
 //     24<->26 produce distinct app fingerprints, image references and
 //     dependency identities, and each execution demonstrably runs its OWN
@@ -109,18 +110,21 @@ async def ache(event, context):
 		t.Fatalf("dependency image %s must exist after the build", depRef)
 	}
 
-	// The built image must run the pinned toolchain: Python 3.15 as the base
-	// interpreter and uv 0.12.17 as the copied-in tool, probed as one-off
-	// containers overriding the invocation entrypoint.
+	// The built image must run the pinned base toolchain: Python 3.15 as the
+	// upstream interpreter, present in the image — while uv itself (Relay's
+	// build-only tool) must be absent from PATH and every toolchain path; the
+	// builds consumed it through a read-only mount.
 	if probeOut, err := runImageCommand(ctx, t, prepared.Image, []string{"python", "--version"}); err != nil {
 		t.Fatalf("probe python --version in image: %v", err)
 	} else if !strings.Contains(probeOut, "Python 3.15") {
 		t.Errorf("image interpreter = %q, want Python 3.15", probeOut)
 	}
-	if probeOut, err := runImageCommand(ctx, t, prepared.Image, []string{"uv", "--version"}); err != nil {
-		t.Fatalf("probe uv --version in image: %v", err)
-	} else if !strings.Contains(probeOut, "uv 0.12.17") {
-		t.Errorf("image uv binary = %q, want the pinned uv 0.12.17", probeOut)
+	if probeOut, err := runImageCommand(ctx, t, prepared.Image, []string{
+		"sh", "-c",
+		"test ! -x /usr/local/bin/uv && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v uv",
+	}); err != nil {
+		t.Fatalf("tool-absence probe in image failed: %v (output: %q)", err, probeOut)
 	}
 
 	// Sync execution imports the uv-installed dependency and reports the
@@ -215,8 +219,9 @@ export function tick(event: { event_id: string }, context: unknown): void {
 		t.Fatalf("js prepare dependency = %q, want %q", prepared.Dependency, jsDep)
 	}
 
-	// The built image must run Node 26 (a v26 interpreter, never v24) and the
-	// pinned standalone pnpm at its installed path.
+	// The built image must run Node 26 (a v26 interpreter from the upstream
+	// base image, never v24), while pnpm — Relay's build-only tool — must be
+	// absent from the image, its PATH, and every toolchain path.
 	nodeOut, err := runImageCommand(ctx, t, prepared.Image, []string{"node", "--version"})
 	if err != nil {
 		t.Fatalf("probe node --version in image: %v", err)
@@ -224,12 +229,13 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	if !strings.HasPrefix(strings.TrimSpace(nodeOut), "v26.") {
 		t.Errorf("image node --version = %q, want a v26 interpreter", nodeOut)
 	}
-	pnpmOut, err := runImageCommand(ctx, t, prepared.Image, []string{"sh", "-c", "test -x /usr/local/bin/pnpm && pnpm --version"})
+	pnpmOut, err := runImageCommand(ctx, t, prepared.Image, []string{
+		"sh", "-c",
+		"test ! -x /usr/local/bin/pnpm && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v pnpm",
+	})
 	if err != nil {
-		t.Fatalf("probe pnpm --version in image: %v", err)
-	}
-	if !strings.Contains(pnpmOut, PnpmVersion) {
-		t.Errorf("image pnpm --version = %q, want the pinned pnpm %s", pnpmOut, PnpmVersion)
+		t.Fatalf("tool-absence probe in image failed: %v (output: %q)", err, pnpmOut)
 	}
 
 	// JS execution twice: the second invocation must REUSE the warm container

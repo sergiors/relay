@@ -21,17 +21,17 @@ const UvVersion = "0.12.17"
 const UvImageTag = "ghcr.io/astral-sh/uv:" + UvVersion
 
 // uvTool is the external tool the Python runtime requires: the pinned uv binary.
-// The distroless uv image contains only the binaries, so a single copy of /uv
-// is the whole tool. It is intentionally applied to every Python image
-// (including one with no dependencies) so `uv` is always present in the runtime
-// and the dependency image can inherit it.
+// The distroless uv image contains only the binaries, so a single copy of /uv is
+// the whole tool. It is applied to every Python build (including one with no
+// dependencies), where the toolchain stage exposes uv read-only to the install
+// RUNs; uv itself is not part of the workload image.
 var uvTool = plan.RuntimeTool{
 	From:        UvImageTag,
 	Source:      "/uv",
 	Destination: "/usr/local/bin/uv",
 }
 
-// PnpmVersion is the pinned pnpm release Relay provides in every Node image. It
+// PnpmVersion is the pinned pnpm release Relay uses for every Node build. It
 // is a package constant (and a test asserts it) so the version is explicit,
 // deterministic, and upgrades are a one-line change — never a floating
 // "latest". pnpm 12 ships self-contained, statically linked musl binaries, so
@@ -46,10 +46,10 @@ const PnpmVersion = "12.10.1"
 const pnpmReleaseBaseURL = "https://github.com/pnpm/pnpm/releases/download/v" + PnpmVersion + "/"
 
 // pnpmMember is the archive member holding the standalone pnpm executable, and
-// pnpmDestination is where every Node image exposes it. The binary is
-// statically linked (musl), so it runs on the Node Alpine base images
-// (node:24-alpine and node:26-alpine) with no wrapper and no dependency on the
-// base image's Node interpreter.
+// pnpmDestination names the tool in its identity. The binary is statically
+// linked (musl), so it runs on the Node Alpine base images (node:24-alpine and
+// node:26-alpine) with no wrapper and no dependency on the base image's Node
+// interpreter; the toolchain stage exposes it read-only to install RUNs.
 const (
 	pnpmMember      = "pnpm"
 	pnpmDestination = "/usr/local/bin/pnpm"

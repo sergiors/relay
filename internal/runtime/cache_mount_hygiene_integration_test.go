@@ -4,7 +4,8 @@
 //
 //   - Per-layer exclusion: NO committed layer of any representative image may
 //     carry payload under a BuildKit cache-mount target (/root/.cache/uv,
-//     /tmp/relay-pnpm-store, /tmp/relay-esbuild) and no image config may bake
+//     /root/.cache/pnpm, /tmp/relay-pnpm-store, /tmp/relay-pnpm-cache,
+//     /tmp/relay-esbuild) and no image config may bake
 //     the cache environment (UV_CACHE_DIR, UV_LINK_MODE, PNPM_STORE_DIR) —
 //     while the installed dependency payload (site-packages, the pnpm virtual
 //     store) stays present and the workloads import it. Baked TypeScript keeps
@@ -74,7 +75,9 @@ type layerScanImageConfig struct {
 // mounts and must never reach a committed layer.
 var packageCacheTargets = []string{
 	"root/.cache/uv",
+	"root/.cache/pnpm",
 	"tmp/relay-pnpm-store",
+	"tmp/relay-pnpm-cache",
 	"tmp/relay-esbuild",
 }
 
@@ -344,8 +347,9 @@ func prepareAndAudit(
 //   - Given a uniquely named app built through the real Manager, when its
 //     dependency and app images are saved, then every committed layer carries
 //     only legitimate payload (site-packages / the pnpm virtual store), never
-//     /root/.cache/uv, /tmp/relay-pnpm-store, or /tmp/relay-esbuild, and the
-//     image config env carries no cache variable.
+//     /root/.cache/uv, /root/.cache/pnpm, /tmp/relay-pnpm-store,
+//     /tmp/relay-pnpm-cache, or /tmp/relay-esbuild, and the image config env
+//     carries no cache variable.
 //   - A baked TypeScript image additionally keeps its ephemeral
 //     /tmp/relay-esbuild out of every layer, while a HOT_RELOAD TypeScript
 //     image keeps its persistent /relay/esbuild/node_modules/.bin/esbuild.

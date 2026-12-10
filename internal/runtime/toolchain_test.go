@@ -3,6 +3,9 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -14,13 +17,30 @@ import (
 // architecture, and tool set are the inputs the content address must cover.
 func toolchainPlan() plan.BuildPlan {
 	return plan.BuildPlan{
-		BaseImage:      "python:3.14-slim",
-		TargetArch:     "amd64",
-		ToolchainStage: true,
+		BaseImage:  "python:3.14-slim",
+		TargetArch: "amd64",
 		RuntimeTools: []plan.RuntimeTool{{
 			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
 		}},
 	}
+}
+
+// legacyV1ToolchainStageName reproduces the Phase 4A stage identity: the
+// pre-mount scheme marker hashed before the same toolchain inputs, without the
+// mount-layout fields Phase 4B added. It exists so a test can prove current
+// identities can never collide with a Phase 4A stage, cache, or label.
+func legacyV1ToolchainStageName(baseImage, arch string, tools []plan.RuntimeTool) (string, error) {
+	h := sha256.New()
+	hashField(h, "relay-toolchain-stage-v1")
+	hashField(h, baseImage)
+	hashField(h, arch)
+	hashField(h, strconv.Itoa(len(tools)))
+	for _, tool := range tools {
+		if err := hashRuntimeTool(h, tool, arch); err != nil {
+			return "", err
+		}
+	}
+	return toolchainStagePrefix + hex.EncodeToString(h.Sum(nil))[:tagPrefixLen], nil
 }
 
 // TestToolchainStageNameIsContentAddressed pins the toolchain stage identity:
@@ -51,11 +71,14 @@ func TestToolchainStageNameIsContentAddressed(t *testing.T) {
 	changedBase.BaseImage = "python:3.15-slim"
 	changedArch := p
 	changedArch.TargetArch = "arm64"
+	changedToolchainBase := p
+	changedToolchainBase.ToolchainBaseImage = "python:3.15-slim"
 
 	for label, mutated := range map[string]plan.BuildPlan{
-		"tool": changedTool,
-		"base": changedBase,
-		"arch": changedArch,
+		"tool":           changedTool,
+		"base":           changedBase,
+		"arch":           changedArch,
+		"toolchain base": changedToolchainBase,
 	} {
 		got, err := toolchainStageName(mutated)
 		if err != nil {
@@ -66,30 +89,64 @@ func TestToolchainStageNameIsContentAddressed(t *testing.T) {
 		}
 	}
 
-	// Disabling the stage returns no name; the legacy per-image materialization
-	// has no toolchain identity.
-	legacy := p
-	legacy.ToolchainStage = false
-	if got, err := toolchainStageName(legacy); err != nil || got != "" {
-		t.Fatalf("legacy plan stage = (%q, %v), want empty", got, err)
+	// A plan without runtime tools requests no stage: there is nothing to
+	// mount, so no toolchain identity exists.
+	noTools := p
+	noTools.RuntimeTools = nil
+	if got, err := toolchainStageName(noTools); err != nil || got != "" {
+		t.Fatalf("toolless plan stage = (%q, %v), want empty", got, err)
+	}
+}
+
+// TestToolchainStageNameRotatesLegacyV1Scheme pins the Phase 4B identity
+// rotation: for identical inputs the current stage name must differ from the
+// Phase 4A (v1) name, so a BuildKit stage cache entry, app-image tag, or
+// bootstrap label produced by the materializing renderer can never be reused
+// by the read-only-mount renderer.
+func TestToolchainStageNameRotatesLegacyV1Scheme(t *testing.T) {
+	p := toolchainPlan()
+	current, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
+	}
+	legacy, err := legacyV1ToolchainStageName(p.BaseImage, p.TargetArch, p.RuntimeTools)
+	if err != nil {
+		t.Fatalf("legacy v1 stage name: %v", err)
+	}
+	if current == legacy {
+		t.Fatalf("Phase 4B stage name %q collides with the legacy v1 scheme", current)
+	}
+
+	// The rotation also holds for the toolchain base a dep-parent app uses.
+	depParent := p
+	depParent.BaseImage = "relay-dep-abcdef1234567890"
+	depParent.ToolchainBaseImage = p.BaseImage
+	fromDep, err := toolchainStageName(depParent)
+	if err != nil {
+		t.Fatalf("dep-parent toolchainStageName: %v", err)
+	}
+	legacyDepParent, err := legacyV1ToolchainStageName(depParent.BaseImage, depParent.TargetArch, depParent.RuntimeTools)
+	if err != nil {
+		t.Fatalf("legacy dep-parent stage name: %v", err)
+	}
+	if fromDep == legacyDepParent {
+		t.Fatalf("dep-parent stage name %q collides with the legacy v1 scheme", fromDep)
 	}
 }
 
 // TestToolchainStageNameRejectsIncompletePlans pins fail-closed identity input
-// validation: a stage with no tools, no base reference, an absent architecture,
-// or an artifact with no variant for the architecture must not silently hash to
-// some reused name.
+// validation: a stage with no base reference, an absent architecture, or an
+// artifact with no variant for the architecture must not silently hash to some
+// reused name.
 func TestToolchainStageNameRejectsIncompletePlans(t *testing.T) {
-	noTools := toolchainPlan()
-	noTools.RuntimeTools = nil
 	noBase := toolchainPlan()
 	noBase.BaseImage = ""
+	noBase.ToolchainBaseImage = ""
 	noArch := toolchainPlan()
 	noArch.TargetArch = ""
 	unsupportedArtifact := plan.BuildPlan{
-		BaseImage:      "node:24-alpine",
-		TargetArch:     "amd64",
-		ToolchainStage: true,
+		BaseImage:  "node:24-alpine",
+		TargetArch: "amd64",
 		RuntimeTools: []plan.RuntimeTool{{
 			Destination: "/usr/local/bin/pnpm",
 			Artifact: &plan.RuntimeArtifact{Variants: []plan.ArtifactVariant{{
@@ -100,7 +157,6 @@ func TestToolchainStageNameRejectsIncompletePlans(t *testing.T) {
 	}
 
 	for label, p := range map[string]plan.BuildPlan{
-		"no tools":             noTools,
 		"no base":              noBase,
 		"no architecture":      noArch,
 		"unsupported artifact": unsupportedArtifact,
@@ -144,10 +200,12 @@ func TestToolchainStageNameIsDeterministicUnderConcurrency(t *testing.T) {
 	}
 }
 
-// TestToolchainStageSharedAcrossAppAndDependencyPlans pins reuse: an app image
-// and the synthetic dependency-image plan for the same runtime/base/tools name
-// the identical stage, so BuildKit can reuse one cached stage across both build
-// kinds (and across apps whose source differs).
+// TestToolchainStageSharedAcrossAppAndDependencyPlans pins reuse across every
+// plan shape: a dependency-image plan, a depless app plan, and a dep-parent app
+// plan (whose workload FROM is a content-addressed dependency reference while
+// its toolchain stays pinned to the runtime base) all name the identical
+// content-addressed stage, so BuildKit reuses one cached stage across both
+// build kinds and across apps whose source differs.
 func TestToolchainStageSharedAcrossAppAndDependencyPlans(t *testing.T) {
 	spec, err := lookup("python3.14")
 	if err != nil {
@@ -157,26 +215,36 @@ func TestToolchainStageSharedAcrossAppAndDependencyPlans(t *testing.T) {
 		Files: []string{"requirements.txt"}, Install: "uv pip install --system -r requirements.txt", Dir: "/app",
 	}
 	depPlan := plan.BuildPlan{
-		BaseImage: spec.BaseImage, WorkDir: deps.Dir, TargetArch: arch,
-		ToolchainStage: true, RuntimeTools: spec.RuntimeTools,
-		Install: []string{deps.Install},
+		BaseImage: spec.BaseImage, ToolchainBaseImage: spec.BaseImage,
+		WorkDir: deps.Dir, TargetArch: arch, RuntimeTools: spec.RuntimeTools,
+		ToolCommands: []string{deps.Install}, Install: []string{deps.Install},
 	}
-	appPlan := plan.BuildPlan{
+	deplessAppPlan := plan.BuildPlan{
 		BaseImage: spec.BaseImage, WorkDir: deps.Dir, TargetArch: arch,
-		ToolchainStage: true, RuntimeTools: spec.RuntimeTools,
+		RuntimeTools: spec.RuntimeTools,
+	}
+	depParentAppPlan := plan.BuildPlan{
+		BaseImage: "relay-dep-abcdef1234567890", ToolchainBaseImage: spec.BaseImage,
+		WorkDir: deps.Dir, TargetArch: arch, RuntimeTools: spec.RuntimeTools,
+		ToolCommands:        []string{"uv pip install --system 'opentelemetry-api>=1.16,<2'"},
+		BeforeSourceInstall: []string{"uv pip install --system 'opentelemetry-api>=1.16,<2'"},
 	}
 
 	depStage, err := toolchainStageName(depPlan)
 	if err != nil {
 		t.Fatalf("dependency stage: %v", err)
 	}
-	for i := 0; i < 2; i++ {
-		appStage, err := toolchainStageName(appPlan)
+	for label, p := range map[string]plan.BuildPlan{
+		"depless app": deplessAppPlan,
+		"dep-parent":  depParentAppPlan,
+		"dependency":  depPlan,
+	} {
+		got, err := toolchainStageName(p)
 		if err != nil {
-			t.Fatalf("app stage: %v", err)
+			t.Fatalf("%s stage: %v", label, err)
 		}
-		if appStage != depStage {
-			t.Fatalf("app stage = %q, want the shared dependency stage %q", appStage, depStage)
+		if got != depStage {
+			t.Fatalf("%s stage = %q, want the shared stage %q", label, got, depStage)
 		}
 	}
 }

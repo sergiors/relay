@@ -158,3 +158,36 @@ func TestRuntimeArtifactVariantForArch(t *testing.T) {
 		t.Error("a nil artifact must report no variant")
 	}
 }
+
+// TestUsesRuntimeToolsExactMembership pins UsesRuntimeTools' exact-match
+// contract: membership comes from the plan's declared ToolCommands, never
+// from substring inference, so an unlisted command whose text merely extends
+// or contains a declared one is never treated as a tool command.
+func TestUsesRuntimeToolsExactMembership(t *testing.T) {
+	declared := "uv pip install --system -r requirements.txt"
+	p := BuildPlan{ToolCommands: []string{declared, "pnpm install --prod"}}
+
+	if p.UsesRuntimeTools(declared) != true {
+		t.Error("a declared command must be recognized as using runtime tools")
+	}
+	if p.UsesRuntimeTools("pnpm install --prod") != true {
+		t.Error("a second declared command must be recognized")
+	}
+	for _, unlisted := range []string{
+		"",                         // empty
+		"ln -s /a /b",              // unrelated
+		declared + " --extra-flag", // superstring
+		"uv pip install --system -r requirements",      // substring/prefix
+		"uv pip install --system -r requirements.txt2", // near miss
+	} {
+		if p.UsesRuntimeTools(unlisted) {
+			t.Errorf("UsesRuntimeTools(%q) = true, want false: membership is exact", unlisted)
+		}
+	}
+
+	// No declarations: nothing uses tools, regardless of command text.
+	empty := BuildPlan{}
+	if empty.UsesRuntimeTools(declared) {
+		t.Error("a plan without ToolCommands must never mount tools by text")
+	}
+}

@@ -200,3 +200,105 @@ func TestPlanSourceMountedKeepsCombinedHistoricalInstall(t *testing.T) {
 		}
 	})
 }
+
+// contains reports whether cmds holds want exactly.
+func contains(cmds []string, want string) bool {
+	for _, cmd := range cmds {
+		if cmd == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestPlanToolCommandsDeclareExactlyToolInvokingSteps pins the per-command
+// tool selection every Node plan shape produces: every command that invokes
+// pnpm (the private OTel install, the combined source-mounted form, the
+// baked esbuild compile, the persisted esbuild install) is declared in
+// ToolCommands, while the plain ln -s API link never is. The renderer mounts
+// the toolchain on exactly this list, so a wrong membership either fails the
+// build (missing pnpm) or needlessly mounts a tool-free RUN.
+func TestPlanToolCommandsDeclareExactlyToolInvokingSteps(t *testing.T) {
+	spec := specByName(t, "nodejs24.x")
+
+	t.Run("baked invocation image", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSource(t, dir, "handler.js", "export function run(event, context) {}\n")
+		p, err := Engine{}.Plan(spec, dir, []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		if len(p.ToolCommands) != 1 || p.ToolCommands[0] != otelInvocationInstall {
+			t.Errorf("ToolCommands = %v, want exactly [%q]", p.ToolCommands, otelInvocationInstall)
+		}
+		if contains(p.ToolCommands, otelAPILink) {
+			t.Errorf("the tool-free API link must not be a tool command: %v", p.ToolCommands)
+		}
+	})
+
+	t.Run("baked service image", func(t *testing.T) {
+		p, err := Engine{}.Plan(spec, t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		if len(p.ToolCommands) != 1 || p.ToolCommands[0] != otelInstall {
+			t.Errorf("ToolCommands = %v, want exactly [%q]", p.ToolCommands, otelInstall)
+		}
+		if contains(p.ToolCommands, otelAPILink) {
+			t.Errorf("the tool-free API link must not be a tool command: %v", p.ToolCommands)
+		}
+	})
+
+	t.Run("baked TypeScript image", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSource(t, dir, "handler.ts", "export function run(event, context) {}\n")
+		p, err := Engine{}.Plan(spec, dir, []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		if !contains(p.ToolCommands, otelInvocationInstall) {
+			t.Errorf("ToolCommands = %v, missing the private install", p.ToolCommands)
+		}
+		if !contains(p.Install, otelAPILink) {
+			t.Fatalf("Install = %v, missing the API link", p.Install)
+		}
+		var esbuildCmd string
+		for _, cmd := range p.Install {
+			if cmd != otelAPILink {
+				esbuildCmd = cmd
+			}
+		}
+		if esbuildCmd == "" {
+			t.Fatalf("Install = %v, missing the esbuild compile", p.Install)
+		}
+		if !contains(p.ToolCommands, esbuildCmd) {
+			t.Errorf("ToolCommands = %v, missing the esbuild compile %q", p.ToolCommands, esbuildCmd)
+		}
+		if contains(p.ToolCommands, otelAPILink) {
+			t.Errorf("the tool-free API link must not be a tool command: %v", p.ToolCommands)
+		}
+	})
+
+	t.Run("source-mounted image", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSource(t, dir, "handler.ts", "export function run(event, context) {}\n")
+		mounted := spec
+		mounted.SourceMounted = true
+		p, err := Engine{}.Plan(mounted, dir, []string{"handler"})
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		// The source-mounted forms COMBINE the install with the link and
+		// persist esbuild: both RUNs invoke pnpm, so both are declared — and
+		// nothing else is.
+		if len(p.ToolCommands) != len(p.Install) || len(p.ToolCommands) == 0 {
+			t.Fatalf("ToolCommands = %v, want every combined Install command %v",
+				p.ToolCommands, p.Install)
+		}
+		for _, cmd := range p.Install {
+			if !contains(p.ToolCommands, cmd) {
+				t.Errorf("source-mounted install %q missing from ToolCommands %v", cmd, p.ToolCommands)
+			}
+		}
+	})
+}

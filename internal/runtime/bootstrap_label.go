@@ -34,7 +34,8 @@ func bootstrapHash(p plan.BuildPlan, arch string) (string, error) {
 		_, _ = h.Write(f.Content)
 		_, _ = h.Write([]byte{0})
 	}
-	if p.ToolchainStage {
+
+	if len(p.RuntimeTools) > 0 {
 		// The caller's build architecture and the plan's stamped target
 		// architecture must describe the same stage. A mismatch would let the
 		// label hash one content address while the renderer builds another.
@@ -46,23 +47,18 @@ func bootstrapHash(p plan.BuildPlan, arch string) (string, error) {
 		}
 		// The stage name is the content address of the resolved tools (and the
 		// base/architecture they were materialized on), so hashing it covers
-		// everything the per-tool fields below would, plus a base change that
-		// would otherwise reuse a stale toolchain stage under the same tag.
-		stage, err := toolchainStageNameFor(p.BaseImage, arch, p.RuntimeTools)
+		// the tool identity, a base change, and the build-only mount layout.
+		stage, err := toolchainStageNameFor(toolchainBaseImage(p), arch, p.RuntimeTools)
 		if err != nil {
 			return "", err
 		}
 		hashField(h, stage)
-	} else {
-		for _, tool := range p.RuntimeTools {
-			if err := hashRuntimeTool(h, tool, arch); err != nil {
-				return "", err
-			}
-		}
 	}
+
 	for _, cmd := range p.BeforeSourceInstall {
 		hashField(h, cmd)
 	}
+
 	for _, cmd := range p.Install {
 		hashField(h, cmd)
 	}

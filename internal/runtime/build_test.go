@@ -177,43 +177,49 @@ ENTRYPOINT ["python", "/relay/bootstrap.py"]
 }
 
 // TestRenderDockerfileRuntimeTools verifies a runtime tool (the uv binary) is
-// materialized as `COPY --from=<image> <src> <dest>` BEFORE the source COPY and
-// the install RUN, so both can use the tool and a source-only edit leaves the
-// tool layer cached. The full golden output also pins that a RuntimeTool renders
-// byte-for-byte as the historical external tool copy did.
+// materialized in the leading build-only toolchain stage — never in the
+// workload — and the declared install command runs with that stage mounted
+// read-only on PATH. The full golden output pins the exact Phase 4B rendering.
 func TestRenderDockerfileRuntimeTools(t *testing.T) {
+	install := "uv pip install --system --no-cache -r requirements.txt"
 	p := plan.BuildPlan{
-		BaseImage: "python:3.14-slim",
-		WorkDir:   "/app",
+		BaseImage:  "python:3.14-slim",
+		WorkDir:    "/app",
+		TargetArch: "amd64",
 		RuntimeTools: []plan.RuntimeTool{{
 			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
 		}},
-		Install: []string{"uv pip install --system --no-cache -r requirements.txt"},
+		Install:      []string{install},
+		ToolCommands: []string{install},
 	}
 
 	df := mustRenderDockerfile(t, p)
-	wantLine := "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv"
-	if !strings.Contains(df, wantLine) {
-		t.Fatalf("expected runtime tool line %q, got:\n%s", wantLine, df)
+	stage, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
 	}
-	copyIdx := strings.Index(df, wantLine)
-	installIdx := strings.Index(df, "RUN uv pip install")
-	if copyIdx < 0 || installIdx < 0 || copyIdx > installIdx {
-		t.Errorf("runtime tool must precede the install RUN (copy=%d install=%d):\n%s", copyIdx, installIdx, df)
+
+	// The pinned source reference appears only in the toolchain stage, at the
+	// toolchain path — never as a workload copy, never a floating tag.
+	stageTool := "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv " + plan.ToolchainDir + "/uv"
+	if !strings.Contains(df, stageTool) {
+		t.Fatalf("expected stage tool line %q, got:\n%s", stageTool, df)
 	}
-	// Never a floating tag: the renderer copies the pinned reference verbatim.
 	if strings.Contains(df, "uv:latest") {
 		t.Errorf("runtime tool must not use a floating latest tag:\n%s", df)
 	}
 
-	// The exact rendering: the pinned tool is materialized before the source
-	// COPY and the install RUN.
-	want := `FROM python:3.14-slim
-WORKDIR /app
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
-COPY . /app
-RUN uv pip install --system --no-cache -r requirements.txt
-`
+	// The exact rendering: stage declaration first, then the workload whose
+	// install RUN mounts the stage read-only and preserves the command
+	// byte-for-byte inside the PATH wrapper (quoted, because it has spaces).
+	want := "FROM python:3.14-slim AS " + stage + "\n" +
+		stageTool + "\n" +
+		"FROM python:3.14-slim\n" +
+		"WORKDIR /app\n" +
+		"COPY . /app\n" +
+		"RUN --mount=type=bind,from=" + stage +
+		",source=" + plan.ToolchainDir + ",target=" + plan.ToolchainMountDir + ",readonly" +
+		" PATH=" + plan.ToolchainMountDir + ":$PATH sh -c '" + install + "'\n"
 	if df != want {
 		t.Errorf("rendered dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", df, want)
 	}
@@ -226,9 +232,10 @@ RUN uv pip install --system --no-cache -r requirements.txt
 // synthetic plans are unchanged.
 func TestRenderDockerfileCopyOwnerSelectsOnlyCopiedContent(t *testing.T) {
 	p := plan.BuildPlan{
-		BaseImage: "node:24-alpine",
-		WorkDir:   "/app",
-		CopyOwner: "10001:10001",
+		BaseImage:  "node:24-alpine",
+		WorkDir:    "/app",
+		TargetArch: "amd64",
+		CopyOwner:  "10001:10001",
 		Files: []plan.File{
 			{Path: "/relay/bootstrap.mjs", Content: []byte("x")},
 			{Path: "/relay/otel/package.json", Content: []byte("{}")},
@@ -242,7 +249,7 @@ func TestRenderDockerfileCopyOwnerSelectsOnlyCopiedContent(t *testing.T) {
 		"COPY --chown=10001:10001 . /app\n",
 		"COPY --chown=10001:10001 relay/bootstrap.mjs /relay/\n",
 		"COPY --chown=10001:10001 relay/otel/package.json /relay/otel/\n",
-		"COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv\n",
+		"COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv " + plan.ToolchainDir + "/uv\n",
 	} {
 		if !strings.Contains(df, want) {
 			t.Errorf("rendered Dockerfile does not contain %q:\n%s", want, df)
@@ -319,85 +326,113 @@ func TestRenderDockerfileNoUser(t *testing.T) {
 
 // TestRenderDockerfileSourceMountedOmitsSourceCopy pins the HOT_RELOAD rendering
 // byte-for-byte: with copySource=false the renderer emits everything the
-// historical baked-source image did EXCEPT the whole-tree source COPY — the
-// generated-plan-file COPYs, the runtime tool, the install, the user setup, the
-// USER switch, and the ENTRYPOINT are unchanged, in the same order. A baked
-// image emits its source-independent steps (tool, user setup) before the source
-// COPY. The copySource=true form must stay byte-identical to renderDockerfile,
-// so the flag is the ONLY difference between a baked and a mounted Dockerfile.
+// baked-source image does EXCEPT the whole-tree source COPY — the generated
+// plan-file COPYs, the toolchain stage, the mounted install, the user setup,
+// the USER switch, and the ENTRYPOINT, in the same phase order. A baked image
+// emits its source-independent work (user setup) before the source COPY. The
+// copySource=true form must stay byte-identical to renderDockerfile, so the
+// flag is the ONLY difference between a baked and a mounted Dockerfile.
 func TestRenderDockerfileSourceMountedOmitsSourceCopy(t *testing.T) {
+	install := "uv pip install --system --no-cache -r requirements.txt"
 	p := plan.BuildPlan{
-		BaseImage: "python:3.14-slim",
-		WorkDir:   "/app",
-		CopyOwner: "10001:10001",
-		Files: []plan.File{
-			{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)},
-		},
+		BaseImage:  "python:3.14-slim",
+		WorkDir:    "/app",
+		TargetArch: "amd64",
+		CopyOwner:  "10001:10001",
 		RuntimeTools: []plan.RuntimeTool{{
 			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
 		}},
-		Install:    []string{"uv pip install --system --no-cache -r requirements.txt"},
-		UserSetup:  pythonUserSetup,
-		User:       "10001:10001",
-		Entrypoint: []string{"python", "/relay/bootstrap.py"},
+		Files: []plan.File{
+			{Path: "/relay/bootstrap.py", Content: []byte("x"), Mode: fs.FileMode(0o644)},
+		},
+		Install:      []string{install},
+		ToolCommands: []string{install},
+		UserSetup:    pythonUserSetup,
+		User:         "10001:10001",
+		Entrypoint:   []string{"python", "/relay/bootstrap.py"},
 	}
+	stage, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
+	}
+	toolLine := "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv " + plan.ToolchainDir + "/uv"
+	mountedInstall := "RUN --mount=type=bind,from=" + stage +
+		",source=" + plan.ToolchainDir + ",target=" + plan.ToolchainMountDir + ",readonly" +
+		" PATH=" + plan.ToolchainMountDir + ":$PATH sh -c '" + install + "'"
 
-	want := `FROM python:3.14-slim
-WORKDIR /app
-COPY --chown=10001:10001 relay/bootstrap.py /relay/
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
-RUN uv pip install --system --no-cache -r requirements.txt
-RUN ` + pythonUserSetup + `
-USER 10001:10001
-ENTRYPOINT ["python", "/relay/bootstrap.py"]
-`
+	want := "FROM python:3.14-slim AS " + stage + "\n" +
+		toolLine + "\n" +
+		"FROM python:3.14-slim\n" +
+		"WORKDIR /app\n" +
+		"COPY --chown=10001:10001 relay/bootstrap.py /relay/\n" +
+		mountedInstall + "\n" +
+		"RUN " + pythonUserSetup + "\n" +
+		"USER 10001:10001\n" +
+		"ENTRYPOINT [\"python\", \"/relay/bootstrap.py\"]\n"
 	if got := mustRenderDockerfileWithSource(t, p, false); got != want {
 		t.Errorf("source-mounted dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, want)
 	}
 
-	// The baked form moves the source-independent tool and user setup before
-	// the source COPY; the mounted form keeps the historical order.
-	wantBaked := `FROM python:3.14-slim
-WORKDIR /app
-COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv
-RUN ` + pythonUserSetup + `
-COPY --chown=10001:10001 . /app
-COPY --chown=10001:10001 relay/bootstrap.py /relay/
-RUN uv pip install --system --no-cache -r requirements.txt
-USER 10001:10001
-ENTRYPOINT ["python", "/relay/bootstrap.py"]
-`
+	// The baked form moves the source-independent user setup before the source
+	// COPY; the mounted form keeps the historical order. Neither form copies a
+	// tool into the workload image.
+	wantBaked := "FROM python:3.14-slim AS " + stage + "\n" +
+		toolLine + "\n" +
+		"FROM python:3.14-slim\n" +
+		"WORKDIR /app\n" +
+		"RUN " + pythonUserSetup + "\n" +
+		"COPY --chown=10001:10001 . /app\n" +
+		"COPY --chown=10001:10001 relay/bootstrap.py /relay/\n" +
+		mountedInstall + "\n" +
+		"USER 10001:10001\n" +
+		"ENTRYPOINT [\"python\", \"/relay/bootstrap.py\"]\n"
 	if got := mustRenderDockerfileWithSource(t, p, true); got != wantBaked {
 		t.Errorf("copySource=true dockerfile mismatch.\n--- got ---\n%s\n--- want ---\n%s", got, wantBaked)
 	}
 	if got, baked := mustRenderDockerfile(t, p), mustRenderDockerfileWithSource(t, p, true); got != baked {
 		t.Errorf("renderDockerfile must stay byte-identical to copySource=true.\n--- got ---\n%s\n--- want ---\n%s", got, baked)
 	}
+	for _, form := range []string{want, wantBaked} {
+		if strings.Contains(form, "/usr/local/bin/uv") {
+			t.Errorf("workload form must not materialize uv at its destination:\n%s", form)
+		}
+	}
 }
 
 // TestRenderDockerfileDependencyBase verifies the synthetic plan the builder
-// renders for a dependency image: FROM the runtime base -> WORKDIR the install
-// dir -> COPY the staged manifests -> RUN install. It must carry NO user setup,
-// USER, Env, or ENTRYPOINT — a dependency image is a base for the app
-// image, not a runnable app.
+// renders for a dependency image: FROM the toolchain stage over the runtime
+// base -> WORKDIR the install dir -> COPY the staged manifests -> RUN install
+// with the toolchain mounted. It must carry NO user setup, USER, Env,
+// ENTRYPOINT, or tool copy — a dependency image is a base for the app image,
+// not a runnable app, and its workload stays tool-free.
 func TestRenderDockerfileDependencyBase(t *testing.T) {
 	// buildDependencyImage builds this plan (note Deps is intentionally zero so
 	// the renderer emits the plain COPY . path, not a nested dep base). The
-	// dependency base image is built FROM the raw runtime base, so it must
-	// materialize the runtime's tool (uv) itself — this is how the dependency
-	// install gets uv even though it does not inherit it from an app image.
+	// dependency base declares the runtime's tools and its install as a tool
+	// command, so the install runs with the build-only toolchain mount.
+	install := "uv pip install --system --no-cache -r requirements.txt"
 	p := plan.BuildPlan{
-		BaseImage: "python:3.14-slim",
-		WorkDir:   "/app",
+		BaseImage:          "python:3.14-slim",
+		ToolchainBaseImage: "python:3.14-slim",
+		WorkDir:            "/app",
+		TargetArch:         "amd64",
 		RuntimeTools: []plan.RuntimeTool{{
 			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
 		}},
-		Install: []string{"uv pip install --system --no-cache -r requirements.txt"},
+		ToolCommands: []string{install},
+		Install:      []string{install},
 	}
 	df := mustRenderDockerfile(t, p)
+	stage, err := toolchainStageName(p)
+	if err != nil {
+		t.Fatalf("toolchainStageName: %v", err)
+	}
 
-	if !strings.Contains(df, "FROM python:3.14-slim") {
-		t.Errorf("expected FROM base line, got:\n%s", df)
+	if !strings.HasPrefix(df, "FROM python:3.14-slim AS "+stage+"\n") {
+		t.Errorf("expected the toolchain stage FROM the runtime base, got:\n%s", df)
+	}
+	if !strings.Contains(df, "\nFROM python:3.14-slim\n") {
+		t.Errorf("expected workload FROM base line, got:\n%s", df)
 	}
 	if !strings.Contains(df, "WORKDIR /app") {
 		t.Errorf("expected WORKDIR install-dir line, got:\n%s", df)
@@ -413,11 +448,19 @@ func TestRenderDockerfileDependencyBase(t *testing.T) {
 	if strings.Contains(df, "--chown") {
 		t.Errorf("dependency base must not convert the ownership of its payload, got:\n%s", df)
 	}
-	if !strings.Contains(df, "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv") {
-		t.Errorf("expected uv runtime tool line in the dependency base, got:\n%s", df)
+	if !strings.Contains(df, "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv "+plan.ToolchainDir+"/uv") {
+		t.Errorf("expected uv materialization in the toolchain stage, got:\n%s", df)
 	}
-	if !strings.Contains(df, "RUN uv pip install --system --no-cache -r requirements.txt") {
-		t.Errorf("expected RUN install line, got:\n%s", df)
+	wantRun := "RUN --mount=type=bind,from=" + stage +
+		",source=" + plan.ToolchainDir + ",target=" + plan.ToolchainMountDir + ",readonly" +
+		" PATH=" + plan.ToolchainMountDir + ":$PATH sh -c '" + install + "'"
+	if !strings.Contains(df, wantRun) {
+		t.Errorf("expected mounted dependency install RUN, got:\n%s", df)
+	}
+	// The workload stage stays tool-free: uv exists only in the stage.
+	_, workload := splitWorkload(t, df, p.BaseImage)
+	if strings.Contains(workload, "COPY --from=") {
+		t.Errorf("dependency workload must not copy a tool from the stage, got:\n%s", workload)
 	}
 	// A base image must not get runtime concerns baked in.
 	for _, banned := range []string{"USER ", "ENTRYPOINT", "groupadd", "addgroup", "PYTHONDONTWRITEBYTECODE"} {
@@ -532,6 +575,7 @@ func TestRenderDockerfileArtifactTool(t *testing.T) {
 		TargetArch:   "amd64",
 		RuntimeTools: []plan.RuntimeTool{artifactPnpmToolWithFallback()},
 		Install:      []string{"pnpm install --prod"},
+		ToolCommands: []string{"pnpm install --prod"},
 	}
 	df := mustRenderDockerfile(t, p)
 
@@ -551,7 +595,7 @@ func TestRenderDockerfileArtifactTool(t *testing.T) {
 		"tar -xzf \"$artifact_archive\" -C \"$artifact_unpack\" \"$artifact_member\"",
 		"mv \"$artifact_unpack/$artifact_member\" \"$destination\"",
 		"rm -rf \"$artifact_unpack\" \"$artifact_archive\"",
-		"RUN pnpm install --prod\n",
+		"PATH=/run/relay-tools:$PATH sh -c 'pnpm install --prod'",
 	} {
 		if !strings.Contains(df, want) && !strings.Contains(body, want) {
 			t.Errorf("rendered artifact Dockerfile/shell body does not contain %q:\n%s", want, df)
@@ -645,6 +689,7 @@ func TestRenderDockerfileArtifactShellRejectsChecksumMismatch(t *testing.T) {
 		TargetArch:   "amd64",
 		RuntimeTools: []plan.RuntimeTool{artifactPnpmTool()},
 		Install:      []string{"pnpm install --prod"},
+		ToolCommands: []string{"pnpm install --prod"},
 	})
 	workDir := t.TempDir()
 	body := artifactRunBody(t, df, digest, workDir)
@@ -677,9 +722,11 @@ func TestRenderDockerfileArtifactShellRejectsChecksumMismatch(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cacheDir, "."+digest+".download")); !os.IsNotExist(err) {
 		t.Errorf("mismatched temporary download was retained (stat error %v)", err)
 	}
-	if !strings.Contains(df, "RUN pnpm install --prod\n") ||
-		strings.Index(df, "RUN pnpm install --prod\n") < strings.Index(df, "RUN --mount=type=cache,id=") {
-		t.Errorf("pnpm install must follow the fail-closed artifact RUN:\n%s", df)
+	const installFragment = "PATH=/run/relay-tools:$PATH sh -c 'pnpm install --prod'"
+	installIdx := strings.Index(df, installFragment)
+	artifactIdx := strings.Index(df, "RUN --mount=type=cache,id=")
+	if installIdx < 0 || artifactIdx < 0 || installIdx < artifactIdx {
+		t.Errorf("mounted pnpm install must follow the fail-closed artifact RUN:\n%s", df)
 	}
 }
 
@@ -960,6 +1007,8 @@ func artifactRunBody(t *testing.T, dockerfile, digest, workDir string) string {
 	body = strings.ReplaceAll(body, "/var/cache/relay-artifacts", filepath.Join(workDir, "cache"))
 	body = strings.ReplaceAll(body, "/tmp/relay-tool-0.tar.gz", filepath.Join(workDir, "artifact.tar.gz"))
 	body = strings.ReplaceAll(body, "/tmp/relay-tool-0.unpack", filepath.Join(workDir, "unpack"))
+	// The artifact installs into the toolchain stage's tool directory.
+	body = strings.ReplaceAll(body, plan.ToolchainDir, filepath.Join(workDir, "bin"))
 	body = strings.ReplaceAll(body, "/usr/local/bin/pnpm", filepath.Join(workDir, "bin", "pnpm"))
 	body = strings.ReplaceAll(body, "/usr/local/bin", filepath.Join(workDir, "bin"))
 	return body

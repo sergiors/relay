@@ -145,6 +145,20 @@ var otelTracePackages = []string{
 // rather than hardlinks into the mounted store filesystem.
 const pnpmStoreDir = "/tmp/relay-pnpm-store"
 
+// pnpmCacheDir is pnpm's package cache (registry metadata and install
+// verification results), kept separate from the content-addressable store. It
+// is also mounted as a BuildKit cache because pnpm writes it on every install
+// even with an explicit --store-dir; without the mount the metadata lands in
+// the workload layer. The path is build-only and never a runtime location.
+const pnpmCacheDir = "/tmp/relay-pnpm-cache"
+
+// pnpmCacheArgs tells every pnpm invocation where its store and cache live.
+// --config.cache-dir is pnpm's supported escape hatch for the cacheDir setting;
+// unlike the store, the cache is not relocated by --store-dir alone.
+const pnpmCacheArgs = " --store-dir " + pnpmStoreDir +
+	" --config.cache-dir=" + pnpmCacheDir +
+	" --package-import-method=copy"
+
 // otelProjectDir is the private pnpm project the managed OpenTelemetry packages
 // are installed into. It is kept separate from /app so the managed install never
 // rewrites the app's package.json or pnpm-lock.yaml. A service-only image creates
@@ -154,15 +168,14 @@ const pnpmStoreDir = "/tmp/relay-pnpm-store"
 // leaving the application's own OTel dependencies alone.
 const otelProjectDir = "/relay/otel"
 
-// pnpmBin is the directly-executable pnpm the runtime image exposes. It is the
-// standalone musl binary materialized by the Node runtime's artifact
-// RuntimeTool (registry.pnpmTool) at /usr/local/bin/pnpm, so no wrapper and no
-// `node` invocation are needed.
-const pnpmBin = "/usr/local/bin/pnpm"
+// pnpmCommand is how every build step invokes pnpm. The binary is mounted
+// read-only from the build-only toolchain stage and put on PATH for the RUN, so
+// it is never present in the workload image.
+const pnpmCommand = "pnpm"
 
 // pnpmInstall installs an app's production dependency tree from the committed
 // pnpm lock, in the DEPENDENCY image (and in a no-dependency app image, where
-// the same standalone binary was materialized). --frozen-lockfile fails the
+// the same build-mounted pnpm is available). --frozen-lockfile fails the
 // build if package.json and pnpm-lock.yaml disagree instead of silently
 // re-resolving, and --prod drops devDependencies.
 // --config.dangerouslyAllowAllBuilds=true restores npm's long-standing behavior
@@ -171,8 +184,8 @@ const pnpmBin = "/usr/local/bin/pnpm"
 // native/install step broken. The store lives on the persistent cache mount and
 // is never committed to the layer; --package-import-method=copy is required
 // because node_modules and the mounted store are on different filesystems.
-const pnpmInstall = pnpmBin + " install --prod --frozen-lockfile --config.dangerouslyAllowAllBuilds=true" +
-	" --store-dir " + pnpmStoreDir + " --package-import-method=copy"
+const pnpmInstall = pnpmCommand + " install --prod --frozen-lockfile --config.dangerouslyAllowAllBuilds=true" +
+	pnpmCacheArgs
 
 // Ephemeral build-tooling path. It lives under /tmp and is created AND removed
 // in the same RUN, so the pinned esbuild never becomes part of the execution
@@ -258,16 +271,15 @@ const (
 // has no dependencies, so linking the private package is the whole API install.
 // The store lives on the persistent cache mount. This preserves the previous npm
 // `--no-save` behavior (the managed version wins over a declared one) without
-// touching the app's manifest. It invokes the standalone pnpm binary the runtime
-// tool materialized at pnpmBin.
+// touching the app's manifest. It invokes the standalone pnpm binary that the
+// build-only toolchain mount puts on PATH.
 //
 // The /app link is a separate, source-dependent step (otelAPILink) so a
 // vendored node_modules in the app source cannot override the managed API.
 const otelServiceInstallPrefix = "mkdir -p " + otelProjectDir +
 	" && printf '%s' '{\"name\":\"relay-otel\",\"private\":true}' > " +
 	otelProjectDir + "/package.json" +
-	" && pnpm add -C " + otelProjectDir + " --store-dir " + pnpmStoreDir +
-	" --package-import-method=copy" +
+	" && pnpm add -C " + otelProjectDir + pnpmCacheArgs +
 	" --save-exact @opentelemetry/api@" + otelAPIVersion
 
 // otelAPILink points /app/node_modules/@opentelemetry/api at the managed
@@ -310,8 +322,8 @@ const otelInstallWithAPILink = otelServiceInstallPrefix + " && " + otelAPILink
 // otelProjectDir, leaving an application's own declared OTel packages alone.
 // The API itself is linked by otelAPILink after the source COPY.
 const otelInvocationInstallPrefix = "pnpm install -C " + otelProjectDir +
-	" --frozen-lockfile --prod --store-dir " + pnpmStoreDir +
-	" --package-import-method=copy --allow-build=protobufjs"
+	" --frozen-lockfile --prod" + pnpmCacheArgs +
+	" --allow-build=protobufjs"
 
 const otelInvocationInstall = otelInvocationInstallPrefix
 
@@ -519,7 +531,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	// mountMasks are the bounded in-container paths masked with an empty,
 	// read-only filesystem so the whole-directory bind cannot shadow them.
 	var mountMasks []string
-	// The runtime tool materializes the standalone pnpm binary at pnpmBin before
+	// The build-only toolchain mount puts the standalone pnpm binary on PATH for
 	// any Install RUN. An invocation image installs the frozen private trace
 	// tree; a service-only image installs only the managed API and pays for
 	// neither the SDK, the exporters, nor the private lock tree.
@@ -531,20 +543,28 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	// historical combined RUN and its exact image identity.
 	beforeSourceInstall := make([]string, 0, 1)
 	install := make([]string, 0, 2)
+	// toolCommands marks exactly the RUN steps that invoke pnpm. The managed
+	// OpenTelemetry API link is plain `ln -s` and must not be mounted.
+	toolCommands := make([]string, 0, 3)
 	if spec.SourceMounted {
 		if len(handlers) > 0 {
 			install = append(install, otelInvocationInstallWithAPILink)
+			toolCommands = append(toolCommands, otelInvocationInstallWithAPILink)
 		} else {
 			install = append(install, otelInstallWithAPILink)
+			toolCommands = append(toolCommands, otelInstallWithAPILink)
 		}
 	} else {
 		if len(handlers) > 0 {
 			beforeSourceInstall = append(beforeSourceInstall, otelInvocationInstall)
+			toolCommands = append(toolCommands, otelInvocationInstall)
 		} else {
 			beforeSourceInstall = append(beforeSourceInstall, otelInstall)
+			toolCommands = append(toolCommands, otelInstall)
 		}
 		install = append(install, otelAPILink)
 	}
+
 	if spec.SourceMounted {
 		entry = []string{"node", "/relay/bootstrap.mjs", sourceMountFlag}
 		mountTarget = SourceMountTarget
@@ -569,9 +589,13 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 		if dirExists(fnDir, "node_modules") {
 			mountMasks = []string{SourceMountNodeModules}
 		}
-		install = append(install, mountedEsbuildInstall())
+		cmd := mountedEsbuildInstall()
+		install = append(install, cmd)
+		toolCommands = append(toolCommands, cmd)
 	} else if len(tsSources) > 0 {
-		install = append(install, esbuildCommand(spec, tsSources, fileExists(fnDir, tsconfigFile)))
+		cmd := esbuildCommand(spec, tsSources, fileExists(fnDir, tsconfigFile))
+		install = append(install, cmd)
+		toolCommands = append(toolCommands, cmd)
 	}
 
 	return plan.BuildPlan{
@@ -584,6 +608,7 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 		BeforeSourceInstall: beforeSourceInstall,
 		Install:             install,
 		RuntimeTools:        spec.RuntimeTools,
+		ToolCommands:        toolCommands,
 		UserSetup:           userSetup,
 		User:                userID,
 		Entrypoint:          entry,
@@ -593,17 +618,26 @@ func (Engine) Plan(spec plan.Spec, fnDir string, handlers []string) (plan.BuildP
 	}, nil
 }
 
-// pnpmCacheMounts returns the persistent pnpm store cache mount for one build
-// role. The dependency layer and the app image's managed installs use distinct
-// id bases so an app's dependency store is never mixed with Relay-managed install
-// stores. pnpm's pinned store format is not safe for concurrent shared use, so
-// the mount is locked.
+// pnpmCacheMounts returns the persistent pnpm store and package-cache mounts
+// for one build role. The two caches have distinct id bases so a store can
+// never be reused as metadata (or the reverse), and the dependency layer and
+// the app image's managed installs use distinct role ids so an app's dependency
+// caches are never mixed with its Relay-managed install caches. pnpm is not
+// documented as safe for concurrent shared use of either directory, so both
+// mounts are locked.
 func pnpmCacheMounts(spec plan.Spec, role string) []plan.CacheMount {
-	return []plan.CacheMount{{
-		ID:      spec.CacheIDBase(role),
-		Target:  pnpmStoreDir,
-		Sharing: "locked",
-	}}
+	return []plan.CacheMount{
+		{
+			ID:      spec.CacheIDBase(role),
+			Target:  pnpmStoreDir,
+			Sharing: "locked",
+		},
+		{
+			ID:      spec.CacheIDBase(role + "-cache"),
+			Target:  pnpmCacheDir,
+			Sharing: "locked",
+		},
+	}
 }
 
 // dependencyPlan resolves fnDir's Node dependency manifests into a Deps value
@@ -667,9 +701,7 @@ func dependencyPlan(spec plan.Spec, fnDir string) (plan.Deps, error) {
 // installed tree rather than hardlinks into the mount.
 func pnpmEsbuildAdd(prefix string) string {
 	return "mkdir -p " + shellQuoteArg(prefix) +
-		" && pnpm add -C " + shellQuoteArg(prefix) +
-		" --store-dir " + shellQuoteArg(pnpmStoreDir) +
-		" --package-import-method=copy" +
+		" && pnpm add -C " + shellQuoteArg(prefix) + pnpmCacheArgs +
 		" --save-exact --allow-build=esbuild esbuild@" + shellQuoteArg(esbuildVersion)
 }
 

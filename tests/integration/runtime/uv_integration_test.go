@@ -108,17 +108,26 @@ func TestIntegrationRequirementsInstalledWithUvAndExecutes(t *testing.T) {
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
 
-	// The dependency image materializes uv in its toolchain stage; the app
-	// image inherits the finished binary via FROM. Probe it through the app
-	// image and assert the build-only toolchain stage root is absent.
+	// The uv binary is build-only: the dependency install ran with the
+	// toolchain stage mounted read-only, and neither the app image nor the
+	// dependency image may carry uv or any toolchain path. The application's
+	// OWN dependency (six) is verified above through the executed handler.
 	uvOut, err := runImageCommand(ctx, t, prepared.Image, []string{
-		"sh", "-c", "test -x /usr/local/bin/uv && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && uv --version",
+		"sh", "-c",
+		"test ! -x /usr/local/bin/uv && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v uv",
 	})
 	if err != nil {
-		t.Fatalf("probe inherited uv: %v", err)
+		t.Fatalf("tool-absence probe in app image failed: %v (output: %q)", err, uvOut)
 	}
-	if !strings.Contains(uvOut, "uv 0.12.17") {
-		t.Errorf("inherited uv output = %q, want the pinned uv 0.12.17", uvOut)
+	depOut, err := runImageCommand(ctx, t, prepared.Dependency, []string{
+		"sh", "-c",
+		"test ! -x /usr/local/bin/uv && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v uv",
+	})
+	if err != nil {
+		t.Fatalf("tool-absence probe in dependency image %s failed: %v (output: %q)",
+			prepared.Dependency, err, depOut)
 	}
 }
 
@@ -152,10 +161,12 @@ func TestIntegrationNativeUvProjectExecutes(t *testing.T) {
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
 }
 
-// TestIntegrationPythonNoDepsHasUvBinary verifies uv is copied into a Python
-// runtime image even when the app declares no dependencies, by building the
-// app image and running `uv --version` in a one-off container from it.
-func TestIntegrationPythonNoDepsHasUvBinary(t *testing.T) {
+// TestIntegrationPythonNoDepsImageCarriesNoUv verifies uv is absent from a
+// Python runtime image even when the app declares no dependencies: the
+// managed installs consumed uv through the read-only toolchain mount, and a
+// one-off container from the built image proves no uv binary, PATH entry, or
+// toolchain directory was left behind.
+func TestIntegrationPythonNoDepsImageCarriesNoUv(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -182,16 +193,16 @@ events:
 		t.Errorf("a function with no deps must have no dependency layer, got %q", p.Dependency)
 	}
 
-	// Run the built app image with a uv version probe as the command; the
-	// image's own ENTRYPOINT must be overridden so the probe runs. The
-	// build-only toolchain stage must not leave its root in the workload image.
+	// Run the built app image with a tool-absence probe as the command; the
+	// image's own ENTRYPOINT must be overridden so the probe runs. A
+	// dependency-less app must stay as tool-free as a dependency-backed one:
+	// uv is available to its builds only through the read-only mount.
 	out, err := runImageCommand(ctx, t, p.Image, []string{
-		"sh", "-c", "test -x /usr/local/bin/uv && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && uv --version",
+		"sh", "-c",
+		"test ! -x /usr/local/bin/uv && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v uv",
 	})
 	if err != nil {
-		t.Fatalf("run uv --version: %v", err)
-	}
-	if !strings.Contains(out, "uv 0.12.17") {
-		t.Errorf("expected the pinned uv 0.12.17 binary in the image, got: %q", out)
+		t.Fatalf("tool-absence probe failed: %v (output: %q)", err, out)
 	}
 }

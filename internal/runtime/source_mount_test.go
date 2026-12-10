@@ -82,6 +82,7 @@ func TestSourceMountImageIdentityExcludesCacheMountMetadata(t *testing.T) {
 		Install:   []string{"pip install example==1"},
 		InstallCacheMounts: []plan.CacheMount{
 			{ID: "python", Target: "/root/.cache/pip", Sharing: "shared"},
+			{ID: "python-cache", Target: "/tmp/relay-python-cache", Sharing: "locked"},
 		},
 		TargetArch:     "arm64",
 		CacheNamespace: "app-one",
@@ -103,6 +104,24 @@ func TestSourceMountImageIdentityExcludesCacheMountMetadata(t *testing.T) {
 	p.InstallCacheMounts[0].ID = "different-cache"
 	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
 		t.Fatal("cache mount ID change changed source-mount image identity")
+	}
+	// A package-cache (metadata) mount is cache metadata as well: adding one,
+	// retargeting it, or dropping every cache mount must leave the identity
+	// byte-identical — only semantic inputs (toolchain, commands, bootstrap)
+	// may rotate a HOT_RELOAD tag.
+	p.InstallCacheMounts = append(p.InstallCacheMounts, plan.CacheMount{
+		ID: "extra-cache", Target: "/tmp/relay-extra-cache", Sharing: "locked",
+	})
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
+		t.Fatal("added package-cache mount changed source-mount image identity")
+	}
+	p.InstallCacheMounts[1].Target = "/elsewhere"
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
+		t.Fatal("package-cache mount target change changed source-mount image identity")
+	}
+	p.InstallCacheMounts = nil
+	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got != base {
+		t.Fatal("removing all cache mounts changed source-mount image identity")
 	}
 	p.Install[0] = "pip install example==2"
 	if got := sourceMountImageFingerprint("python3.14", "", render(p)); got == base {

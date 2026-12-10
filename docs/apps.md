@@ -100,6 +100,22 @@ Apps use locked dependencies: Python uses `uv.lock` with `pyproject.toml`, or
 supports JavaScript and TypeScript handlers; Relay bundles TypeScript, so apps
 do not need to add a bundler. Mismatched or missing lock/manifests are rejected.
 
+Relay uses `uv` and `pnpm` only while building images. They are not installed in
+the app image, so handlers and services must not invoke them at runtime. Baked
+TypeScript images are bundled at build time with no build tooling left behind;
+a `HOT_RELOAD` Node image keeps only the pinned `esbuild` needed to transpile
+handlers at container startup. Images prepared by an earlier Relay version are
+rebuilt once after an upgrade because the build toolchain layout is part of the
+image identity.
+
+If your app's own start command invokes a package manager, call the runtime
+directly instead — for example `command: pnpm start` becomes
+`command: node server.js`, and `command: uv run python -m application` becomes
+`command: python -m application`. These examples are illustrative only: Relay
+does not rewrite app files or commands, and a Relay-managed service instead sets
+`entrypoint` to the file Relay launches directly (`node <file>` for Node,
+`python -m <module>` for Python).
+
 By default, app source is included in the runtime image. With `HOT_RELOAD`,
 Python and Node use the live app source read-only; source edits take effect
 without rebuilding the image. Other runtimes continue using baked source. See

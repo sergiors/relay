@@ -13,8 +13,9 @@ import (
 // renderDockerfile is the only Dockerfile renderer, shared by every engine; an
 // engine expresses its needs as plan data rather than generating a Dockerfile.
 // The app source is copied into WorkDir (the historical baked-source image).
-// A plan with ToolchainStage emits the runtime tools in a leading
-// content-addressed stage and copies the finished binaries into this image.
+// A plan with runtime tools emits them in a leading content-addressed stage and
+// mounts that stage read-only for the RUN steps that need a tool, so the tools
+// are never copied into the workload image.
 func renderDockerfile(p plan.BuildPlan) (string, error) {
 	return renderDockerfileWithSource(p, true)
 }
@@ -47,18 +48,18 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 
 	var b strings.Builder
 
-	// A toolchain plan emits the tools in a leading, content-addressed stage
-	// and copies the finished tools into the image below. The stage is defined
-	// before the image's own FROM so its cache is shared by every plan with the
-	// same base, architecture, and tools; it is not part of the workload image
-	// (only each tool's final bytes are copied).
+	// A plan with runtime tools emits a leading, content-addressed stage that
+	// holds only those tools. Install RUNs mount that stage read-only for the
+	// duration of the command, so the workload image never carries uv/pnpm and
+	// the stage's cache is shared by every plan with the same toolchain base,
+	// architecture, and tools.
 	toolchainStage, err := toolchainStageName(p)
 	if err != nil {
 		return "", err
 	}
 	if toolchainStage != "" {
-		fmt.Fprintf(&b, "FROM %s AS %s\n", p.BaseImage, toolchainStage)
-		if err := renderRuntimeTools(&b, p); err != nil {
+		fmt.Fprintf(&b, "FROM %s AS %s\n", toolchainBaseImage(p), toolchainStage)
+		if err := renderToolchainStage(&b, p); err != nil {
 			return "", err
 		}
 	}
@@ -79,15 +80,29 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 			fmt.Fprintf(&b, "COPY%s %s %s/\n", copyOwnerFlag, planFileRels[i], path.Dir(f.Path))
 		}
 	}
+	toolMountFlag := ""
+	if toolchainStage != "" {
+		toolMountFlag, err = renderToolchainMountFlag(toolchainStage)
+		if err != nil {
+			return "", err
+		}
+	}
 	renderCommands := func(commands []string, mounts []plan.CacheMount) error {
-		flags, err := renderCommandCacheMounts(p, mounts)
+		cacheFlags, err := renderCommandCacheMounts(p, mounts)
 		if err != nil {
 			return err
 		}
 		for _, cmd := range commands {
-			if cmd != "" {
-				fmt.Fprintf(&b, "RUN%s %s\n", flags, cmd)
+			if cmd == "" {
+				continue
 			}
+			flags := cacheFlags
+			rendered := cmd
+			if toolMountFlag != "" && p.UsesRuntimeTools(cmd) {
+				flags += toolMountFlag
+				rendered = renderToolchainCommand(cmd)
+			}
+			fmt.Fprintf(&b, "RUN%s %s\n", flags, rendered)
 		}
 		return nil
 	}
@@ -102,9 +117,6 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		// Source-independent work runs first so a source-only edit leaves these
 		// layers cached. UserSetup only provisions the runtime identity and
 		// must not read copied app content (see plan.BuildPlan.UserSetup).
-		if err := renderImageRuntimeTools(&b, p, toolchainStage); err != nil {
-			return "", err
-		}
 		if p.UserSetup != "" {
 			fmt.Fprintf(&b, "RUN %s\n", p.UserSetup)
 		}
@@ -128,9 +140,6 @@ func renderDockerfileWithSource(p plan.BuildPlan, copySource bool) (string, erro
 		// separate. Phase markers do not reorder its files or commands, so its
 		// rendered identity is unchanged.
 		renderPlanFileCopies(func(plan.File) bool { return true })
-		if err := renderImageRuntimeTools(&b, p, toolchainStage); err != nil {
-			return "", err
-		}
 		if err := renderCommands(p.BeforeSourceInstall, p.InstallCacheMounts); err != nil {
 			return "", err
 		}
@@ -264,18 +273,57 @@ func validateRuntimeToolDestination(destination string) error {
 	return nil
 }
 
-// renderImageRuntimeTools writes the tool materialization in the workload image.
-// A toolchain plan copies each finished tool out of its content-addressed stage;
-// a legacy plan materializes the tool directly, exactly as before. The COPY from
-// the stage is root-owned by default, matching the historical tool layers.
-func renderImageRuntimeTools(
-	b *strings.Builder,
-	p plan.BuildPlan,
-	stage string,
-) error {
-	if stage == "" {
-		return renderRuntimeTools(b, p)
+// renderToolchainMountFlag mounts the toolchain stage's tool directory
+// read-only for the RUN step. The stage holds only tools, so the mount cannot
+// shadow application files or dependency payloads. Both paths are constants;
+// validating them keeps a future change from breaking the comma-separated
+// BuildKit mount flag.
+func renderToolchainMountFlag(stage string) (string, error) {
+	for _, mountPath := range []string{plan.ToolchainDir, plan.ToolchainMountDir} {
+		if err := validateToolchainMountPath(mountPath); err != nil {
+			return "", err
+		}
 	}
+	return fmt.Sprintf(
+		" --mount=type=bind,from=%s,source=%s,target=%s,readonly",
+		stage, plan.ToolchainDir, plan.ToolchainMountDir,
+	), nil
+}
+
+// validateToolchainMountPath requires a clean absolute path whose bytes cannot
+// split the Dockerfile RUN or the comma-separated mount options.
+func validateToolchainMountPath(mountPath string) error {
+	if mountPath == "" || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath {
+		return fmt.Errorf("toolchain mount path %q must be an absolute clean path", mountPath)
+	}
+	if mountPath == "/" {
+		return fmt.Errorf("toolchain mount path %q must not be the container root", mountPath)
+	}
+	if strings.IndexFunc(mountPath, unicode.IsControl) >= 0 {
+		return fmt.Errorf("toolchain mount path %q must not contain control characters", mountPath)
+	}
+	if strings.ContainsAny(mountPath, " \t,\"'`\\") {
+		return fmt.Errorf("toolchain mount path %q contains unsafe characters", mountPath)
+	}
+	return nil
+}
+
+// renderToolchainCommand prepends the mounted tool directory to PATH for the
+// whole command. The single-quoted inner shell preserves the original command
+// byte-for-byte while letting every command in a chain resolve uv/pnpm.
+func renderToolchainCommand(cmd string) string {
+	return "PATH=" + plan.ToolchainMountDir + ":$PATH sh -c " + dockerfileShellArg(cmd)
+}
+
+// renderToolchainStage writes the tool materialization of the build-only stage.
+// Each tool is placed under ToolchainDir using its destination's base name; the
+// stage carries nothing else, so a RUN that mounts it sees only tools. An
+// image-copy tool becomes a COPY --from; an artifact tool becomes one
+// fail-closed RUN. An artifact with no variant for the target architecture
+// fails the render, so an unsupported target is a build-time error, never a
+// silently missing tool.
+func renderToolchainStage(b *strings.Builder, p plan.BuildPlan) error {
+	seen := make(map[string]struct{}, len(p.RuntimeTools))
 	for i, tool := range p.RuntimeTools {
 		if err := tool.ValidateForm(); err != nil {
 			return fmt.Errorf("runtime tool %d: %w", i, err)
@@ -283,30 +331,25 @@ func renderImageRuntimeTools(
 		if err := validateRuntimeToolDestination(tool.Destination); err != nil {
 			return fmt.Errorf("runtime tool %d: %w", i, err)
 		}
-		fmt.Fprintf(b, "COPY --from=%s %s %s\n", stage, tool.Destination, tool.Destination)
-	}
-	return nil
-}
-
-// renderRuntimeTools writes the Dockerfile instructions for every runtime tool,
-// in plan order. An image-copy tool becomes a COPY --from; an artifact tool
-// becomes one fail-closed RUN. An artifact with no variant for the target
-// architecture fails the render, so an unsupported target is a build-time error,
-// never a silently missing tool.
-func renderRuntimeTools(b *strings.Builder, p plan.BuildPlan) error {
-	for i, tool := range p.RuntimeTools {
-		if err := tool.ValidateForm(); err != nil {
+		name, err := toolchainToolName(tool)
+		if err != nil {
 			return fmt.Errorf("runtime tool %d: %w", i, err)
 		}
+		if _, ok := seen[name]; ok {
+			return fmt.Errorf("runtime tool %d: duplicate toolchain name %q", i, name)
+		}
+		seen[name] = struct{}{}
+		destination := path.Join(plan.ToolchainDir, name)
+
 		if tool.Artifact == nil {
 			// Image-copy form: pull the pinned binary out of another image.
-			if tool.From == "" || tool.Source == "" || tool.Destination == "" {
+			if tool.From == "" || tool.Source == "" {
 				return fmt.Errorf(
 					"runtime tool %d: incomplete image copy (from=%q source=%q destination=%q)",
 					i, tool.From, tool.Source, tool.Destination,
 				)
 			}
-			fmt.Fprintf(b, "COPY --from=%s %s %s\n", tool.From, tool.Source, tool.Destination)
+			fmt.Fprintf(b, "COPY --from=%s %s %s\n", tool.From, tool.Source, destination)
 			continue
 		}
 		if p.TargetArch == "" {
@@ -325,10 +368,7 @@ func renderRuntimeTools(b *strings.Builder, p plan.BuildPlan) error {
 		if err := validateArtifactVariant(variant); err != nil {
 			return fmt.Errorf("runtime tool %q: %w", tool.Destination, err)
 		}
-		if err := validateRuntimeToolDestination(tool.Destination); err != nil {
-			return fmt.Errorf("runtime tool %q: %w", tool.Destination, err)
-		}
-		b.WriteString(renderArtifactTool(i, tool.Destination, variant))
+		b.WriteString(renderArtifactTool(i, destination, variant))
 	}
 	return nil
 }

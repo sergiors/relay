@@ -591,12 +591,11 @@ func (m *Manager) prepare(
 	// rather than baking a wrong-architecture tool.
 	planResult.TargetArch = arch
 	planResult.CacheNamespace = buildSpec.CacheNamespace
-	// Materialize the runtime's external tools in a leading content-addressed
-	// stage so every app and dependency build with the same base, architecture,
-	// and tools shares the stage's BuildKit cache. The workload image receives
-	// only the finished tool binaries; the stage never carries app files or
-	// managed installs.
-	planResult.ToolchainStage = len(planResult.RuntimeTools) > 0
+	// The toolchain stage is built FROM the runtime's own base, never from an
+	// app-specific dependency image, so its content address stays app- and
+	// dependency-independent. The workload image mounts it read-only for the
+	// tool-using RUN steps; the tools never enter the workload image.
+	planResult.ToolchainBaseImage = buildSpec.BaseImage
 
 	// mountTarget is the in-container path the live source is mounted at. An
 	// engine may place it OUTSIDE the workdir when dependencies or generated
@@ -897,15 +896,12 @@ func (m *Manager) prepare(
 		// The app image inherits every layer of the dependency image, so
 		// its Dockerfile's FROM is the dependency reference rather than the raw
 		// base image. User dependency installs live in Deps; managed
-		// BuildPlan.Install steps (e.g. OTel, zuvloop) still run in the app
-		// image, along with UserSetup/User/Env/Entrypoint, on top of the
-		// dependency layer. The dependency image was
-		// built with the runtime's external tools (e.g. uv), so the app
-		// image inherits them via FROM and does not need to materialize them
-		// again.
+		// BuildPlan.Install steps (e.g. OTel, zuvloop, esbuild) still run in the
+		// app image, along with UserSetup/User/Env/Entrypoint, on top of the
+		// dependency layer. The dependency image no longer carries uv/pnpm:
+		// the app image mounts the same app-independent toolchain stage for its
+		// own tool-using RUN steps.
 		planResult.BaseImage = depRef
-		planResult.RuntimeTools = nil
-		planResult.ToolchainStage = false
 	}
 
 	// The build runs on an independent, lifecycle-rooted buildTimeout context,

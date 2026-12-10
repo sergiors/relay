@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -54,14 +55,14 @@ type Spec struct {
 	// bootstrap and installs nothing extra. It never changes a managed service's
 	// command or event loop.
 	PythonZuvloop bool
-	// RuntimeTools are the external tools this runtime requires in every image
-	// it builds (e.g. a pinned binary such as uv or pnpm). A RuntimeTool is an
-	// external dependency of the runtime, not a Dockerfile concept; the builder
-	// materializes each one (as an image COPY or, for a remote archive, a
-	// download/verify/extract RUN — an implementation detail) and the type names
-	// the tool's source and destination. They are applied to BOTH the app image
-	// and its dependency base image, because the dependency image is built FROM
-	// BaseImage (not from the app image) and still needs the tool to run its
+	// RuntimeTools are the external tools this runtime's builds require (e.g. a
+	// pinned binary such as uv or pnpm). A RuntimeTool is an external dependency
+	// of the runtime, not a Dockerfile concept; the builder materializes each one
+	// in a build-only toolchain stage (as an image COPY or, for a remote archive,
+	// a download/verify/extract RUN — an implementation detail) and the type
+	// names the tool's source and destination. They are declared for BOTH the app
+	// image and its dependency base image, because the dependency image is built
+	// FROM BaseImage (not from the app image) and still needs the tool to run its
 	// install. Empty when the runtime needs no external tool.
 	RuntimeTools []RuntimeTool
 	// CacheCompatibility is the runtime's package-manager build-cache identity:
@@ -132,8 +133,12 @@ type File struct {
 //     musl binary). Artifact is per-architecture because the archive differs by
 //     target GOARCH.
 //
-// Destination is common to both forms: the absolute path the tool is written to
-// in the image being built (e.g. "/usr/local/bin/uv").
+// Destination is common to both forms: the absolute path that names the tool
+// (e.g. "/usr/local/bin/uv"). It is part of the tool's content address. The
+// builder materializes the tool in a build-only toolchain stage under
+// ToolchainDir using the destination's base name, and mounts that directory
+// read-only for the RUN steps that use the tool; Destination itself is not a
+// path in the workload image.
 type RuntimeTool struct {
 	// From is the source image reference the tool is taken from in the image-copy
 	// form. Callers should pin it (tag or digest); a moving tag would make
@@ -142,12 +147,13 @@ type RuntimeTool struct {
 	// Source is the path copied out of From in the image-copy form (e.g. "/uv").
 	// Empty in the artifact form.
 	Source string
-	// Destination is the path the tool is written to in the image being built
-	// (e.g. "/usr/local/bin/uv").
+	// Destination names the tool and is part of its resolved identity
+	// (e.g. "/usr/local/bin/uv"). Only its base name is used for the
+	// build-only toolchain path.
 	Destination string
 	// Artifact, when non-nil, is the remote-archive form: a pinned archive per
-	// target architecture whose Member is extracted to Destination. Mutually
-	// exclusive with From/Source.
+	// target architecture whose Member is extracted to the toolchain path.
+	// Mutually exclusive with From/Source.
 	Artifact *RuntimeArtifact
 }
 
@@ -172,8 +178,8 @@ func (t RuntimeTool) ValidateForm() error {
 // RuntimeArtifact is the remote-archive form of a RuntimeTool: a pinned archive
 // per target architecture, downloaded and checksum-verified at image-build time.
 // The archive is a gzip-compressed tar (`.tar.gz`) and only its named Member is
-// extracted to the tool's Destination; the builder's renderer invokes
-// `tar -xzf`, so a plain (uncompressed) tar is not accepted.
+// extracted to the tool's path in the toolchain stage; the builder's renderer
+// invokes `tar -xzf`, so a plain (uncompressed) tar is not accepted.
 type RuntimeArtifact struct {
 	// Variants are the per-architecture artifacts, in plan order. Exactly one
 	// must match the build's target GOARCH; a tool with no matching variant
@@ -224,6 +230,16 @@ func (a *RuntimeArtifact) VariantForArch(arch string) (ArtifactVariant, bool) {
 	}
 	return ArtifactVariant{}, false
 }
+
+// ToolchainDir is the directory inside a build-only toolchain stage that holds
+// every runtime tool, and ToolchainMountDir is where a tool-using RUN mounts it
+// read-only. Both are fixed: the stage contains only tools, never plan files,
+// install output, user setup, or an entrypoint, so the mount can be attached to
+// any RUN that needs a tool without changing the workload image.
+const (
+	ToolchainDir      = "/relay-tools"
+	ToolchainMountDir = "/run/relay-tools"
+)
 
 // CacheMount is one BuildKit cache mount a dependency or managed-install RUN
 // uses. The cache is a build-time performance optimization only: it never
@@ -355,7 +371,13 @@ func (d Deps) Equal(o Deps) bool {
 
 type BuildPlan struct {
 	BaseImage string
-	WorkDir   string
+	// ToolchainBaseImage is the base reference the build-only toolchain stage is
+	// built FROM. It is the runtime's configured or pinned base image, kept
+	// separate from BaseImage because an app image with dependencies is built
+	// FROM a content-addressed dependency reference while its toolchain must
+	// remain app- and dependency-independent. Empty falls back to BaseImage.
+	ToolchainBaseImage string
+	WorkDir            string
 	// CopyOwner, when non-empty, is the numeric user:group (e.g.
 	// "10001:10001") rendered as COPY --chown for the baked app source and
 	// every generated plan file. It gives the runtime user ownership of the
@@ -370,8 +392,8 @@ type BuildPlan struct {
 	// It selects a RuntimeTool's artifact variant, scopes cache mount ids, and is
 	// passed to the Docker build as the target platform, so an arch-specific tool,
 	// cache, and the image it is baked into can never disagree. Empty is allowed
-	// only for plans that carry neither an artifact tool nor cache mounts (the
-	// renderer needs it only to resolve an artifact or scope a cache).
+	// only for plans without runtime tools or cache mounts: the renderer needs it
+	// to address a toolchain stage and to scope a cache.
 	TargetArch string
 	// Files are additional files for the builder to write (the bootstrap, an
 	// injected package.json, etc.).
@@ -421,23 +443,19 @@ type BuildPlan struct {
 	// runtime (not build time). They are merged after the base RELAY_HANDLER
 	// variable. Empty when the runtime needs no extra environment.
 	Env []string
-	// RuntimeTools are the external tools this image requires (see
-	// Spec.RuntimeTools). The builder materializes them before the baked app
-	// source COPY and the dependency install so both can use them. Empty when
-	// the image needs no external tool.
+	// RuntimeTools are the external tools this image's builds require (see
+	// Spec.RuntimeTools). The builder materializes them once in a leading,
+	// content-addressed toolchain stage and attaches that stage read-only to
+	// exactly the RUN steps declared in ToolCommands; the tools never enter the
+	// workload image. Empty when the image needs no external tool.
 	RuntimeTools []RuntimeTool
-	// ToolchainStage materializes RuntimeTools in a leading, content-addressed
-	// Dockerfile stage and copies the finished tools into the image, instead of
-	// materializing each tool directly in the image's own layers. The stage is
-	// identical for every plan with the same base reference, target
-	// architecture, and resolved tools, so BuildKit reuses its cached layers
-	// across app and dependency builds; its name embeds that content address.
-	// It carries ONLY the tools: no plan files, install commands, user setup, or
-	// entrypoint. False keeps the historical per-image materialization
-	// (byte-for-byte), which callers that need no separate stage may still use.
-	// It requires at least one RuntimeTool and a non-empty BaseImage and
-	// TargetArch.
-	ToolchainStage bool
+	// ToolCommands are the exact command values from BeforeSourceInstall,
+	// Install, or a dependency plan's Install that invoke at least one
+	// RuntimeTool. The renderer attaches the read-only toolchain mount and puts
+	// it on PATH only for those RUN steps, so an unrelated install command (for
+	// example a plain link step) keeps its historical RUN form even when the
+	// plan declares tools. Empty when no command uses a tool.
+	ToolCommands []string
 	// Entrypoint is the container entrypoint as a JSON-array ENTRYPOINT.
 	Entrypoint []string
 	// SourceMountTarget, when non-empty, is the in-container path a HOT_RELOAD
@@ -466,4 +484,12 @@ type BuildPlan struct {
 	// node_modules that appears only after preparation cannot shadow it either.
 	// Empty means no mask.
 	SourceMountMasks []string
+}
+
+// UsesRuntimeTools reports whether command is declared as requiring the plan's
+// runtime tools. The match is exact: a command's need for tools is plan data,
+// not inferred from its text, so the renderer never guesses from substrings and
+// an unrelated command with a similar name is not mounted.
+func (p BuildPlan) UsesRuntimeTools(command string) bool {
+	return slices.Contains(p.ToolCommands, command)
 }

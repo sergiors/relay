@@ -1,7 +1,7 @@
 //go:build integration
 
-// Node dependency integration tests for the pnpm-only install path: the pinned
-// pnpm CLI is present even with no dependencies, a committed
+// Node dependency integration tests for the pnpm-only install path: the built
+// image carries NO pnpm (the toolchain is build-only), a committed
 // pnpm-lock.yaml installs the dependency tree frozen, a missing or
 // unsupported lock fails Prepare with an actionable error (no npm fallback),
 // and a description-only manifest edit rotates the dependency layer so the
@@ -49,18 +49,17 @@ events:
 	return app.App{Name: name, Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
 }
 
-// TestIntegrationNodeNoDepsHasPnpmBinary verifies the pinned pnpm binary is
-// present and directly executable in a Node runtime image even when the app
-// declares no dependencies, by building the app image and running
-// `test -x /usr/local/bin/pnpm && pnpm --version` in a one-off container: the
-// explicit executable check pins the installed path, and the version pins the
-// binary. It also asserts Node 24 is the managed runtime alongside it.
+// TestIntegrationNodeNoDepsImageCarriesNoPnpm verifies the pnpm toolchain is
+// absent from a Node runtime image even when the app declares no dependencies:
+// the image is built through the real path and a one-off container proves
+// pnpm is not at its old materialized path, not on PATH, and no toolchain
+// directory exists — the builds consume pnpm through a read-only mount only.
+// It also asserts Node 24 (the base-image interpreter) is present alongside.
 //
-// The pinned pnpm release ships a statically linked musl standalone binary; the
-// runtime tool downloads the checksum-pinned archive for the target architecture
-// and extracts the bare `pnpm` binary to /usr/local/bin/pnpm, so it runs on
-// node:24-alpine with no JS wrapper and no glibc dependency.
-func TestIntegrationNodeNoDepsHasPnpmBinary(t *testing.T) {
+// The pinned pnpm release itself is still a statically linked musl standalone
+// binary downloaded from the checksum-pinned archive at build time; it is
+// materialized in the build-only toolchain stage, never in the workload image.
+func TestIntegrationNodeNoDepsImageCarriesNoPnpm(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -93,14 +92,16 @@ events:
 		t.Errorf("a function with no deps must have no dependency layer, got %q", p.Dependency)
 	}
 
+	// pnpm is build-only: the image must not carry it, any toolchain path, or
+	// a resolvable binary — while node itself (the upstream base-image
+	// interpreter) remains present, asserted next.
 	out, err := runImageCommand(ctx, t, p.Image, []string{
-		"sh", "-c", "test -x /usr/local/bin/pnpm && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && pnpm --version",
+		"sh", "-c",
+		"test ! -x /usr/local/bin/pnpm && test ! -e /relay-tools &&" +
+			" test ! -e /run/relay-tools && ! command -v pnpm",
 	})
 	if err != nil {
-		t.Fatalf("run pnpm --version: %v", err)
-	}
-	if !strings.Contains(out, PnpmVersion) {
-		t.Errorf("expected the pinned pnpm %s binary in the image, got: %q", PnpmVersion, out)
+		t.Fatalf("tool-absence probe failed: %v (output: %q)", err, out)
 	}
 
 	nodeOut, err := runImageCommand(ctx, t, p.Image, []string{"node", "--version"})
@@ -148,16 +149,23 @@ func TestIntegrationNodePnpmInstallsDependencyAndExecutes(t *testing.T) {
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 42")
 
-	// The dependency image materializes pnpm in its toolchain stage; the app
-	// image inherits the finished binary via FROM and exposes it directly.
-	pnpmOut, err := runImageCommand(ctx, t, prepared.Image, []string{
-		"sh", "-c", "test -x /usr/local/bin/pnpm && test ! -e /opt/relay-tools && test ! -e /run/relay-tools && pnpm --version",
-	})
-	if err != nil {
-		t.Fatalf("probe inherited pnpm: %v", err)
-	}
-	if !strings.Contains(pnpmOut, PnpmVersion) {
-		t.Errorf("inherited pnpm output = %q, want the pinned pnpm %s", pnpmOut, PnpmVersion)
+	// The application's dependency (picocolors) executed above through the real
+	// handler; pnpm itself is build-only and must be absent from the app image,
+	// its PATH, and every Relay toolchain path — in both the app image and the
+	// dependency image it is built FROM.
+	for label, image := range map[string]string{
+		"app":        prepared.Image,
+		"dependency": prepared.Dependency,
+	} {
+		pnpmOut, err := runImageCommand(ctx, t, image, []string{
+			"sh", "-c",
+			"test ! -x /usr/local/bin/pnpm && test ! -e /relay-tools &&" +
+				" test ! -e /run/relay-tools && ! command -v pnpm",
+		})
+		if err != nil {
+			t.Fatalf("tool-absence probe in %s image %s failed: %v (output: %q)",
+				label, image, err, pnpmOut)
+		}
 	}
 }
 

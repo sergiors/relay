@@ -4,6 +4,8 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -52,6 +54,7 @@ func TestBootstrapHashChangesWithInjectedContent(t *testing.T) {
 	}
 
 	base := plan.BuildPlan{
+		BaseImage:  "python:3.14-slim",
 		Files:      []plan.File{{Path: "/relay/bootstrap.py", Content: []byte("boot-v1")}},
 		Entrypoint: []string{"python", "/relay/bootstrap.py"},
 	}
@@ -161,12 +164,12 @@ func mustBootstrapHash(t *testing.T, p plan.BuildPlan) string {
 }
 
 // preparedBootstrapHash returns the label hash the Manager computes for an
-// engine plan: stamp the resolved target architecture and toolchain-stage
-// representation exactly as Manager.prepare does before hashing.
+// engine plan: stamp the resolved target architecture exactly as
+// Manager.prepare does before hashing. The toolchain stage is implied by the
+// plan's runtime tools.
 func preparedBootstrapHash(t *testing.T, p plan.BuildPlan) string {
 	t.Helper()
 	p.TargetArch = arch
-	p.ToolchainStage = len(p.RuntimeTools) > 0
 	return mustBootstrapHash(t, p)
 }
 
@@ -273,4 +276,72 @@ func TestBootstrapLabelMatches(t *testing.T) {
 			t.Error("bootstrapLabelMatches = false with no bootstrap to pin, want true")
 		}
 	})
+}
+
+// legacyPhase4ABootstrapHash reproduces the Phase 4A bootstrap label field
+// sequence for a plan shape that existed then. legacyStage is the v1-scheme
+// stage name for a depless app (which hashed its stage), or "" for a
+// dep-parent app, whose manager cleared the tools so no tool field was hashed
+// at all. Phase 4B always hashes the v2 stage content address, so neither
+// legacy label can match a current image.
+func legacyPhase4ABootstrapHash(t *testing.T, p plan.BuildPlan, arch, legacyStage string) string {
+	t.Helper()
+	h := sha256.New()
+	for _, f := range p.Files {
+		_, _ = h.Write([]byte(f.Path))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(f.Content)
+		_, _ = h.Write([]byte{0})
+	}
+	if legacyStage != "" {
+		hashField(h, legacyStage)
+	}
+	for _, cmd := range p.BeforeSourceInstall {
+		hashField(h, cmd)
+	}
+	for _, cmd := range p.Install {
+		hashField(h, cmd)
+	}
+	hashField(h, p.CopyOwner)
+	hashField(h, p.UserSetup)
+	hashField(h, p.User)
+	for _, e := range p.Entrypoint {
+		_, _ = h.Write([]byte(e))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// TestBootstrapHashRotatesLegacyToolchainScheme pins the label rotation a
+// Phase 4A image must observe: for the same plan inputs the current bootstrap
+// hash differs from both legacy Phase 4A shapes (depless stage label and
+// dep-parent tool-free label), so bootstrapLabelMatches reports the old image
+// stale and the tool-bearing workload is rebuilt instead of reused.
+func TestBootstrapHashRotatesLegacyToolchainScheme(t *testing.T) {
+	p := toolchainPlan()
+	p.Files = []plan.File{{Path: "/relay/bootstrap.py", Content: []byte("boot")}}
+	p.BeforeSourceInstall = []string{"uv pip install --system 'opentelemetry-api>=1.16,<2'"}
+	p.CopyOwner = "10001:10001"
+	p.UserSetup = "useradd app"
+	p.User = "10001:10001"
+	p.Entrypoint = []string{"python", "/relay/bootstrap.py"}
+
+	current, err := bootstrapHash(p, p.TargetArch)
+	if err != nil {
+		t.Fatalf("bootstrapHash: %v", err)
+	}
+
+	// Depless app: Phase 4A hashed the v1-scheme stage name.
+	v1Stage, err := legacyV1ToolchainStageName(p.BaseImage, p.TargetArch, p.RuntimeTools)
+	if err != nil {
+		t.Fatalf("legacy stage name: %v", err)
+	}
+	if legacy := legacyPhase4ABootstrapHash(t, p, p.TargetArch, v1Stage); legacy == current {
+		t.Fatalf("current bootstrap label %q equals the legacy v1 depless label", current)
+	}
+
+	// Dep-parent app: Phase 4A cleared the tools, so no tool field was hashed.
+	if legacy := legacyPhase4ABootstrapHash(t, p, p.TargetArch, ""); legacy == current {
+		t.Fatalf("current bootstrap label %q equals the legacy tool-free dep-parent label", current)
+	}
 }

@@ -760,8 +760,8 @@ func TestPreparePinnedDependencyBuildFromSelectionRef(t *testing.T) {
 	if want := "python:3.14-slim@" + pinnedDigestA; dockerfileWorkloadFrom(t, depDF) != want {
 		t.Fatalf("dependency Dockerfile = %q, want workload FROM %q", depDF, want)
 	}
-	// The dependency builder materializes the runtime's tools in the same
-	// leading content-addressed stage, not only in the workload layers.
+	// The dependency build declares the same leading content-addressed
+	// toolchain stage; the tool stays out of the workload layers entirely.
 	assertTwoStageToolchain(t, depDF, "python:3.14-slim@"+pinnedDigestA)
 	if depBuild.platform() != targetPlatformLabel() {
 		t.Fatalf("dependency build platform = %q, want %q", depBuild.platform(), targetPlatformLabel())

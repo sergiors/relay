@@ -211,6 +211,13 @@ func dependencyFingerprintFrom(
 	// discriminant keep distinct tool sets from colliding. An artifact with no
 	// variant for arch is an error, so an unsupported target never fingerprints
 	// as if it had the tool.
+	// The runtime's build-only toolchain layout is part of the installed
+	// payload: dependency images built before the tools moved into a read-only
+	// build mount contain the tool binaries themselves and must never be reused
+	// for a workload that is expected to be tool-free.
+	if len(spec.RuntimeTools) > 0 {
+		hashField(h, "relay-toolchain-build-mount-v1")
+	}
 	for _, tool := range spec.RuntimeTools {
 		if err := hashRuntimeTool(h, tool, arch); err != nil {
 			return "", err
