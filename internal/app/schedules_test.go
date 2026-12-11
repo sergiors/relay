@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"relay/internal/retry"
 )
 
 // A template without a `schedules` key renders a nil/empty Schedules slice and
@@ -314,8 +316,8 @@ schedules:
 		if s.Timeout != DefaultTimeout {
 			t.Fatalf("cron %q: timeout = %s, want %s", cron, s.Timeout, DefaultTimeout)
 		}
-		if s.Retries != DefaultRetries {
-			t.Fatalf("cron %q: retries = %d, want %d", cron, s.Retries, DefaultRetries)
+		if s.Retries != retry.DefaultRetries {
+			t.Fatalf("cron %q: retries = %d, want %d", cron, s.Retries, retry.DefaultRetries)
 		}
 	}
 }
@@ -514,8 +516,8 @@ schedules:
     handler: jobs.cleanup.handler
     cron: "0 3 * * *"
 `)
-	if got := tmpl.Schedules[0].Retries; got != DefaultRetries {
-		t.Fatalf("missing retries schedule = %d, want default %d", got, DefaultRetries)
+	if got := tmpl.Schedules[0].Retries; got != retry.DefaultRetries {
+		t.Fatalf("missing retries schedule = %d, want default %d", got, retry.DefaultRetries)
 	}
 }
 

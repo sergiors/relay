@@ -2,10 +2,12 @@ package runner
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"relay/internal/app"
 	"relay/internal/observability/metrics"
+	"relay/internal/runtime"
 )
 
 // semaphore is a channel-based counting semaphore that bounds how many
@@ -212,4 +214,106 @@ func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency 
 		r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))
 	}
 	return release, waited
+}
+
+// Admission holds the runner-wide, per-app, and (when supported) warm-container
+// capacity for one prospective attempt. Release it when the attempt is abandoned
+// or after execution; execution consumes the warm permit but not the slots.
+type Admission struct {
+	ctx      context.Context
+	release  func()
+	mu       sync.Mutex
+	released bool
+	used     bool
+}
+
+type admissionKey struct{}
+
+type admissionCapability struct {
+	admission *Admission
+}
+
+func withAdmission(ctx context.Context) context.Context {
+	a := &Admission{}
+	a.ctx = context.WithValue(ctx, admissionKey{}, &admissionCapability{admission: a})
+	return a.ctx
+}
+
+// Context returns the context carrying this admission's warm permit.
+func (a *Admission) Context() context.Context {
+	if a == nil {
+		return nil
+	}
+	return a.ctx
+}
+
+// Release returns capacity held by this admission. It is safe to defer and is
+// idempotent.
+func (a *Admission) Release() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.released {
+		a.mu.Unlock()
+		return
+	}
+	a.released = true
+	release := a.release
+	a.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func consumeAdmission(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	capability, ok := ctx.Value(admissionKey{}).(*admissionCapability)
+	if !ok || capability == nil || capability.admission == nil {
+		return false
+	}
+	a := capability.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.released || a.used {
+		return false
+	}
+	a.used = true
+	return true
+}
+
+// Reserve admits one prospective attempt against global, per-app, and warm
+// capacity. Callers may perform workload-specific authorization or claims after
+// this succeeds and before calling ExecuteAttempt. A nil admission means capacity
+// was unavailable; no capacity remains held.
+func (r *Runner) Reserve(ctx context.Context, pf *PreparedApp) (*Admission, bool, bool) {
+	if ctx == nil || ctx.Err() != nil || pf == nil || !pf.available ||
+		pf.fn.Template == nil || pf.prepared == nil || pf.executor == nil {
+		return nil, false, false
+	}
+	releaseSlots, waited := r.reserveSlots(ctx, pf.fn.Name, pf.fn.Template.Concurrency)
+	if releaseSlots == nil {
+		return nil, false, waited
+	}
+	warmCtx, ok := r.admitWarm(ctx)
+	if !ok {
+		releaseSlots()
+		return nil, false, waited
+	}
+	permit := runtime.WarmPermitFrom(warmCtx)
+	var once sync.Once
+	admission := &Admission{
+		release: func() {
+			once.Do(func() {
+				if permit != nil {
+					permit.Release()
+				}
+				releaseSlots()
+			})
+		},
+	}
+	admission.ctx = context.WithValue(warmCtx, admissionKey{}, &admissionCapability{admission: admission})
+	return admission, true, waited
 }

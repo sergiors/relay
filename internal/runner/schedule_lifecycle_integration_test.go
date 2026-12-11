@@ -32,6 +32,7 @@ import (
 
 	"relay/internal/app"
 	"relay/internal/dlq"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
 	"relay/internal/state"
@@ -365,7 +366,7 @@ func scheduleFnForHandler(t *testing.T, handler string, exec Executor, scheduleT
 			Name: scheduleFnName,
 			Template: &app.Template{
 				Runtime: "nodejs24.x",
-				Events:  []app.EventRule{{Handler: "index.run", Pattern: app.Pattern{}, Timeout: scheduleTimeout, Retries: app.DefaultRetries}},
+				Events:  []app.EventRule{{Handler: "index.run", Pattern: app.Pattern{}, Timeout: scheduleTimeout, Retries: retry.DefaultRetries}},
 				Schedules: []app.Schedule{{
 					Name:     handler,
 					Handler:  handler,

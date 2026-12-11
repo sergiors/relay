@@ -10,6 +10,7 @@ import (
 
 	"relay/internal/app"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/stream"
 	"relay/internal/testutil"
 )
@@ -152,7 +153,7 @@ func TestExhaustedAttemptSetsDLQOnlyOnExhaustion(t *testing.T) {
 	// Attempt 2: exhausts → the exhaustion is committed and the exhaustion
 	// signal is returned → LastDLQ is stamped. (The stream layer performs the
 	// actual DLQ write; a later write/XACK failure must not change attribution.)
-	prog.advance(retryBackoff(1))
+	prog.advance(retry.Backoff(1))
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationExhausted) {
 		t.Fatalf("attempt 2 error = %v, want ErrInvocationExhausted", err)
 	}
@@ -167,7 +168,7 @@ func TestExhaustedAttemptSetsDLQOnlyOnExhaustion(t *testing.T) {
 	// keeps counting the match. The redelivery still re-reports exhaustion so
 	// the stream re-routes a message whose DLQ write or post-DLQ XACK failed
 	// (it must not ACK a message with no DLQ entry).
-	prog.advance(retryBackoff(2))
+	prog.advance(retry.Backoff(2))
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationExhausted) {
 		t.Fatalf("terminal skip error = %v, want ErrInvocationExhausted (redelivery must re-route to the DLQ)", err)
 	}

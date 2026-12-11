@@ -76,6 +76,39 @@ func TestRegistrySnapshotPinHoldsUntilRelease(t *testing.T) {
 	}
 }
 
+// TestRegistryAcquirePinsPublication pins the exported execution-path lookup:
+// Acquire atomically returns the registered app and a shared pin of its
+// published image, so an external caller's admitted attempt keeps the image
+// alive even when the entry is superseded concurrently.
+func TestRegistryAcquirePinsPublication(t *testing.T) {
+	exec := newLeaseExecutor()
+	reg := New(nil, testutil.DiscardLogger()).Registry()
+
+	pf := preparedWithLease(t, "a", "relay-app-a:v1", exec)
+	reg.Set([]*PreparedApp{pf})
+
+	acquired, lease := reg.Acquire("a")
+	if acquired != pf {
+		t.Fatalf("Acquire returned %p, want the registered app %p", acquired, pf)
+	}
+	if lease == nil {
+		t.Fatal("Acquire must pin the published image")
+	}
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 2 {
+		t.Fatalf("lease count after Acquire = %d, want 2 (publication + pin)", got)
+	}
+
+	reg.Replace("a", nil)
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 1 {
+		t.Fatalf("lease count after supersede = %d, want 1 (acquired pin only)", got)
+	}
+
+	lease.Release()
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 0 {
+		t.Fatalf("lease count after release = %d, want 0", got)
+	}
+}
+
 // TestRegistryReplaceReleasesSupersededPublication pins that once no snapshot
 // pins a superseded entry, its publication lease is released.
 func TestRegistryReplaceReleasesSupersededPublication(t *testing.T) {

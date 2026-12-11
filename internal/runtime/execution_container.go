@@ -852,7 +852,7 @@ func (c *executionContainer) Invoke(
 		}
 		// Handler failure: the PROCESS is healthy; the container is kept.
 		// The error string is bounded (see clampResponseError).
-		return fmt.Errorf("handler %q failed: %s", handler, clampResponseError(resp.Error))
+		return &HandlerError{Handler: handler, Message: clampResponseError(resp.Error)}
 	case outcomeFail:
 		c.discard(ev.reason)
 		return fmt.Errorf("docker run: %s", ev.err)

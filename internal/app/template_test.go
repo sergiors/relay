@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"relay/internal/retry"
 )
 
 func TestParseRuntimePython(t *testing.T) {
@@ -286,8 +288,8 @@ events:
     pattern:
       status: [COMPLETED]
 `)
-	if got := tmpl.Events[0].Retries; got != DefaultRetries {
-		t.Errorf("missing retries rule = %d, want default %d", got, DefaultRetries)
+	if got := tmpl.Events[0].Retries; got != retry.DefaultRetries {
+		t.Errorf("missing retries rule = %d, want default %d", got, retry.DefaultRetries)
 	}
 }
 
@@ -354,7 +356,7 @@ events:
 }
 
 // retriesSchema is one of the two template schemas that carry a `retries`
-// field. Both resolve through the SAME resolveRetries helper, so a single
+// field. Both resolve through the shared internal/retry policy, so a single
 // table-driven boundary test can prove both schemas accept the maximum and
 // reject above it without duplicating the parser YAML per schema.
 type retriesSchema struct {
@@ -411,11 +413,12 @@ schedules:
 
 // TestParseRetriesBoundary pins the accepted retry range at the parse boundary
 // for BOTH schemas that carry `retries`: an omitted key resolves to
-// DefaultRetries, the whole inclusive range 0..MaxRetries is accepted (boundary
-// values 0, MaxRetries-1, and MaxRetries), and one above MaxRetries is rejected
-// with an actionable error naming both the value and the range. Negatives and
-// non-integers remain rejected (see the per-schema rejection tests). MaxRetries
-// is enforced here, before any `1 + retries` arithmetic downstream.
+// retry.DefaultRetries, the whole inclusive range 0..retry.MaxRetries is
+// accepted (boundary values 0, retry.MaxRetries-1, and retry.MaxRetries), and
+// one above retry.MaxRetries is rejected with an actionable error naming both
+// the value and the range. Negatives and non-integers remain rejected (see the
+// per-schema rejection tests). retry.MaxRetries is enforced here, before any
+// `1 + retries` arithmetic downstream.
 func TestParseRetriesBoundary(t *testing.T) {
 	for _, schema := range retriesSchemas() {
 		t.Run(schema.name, func(t *testing.T) {
@@ -424,10 +427,10 @@ func TestParseRetriesBoundary(t *testing.T) {
 				raw  string
 				want int
 			}{
-				{"omitted defaults", "", DefaultRetries},
+				{"omitted defaults", "", retry.DefaultRetries},
 				{"zero", "0", 0},
-				{"below max", strconv.Itoa(MaxRetries - 1), MaxRetries - 1},
-				{"max", strconv.Itoa(MaxRetries), MaxRetries},
+				{"below max", strconv.Itoa(retry.MaxRetries - 1), retry.MaxRetries - 1},
+				{"max", strconv.Itoa(retry.MaxRetries), retry.MaxRetries},
 			}
 			for _, tc := range accepted {
 				t.Run("accept "+tc.name, func(t *testing.T) {
@@ -439,14 +442,14 @@ func TestParseRetriesBoundary(t *testing.T) {
 			}
 
 			t.Run("reject above max", func(t *testing.T) {
-				above := strconv.Itoa(MaxRetries + 1)
+				above := strconv.Itoa(retry.MaxRetries + 1)
 				_, err := ParseTemplate([]byte(schema.build(above)))
 				if err == nil {
 					t.Fatalf("expected error for retries %s", above)
 				}
 				if !strings.Contains(err.Error(), "retries") ||
-					!strings.Contains(err.Error(), "between 0 and "+strconv.Itoa(MaxRetries)) {
-					t.Fatalf("error = %v, want it to name retries and the range 0..%d", err, MaxRetries)
+					!strings.Contains(err.Error(), "between 0 and "+strconv.Itoa(retry.MaxRetries)) {
+					t.Fatalf("error = %v, want it to name retries and the range 0..%d", err, retry.MaxRetries)
 				}
 			})
 		})

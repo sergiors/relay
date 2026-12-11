@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
 	"relay/internal/stream"
@@ -322,11 +323,11 @@ func (r *Runner) invokeHandler(
 		if msgID != "" {
 			requestID = brokerRequestID(requestIDSourceSchedule, msgID, pf.fn.Name, desc.Handler)
 		}
-		schedCtx = runtime.WithHandlerContext(schedCtx, newHandlerContext(
+		handlerContext := newHandlerContext(
 			requestID, pf.fn.Name, desc.Handler, handlerMessageID,
-			1, 1+desc.Retries,
-		))
-		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", stream.InvocationClaim{}, msgID)
+			1, retry.MaxAttempts(desc.Retries),
+		)
+		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", stream.InvocationClaim{}, msgID, handlerContext)
 	}
 
 	// Read the pinned schedule descriptor ONCE (a Redis read, and the
@@ -608,12 +609,12 @@ func (r *Runner) invokeHandler(
 	// every retry/redelivery (including after a restart). The attempt is the
 	// confirmed claim; maxAttempts is the admitted budget even when a config
 	// change leaves the claimed attempt above it.
-	schedCtx = runtime.WithHandlerContext(schedCtx, newHandlerContext(
+	handlerContext := newHandlerContext(
 		brokerRequestID(requestIDSourceSchedule, msgID, fnName, handler), fnName, handler, handlerMessageID,
-		admission.Claim.Attempt, 1+retries,
-	))
+		admission.Claim.Attempt, retry.MaxAttempts(retries),
+	)
 
-	err = r.invokeOnce(schedCtx, pf, handler, payload, timeout, pin, invState, invocation, admission.Claim, msgID)
+	err = r.invokeOnce(schedCtx, pf, handler, payload, timeout, pin, invState, invocation, admission.Claim, msgID, handlerContext)
 	if err != nil {
 		// A stale completion (the claim was superseded or the marker is already
 		// terminal) is not a handler failure: do NOT ACK a superseded claim's
@@ -670,7 +671,7 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 	desc := stream.ScheduleDescriptor{
 		Handler: handler,
 		Timeout: app.DefaultTimeout,
-		Retries: app.DefaultRetries,
+		Retries: retry.DefaultRetries,
 	}
 	found := false
 	if scheduleName != "" {

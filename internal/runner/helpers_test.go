@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/stream"
 	"relay/internal/testutil"
@@ -113,6 +114,7 @@ func (f *countingExecutor) setFail(v bool) {
 // event JSON, and the per-invocation extra env. Unused fields stay zero.
 type captureExecutor struct {
 	mu         sync.Mutex
+	calls      int
 	meta       runtime.RunMeta
 	handlerCtx runtime.HandlerContext
 	handler    string
@@ -123,6 +125,7 @@ type captureExecutor struct {
 
 func (e *captureExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, extraEnv []string) error {
 	e.mu.Lock()
+	e.calls++
 	e.meta = runtime.RunMetaFrom(ctx)
 	e.handlerCtx = runtime.HandlerContextFrom(ctx)
 	e.handler = handler
@@ -141,6 +144,12 @@ func (e *captureExecutor) gotPrepared() *runtime.Prepared {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.prepared
+}
+
+func (e *captureExecutor) count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
 }
 
 func (e *captureExecutor) gotMeta() runtime.RunMeta {
@@ -417,7 +426,7 @@ func buildFn(spec fnSpec, exec Executor) *PreparedApp {
 
 // alwaysMatchRule is a single any-event rule with the default retry count.
 func alwaysMatchRule(timeout time.Duration) app.EventRule {
-	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: app.DefaultRetries}
+	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: retry.DefaultRetries}
 }
 
 // newFn builds a prepared app with no rules, used by registry-only tests.

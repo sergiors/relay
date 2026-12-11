@@ -363,6 +363,17 @@ type invokeResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+// HandlerError is returned only after the runtime receives an explicit
+// unsuccessful result frame from the handler process.
+type HandlerError struct {
+	Handler string
+	Message string
+}
+
+func (e *HandlerError) Error() string {
+	return fmt.Sprintf("handler %q failed: %s", e.Handler, e.Message)
+}
+
 // UnmarshalJSON decodes a result frame strictly enough that a missing required
 // field can never be mistaken for a handler failure. In particular, a missing or
 // null "ok" would otherwise leave the bool false and look like a normal

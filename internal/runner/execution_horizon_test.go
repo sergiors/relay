@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"relay/internal/app"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/stream"
 	"relay/internal/testutil"
@@ -154,7 +155,7 @@ func TestScheduleClaimHorizonOutlivesHandlerTimeout(t *testing.T) {
 	release := make(chan struct{})
 	exec := newBlockingExecutor(release)
 	r := NewWithMetrics([]*PreparedApp{
-		schedFnRetries(t, "fn", exec, handlerTimeout, app.DefaultRetries),
+		schedFnRetries(t, "fn", exec, handlerTimeout, retry.DefaultRetries),
 	}, testutil.DiscardLogger(), nil)
 	r.SetMaxConcurrentInvocations(2) // the protected redelivery must reach the claim gate
 	ctx := stream.WithInvocationState(context.Background(), prog)

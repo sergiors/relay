@@ -33,10 +33,25 @@
 //     deadline or a retry backoff, or is exhausted is skipped (not executed, not
 //     counted)
 //   - Retry: a failing invocation records a per-invocation retry backoff
-//     (1m/2m/5m/10m, capped at 10m) and counts function_retries_total; once its
-//     attempts (1 + rule.Retries) are exhausted it is marked terminal. Outcomes
-//     are per-invocation and aggregated after the full rule loop (the loop is
-//     sequential, never parallel)
+//     (1m/2m/5m/10m, capped at 10m) from the shared internal/retry policy and
+//     counts function_retries_total; once its attempts (1 + rule.Retries) are
+//     exhausted it is marked terminal. That handler policy is deliberately
+//     distinct from the stream consumer's infrastructure backoff, which paces
+//     Redis reconnects and message reclaims. Outcomes are per-invocation and
+//     aggregated after the full rule loop (the loop is sequential, never
+//     parallel)
+//   - Shared execution: events, schedules, and manual/replay all run one
+//     admitted attempt through ExecuteAttempt, which owns per-invocation
+//     env/secret resolution, execution identity, the panic boundary, and
+//     dispatch inside the caller's already-open wall scope. It never claims or
+//     settles: each caller keeps its own workload-specific admission
+//     (matching/availability, capacity, claim, descriptor pinning), opens the
+//     wall scope right after the claim, and applies the outcome through
+//     MarkComplete, RecordFailure, or MarkExhausted (or, for operator paths,
+//     returns it). ExecuteAttempt is the reusable boundary a future
+//     orchestration package can call without inheriting Redis settlement; it
+//     obtains the app and its pinned image lease together from
+//     Registry.Acquire.
 //   - Attempt boundary: the concurrency slots and the warm-container budget are
 //     admitted BEFORE the per-invocation attempt is claimed, so a capacity
 //     rejection (a slot timeout or a saturated warm budget) records no attempt

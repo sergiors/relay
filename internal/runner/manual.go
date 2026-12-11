@@ -10,6 +10,7 @@ import (
 	"relay/internal/app"
 	eventmatch "relay/internal/event"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/stream"
 )
@@ -144,55 +145,50 @@ func (r *Runner) InvokeApp(
 			// Open the bounded wall scope before resolving secrets: a manual
 			// invocation has no persisted claim, but it still must not let a
 			// stalled provider run unbounded or consume the handler's timeout.
-			invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
+			invokeCtx, cancel := invocationExecutionContext(withAdmission(warmCtx), timeout)
 			defer cancel()
 
-			extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
-			if err != nil {
-				r.recordHandlerFailure(name, rule.Handler, 0)
-				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, err)
-			}
-
-			// Stamp the invocation's diagnostic metadata so the execution
-			// container carries its owner and identity labels. The type is the
-			// event one-shot type: a manual invocation runs an event rule against
-			// an operator-supplied event, so it belongs to the same execution
-			// population (and is swept by node identity if the worker dies mid-call).
-			// MessageID is empty: there is no stream message.
-			invokeCtx = runtime.WithRunMeta(invokeCtx, runtime.RunMeta{
-				Type:      runtime.ContainerTypeEvent,
-				App:       name,
-				Handler:   rule.Handler,
-				EventID:   eventID,
-				EventName: eventName,
-				NodeID:    r.nodeID,
-				Image:     toImage(pf),
-			})
 			// A manual invocation is an operator action, never a broker
 			// delivery: there is no source message identity to make the request
 			// ID stable, so each matching handler execution gets a fresh ID. It
 			// is still a well-defined state-free execution context: attempt 1,
 			// with the rule's configured initial-plus-retries budget, and no
 			// message ID.
-			invokeCtx = runtime.WithHandlerContext(invokeCtx, newHandlerContext(
-				stateFreeRequestID(), name, rule.Handler, "", 1, 1+rule.Retries,
-			))
-
-			start := time.Now()
-			panicked, panicValue, err := r.runInvocation(
-				pf, invokeCtx, cancel, rule.Handler, eventJSON, extraEnv,
-				pin, invocationTrace{},
-			)
-			elapsed := time.Since(start)
-			if panicked {
+			result := r.ExecuteAttempt(invokeCtx, AttemptRequest{
+				App:     pf,
+				Handler: rule.Handler,
+				Payload: eventJSON,
+				Lease:   pin,
+				// Stamp the invocation's diagnostic metadata so the execution
+				// container carries its owner and identity labels. The type is the
+				// event one-shot type: a manual invocation runs an event rule
+				// against an operator-supplied event, so it belongs to the same
+				// execution population (and is swept by node identity if the
+				// worker dies mid-call). MessageID is empty: there is no stream
+				// message.
+				RunMeta: runtime.RunMeta{
+					Type:      runtime.ContainerTypeEvent,
+					App:       name,
+					Handler:   rule.Handler,
+					EventID:   eventID,
+					EventName: eventName,
+					NodeID:    r.nodeID,
+					Image:     toImage(pf),
+				},
+				HandlerContext: newHandlerContext(
+					stateFreeRequestID(), name, rule.Handler, "", 1, retry.MaxAttempts(rule.Retries),
+				),
+				trace: invocationTrace{},
+			})
+			if result.Panicked {
 				r.log.Error("App invoke: handler PANICKED",
 					"app", name,
 					"handler", rule.Handler,
-					"panic_value", fmt.Sprintf("%v", panicValue),
+					"panic_value", fmt.Sprintf("%v", result.PanicValue),
 					"stack", string(debug.Stack()),
 				)
 			}
-			if warmSaturated(err) {
+			if result.Outcome == AttemptBackpressured {
 				// Backpressure, not a handler failure: a manual invocation is
 				// synchronous, so report it without counting a handler failure.
 				r.log.Warn("App invoke: warm-container budget saturated",
@@ -201,21 +197,21 @@ func (r *Runner) InvokeApp(
 				)
 				return fmt.Errorf("app %q handler %q: warm-container budget saturated", name, rule.Handler)
 			}
-			if err != nil {
-				r.recordHandlerFailure(name, rule.Handler, elapsed)
+			if result.Err != nil {
+				r.recordHandlerFailure(name, rule.Handler, result.Duration)
 				r.log.Warn("App invoke: handler execution failed",
 					"app", name,
 					"handler", rule.Handler,
-					"duration", elapsed,
-					"reason", err,
+					"duration", result.Duration,
+					"reason", result.Err,
 				)
-				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, err)
+				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, result.Err)
 			}
-			r.recordHandlerSuccess(name, rule.Handler, elapsed)
+			r.recordHandlerSuccess(name, rule.Handler, result.Duration)
 			r.log.Info("App invoke: handler executed",
 				"app", name,
 				"handler", rule.Handler,
-				"duration", elapsed,
+				"duration", result.Duration,
 			)
 			return nil
 		}()

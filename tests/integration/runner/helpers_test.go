@@ -22,6 +22,7 @@ import (
 	"relay/internal/app"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
@@ -158,7 +159,7 @@ func buildFn(spec fnSpec, exec runner.Executor) *runner.PreparedApp {
 
 // alwaysMatchRule is a single any-event rule with the default retry count.
 func alwaysMatchRule(timeout time.Duration) app.EventRule {
-	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: app.DefaultRetries}
+	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: retry.DefaultRetries}
 }
 
 // alwaysMatchFn builds an app whose single rule matches any event and
