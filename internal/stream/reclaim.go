@@ -6,6 +6,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"relay/internal/delivery"
 	"relay/internal/observability/metrics"
 )
 
@@ -222,6 +223,13 @@ const missingPayloadUnknownDeliveries = int64(-1)
 // missing data as success. When ack is false there is no ACK to run, so the
 // server-purged reference is retained via the non-XACK retainTerminal path.
 func (c *Consumer) clearMissingValueEntry(ctx context.Context, msg redis.XMessage, deliveries int64, ack bool) {
+	c.clearMissingValue(ctx, deliveryFromRedis(msg), deliveries, ack)
+}
+
+// clearMissingValue is the broker-neutral implementation shared by the Redis
+// recovery path (clearMissingValueEntry) and the processing path. BodyMissing is
+// the body-less signal; only ID is needed to clear the reference.
+func (c *Consumer) clearMissingValue(ctx context.Context, msg delivery.Message, deliveries int64, ack bool) {
 	c.metrics.Inc(metrics.MetricMissingPayload)
 	attrs := []any{
 		"message_id", msg.ID,

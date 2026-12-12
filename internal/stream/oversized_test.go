@@ -10,8 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/redis/go-redis/v9"
-
+	"relay/internal/delivery"
 	"relay/internal/observability/metrics"
 )
 
@@ -26,7 +25,7 @@ func TestExtractEnvelopeByteCap(t *testing.T) {
 	if len(exact) != maxBytes {
 		t.Fatalf("fixture length = %d, want %d", len(exact), maxBytes)
 	}
-	if _, err := extractAndDecodeEnvelope(redis.XMessage{ID: "1-0", Values: map[string]any{"value": exact}}, maxBytes); err != nil {
+	if _, err := extractAndDecodeEnvelope(neutralValueMessage("1-0", exact), maxBytes); err != nil {
 		t.Fatalf("exact-limit event rejected: %v", err)
 	}
 
@@ -34,7 +33,7 @@ func TestExtractEnvelopeByteCap(t *testing.T) {
 	if len(over) != maxBytes+1 {
 		t.Fatalf("oversized fixture length = %d, want %d", len(over), maxBytes+1)
 	}
-	msg := redis.XMessage{ID: "1-0", Values: map[string]any{"value": over}}
+	msg := neutralValueMessage("1-0", over)
 	_, err := extractAndDecodeEnvelope(msg, maxBytes)
 	var oversize *EventOversizedError
 	if !errors.As(err, &oversize) {
@@ -61,7 +60,7 @@ func TestExtractEnvelopeByteCap(t *testing.T) {
 func TestExtractEnvelopeOversizeSkipsDecoder(t *testing.T) {
 	const maxBytes = 16
 	over := "{" + strings.Repeat("x", maxBytes+8) // not valid JSON, and over the cap
-	msg := redis.XMessage{ID: "1-0", Values: map[string]any{"value": over}}
+	msg := neutralValueMessage("1-0", over)
 
 	_, err := extractAndDecodeEnvelope(msg, maxBytes)
 	var oversize *EventOversizedError
@@ -78,19 +77,21 @@ func TestExtractEnvelopeOversizeSkipsDecoder(t *testing.T) {
 // rejection), so the cap changes nothing for under-limit messages.
 func TestExtractEnvelopePreservesMalformedBehavior(t *testing.T) {
 	const maxBytes = 256
+	malformed := neutralPresentMessage("1-0")
+	malformed.Value = delivery.Field{State: delivery.FieldMalformed}
 	for _, tc := range []struct {
-		name   string
-		values map[string]any
-		want   string
+		name string
+		msg  delivery.Message
+		want string
 	}{
-		{"missing", map[string]any{}, "missing 'value' field"},
-		{"non-string", map[string]any{"value": 42}, "'value' field is not a string"},
-		{"invalid JSON", map[string]any{"value": `{oops`}, "decode envelope value:"},
-		{"null", map[string]any{"value": `null`}, "envelope value is not a JSON object"},
-		{"array", map[string]any{"value": `[1,2,3]`}, "decode envelope value:"},
+		{"missing", neutralPresentMessage("1-0"), "missing 'value' field"},
+		{"non-string", malformed, "'value' field is not a string"},
+		{"invalid JSON", neutralValueMessage("1-0", `{oops`), "decode envelope value:"},
+		{"null", neutralValueMessage("1-0", `null`), "envelope value is not a JSON object"},
+		{"array", neutralValueMessage("1-0", `[1,2,3]`), "decode envelope value:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := extractAndDecodeEnvelope(redis.XMessage{ID: "1-0", Values: tc.values}, maxBytes)
+			_, err := extractAndDecodeEnvelope(tc.msg, maxBytes)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
 			}
@@ -152,8 +153,8 @@ func TestProcessMessageOversizedRejectsBeforeHandler(t *testing.T) {
 	for name, payload := range overPayloads {
 		t.Run(name, func(t *testing.T) {
 			handlerRan := false
-			c.processMessage(context.Background(),
-				redis.XMessage{ID: "m-0", Values: map[string]any{"value": payload}}, 1,
+			c.processDelivery(context.Background(),
+				neutralValueMessage("m-0", payload), 1,
 				func(context.Context, string, map[string]any) error {
 					handlerRan = true
 					return nil

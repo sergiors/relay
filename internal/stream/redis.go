@@ -290,7 +290,7 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 		invocationRetention: invocationRetention,
 	}
 	// The consumer is always constructed with a functional invocation-state
-	// store. processMessage/processScheduleMessage/routeToDLQ rely on it being
+	// store. processMessage/processScheduleMessage/routeDeliveryToDLQ rely on it being
 	// present (no nil guard), so the seam must be injected here.
 	c.invStateStore = store
 	c.healthy.Store(true)

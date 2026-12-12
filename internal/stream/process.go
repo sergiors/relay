@@ -10,6 +10,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/codes"
 
+	"relay/internal/delivery"
 	"relay/internal/dlq"
 	"relay/internal/envelope"
 	"relay/internal/observability/metrics"
@@ -17,7 +18,20 @@ import (
 	"relay/internal/schedule"
 )
 
-// processMessage is the single shared path used by both the XREADGROUP loop and
+// processMessage is the Redis adapter into the shared processing path. The
+// XREADGROUP loop and the recovery loop both call it, so they share one path; it
+// translates the Redis entry into the broker-neutral delivery.Message consumed
+// by processDelivery.
+func (c *Consumer) processMessage(
+	ctx context.Context,
+	msg redis.XMessage,
+	deliveryNum int64,
+	handler Handler,
+) {
+	c.processDelivery(ctx, deliveryFromRedis(msg), deliveryNum, handler)
+}
+
+// processDelivery is the single shared path used by both the XREADGROUP loop and
 // the recovery loop. It decodes, classifies, and either ACKs on success, routes
 // to the DLQ on a non-retryable failure or when every non-complete invocation is
 // exhausted, or leaves the message pending for a later retry.
@@ -32,9 +46,9 @@ import (
 // stays visible (logged every cycle) rather than killing the worker. Panics in
 // Consume/reclaimLoop are outside message processing (startup or
 // programming) and are deliberately NOT recovered: they remain fatal.
-func (c *Consumer) processMessage(
+func (c *Consumer) processDelivery(
 	ctx context.Context,
-	msg redis.XMessage,
+	msg delivery.Message,
 	deliveryNum int64,
 	handler Handler,
 ) {
@@ -51,8 +65,8 @@ func (c *Consumer) processMessage(
 	// the whole stream → dispatch → function.invoke chain shares one trace. An
 	// ordinary external event (no metadata fields) is unaffected: extraction is
 	// a no-op and the span is a root.
-	if carrier := traceCarrierFromMessage(msg.Values); len(carrier) != 0 {
-		ctx = tracing.ExtractStrings(ctx, carrier)
+	if len(msg.TraceCarrier) != 0 {
+		ctx = tracing.ExtractStrings(ctx, msg.TraceCarrier)
 	}
 	spanCtx, span := c.messageSpan(ctx, "stream.message", deliveryNum)
 	outcome := "pending"
@@ -94,12 +108,12 @@ func (c *Consumer) processMessage(
 	// as a malformed message. The reclaim path clears these before this point;
 	// this guard keeps any other caller (or a future one) from silently treating
 	// it as successful processing.
-	if msg.Values == nil {
+	if msg.Body == delivery.BodyMissing {
 		outcome = "missing"
 		spanErr = fmt.Errorf("message body no longer exists")
 		// The message reached the processing path, so it is still in the PEL:
 		// clear it (the reclaim path normally handles these before here).
-		c.clearMissingValueEntry(ctx, msg, missingPayloadUnknownDeliveries, true)
+		c.clearMissingValue(ctx, msg, missingPayloadUnknownDeliveries, true)
 		return
 	}
 	decoded, err := extractAndDecodeEnvelope(msg, c.maxEventBytes)
@@ -122,7 +136,7 @@ func (c *Consumer) processMessage(
 				"error", err,
 			)
 			outcome, spanErr = "dlq", err
-			c.routeToDLQ(ctx, msg, err, deliveryNum, deliveryGen, nil)
+			c.routeDeliveryToDLQ(ctx, msg, err, deliveryNum, deliveryGen, nil)
 			return
 		}
 		// A malformed message can never succeed, so it goes straight to the DLQ on
@@ -133,7 +147,7 @@ func (c *Consumer) processMessage(
 			"error", err,
 		)
 		outcome, spanErr = "dlq", err
-		c.routeToDLQ(ctx, msg, err, deliveryNum, deliveryGen, nil)
+		c.routeDeliveryToDLQ(ctx, msg, err, deliveryNum, deliveryGen, nil)
 		return
 	}
 
@@ -218,7 +232,7 @@ func (c *Consumer) processMessage(
 		NewInvocationState(ctx, c.invStateStore, c.stream, c.group, msg.ID, c.log))
 
 	// A child span around the handler dispatch (the runner's matching and
-	// execution) keeps the Redis bookkeeping of processMessage visibly separate
+	// execution) keeps the Redis bookkeeping of processDelivery visibly separate
 	// from invocation execution, which the runner further instruments.
 	dispatchCtx, dispatchSpan := tracing.Start(handlerCtx, "stream.dispatch")
 	err = handler(dispatchCtx, msg.ID, event)
@@ -256,7 +270,7 @@ func (c *Consumer) processMessage(
 				"reason", err,
 			)
 			outcome, spanErr = "dlq", err
-			c.routeToDLQ(ctx, msg, err, deliveryNum, deliveryGen, decoded.Payload)
+			c.routeDeliveryToDLQ(ctx, msg, err, deliveryNum, deliveryGen, decoded.Payload)
 			return
 		}
 		c.log.Warn("Message: retryable failure; leaving pending for a later reclaim",
@@ -410,7 +424,7 @@ func (c *Consumer) handleAckFailure(
 // It returns the terminal outcome label and an error for the caller's message
 // span, so the schedule path is traced identically to the event path. It owns
 // its own invocation-state migration and handler context, so a direct caller
-// stays self-contained; processMessage dispatches it before its generic event
+// stays self-contained; processDelivery dispatches it before its generic event
 // setup. rawValue is the original transport `value`, preserved into a
 // dead-lettered entry's diagnostic body; a direct caller may pass "" to have the
 // occurrence envelope reconstructed.
@@ -459,7 +473,7 @@ func (c *Consumer) processScheduleMessage(ctx context.Context, msgID string, del
 		NewInvocationState(ctx, c.invStateStore, c.stream, c.group, msgID, c.log))
 
 	// Mirror the event path: a child span around the runner dispatch keeps the
-	// Redis bookkeeping of processMessage separate from invocation execution,
+	// Redis bookkeeping of processDelivery separate from invocation execution,
 	// which the runner instruments itself.
 	dispatchCtx, dispatchSpan := tracing.Start(handlerCtx, "stream.dispatch")
 	err := c.scheduleRunner(dispatchCtx, msgID, occ, occ.Payload())
@@ -536,7 +550,7 @@ func (c *Consumer) processScheduleMessage(ctx context.Context, msgID string, del
 			)
 			// A semantically invalid claim has no handler payload that ran, so
 			// the entry is non-replayable (nil replay payload).
-			c.routeToDLQ(ctx,
+			c.routeDeliveryToDLQ(ctx,
 				scheduleDLQMessage(msgID, occ, rawValue), err, deliveryNum, deliveryGen, nil)
 			return "dlq", err
 		}
@@ -550,7 +564,7 @@ func (c *Consumer) processScheduleMessage(ctx context.Context, msgID string, del
 			)
 			// The handler payload the schedule path actually handed the runner
 			// is Occurrence.Payload(), never the coordination envelope.
-			c.routeToDLQ(ctx,
+			c.routeDeliveryToDLQ(ctx,
 				scheduleDLQMessage(msgID, occ, rawValue), err, deliveryNum, deliveryGen, occ.Payload())
 			return "dlq", err
 		}
@@ -585,27 +599,31 @@ func (c *Consumer) processScheduleMessage(ctx context.Context, msgID string, del
 	return "acked", nil
 }
 
-// scheduleDLQMessage rebuilds the synthetic stream message routeToDLQ records
-// for a failed schedule occurrence. It mirrors the transport shape the publisher
-// writes: `value` preserves the original raw envelope, so the DLQ `event` stays
-// the dead-lettered body. When the caller has no original value (a direct
-// internal call), the occurrence envelope is reconstructed; if even that fails,
-// only the source message ID is retained and the DLQ `event` falls back to the
-// malformed placeholder.
+// scheduleDLQMessage rebuilds the synthetic delivery message
+// routeDeliveryToDLQ records for a failed schedule occurrence. It mirrors the
+// transport shape the publisher writes: `value` preserves the original raw
+// envelope, so the DLQ `event` stays the dead-lettered body. When the caller has
+// no original value (a direct internal call), the occurrence envelope is
+// reconstructed; if even that fails, only the source message ID is retained and
+// the DLQ `event` falls back to the malformed placeholder. Such a fallback is
+// marked BodyUnavailable, never BodyMissing, so a synthetic diagnostic message
+// is not mistaken for a source body that was lost. Occurrence.Envelope marshals
+// only strings and cannot currently fail, so this branch is defensive.
 func scheduleDLQMessage(
 	msgID string,
 	occ schedule.Occurrence,
 	rawValue string,
-) redis.XMessage {
+) delivery.Message {
 	value := rawValue
 	if value == "" {
 		if envelope, err := occ.Envelope(); err == nil {
 			value = string(envelope)
 		}
 	}
-	msg := redis.XMessage{ID: msgID}
+	msg := delivery.Message{ID: msgID, Body: delivery.BodyUnavailable}
 	if value != "" {
-		msg.Values = map[string]any{"value": value}
+		msg.Body = delivery.BodyPresent
+		msg.Value = delivery.Field{State: delivery.FieldString, Text: value}
 	}
 	return msg
 }
@@ -631,8 +649,8 @@ func (c *Consumer) dlqTraceFor(ctx context.Context, msgID, invocation string) st
 	return lineage
 }
 
-// routeToDLQ persists one dead-letter entry per exhausted invocation, then
-// acknowledges the source delivery. PostgreSQL is the sole DLQ persistence: each
+// routeDeliveryToDLQ persists one dead-letter entry per exhausted invocation,
+// then acknowledges the source delivery. PostgreSQL is the sole DLQ persistence: each
 // row is written idempotently by its stable ID BEFORE the source ACK, so a crash
 // or an ambiguous ACK can never lose a dead letter.
 //
@@ -666,9 +684,9 @@ func (c *Consumer) dlqTraceFor(ctx context.Context, msgID, invocation string) st
 // decoder (raw JSON, normalized Debezium event, or Occurrence.Payload for a
 // schedule). It is stored separately from the diagnostic `event` body so replay
 // never has to re-derive it, and is nil for an entry that can never be replayed.
-func (c *Consumer) routeToDLQ(
+func (c *Consumer) routeDeliveryToDLQ(
 	ctx context.Context,
-	msg redis.XMessage,
+	msg delivery.Message,
 	reason error,
 	deliveries int64,
 	deliveryGen uint64,

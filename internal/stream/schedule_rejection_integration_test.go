@@ -271,7 +271,7 @@ func TestIntegrationScheduleReservedInvalidDispositionIsIdempotent(t *testing.T)
 	// The "retry" completes the disposition: the DLQ row is committed to
 	// PostgreSQL and only then is the message terminal-ACKed. A reserved
 	// invalid-rejection disposition has no handler payload (nil replay payload).
-	c.routeToDLQ(ctx, msg, fmt.Errorf("%w: reserved", ErrScheduleInvalid), 1, c.groupGeneration(), nil)
+	c.routeDeliveryToDLQ(ctx, deliveryFromRedis(msg), fmt.Errorf("%w: reserved", ErrScheduleInvalid), 1, c.groupGeneration(), nil)
 
 	key := invocationStateKey(stream, group, msgID)
 	entries := dlqEntriesFor(t, pg, msgID)
@@ -307,7 +307,7 @@ func TestIntegrationScheduleReservedInvalidDispositionIsIdempotent(t *testing.T)
 
 	// A duplicate disposition must not commit a second row (the stable identity
 	// is idempotent in PostgreSQL, with no Redis persistence marker at all).
-	c.routeToDLQ(ctx, msg, fmt.Errorf("%w: reserved", ErrScheduleInvalid), 2, c.groupGeneration(), nil)
+	c.routeDeliveryToDLQ(ctx, deliveryFromRedis(msg), fmt.Errorf("%w: reserved", ErrScheduleInvalid), 2, c.groupGeneration(), nil)
 	if entries := dlqEntriesFor(t, pg, msgID); len(entries) != 1 {
 		t.Fatalf("DLQ rows after duplicate disposition = %d, want still 1", len(entries))
 	}

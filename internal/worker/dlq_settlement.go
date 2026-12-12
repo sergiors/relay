@@ -5,8 +5,8 @@ import (
 	"log/slog"
 	"time"
 
+	"relay/internal/delivery"
 	"relay/internal/dlq"
-	"relay/internal/stream"
 )
 
 // dlqSettlementInterval is the fixed cadence of the bounded ACK/settlement
@@ -27,16 +27,17 @@ type dlqSettlementStore interface {
 	MarkDLQDeliverySettled(ctx context.Context, deliveryID string, settledAt time.Time) error
 }
 
-// deliveryInspector is the broker side of reconciliation. The stream package's
-// DeliveryInspector is the production implementation.
+// deliveryInspector is the broker side of reconciliation. It is owned by the
+// worker and expressed in the broker-neutral delivery model; the stream
+// package's DeliveryInspector is the production Redis translation.
 type deliveryInspector interface {
-	Inspect(ctx context.Context, source, group, messageID string) (stream.DeliveryState, error)
+	Inspect(ctx context.Context, source, group, messageID string) (delivery.Disposition, error)
 }
 
 // dlqSettlementTick performs one bounded reconciliation page starting strictly
 // after afterDeliveryID, then returns the cursor for the next tick. It asks the
 // broker for each unsettled source delivery's exact disposition and marks a row
-// settled ONLY on stream.DeliverySettled (an extant body is past the group's
+// settled ONLY on delivery.Settled (an extant body is past the group's
 // last-delivered ID, or an ACK receipt proves a bodyless delivery was acked).
 //
 // Pending, unread, and unknown dispositions preserve the row. "Not pending" is
@@ -90,10 +91,10 @@ func dlqSettlementTick(
 			)
 			continue
 		}
-		if state != stream.DeliverySettled {
+		if state != delivery.Settled {
 			logger.Debug("DLQ settlement: source delivery is not knowingly settled; preserving",
 				"delivery_id", ref.DeliveryID,
-				"state", deliveryStateName(state),
+				"state", state.String(),
 			)
 			continue
 		}
@@ -110,21 +111,6 @@ func dlqSettlementTick(
 		return ""
 	}
 	return refs[len(refs)-1].DeliveryID
-}
-
-// deliveryStateName renders a broker disposition as a fixed, low-cardinality
-// label for logs.
-func deliveryStateName(state stream.DeliveryState) string {
-	switch state {
-	case stream.DeliveryPending:
-		return "pending"
-	case stream.DeliveryUnread:
-		return "unread"
-	case stream.DeliverySettled:
-		return "settled"
-	default:
-		return "unknown"
-	}
 }
 
 // dlqSettlementLoop runs the bounded reconciliation until ctx is cancelled. It

@@ -614,7 +614,7 @@ func traceField(invocation string) string {
 // completion. Any value that does not parse under this grammar is treated as
 // eligible.
 //
-// Dead-letter persistence is no longer recorded in this hash. routeToDLQ writes
+// Dead-letter persistence is no longer recorded in this hash. routeDeliveryToDLQ writes
 // an idempotent PostgreSQL row keyed by the logical source delivery and
 // invocation identity, then acknowledges the source.
 //

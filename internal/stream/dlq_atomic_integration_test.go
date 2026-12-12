@@ -24,13 +24,13 @@ import (
 	"relay/internal/testutil"
 )
 
-// routeToDLQForOne runs c.routeToDLQ for msgID with the runner's typed
+// routeToDLQForOne runs c.routeDeliveryToDLQ for msgID with the runner's typed
 // exhaustion error carrying exactly one attributed invocation. The replay
 // payload is the decoded logical handler payload of the event (for a raw
 // object, the canonical JSON of its map).
 func routeToDLQForOne(t *testing.T, c *Consumer, msgID, app, handler string, attempts int) {
 	t.Helper()
-	c.routeToDLQ(context.Background(), redis.XMessage{ID: msgID, Values: map[string]any{"value": `{"a":1}`}},
+	c.routeDeliveryToDLQ(context.Background(), deliveryFromRedis(redis.XMessage{ID: msgID, Values: map[string]any{"value": `{"a":1}`}}),
 		&HandlerExhaustedError{Invocations: []ExhaustedInvocation{
 			{App: app, Handler: handler, Attempts: attempts, Err: ErrInvocationExhausted},
 		}}, 1, c.groupGeneration(), []byte(`{"a":1}`))

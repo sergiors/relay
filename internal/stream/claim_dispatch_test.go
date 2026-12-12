@@ -13,6 +13,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"relay/internal/delivery"
 	"relay/internal/dlq"
 	"relay/internal/schedule"
 )
@@ -524,6 +525,11 @@ func TestProcessScheduleMessageInvalidClaimRoutesToDLQ(t *testing.T) {
 // the only field is `value` — the original raw envelope (no transport key) —
 // while an injected replay payload is separate (see dlqEntry). Without an
 // original value, the envelope is reconstructed into the same value-only shape.
+//
+// The only fallback that yields BodyUnavailable is rawValue=="" AND a failed
+// Occurrence.Envelope. That pairing is not constructible without changing
+// production semantics: Envelope marshals a map[string]string and cannot fail,
+// so BodyUnavailable remains a defensive state rather than a reachable path.
 func TestProcessScheduleMessageDLQMessagePreservesRawValueOnly(t *testing.T) {
 	occ := validScheduleOccurrence()
 	raw, err := occ.Envelope()
@@ -532,20 +538,22 @@ func TestProcessScheduleMessageDLQMessagePreservesRawValueOnly(t *testing.T) {
 	}
 
 	msg := scheduleDLQMessage("9-0", occ, string(raw))
-	if len(msg.Values) != 1 {
-		t.Fatalf("DLQ message fields = %v, want exactly one `value` field", msg.Values)
+	if msg.Body != delivery.BodyPresent {
+		t.Fatalf("DLQ body = %v, want BodyPresent", msg.Body)
 	}
-	if msg.Values["value"] != string(raw) {
-		t.Fatalf("value = %v, want the original raw envelope", msg.Values["value"])
+	if msg.Value.State != delivery.FieldString || msg.Value.Text != string(raw) {
+		t.Fatalf("DLQ value = %+v, want the original raw envelope", msg.Value)
+	}
+	if msg.Format.State != delivery.FieldMissing {
+		t.Fatalf("DLQ format = %+v, want no format field", msg.Format)
 	}
 
 	reconstructed := scheduleDLQMessage("9-0", occ, "")
-	if len(reconstructed.Values) != 1 {
-		t.Fatalf("reconstructed DLQ fields = %v, want exactly one `value` field",
-			reconstructed.Values)
+	if reconstructed.Body != delivery.BodyPresent {
+		t.Fatalf("reconstructed DLQ body = %v, want BodyPresent", reconstructed.Body)
 	}
-	if reconstructed.Values["value"] != string(raw) {
-		t.Fatalf("reconstructed value = %v, want the reconstructed envelope %q",
-			reconstructed.Values["value"], string(raw))
+	if reconstructed.Value.State != delivery.FieldString || reconstructed.Value.Text != string(raw) {
+		t.Fatalf("reconstructed DLQ value = %+v, want the reconstructed envelope %q",
+			reconstructed.Value, string(raw))
 	}
 }

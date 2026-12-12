@@ -11,61 +11,60 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
+	"relay/internal/delivery"
 	"relay/internal/dlq"
 	"relay/internal/envelope"
 )
 
-// TestExtractEnvelopeValueAndDecodeSeam pins the field-level extraction rules
-// the processing path's single seam relies on (the JSON-level decode contract
+// TestExtractEnvelopeValueAndDecodeSeam pins the validation order and
+// diagnostics the processing path relies on (the JSON-level decode contract
 // itself lives in internal/envelope):
 //
-//   - `value` is required and must be a string; it is the only body field;
+//   - `value` is required and must be string-typed;
 //   - optional `format` defaults to empty when absent and rejects a
 //     non-string;
-//   - every other entry field (the sink's `key`, UPPERCASE headers, unknown
-//     names) is ignored and can change neither extraction nor decoding;
 //   - the decode produces the ordinary event for a raw object, and the exact
 //     null-value sentinel is recognized as a tombstone from `value` alone.
 func TestExtractEnvelopeValueAndDecodeSeam(t *testing.T) {
 	t.Run("value required and string-typed", func(t *testing.T) {
-		_, err := extractValueString(redis.XMessage{ID: "1-0", Values: map[string]any{}})
+		_, err := extractAndDecodeEnvelope(neutralPresentMessage("1-0"), 256)
 		if err == nil || !strings.Contains(err.Error(), "missing 'value' field") {
 			t.Fatalf("err = %v, want the missing-field error", err)
 		}
-		_, err = extractValueString(redis.XMessage{ID: "1-0", Values: map[string]any{"value": 42}})
+
+		malformed := neutralPresentMessage("1-0")
+		malformed.Value = delivery.Field{State: delivery.FieldMalformed}
+		_, err = extractAndDecodeEnvelope(malformed, 256)
 		if err == nil || !strings.Contains(err.Error(), "'value' field is not a string") {
 			t.Fatalf("err = %v, want the type error", err)
 		}
 	})
 
 	t.Run("optional format", func(t *testing.T) {
-		msg := redis.XMessage{ID: "1-0", Values: map[string]any{
-			"key": `{"payload":{"id":1}}`, "value": `{"a":1}`, "format": "raw"}}
-		format, err := extractOptionalString(msg, "format")
+		format, err := neutralFormattedMessage("1-0", `{"a":1}`, "raw").FormatString()
 		if err != nil || format != "raw" {
 			t.Fatalf("format = (%q,%v), want raw", format, err)
 		}
-		bad := redis.XMessage{ID: "1-0", Values: map[string]any{"format": 123}}
-		if _, err := extractOptionalString(bad, "format"); err == nil ||
+
+		bad := neutralValueMessage("1-0", `{"a":1}`)
+		bad.Format = delivery.Field{State: delivery.FieldMalformed}
+		if _, err := bad.FormatString(); err == nil ||
 			!strings.Contains(err.Error(), `"format" field is not a string`) {
 			t.Fatalf("err = %v, want the non-string format error", err)
 		}
-		absent, err := extractOptionalString(
-			redis.XMessage{ID: "1-0", Values: map[string]any{"value": `{"a":1}`}}, "format")
+		if _, err := extractAndDecodeEnvelope(bad, 256); err == nil ||
+			!strings.Contains(err.Error(), `"format" field is not a string`) {
+			t.Fatalf("extractAndDecodeEnvelope err = %v, want the non-string format error", err)
+		}
+
+		absent, err := neutralValueMessage("1-0", `{"a":1}`).FormatString()
 		if err != nil || absent != "" {
 			t.Fatalf("absent format = (%q,%v), want \"\",nil", absent, err)
 		}
 	})
 
-	// The value is the only field the seam consumes: a sink-record `key`, an
-	// unknown field, and a header ride along ignored, and the tombstone
-	// sentinel is recognized with no key present.
-	t.Run("additional fields ignored; value-only extraction", func(t *testing.T) {
-		res, err := extractAndDecodeEnvelope(redis.XMessage{ID: "1-0", Values: map[string]any{
-			"key": `{"payload":{"id":1}}`, "HEADERKEY": "headervalue",
-			"unknown_field": "x", "value": `{"a":1}`}}, 256)
+	t.Run("raw object and tombstone decode from value alone", func(t *testing.T) {
+		res, err := extractAndDecodeEnvelope(neutralValueMessage("1-0", `{"a":1}`), 256)
 		if err != nil {
 			t.Fatalf("extractAndDecodeEnvelope: %v", err)
 		}
@@ -73,8 +72,7 @@ func TestExtractEnvelopeValueAndDecodeSeam(t *testing.T) {
 			t.Fatalf("res = %+v, want the raw event from value alone", res)
 		}
 
-		tb, err := extractAndDecodeEnvelope(redis.XMessage{ID: "1-0", Values: map[string]any{
-			"key": `{"payload":{"id":7}}`, "value": "default"}}, 256)
+		tb, err := extractAndDecodeEnvelope(neutralValueMessage("1-0", "default"), 256)
 		if err != nil {
 			t.Fatalf("tombstone extractAndDecodeEnvelope: %v", err)
 		}
@@ -83,26 +81,14 @@ func TestExtractEnvelopeValueAndDecodeSeam(t *testing.T) {
 		}
 	})
 
-	t.Run("missing value field", func(t *testing.T) {
-		_, err := extractAndDecodeEnvelope(
-			redis.XMessage{ID: "1-0", Values: map[string]any{"not_value": "x"}}, 256)
+	t.Run("missing value is not an oversize rejection", func(t *testing.T) {
+		_, err := extractAndDecodeEnvelope(neutralPresentMessage("1-0"), 256)
 		if err == nil || !strings.Contains(err.Error(), "missing 'value' field") {
 			t.Fatalf("err = %v, want the missing-field error", err)
 		}
 		var oversize *EventOversizedError
 		if errors.As(err, &oversize) {
 			t.Fatalf("a malformed error %v must not be an oversize error", err)
-		}
-	})
-
-	t.Run("raw object decodes", func(t *testing.T) {
-		res, err := extractAndDecodeEnvelope(
-			redis.XMessage{ID: "1-0", Values: map[string]any{"value": `{"a":1}`}}, 256)
-		if err != nil {
-			t.Fatalf("extractAndDecodeEnvelope: %v", err)
-		}
-		if res.Kind != envelope.KindEvent || res.Event["a"] != float64(1) {
-			t.Fatalf("res = %+v, want the decoded raw event", res)
 		}
 	})
 }
@@ -400,13 +386,15 @@ func TestExhaustedValueGrammar(t *testing.T) {
 // (used when building DLQ entries for malformed messages). The fallback is the
 // "-" placeholder, matching the DLQ identity's malformed-body convention.
 func TestValueStringFallback(t *testing.T) {
-	if got := valueString(redis.XMessage{ID: "1-0", Values: map[string]any{"value": `{"a":1}`}}); got != `{"a":1}` {
+	if got := valueString(neutralValueMessage("1-0", `{"a":1}`)); got != `{"a":1}` {
 		t.Fatalf("expected raw value string, got %q", got)
 	}
-	if got := valueString(redis.XMessage{ID: "1-0", Values: map[string]any{}}); got != "-" {
+	if got := valueString(neutralPresentMessage("1-0")); got != "-" {
 		t.Fatalf("expected fallback '-', got %q", got)
 	}
-	if got := valueString(redis.XMessage{ID: "1-0", Values: map[string]any{"value": 7}}); got != "-" {
+	malformed := neutralPresentMessage("1-0")
+	malformed.Value = delivery.Field{State: delivery.FieldMalformed}
+	if got := valueString(malformed); got != "-" {
 		t.Fatalf("expected fallback '-' for non-string, got %q", got)
 	}
 }

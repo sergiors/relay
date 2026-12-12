@@ -5,32 +5,35 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
+
+	"relay/internal/delivery"
 )
 
-// DeliveryState is the broker-side disposition of one logical source delivery.
-// It is the only information DLQ settlement reconciliation needs, and it is
-// deliberately richer than a boolean: "not pending" is not proof of
-// settlement.
-type DeliveryState uint8
+// DeliveryState is the stream package's name for the broker-neutral disposition
+// defined by internal/delivery. The Redis inspector translates its atomic
+// script result into this type; callers that already use the stream-facing names
+// can keep doing so while settlement reconciliation depends only on the neutral
+// type.
+type DeliveryState = delivery.Disposition
 
 const (
 	// DeliveryUnknown means the body is gone and no ACK receipt proves
 	// settlement. Missing data is not settlement, so the caller must preserve
 	// anything that depends on it. It is the zero value so an uninitialized
 	// result is conservative.
-	DeliveryUnknown DeliveryState = iota
+	DeliveryUnknown = delivery.Unknown
 	// DeliveryPending means the message is still in the exact source group's
 	// PEL (under any consumer, including a dangling reference whose body was
 	// deleted). It remains recoverable and must be preserved.
-	DeliveryPending
+	DeliveryPending = delivery.Pending
 	// DeliveryUnread means the entry body exists but the group has not reached
 	// it yet (its last-delivered ID is before the message). It will be
 	// delivered again, so it is not settled.
-	DeliveryUnread
+	DeliveryUnread = delivery.Unread
 	// DeliverySettled means the group's last-delivered ID proves it passed a
 	// body that still exists, or an ACK receipt proves a now-bodyless delivery
 	// was acknowledged.
-	DeliverySettled
+	DeliverySettled = delivery.Settled
 )
 
 // deliveryInspectScript answers, atomically, where one message ID stands in one
@@ -210,31 +213,31 @@ func (i *DeliveryInspector) Inspect(
 	source,
 	group,
 	messageID string,
-) (DeliveryState, error) {
+) (delivery.Disposition, error) {
 	if i == nil || i.client == nil {
-		return DeliveryUnknown, fmt.Errorf("delivery inspector: Redis client is not configured")
+		return delivery.Unknown, fmt.Errorf("delivery inspector: Redis client is not configured")
 	}
 	if source == "" || group == "" || messageID == "" {
-		return DeliveryUnknown, fmt.Errorf("delivery inspector: incomplete source delivery identity")
+		return delivery.Unknown, fmt.Errorf("delivery inspector: incomplete source delivery identity")
 	}
 	status, err := deliveryInspectScript.Run(ctx, i.client,
 		[]string{source, invocationStateKey(source, group, messageID)},
 		group, messageID, ackReceiptField).Int64()
 	if err != nil {
-		return DeliveryUnknown, fmt.Errorf("inspect source delivery %s/%s/%s: %w",
+		return delivery.Unknown, fmt.Errorf("inspect source delivery %s/%s/%s: %w",
 			source, group, messageID, err)
 	}
 	switch status {
 	case 1:
-		return DeliveryPending, nil
+		return delivery.Pending, nil
 	case 2:
-		return DeliveryUnread, nil
+		return delivery.Unread, nil
 	case 3:
-		return DeliverySettled, nil
+		return delivery.Settled, nil
 	case 4:
-		return DeliveryUnknown, nil
+		return delivery.Unknown, nil
 	default:
-		return DeliveryUnknown, fmt.Errorf(
+		return delivery.Unknown, fmt.Errorf(
 			"delivery inspector: unexpected status %d for %s/%s/%s",
 			status, source, group, messageID)
 	}

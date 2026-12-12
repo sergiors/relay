@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
+	"relay/internal/delivery"
 	"relay/internal/dlq"
 	"relay/internal/envelope"
 )
@@ -62,7 +61,7 @@ func dlqEntry(
 // exhaustedInvocationsFromError extracts the exhausted invocation metadata from
 // the runner's terminal exhaustion signal. It returns nil when the error is not
 // a *HandlerExhaustedError (e.g. a malformed-message DLQ routing that never
-// reached the handler), which routeToDLQ maps onto one placeholder entry with
+// reached the handler), which routeDeliveryToDLQ maps onto one placeholder entry with
 // an explicit handler_attempts of 0 — a delivery count is never mistaken for a
 // handler attempt count. Entries with a non-positive attempt count are dropped
 // defensively so a zero cannot be persisted for a real invocation.
@@ -83,7 +82,7 @@ func exhaustedInvocationsFromError(err error) []ExhaustedInvocation {
 // dlqEntrySpec is one DLQ entry to write: exactly one exhausted invocation (or,
 // for a message with no handler invocation, the placeholder). The invocation ID
 // is empty when the entry has no per-invocation exhaustion marker to consult
-// (the malformed-message path), so routeToDLQ neither checks nor marks
+// (the malformed-message path), so routeDeliveryToDLQ neither checks nor marks
 // persistence for it.
 type dlqEntrySpec struct {
 	app      string
@@ -95,7 +94,7 @@ type dlqEntrySpec struct {
 	// invocation (malformed message routed pre-handler).
 	invocation string
 	// trace is the OPTIONAL compact lineage of the final failed invocation,
-	// read from the invocation-state hash by routeToDLQ just before the write
+	// read from the invocation-state hash by routeDeliveryToDLQ just before the write
 	// (see dlqTraceFor). Empty for the placeholder or when no lineage was
 	// recorded.
 	trace string
@@ -140,62 +139,32 @@ func dlqEntrySpecs(reason error) []dlqEntrySpec {
 	return specs
 }
 
-// valueString extracts the raw "value" field value from a message as a string,
-// falling back to "-" when it cannot be represented. Used for the DLQ "event"
-// field (the original payload). Since a non-retryable message may be missing
-// the field or contain a non-string, this must not fail.
-func valueString(msg redis.XMessage) string {
-	if raw, err := extractValueString(msg); err == nil {
+// valueString returns the raw event payload, falling back to "-" when it cannot
+// be represented. Used for the DLQ "event" field (the original payload). Since
+// a non-retryable message may have a missing or non-string payload, this must
+// not fail.
+func valueString(msg delivery.Message) string {
+	if raw, err := msg.ValueString(); err == nil {
 		return raw
 	}
 	return "-"
 }
 
-// extractValueString extracts the raw "value" field value as a string. It is
-// the single field-presence/type validation seam: processMessage uses it once
-// and then applies the byte cap or hands the string to the envelope decoder, so
-// the field extraction is never duplicated or reparsed.
-func extractValueString(msg redis.XMessage) (string, error) {
-	raw, ok := msg.Values["value"]
-	if !ok {
-		return "", fmt.Errorf("missing 'value' field")
-	}
-	rawStr, ok := raw.(string)
-	if !ok {
-		return "", fmt.Errorf("'value' field is not a string")
-	}
-	return rawStr, nil
-}
-
-// extractOptionalString extracts an optional transport field. A missing field
-// is the empty string; a present non-string field is malformed input.
-func extractOptionalString(msg redis.XMessage, field string) (string, error) {
-	raw, ok := msg.Values[field]
-	if !ok {
-		return "", nil
-	}
-	rawStr, ok := raw.(string)
-	if !ok {
-		return "", fmt.Errorf("%q field is not a string", field)
-	}
-	return rawStr, nil
-}
-
-// extractAndDecodeEnvelope is the single extraction+decode seam the processing
-// path uses: it extracts the raw value string once, applies the raw-byte cap
-// (len(raw) is the Go string byte length), and only then decodes the envelope.
-// Every other entry field is ignored; only `value` is the body and only
-// `format` (when present) changes decoding. A raw value over maxBytes returns
-// an *EventOversizedError without decoding or
-// matching, so the oversized payload is neither parsed nor fanned out to
-// handlers. maxBytes is always positive (the consumer resolves a default; zero
-// never means unlimited). Missing/non-string/malformed values keep the ordinary
-// non-retryable (malformed) error behavior.
+// extractAndDecodeEnvelope is the single decode seam the processing path uses:
+// it reads the typed raw payload once, applies the raw-byte cap (len(raw) is
+// the Go string byte length), and only then decodes the envelope. The broker
+// adapter has already ignored every field except `value`, optional `format`,
+// and trace metadata. A raw value over maxBytes returns an
+// *EventOversizedError without decoding or matching, so the oversized payload
+// is neither parsed nor fanned out to handlers. maxBytes is always positive
+// (the consumer resolves a default; zero never means unlimited).
+// Missing/non-string/malformed values keep the ordinary non-retryable
+// (malformed) error behavior.
 func extractAndDecodeEnvelope(
-	msg redis.XMessage,
+	msg delivery.Message,
 	maxBytes int,
 ) (envelope.Result, error) {
-	rawStr, err := extractValueString(msg)
+	rawStr, err := msg.ValueString()
 	if err != nil {
 		return envelope.Result{}, err
 	}
@@ -204,7 +173,7 @@ func extractAndDecodeEnvelope(
 			Bytes: n, MaxBytes: maxBytes,
 		}
 	}
-	format, err := extractOptionalString(msg, "format")
+	format, err := msg.FormatString()
 	if err != nil {
 		return envelope.Result{}, err
 	}
