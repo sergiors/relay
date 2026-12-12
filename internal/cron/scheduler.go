@@ -421,6 +421,10 @@ func (s *Scheduler) ReplaceApp(name string, tmpl *app.Template) {
 		// Copy the loop variable into a local so the closure captures this
 		// iteration's schedule, not the loop variable.
 		sch := sch
+		// The envelope carries the destination for provenance. A workflow
+		// destination is prefixed so it is never mistaken for a handler; the
+		// runner selects the invocation by the schedule's stable name.
+		handler := sch.Destination()
 		// `@every` is a relative-delay schedule anchored to each worker's own
 		// job start; workers would not agree on an occurrence, so it is rejected
 		// here as it is in template validation. gocron would otherwise accept it
@@ -428,7 +432,7 @@ func (s *Scheduler) ReplaceApp(name string, tmpl *app.Template) {
 		if trimmed := strings.TrimSpace(sch.Cron); trimmed == "@every" || strings.HasPrefix(trimmed, "@every ") {
 			s.log.Warn(
 				"Cron: register schedule failed", "app", name, "schedule", sch.Name,
-				"handler", sch.Handler, "error", "`@every` relative schedules are not supported",
+				"handler", handler, "error", "`@every` relative schedules are not supported",
 			)
 			continue
 		}
@@ -438,19 +442,19 @@ func (s *Scheduler) ReplaceApp(name string, tmpl *app.Template) {
 		if err != nil {
 			s.log.Warn(
 				"Cron: register schedule failed", "app", name, "schedule", sch.Name,
-				"handler", sch.Handler, "error", err,
+				"handler", handler, "error", err,
 			)
 			continue
 		}
 		rec := registeredSchedule{
-			fn: name, name: sch.Name, handler: sch.Handler, cron: sch.Cron,
+			fn: name, name: sch.Name, handler: handler, cron: sch.Cron,
 			location: sch.Location.String(), parsed: parsed,
 		}
 		// Retain the live job when this name is already registered with the same
 		// handler, cron, and timezone. Only those fields reach the gocron job;
 		// timeout/retries are resolved by the runner, so a change confined to
 		// them must not churn the job (and its next run).
-		if prev, ok := existing[sch.Name]; ok && prev.handler == sch.Handler && prev.cron == sch.Cron && prev.location == sch.Location.String() {
+		if prev, ok := existing[sch.Name]; ok && prev.handler == handler && prev.cron == sch.Cron && prev.location == sch.Location.String() {
 			delete(existing, sch.Name)
 			next = append(next, rec)
 			continue
@@ -483,7 +487,7 @@ func (s *Scheduler) ReplaceApp(name string, tmpl *app.Template) {
 					return
 				}
 				defer s.callbacks.end()
-				s.fire(ctx, name, sch.Name, sch.Handler, parsed)
+				s.fire(ctx, name, sch.Name, handler, parsed)
 			}),
 			gocron.WithTags(appTag(name), jobTag(name, sch.Name)),
 			gocron.WithName(jobName),
@@ -495,7 +499,7 @@ func (s *Scheduler) ReplaceApp(name string, tmpl *app.Template) {
 			// schedule rather than left half-applied.
 			s.log.Warn(
 				"Cron: register schedule failed", "app", name, "schedule", sch.Name,
-				"handler", sch.Handler, "error", err,
+				"handler", handler, "error", err,
 			)
 			continue
 		}

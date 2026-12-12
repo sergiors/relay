@@ -241,6 +241,8 @@ type ExhaustedInvocation struct {
 	App string
 	// Handler is the exact handler string ("module.function").
 	Handler string
+	// RuleIdentity distinguishes named event rules sharing a handler.
+	RuleIdentity string
 	// Attempts is the 1-based handler attempt that exhausted. It is always >= 1
 	// for a real exhausted invocation.
 	Attempts int
@@ -254,6 +256,9 @@ type ExhaustedInvocation struct {
 // Invocation returns the "<app>/<handler>" invocation ID used by the
 // per-message invocation-state hash.
 func (e ExhaustedInvocation) Invocation() string {
+	if e.RuleIdentity != "" {
+		return e.App + "/" + e.RuleIdentity
+	}
 	return e.App + "/" + e.Handler
 }
 

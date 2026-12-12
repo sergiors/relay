@@ -195,6 +195,40 @@ func TestFireSendsPayload(t *testing.T) {
 	}
 }
 
+// A workflow schedule publishes a non-empty destination in its envelope so the
+// occurrence remains a structurally valid schedule claim. The runner selects the
+// schedule by name; the envelope value is provenance.
+func TestReplaceAppWorkflowDestinationEnvelope(t *testing.T) {
+	fp := newFakePublisher(1)
+	s := testScheduler(fp, testLogger())
+	defer func() { _ = s.Stop(context.Background()) }()
+	frozen := time.Date(2026, 7, 1, 8, 0, 42, 0, time.UTC)
+	s.now = func() time.Time { return frozen }
+	s.ReplaceApp("fn", &app.Template{
+		Runtime: "nodejs24.x",
+		Schedules: []app.Schedule{{
+			Name:     "cleanup",
+			Workflow: "flow",
+			Cron:     "0 8 * * *",
+			Location: time.UTC,
+			Timeout:  app.DefaultTimeout,
+		}},
+	})
+	s.Start()
+
+	fireNow(t, s, "fn/cleanup")
+	if !fp.waitFired(1) {
+		t.Fatal("occurrence not published")
+	}
+	calls := fp.got()
+	if len(calls) != 1 {
+		t.Fatalf("publishes = %d, want 1", len(calls))
+	}
+	if calls[0].Handler != "workflow:flow" {
+		t.Fatalf("handler = %q, want workflow:flow", calls[0].Handler)
+	}
+}
+
 // dedupPublisher emulates the cluster-wide publish-if-new contract in-memory:
 // the first occurrence ID wins, every later publish of that ID is a clean
 // duplicate. It is shared by two Scheduler instances to model two Relay

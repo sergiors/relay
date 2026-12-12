@@ -266,11 +266,16 @@ type SecretBinding struct {
 }
 
 // Template is a parsed template.yaml file: the runtime plus a list of event
-// rules, each pairing a handler with a pattern invoked when the pattern
-// matches, and an optional list of cron schedules.
+// rules, each pairing a destination with a pattern invoked when the pattern
+// matches, an optional list of cron schedules, and an optional list of
+// declarative workflows.
 type Template struct {
 	Runtime string
 	Events  []EventRule
+	// Workflows lists the app's declarative workflow graphs. A workflow is
+	// validated at parse time but is not executed by Phase 3; event rules and
+	// schedules may name it as their destination.
+	Workflows []Workflow
 	// Concurrency bounds how many of this app's handler invocations may
 	// execute concurrently within a single Relay worker (per-app, per
 	// worker). It is always >= 1 after ParseTemplate; a Template constructed
@@ -305,10 +310,11 @@ type Template struct {
 }
 
 // Schedule is one cron schedule from the template's `schedules` list: its
-// stable name, the handler it invokes, a MINUTE-granularity cron expression
-// (verbatim), the effective IANA timezone (always non-nil after ParseTemplate;
-// omitted timezones resolve to UTC), and the resolved per-invocation timeout
-// and retry count (same rules as event rules). The expression is either the
+// stable name, its destination (exactly one of handler or workflow), a
+// MINUTE-granularity cron expression (verbatim), the effective IANA timezone
+// (always non-nil after ParseTemplate; omitted timezones resolve to UTC), and
+// the resolved per-invocation timeout and retry count (same rules as event
+// rules). The expression is either the
 // standard 5-field `minute hour day-of-month month day-of-week` form or a
 // calendar descriptor (@hourly/@daily/@weekly/@monthly/@yearly); the 6-field
 // (seconds) form and `@every` relative schedules are rejected (see
@@ -318,11 +324,16 @@ type Template struct {
 // job, the occurrence identity, and the runner's config resolution. It is
 // mandatory and unique among an app's schedules, so multiple schedules may
 // legitimately share a handler (for example the same job at two different
-// times) and each remains independently addressable. Handlers are the event
-// invocation identity; a schedule's identity is its name.
+// times) and each remains independently addressable. Event rules use their
+// effective name as invocation identity; a schedule's identity is its name.
 type Schedule struct {
-	Name     string
-	Handler  string
+	Name string
+	// Handler is the destination handler (module.function). It is mutually
+	// exclusive with Workflow.
+	Handler string
+	// Workflow is the destination workflow name when this schedule targets a
+	// workflow instead of a handler.
+	Workflow string
 	Cron     string
 	Location *time.Location
 	Timeout  time.Duration
@@ -333,6 +344,21 @@ type Schedule struct {
 	// schedules default to retry.DefaultRetries. The total number of attempts
 	// for a failing invocation is 1 + Retries.
 	Retries int
+}
+
+// IsWorkflow reports whether this schedule targets a workflow rather than a
+// handler.
+func (s Schedule) IsWorkflow() bool { return s.Workflow != "" }
+
+// Destination returns the destination value written to a schedule occurrence
+// envelope. Schedule.Name remains the occurrence identity; callers must use the
+// typed Workflow/Handler fields rather than infer the destination kind from
+// this string.
+func (s Schedule) Destination() string {
+	if s.Workflow != "" {
+		return "workflow:" + s.Workflow
+	}
+	return s.Handler
 }
 
 // ServiceSource names which of a service's two mutually exclusive sources is
@@ -413,7 +439,7 @@ type Service struct {
 }
 
 // NeedsRuntime reports whether Relay must know how to launch this template:
-// any event rule or cron schedule runs through a runtime, and any
+// any event rule, cron schedule, or workflow runs through a runtime, and any
 // `entrypoint`-source service is launched by a runtime-specific command. An
 // explicitly configured runtime is also honored (it is what the operator asked
 // Relay to build and run through), so it always counts as needed. Only a
@@ -429,7 +455,7 @@ func (t *Template) NeedsRuntime() bool {
 	if t.Runtime != "" {
 		return true
 	}
-	if len(t.Events) > 0 || len(t.Schedules) > 0 {
+	if len(t.Events) > 0 || len(t.Schedules) > 0 || len(t.Workflows) > 0 {
 		return true
 	}
 	for _, s := range t.Services {
@@ -461,14 +487,22 @@ func (s Service) SourceRef() string {
 	return s.Entrypoint
 }
 
-// EventRule pairs a handler (module.function) with a matching pattern and a
-// resolved invocation timeout. Timeout is always non-zero after ParseTemplate;
-// omitted event rules default to DefaultTimeout.
+// EventRule pairs a destination with a matching pattern and a resolved
+// invocation timeout. Exactly one of Handler or Workflow is set after
+// ParseTemplate. Timeout is always non-zero after ParseTemplate; omitted event
+// rules default to DefaultTimeout.
 type EventRule struct {
-	Handler string
-	Pattern Pattern
-	// Timeout bounds a single invocation of this event rule's handler. It is
-	// always positive and never exceeds MaxTimeout after ParseTemplate.
+	// Name is the effective stable identity used for this rule's invocation state.
+	Name         string
+	nameExplicit bool
+	Handler      string
+	// Workflow is the destination workflow name when this rule targets a
+	// workflow instead of a handler. It is mutually exclusive with Handler.
+	Workflow string
+	Pattern  Pattern
+	// Timeout bounds a single invocation when this rule targets a handler. A
+	// workflow destination uses the workflow's own timeout instead. It is always
+	// positive and never exceeds MaxTimeout after ParseTemplate.
 	Timeout time.Duration
 	// Retries is the number of additional executions attempted after the
 	// initial one (0 = only the initial attempt). It is always within
@@ -476,6 +510,39 @@ type EventRule struct {
 	// rules default to retry.DefaultRetries. The total number of attempts for a
 	// failing invocation is 1 + Retries.
 	Retries int
+}
+
+// IsWorkflow reports whether this rule targets a workflow rather than a handler.
+func (r EventRule) IsWorkflow() bool { return r.Workflow != "" }
+
+// Destination returns the destination value for logs and transport. It is not
+// the invocation identity; use InvocationIdentity for state keys.
+func (r EventRule) Destination() string {
+	if r.Workflow != "" {
+		return "workflow:" + r.Workflow
+	}
+	return r.Handler
+}
+
+// Identity returns the stable invocation identity for this event rule.
+func (r EventRule) Identity() string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return r.Destination()
+}
+
+// InvocationIdentity encodes the rule identity with its destination kind.
+// Unnamed handler rules retain their historical handler key.
+func (r EventRule) InvocationIdentity() string {
+	if r.Workflow == "" && !r.nameExplicit {
+		return r.Handler
+	}
+	kind := "handler"
+	if r.Workflow != "" {
+		kind = "workflow"
+	}
+	return fmt.Sprintf("event:%s:%d:%s", kind, len(r.Name), r.Name)
 }
 
 // Pattern maps top-level event fields to their conditions.
@@ -691,6 +758,14 @@ func ParseTemplate(data []byte) (*Template, error) {
 // It is exported so the event-matching package can build clock-pinned templates
 // in its tests without reimplementing parsing.
 func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error) {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil, fmt.Errorf("parse template yaml: %w", err)
+	}
+	if err := validateRuleMappings(&document); err != nil {
+		return nil, err
+	}
+
 	var raw struct {
 		Runtime string            `yaml:"runtime"`
 		Env     map[string]string `yaml:"env"`
@@ -706,27 +781,37 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 		// rejected with a clear message instead of being silently truncated or
 		// coerced by yaml.v3.
 		Concurrency any `yaml:"concurrency"`
-		Events      []struct {
-			Handler string         `yaml:"handler"`
-			Pattern map[string]any `yaml:"pattern"`
-			Timeout string         `yaml:"timeout"`
+		// Workflows is the optional declarative workflow list. The nodes are
+		// decoded strictly by parseWorkflows.
+		Workflows rawWorkflows `yaml:"workflows"`
+		Events    []struct {
+			Name    string `yaml:"name"`
+			Handler string `yaml:"handler"`
+			// Workflow is the alternative destination: exactly one of Handler or
+			// Workflow must be set.
+			Workflow string         `yaml:"workflow"`
+			Pattern  map[string]any `yaml:"pattern"`
+			Timeout  *string        `yaml:"timeout"`
 			// Retries is decoded as `any` (not `*int`) so a non-integer value
 			// (e.g. "abc", "1.5", true) is distinguishable from an omitted one
 			// and rejected with a clear message instead of being silently
 			// truncated or coerced by yaml.v3.
-			Retries any `yaml:"retries"`
+			Retries *any `yaml:"retries"`
 		} `yaml:"events"`
 		Schedules []struct {
-			Name     string `yaml:"name"`
-			Handler  string `yaml:"handler"`
-			Cron     string `yaml:"cron"`
-			Timezone string `yaml:"timezone"`
-			Timeout  string `yaml:"timeout"`
+			Name    string `yaml:"name"`
+			Handler string `yaml:"handler"`
+			// Workflow is the alternative destination: exactly one of Handler or
+			// Workflow must be set.
+			Workflow string  `yaml:"workflow"`
+			Cron     string  `yaml:"cron"`
+			Timezone string  `yaml:"timezone"`
+			Timeout  *string `yaml:"timeout"`
 			// Retries is decoded as `any` (not `*int`) so a non-integer value
 			// (e.g. "abc", "1.5", true) is distinguishable from an omitted one
 			// and rejected with a clear message instead of being silently
 			// truncated or coerced by yaml.v3.
-			Retries any `yaml:"retries"`
+			Retries *any `yaml:"retries"`
 		} `yaml:"schedules"`
 		Services []struct {
 			Name       string `yaml:"name"`
@@ -791,6 +876,18 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 		return nil, err
 	}
 
+	// Parse and validate the optional declarative workflows before events and
+	// schedules so their destinations can be resolved by name.
+	workflows, err := parseWorkflows(raw.Workflows, now)
+	if err != nil {
+		return nil, err
+	}
+	t.Workflows = workflows
+	workflowNames := make(map[string]bool, len(workflows))
+	for _, wf := range workflows {
+		workflowNames[wf.Name] = true
+	}
+
 	// A template must do SOMETHING: it must carry at least one event rule or at
 	// least one persistent service. A template with neither is inert and almost
 	// certainly a template-authoring mistake, so it is rejected rather than
@@ -804,7 +901,7 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 	// no runtime at all — those images carry their own ENTRYPOINT/CMD — so
 	// runtime is optional there. A mixed template (events or schedules alongside
 	// services) still requires it.
-	needsRuntime := len(raw.Events) > 0 || len(raw.Schedules) > 0
+	needsRuntime := len(raw.Events) > 0 || len(raw.Schedules) > 0 || len(raw.Workflows) > 0
 	for _, s := range raw.Services {
 		if s.Entrypoint != "" {
 			needsRuntime = true
@@ -821,55 +918,113 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 		return nil, fmt.Errorf("unsupported runtime %q", t.Runtime)
 	}
 
-	// Event handler names must be unique within an app: the invocation
-	// identity is (app, handler), so two event rules sharing a handler
-	// would race for the same per-invocation state key and could not be
-	// retried, exhausted, or dead-lettered independently. Uniqueness is by
-	// handler name alone — the pattern, timeout, and retries are irrelevant —
-	// so a duplicate is rejected regardless of order or options.
-	seenHandlers := make(map[string]bool, len(raw.Events))
+	// Every event rule has exactly one destination. Effective names and computed
+	// invocation identities must be unique; distinct named rules may share a
+	// destination and settle independently.
+	seenRuleNames := make(map[string]bool, len(raw.Events))
+	seenInvocationIdentities := make(map[string]bool, len(raw.Events))
 	for _, ev := range raw.Events {
-		if ev.Handler == "" {
+		if ev.Handler == "" && ev.Workflow == "" {
 			return nil, fmt.Errorf("rule is missing a handler")
 		}
-		if ev.Pattern == nil {
-			return nil, fmt.Errorf("rule %q is missing a pattern", ev.Handler)
+		if ev.Handler != "" && ev.Workflow != "" {
+			return nil, fmt.Errorf(
+				"rule declares multiple destinations: exactly one of handler or workflow is allowed")
 		}
-		if err := validateHandler(ev.Handler); err != nil {
+		label := ev.Handler
+		effectiveName := ev.Name
+		if ev.Workflow != "" {
+			if ev.Timeout != nil || ev.Retries != nil {
+				return nil, fmt.Errorf(
+					"rule targeting workflow %q must not specify handler options timeout or retries",
+					ev.Workflow)
+			}
+			if err := validServiceScheduleName("workflow", ev.Workflow); err != nil {
+				return nil, err
+			}
+			if !workflowNames[ev.Workflow] {
+				return nil, fmt.Errorf("rule %q references an unknown workflow", ev.Workflow)
+			}
+			label = ev.Workflow
+		} else if err := validateHandler(ev.Handler); err != nil {
 			return nil, err
 		}
-		if seenHandlers[ev.Handler] {
-			return nil, fmt.Errorf("duplicate event handler %q: each handler may be declared only once per app", ev.Handler)
+		if effectiveName == "" {
+			effectiveName = label
 		}
-		seenHandlers[ev.Handler] = true
-		timeout, err := resolveTimeout(ev.Timeout)
-		if err != nil {
-			return nil, fmt.Errorf("rule %q: %w", ev.Handler, err)
+		if ev.Pattern == nil {
+			return nil, fmt.Errorf("rule %q is missing a pattern", label)
 		}
-		retries, err := retry.ResolveRetries(ev.Retries)
+		if ev.Name != "" {
+			if err := validServiceScheduleName("event", effectiveName); err != nil {
+				return nil, err
+			}
+		}
+		if seenRuleNames[effectiveName] {
+			if ev.Name == "" && ev.Workflow != "" {
+				return nil, fmt.Errorf("duplicate event workflow %q", ev.Workflow)
+			}
+			if ev.Name == "" {
+				return nil, fmt.Errorf("duplicate event handler %q", ev.Handler)
+			}
+			return nil, fmt.Errorf("duplicate event name %q", effectiveName)
+		}
+		seenRuleNames[effectiveName] = true
+		ruleIdentity := EventRule{
+			Name:         effectiveName,
+			nameExplicit: ev.Name != "",
+			Handler:      ev.Handler,
+			Workflow:     ev.Workflow,
+		}.InvocationIdentity()
+		if seenInvocationIdentities[ruleIdentity] {
+			return nil, fmt.Errorf("event rule identity collision for %q", effectiveName)
+		}
+		seenInvocationIdentities[ruleIdentity] = true
+		timeoutValue := ""
+		if ev.Timeout != nil {
+			timeoutValue = *ev.Timeout
+		}
+		timeout, err := resolveTimeout(timeoutValue)
 		if err != nil {
-			return nil, fmt.Errorf("rule %q: %w", ev.Handler, err)
+			return nil, fmt.Errorf("rule %q: %w", label, err)
+		}
+		var retryValue any
+		if ev.Retries != nil {
+			retryValue = *ev.Retries
+		}
+		retries, err := retry.ResolveRetries(retryValue)
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", label, err)
 		}
 		// Enforce the fixed per-pattern structural-depth and size caps on the RAW
 		// pattern before it is parsed into the model or indexed (see
 		// MaxPatternDepth/MaxPatternSize). This is the single enforcement point.
 		if err := validatePatternLimits(ev.Pattern); err != nil {
-			return nil, fmt.Errorf("rule %q: %w", ev.Handler, err)
+			return nil, fmt.Errorf("rule %q: %w", label, err)
 		}
 		pattern := make(Pattern, len(ev.Pattern))
 		for field, cond := range ev.Pattern {
 			parsed, err := parseFieldCondition(field, cond, now)
 			if err != nil {
-				return nil, fmt.Errorf("rule %q: %w", ev.Handler, err)
+				return nil, fmt.Errorf("rule %q: %w", label, err)
 			}
 			pattern[field] = parsed
 		}
-		t.Events = append(t.Events, EventRule{Handler: ev.Handler, Pattern: pattern, Timeout: timeout, Retries: retries})
+		t.Events = append(t.Events, EventRule{
+			Name:         effectiveName,
+			nameExplicit: ev.Name != "",
+			Handler:      ev.Handler,
+			Workflow:     ev.Workflow,
+			Pattern:      pattern,
+			Timeout:      timeout,
+			Retries:      retries,
+		})
 	}
 
 	// Parse and validate the optional cron schedules. Each entry requires a
-	// stable NAME (the schedule identity), a handler (module.function) and a
-	// minute-granularity cron expression (5-field or calendar descriptor;
+	// stable NAME (the schedule identity), exactly one destination (a handler or
+	// a declared workflow), and a minute-granularity cron expression (5-field or
+	// calendar descriptor;
 	// seconds/`@every` rejected — see validateCron). The timezone is optional
 	// (defaults to UTC); the timeout follows the same rules as event rules.
 	// Names must be unique within an app: the occurrence identity is
@@ -890,10 +1045,28 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 			return nil, fmt.Errorf("duplicate schedule name %q: each schedule name may be declared only once per app", s.Name)
 		}
 		seenScheduleNames[s.Name] = true
-		if s.Handler == "" {
+		if s.Handler == "" && s.Workflow == "" {
 			return nil, fmt.Errorf("schedule %q is missing a handler", s.Name)
 		}
-		if err := validateHandler(s.Handler); err != nil {
+		if s.Handler != "" && s.Workflow != "" {
+			return nil, fmt.Errorf(
+				"schedule %q declares multiple destinations: exactly one of handler or workflow is allowed",
+				s.Name)
+		}
+		if s.Workflow != "" {
+			if s.Timeout != nil || s.Retries != nil {
+				return nil, fmt.Errorf(
+					"schedule %q targeting workflow %q must not specify handler options timeout or retries",
+					s.Name, s.Workflow)
+			}
+			if err := validServiceScheduleName("workflow", s.Workflow); err != nil {
+				return nil, err
+			}
+			if !workflowNames[s.Workflow] {
+				return nil, fmt.Errorf(
+					"schedule %q references an unknown workflow", s.Name)
+			}
+		} else if err := validateHandler(s.Handler); err != nil {
 			return nil, fmt.Errorf("schedule %q: %w", s.Name, err)
 		}
 		if s.Cron == "" {
@@ -915,11 +1088,19 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 			}
 			loc = l
 		}
-		timeout, err := resolveTimeout(s.Timeout)
+		timeoutValue := ""
+		if s.Timeout != nil {
+			timeoutValue = *s.Timeout
+		}
+		timeout, err := resolveTimeout(timeoutValue)
 		if err != nil {
 			return nil, fmt.Errorf("schedule %q: %w", s.Name, err)
 		}
-		retries, err := retry.ResolveRetries(s.Retries)
+		var retryValue any
+		if s.Retries != nil {
+			retryValue = *s.Retries
+		}
+		retries, err := retry.ResolveRetries(retryValue)
 		if err != nil {
 			return nil, fmt.Errorf("schedule %q: %w", s.Name, err)
 		}
@@ -929,6 +1110,7 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 		t.Schedules = append(t.Schedules, Schedule{
 			Name:     s.Name,
 			Handler:  s.Handler,
+			Workflow: s.Workflow,
 			Cron:     s.Cron,
 			Location: loc,
 			Timeout:  timeout,
@@ -1064,6 +1246,36 @@ func ParseTemplateWithClock(data []byte, now func() time.Time) (*Template, error
 		})
 	}
 	return t, nil
+}
+
+func validateRuleMappings(document *yaml.Node) error {
+	if len(document.Content) == 0 || document.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	root := document.Content[0]
+	for _, collection := range []struct {
+		name string
+		keys []string
+	}{
+		{"events", []string{"name", "handler", "workflow", "pattern", "timeout", "retries"}},
+		{"schedules", []string{"name", "handler", "workflow", "cron", "timezone", "timeout", "retries"}},
+	} {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i].Value != collection.name {
+				continue
+			}
+			list := root.Content[i+1]
+			if list.Kind != yaml.SequenceNode {
+				continue
+			}
+			for index, rule := range list.Content {
+				if _, err := strictMapping(rule, fmt.Sprintf("%s %d", collection.name, index+1), collection.keys); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // validateCron reports whether cronExpr is a valid cron expression evaluated in

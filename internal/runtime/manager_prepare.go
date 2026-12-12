@@ -1101,7 +1101,8 @@ func zuvloopImageFingerprint(sourceFingerprint string) string {
 
 // templateHandlers returns the app's handler MODULE parts (the portion of
 // each `module.function` handler before the LAST dot), collected from the
-// template's event rules and cron schedules, sorted and deduped. Only the module
+// template's event rules, cron schedules, and workflow task steps, sorted and
+// deduped. Only the module
 // part is needed: it identifies the source file the engine must resolve (and, for
 // the Node engine, transpile when it is TypeScript). A nil template, a malformed
 // handler without a dot, and an empty module are skipped: template validation
@@ -1130,6 +1131,13 @@ func templateHandlers(fn app.App) []string {
 	}
 	for _, s := range fn.Template.Schedules {
 		add(s.Handler)
+	}
+	for _, wf := range fn.Template.Workflows {
+		for _, step := range wf.Steps {
+			if step.Kind == app.WorkflowStepTask {
+				add(step.Task)
+			}
+		}
 	}
 	sort.Strings(out)
 	return out

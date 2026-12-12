@@ -1,18 +1,18 @@
 # Schedules
 
-A schedule is a trigger for a one-shot function. Each firing creates an
-occurrence and publishes it to the same Redis Stream used for external events.
-Relay dispatches an occurrence directly to its configured handler; event
-patterns are not evaluated. See [Events](events.md) for the shared retry and
-DLQ behavior.
+A schedule is a trigger for a one-shot function or a workflow. Each firing
+creates an occurrence and publishes it to the same Redis Stream used for
+external events. Relay dispatches an occurrence directly to its configured
+destination; event patterns are not evaluated. See [Events](events.md) for the
+shared retry and DLQ behavior.
 
 An app must also declare at least one event rule or service; schedules alone do
 not make a valid app. See [Apps](apps.md).
 
 ## Configure a schedule
 
-Each schedule needs a stable, app-unique `name`, a handler, and a cron
-expression:
+Each schedule needs a stable, app-unique `name`, exactly one destination
+(`handler` or `workflow`), and a cron expression:
 
 ```yaml
 schedules:
@@ -23,6 +23,19 @@ schedules:
     timeout: 20s
     retries: 2 # additional attempts; defaults to 4, maximum 100
 ```
+
+A schedule may target a declared workflow instead:
+
+```yaml
+schedules:
+  - name: nightly-reconcile
+    workflow: order-flow
+    cron: "0 3 * * *"
+```
+
+See [Workflows](workflows.md). Workflow execution is not enabled in this
+release: a workflow occurrence is held pending rather than acknowledged or
+dispatched as a handler named after the workflow.
 
 Schedule handler timeouts follow the same rules as event handlers: `timeout`
 (default `6s`, max `15m`) bounds the handler itself after dispatch, while Relay's

@@ -170,6 +170,17 @@ func (r *Runner) InvokeAppStream(
 
 	var firstErr error
 	for _, rule := range rules {
+		// Workflow destinations are not executable yet. Fail closed: never
+		// dispatch the workflow name as a handler, and report the unsupported
+		// destination instead of silently treating it as a success.
+		if rule.IsWorkflow() {
+			if firstErr == nil {
+				firstErr = fmt.Errorf(
+					"app %q workflow %q: workflow execution is not available",
+					name, rule.Workflow)
+			}
+			continue
+		}
 		// Cap the rule timeout at the configured maximum (defense in depth;
 		// template validation enforces the cap at load), exactly like Handle.
 		timeout := rule.Timeout
@@ -188,7 +199,9 @@ func (r *Runner) InvokeAppStream(
 				"handler", rule.Handler,
 			)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("app %q handler %q: concurrency slot wait timed out", name, rule.Handler)
+				firstErr = fmt.Errorf(
+					"app %q handler %q: concurrency slot wait timed out", name, rule.Handler,
+				)
 			}
 			continue
 		}

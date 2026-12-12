@@ -8,16 +8,26 @@ import (
 
 // MatchingEventRules returns every rule whose pattern matches the event, in
 // declaration order. Multiple rules may match; no deduplication is performed.
-// A parsed template never contains two rules with the same handler (rejected at
-// parse time), so each matched rule is a distinct invocation.
+// Named rules may share a destination; each matching rule remains a distinct
+// invocation.
 func MatchingEventRules(rules []app.EventRule, event map[string]any) []app.EventRule {
 	var matched []app.EventRule
 	for i := range rules {
-		if matchPattern(rules[i].Pattern, event) {
+		if MatchEventPattern(rules[i].Pattern, event) {
 			matched = append(matched, rules[i])
 		}
 	}
 	return matched
+}
+
+// MatchEventPattern reports whether an object payload matches a pattern.
+// Non-object payloads never match.
+func MatchEventPattern(pattern app.Pattern, payload any) bool {
+	event, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	return matchPattern(pattern, event)
 }
 
 // matchPattern reports whether the pattern matches. All top-level fields are

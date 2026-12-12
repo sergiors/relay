@@ -2402,6 +2402,11 @@ func snapshotHandlers(tmpl *app.Template) []Handler {
 	}
 	out := make([]Handler, 0, len(tmpl.Events))
 	for _, rule := range tmpl.Events {
+		if rule.IsWorkflow() {
+			// Workflow destinations are not handler invocations and are not
+			// persisted as handler state in this phase.
+			continue
+		}
 		out = append(out, Handler{Name: rule.Handler, Timeout: rule.Timeout, Retries: rule.Retries})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

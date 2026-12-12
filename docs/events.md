@@ -7,9 +7,10 @@ Trace context fields (`traceparent`, `tracestate`, and `baggage`) are used for
 distributed tracing when tracing is enabled.
 
 Decoded external events are matched against app rules. Every matching handler
-runs as a one-shot function. Schedule occurrences use the same stream, but are
-dispatched directly to their configured handler; they do not use event matching.
-See [Schedules](schedules.md).
+runs as a one-shot function. A rule may target a workflow instead; see
+[Workflows](workflows.md). Schedule occurrences use the same stream, but are
+dispatched directly to their configured destination; they do not use event
+matching. See [Schedules](schedules.md).
 
 ## Event formats
 
@@ -103,12 +104,28 @@ Declare event rules in an app's `template.yaml`. This MongoDB CDC example matche
 ```yaml
 events:
   - handler: events.created.handler
+    name: created-user
     pattern:
       recordType: [INSERT]
       collectionName: [users]
     timeout: 20s
     retries: 2
 ```
+
+`name` is optional and identifies a rule independently of its destination. If
+omitted, the effective name is the handler reference, or the workflow reference
+for a workflow rule. Explicit names must be unique within the app. Use distinct
+names when multiple rules target the same handler or workflow; each matching
+rule then has independent retry and completion state. Names are stable across
+declaration reordering. Renaming a rule gives it a new identity; an event that
+is still pending may be processed again under the new identity, consistent with
+Relay's at-least-once delivery guarantee.
+
+A rule may name a `workflow` instead of a `handler`; exactly one destination is
+allowed and the workflow must be declared in the same app. See
+[Workflows](workflows.md). Workflow execution is not enabled in this release:
+matching a workflow destination leaves the event pending rather than
+acknowledging it or dispatching the workflow name as a handler.
 
 `timeout` bounds the handler itself (default `6s`, max `15m`), including the
 app's lazy imports and initialization once the request is dispatched. Relay
@@ -146,8 +163,9 @@ Unknown operators and invalid pattern structures fail template validation.
 Patterns are limited to depth 8 and a canonical JSON size of 4096 Unicode code
 points.
 
-Every rule is evaluated independently. Multiple rules may match one event, and
-each matching handler runs once for that delivery. Unmatched events are
+Every rule is evaluated independently. Multiple rules may match one event,
+including multiple named rules targeting the same handler, and each matching
+rule runs once for that delivery. Unmatched events are
 acknowledged without retry.
 
 ## Execution, retries, and delivery

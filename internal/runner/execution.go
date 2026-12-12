@@ -418,6 +418,7 @@ func (r *Runner) recordFailure(
 	ctx context.Context,
 	invState stream.InvocationState,
 	invocation string,
+	ruleIdentity string,
 	claim stream.InvocationClaim,
 	retries int,
 	fnName, handler, msgID string,
@@ -483,10 +484,11 @@ func (r *Runner) recordFailure(
 		)
 		return outcomeExhausted, &stream.HandlerExhaustedError{
 			Invocations: []stream.ExhaustedInvocation{{
-				App:      fnName,
-				Handler:  handler,
-				Attempts: handlerAttempt,
-				Err:      origErr,
+				App:          fnName,
+				Handler:      handler,
+				RuleIdentity: ruleIdentity,
+				Attempts:     handlerAttempt,
+				Err:          origErr,
 			}},
 		}
 	}

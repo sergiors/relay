@@ -309,6 +309,16 @@ func (r *Runner) invokeHandler(
 	// single-attempt behavior exactly: resolve the current schedule, cap the
 	// timeout, and execute once. No descriptor, no broker lifecycle.
 	if !hasState {
+		if workflow, ok := scheduleWorkflowDestination(pf.fn.Template, scheduleName); ok {
+			r.log.Debug("Schedule: workflow execution is not available; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+				"workflow", workflow,
+			)
+			return fmt.Errorf(
+				"schedule invocation: app %q schedule %q targets workflow %q; workflow execution is not available",
+				fnName, scheduleName, workflow)
+		}
 		desc := resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
 		if cap := time.Duration(r.maxHandlerTimeout.Load()); cap > 0 && desc.Timeout > cap {
 			desc.Timeout = cap
@@ -376,6 +386,23 @@ func (r *Runner) invokeHandler(
 		// app is still configured).
 		r.log.Warn("Schedule: app is temporarily unavailable", "app", fnName)
 		return fmt.Errorf("schedule invocation: app %q is not available", fnName)
+	}
+
+	// An UNADMITTED occurrence whose current schedule targets a workflow cannot
+	// execute yet. Fail closed: no descriptor is admitted, no attempt is
+	// claimed, and the occurrence stays pending (no ACK and no DLQ) instead of
+	// being dispatched as a handler named after the workflow. An already pinned
+	// descriptor is authoritative and is allowed to finish (the schedule may
+	// have changed since admission).
+	if !known {
+		if workflow, ok := scheduleWorkflowDestination(pf.fn.Template, scheduleName); ok {
+			r.log.Debug("Schedule: workflow execution is not available; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+				"workflow", workflow,
+			)
+			return stream.ErrInvocationNotEligible
+		}
 	}
 
 	// Resolve the descriptor that owns this message. A pinned descriptor (read
@@ -558,6 +585,15 @@ func (r *Runner) invokeHandler(
 
 	// The descriptor that owns the message (adopted on a lost race, else our own).
 	ed := admission.Descriptor
+	// A descriptor must always name a handler. A workflow destination is never
+	// admitted; an empty handler here would otherwise dispatch "" as a handler.
+	if ed.Handler == "" {
+		r.log.Warn("Schedule: admitted descriptor has no handler; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return stream.ErrInvocationNotEligible
+	}
 	handler = ed.Handler
 	timeout := ed.Timeout
 	retries := ed.Retries
@@ -645,7 +681,7 @@ func (r *Runner) invokeHandler(
 		// wraps stream.ErrInvocationExhausted and carries the exhausted handler
 		// attempt). A schedule has exactly ONE invocation (this one), so the message
 		// is terminal and the stream routes it to the DLQ.
-		outcome, retErr := r.recordFailure(ctx, invState, invocation, admission.Claim, retries, fnName, handler, msgID, err)
+		outcome, retErr := r.recordFailure(ctx, invState, invocation, "", admission.Claim, retries, fnName, handler, msgID, err)
 		if outcome == outcomePendingSkip {
 			// A stale transition (the claim was superseded, or the marker is
 			// already terminal): do NOT ACK a superseded claim's outcome — leave
@@ -688,7 +724,7 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 	}
 	if !found {
 		for _, sch := range tmpl.Schedules {
-			if sch.Handler == handler {
+			if !sch.IsWorkflow() && sch.Handler == handler {
 				desc.Handler = handler
 				desc.Timeout = sch.Timeout
 				desc.Retries = sch.Retries
@@ -709,6 +745,21 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 		}
 	}
 	return desc
+}
+
+// scheduleWorkflowDestination reports the workflow named by the schedule's
+// current definition, if that schedule exists and targets a workflow. Workflow
+// execution is not implemented yet, so the caller must fail closed instead of
+// admitting the occurrence.
+func scheduleWorkflowDestination(tmpl *app.Template, scheduleName string) (string, bool) {
+	if tmpl == nil || scheduleName == "" {
+		return "", false
+	}
+	sch, ok := scheduleByName(tmpl, scheduleName)
+	if !ok || !sch.IsWorkflow() {
+		return "", false
+	}
+	return sch.Workflow, true
 }
 
 // scheduleNameExists reports whether the template still declares a schedule with

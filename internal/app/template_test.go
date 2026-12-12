@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +20,24 @@ events:
 `)
 	if tmpl.Runtime != "python3.14" {
 		t.Errorf("expected runtime python3.14, got %q", tmpl.Runtime)
+	}
+}
+
+func TestParseTemplateRejectsUnsupportedRuleKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name, template string
+	}{
+		{"event handler", "events:\n  - handler: pkg.run\n    pattern: {kind: [test]}\n    image: nope\n"},
+		{"event workflow", "events:\n  - workflow: flow\n    pattern: {kind: [test]}\n    image: nope\n"},
+		{"schedule handler", "schedules:\n  - name: tick\n    handler: pkg.run\n    cron: \"* * * * *\"\n    image: nope\n"},
+		{"schedule workflow", "schedules:\n  - name: tick\n    workflow: flow\n    cron: \"* * * * *\"\n    image: nope\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseTemplate([]byte("runtime: python3.14\n" + tc.template))
+			if err == nil || !strings.Contains(err.Error(), `"image"`) {
+				t.Fatalf("expected unsupported image key error, got %v", err)
+			}
+		})
 	}
 }
 
@@ -235,10 +254,79 @@ events:
 			if err == nil {
 				t.Fatal("expected error for duplicate event handler")
 			}
-			if !strings.Contains(err.Error(), `duplicate event handler "handler.notify": each handler may be declared only once per app`) {
+			if !strings.Contains(err.Error(), `duplicate event handler "handler.notify"`) {
 				t.Fatalf("err = %v, want it to name the duplicated handler", err)
 			}
 		})
+	}
+}
+
+func TestParseNamedRulesMayShareHandler(t *testing.T) {
+	tmpl, err := ParseTemplate([]byte(`
+runtime: python3.14
+events:
+  - name: completed
+    handler: handler.notify
+    pattern: {status: [COMPLETED]}
+  - name: failed
+    handler: handler.notify
+    pattern: {status: [FAILED]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpl.Events) != 2 || tmpl.Events[0].Identity() != "completed" ||
+		tmpl.Events[1].Identity() != "failed" {
+		t.Fatalf("rules = %#v", tmpl.Events)
+	}
+}
+
+func TestParseHandlerDerivedEventNamesAllowHandlerDelimiters(t *testing.T) {
+	for _, handler := range []string{"workflow:orders.load", "pkg/name.main"} {
+		t.Run(handler, func(t *testing.T) {
+			tmpl, err := ParseTemplate([]byte(fmt.Sprintf(`
+runtime: python3.14
+events:
+  - handler: %q
+    pattern: {type: [created]}
+`, handler)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rule := tmpl.Events[0]
+			if rule.Identity() != handler || rule.InvocationIdentity() != handler {
+				t.Fatalf("effective/invocation identity = %q/%q, want %q",
+					rule.Identity(), rule.InvocationIdentity(), handler)
+			}
+		})
+	}
+}
+
+func TestParseExplicitEventNameRemainsConservative(t *testing.T) {
+	_, err := ParseTemplate([]byte(`
+runtime: python3.14
+events:
+  - name: event:handler:5:alpha
+    handler: handler.run
+    pattern: {type: [created]}
+`))
+	if err == nil {
+		t.Fatal("expected internal-identifier-shaped explicit name to be rejected")
+	}
+}
+
+func TestParseRejectsComputedEventIdentityCollision(t *testing.T) {
+	_, err := ParseTemplate([]byte(`
+runtime: python3.14
+events:
+  - handler: event:handler:7:abc.def
+    pattern: {type: [first]}
+  - name: abc.def
+    handler: handler.run
+    pattern: {type: [second]}
+`))
+	if err == nil || !strings.Contains(err.Error(), "event rule identity collision") {
+		t.Fatalf("ParseTemplate() error = %v, want computed identity collision", err)
 	}
 }
 
@@ -835,5 +923,28 @@ services:
 	}
 	if len(tmpl.Services) != 2 {
 		t.Fatalf("services = %d, want 2", len(tmpl.Services))
+	}
+}
+
+func TestParseTemplateWorkflowRejectsHandlerOptions(t *testing.T) {
+	tests := []struct {
+		name, destination, option string
+	}{
+		{"event timeout", "events:\n  - workflow: flow\n    pattern: {kind: test}\n", "timeout: 2s"},
+		{"event retries", "events:\n  - workflow: flow\n    pattern: {kind: test}\n", "retries: 1"},
+		{"schedule timeout", "schedules:\n  - name: tick\n    workflow: flow\n    cron: \"* * * * *\"\n", "timeout: 2s"},
+		{"schedule retries", "schedules:\n  - name: tick\n    workflow: flow\n    cron: \"* * * * *\"\n", "retries: 1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := "runtime: nodejs24.x\nworkflows:\n  - name: flow\n    start: done\n    steps:\n      - name: done\n        succeed: true\n"
+			if strings.HasPrefix(tc.destination, "schedules:") {
+				base += "events:\n  - handler: pkg.run\n    pattern:\n      kind: [test]\n"
+			}
+			data := base + tc.destination + "    " + tc.option + "\n"
+			if _, err := ParseTemplate([]byte(data)); err == nil || !strings.Contains(err.Error(), "handler options") {
+				t.Fatalf("ParseTemplate() error = %v, want handler options error", err)
+			}
+		})
 	}
 }

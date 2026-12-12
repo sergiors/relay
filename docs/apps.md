@@ -39,7 +39,7 @@ The event rule below shows MongoDB CDC's `collectionName`; for PostgreSQL CDC,
 use `tableName` instead. The other normalized event fields are the same.
 
 ```yaml
-runtime: python3.14 # required for events/schedules and entrypoint services
+runtime: python3.14 # required for events, schedules, workflows, and entrypoint services
 concurrency: 2 # optional, default 2
 
 resources: # optional, per-container
@@ -68,6 +68,17 @@ schedules: # triggers that publish uniquely identified occurrences
     timeout: 20s
     retries: 4 # optional, additional attempts, default 4, max 100
 
+workflows: # optional declarative state machines
+  - name: order-flow # mandatory stable identity, unique per app
+    start: load
+    timeout: 24h # optional, default 90d, max 90d
+    steps:
+      - name: load
+        task: orders.load
+        next: done
+      - name: done
+        succeed: true
+
 services: # persistent long-running containers
   - name: web # mandatory stable identity, unique per app
     entrypoint: service.js
@@ -84,16 +95,17 @@ services: # persistent long-running containers
 ```
 
 A template must declare **at least one event rule or one service**. `schedules`
-do not satisfy this requirement, so a template whose only trigger is `schedules`
-(or one with no `events` and no `services` at all) is rejected at parse time;
-combine schedules with at least one event rule or service.
+and `workflows` do not satisfy this requirement, so a template whose only work is
+a schedule or workflow (or one with no `events` and no `services` at all) is
+rejected at parse time; combine schedules or workflows with at least one event
+rule or service.
 
 ### Runtime
 
 Supported runtimes are `python3.14`, `python3.15`, `nodejs24.x`, and
-`nodejs26.x`. A runtime is required for event and schedule handlers or services
-that use an `entrypoint`. A template containing only external-image services
-can omit it.
+`nodejs26.x`. A runtime is required for event and schedule handlers, workflows,
+or services that use an `entrypoint`. A template containing only external-image
+services can omit it.
 
 Apps use locked dependencies: Python uses `uv.lock` with `pyproject.toml`, or
 `requirements.txt`; Node.js requires `package.json` and `pnpm-lock.yaml`. Node
@@ -143,6 +155,10 @@ the schedule payload and are selected by the schedule rather than event matching
 A zero exit status is success; a non-zero status is failure. Handler output is
 available in Docker container logs. See [Events](events.md) and
 [Schedules](schedules.md).
+
+An event rule or schedule may name a `workflow` instead of a `handler`. Exactly
+one destination is allowed. See [Workflows](workflows.md) for the workflow
+schema and its validation rules.
 
 #### Invocation context
 
@@ -307,10 +323,12 @@ See the Python package documentation for
 [structured logging](../packages/python/README.md#structured-logging) and
 [tracing](../packages/python/README.md#tracing).
 
-Event handler names must be unique across an app's event rules. Every schedule
-and service also needs a unique, stable name within its app; names follow the
-same format as app names (`[a-z0-9][a-z0-9._-]*`, up to 63 characters, no
-trailing dot). See [Schedules](schedules.md) and [Services](services.md).
+Effective Event names must be unique across an app's event rules; rules with
+distinct names may share a destination. Every workflow, schedule, and service
+also needs a unique, stable name within its app; names
+follow the same format as app names (`[a-z0-9][a-z0-9._-]*`, up to 63 characters,
+no trailing dot). See [Schedules](schedules.md), [Workflows](workflows.md), and
+[Services](services.md).
 
 ### Timeouts and retries
 

@@ -174,7 +174,7 @@ func (r *Runner) runInvocation(
 // brand-new app before its first image, or a new rule not yet in the active
 // generation) is matched-but-unavailable rather than unmatched, so it is never
 // ACKed away. A pending rule whose invocation is ALSO matched by the active
-// generation is deduped by "<app>/<handler>": the active generation executes it
+// generation is deduped by "<app>/<rule-identity>": the active generation executes it
 // and it is not separately held. When the new generation is installed (or the
 // app is removed/invalidated) the pending entry is cleared atomically with the
 // registry mutation.
@@ -309,7 +309,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		matchedFns = append(matchedFns, pf.fn.Name)
 		for _, rule := range rules {
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			matched = append(matched, invocation)
 			if !pf.available {
 				unavailableMatched = append(unavailableMatched, invocation)
@@ -348,7 +348,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		engaged := false
 		for _, rule := range rules {
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			if _, dup := matchedSet[invocation]; dup {
 				// Already matched (and executable) through the active
 				// generation: do not separately hold the same invocation.
@@ -441,14 +441,30 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		rules := snap.matchingRules(pf, event)
 		for _, rule := range rules {
+			// A workflow destination is matched but cannot execute yet: there is
+			// no workflow engine in this phase. Fail closed. Do not dispatch the
+			// workflow name as a handler, do not claim an attempt, and leave the
+			// message pending (no ACK and no DLQ) so a later delivery can run it
+			// once workflow execution exists.
+			if rule.IsWorkflow() {
+				skippedPending = true
+				r.log.Debug("App workflow: execution is not available; leaving event pending",
+					"app", pf.fn.Name,
+					"workflow", rule.Workflow,
+					"message_id", msgID,
+					"delivery_attempt", int(deliveryAttempt),
+				)
+				continue
+			}
 			// The invocation identity is stable across restarts and config
-			// reloads as long as the rule still exists: the app name and the
-			// rule handler string. Renaming either invalidates old invocation
-			// state — old entries simply never match, and the msg-level set of
+			// reloads as long as the rule still exists: the app name and rule
+			// identity. Renaming the app, handler, or explicit rule name
+			// invalidates old invocation state — old entries simply never match,
+			// and the msg-level set of
 			// required invocations is recomputed each delivery from current
 			// templates, so a rule removed from the template no longer gates the
 			// ACK.
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			if hasState && invState.IsComplete(invocation) {
 				r.log.Debug("App handler: already succeeded for event; skipping",
 					"app", pf.fn.Name,
@@ -638,9 +654,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 						if startClaim.Attempt > 0 {
 							anyExhausted = true
 							exhaustedInvocations = append(exhaustedInvocations, stream.ExhaustedInvocation{
-								App:      pf.fn.Name,
-								Handler:  rule.Handler,
-								Attempts: startClaim.Attempt,
+								App:          pf.fn.Name,
+								Handler:      rule.Handler,
+								RuleIdentity: rule.InvocationIdentity(),
+								Attempts:     startClaim.Attempt,
 							})
 						}
 						r.log.Debug("App handler: terminal for event; skipping",
@@ -690,7 +707,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					if hasState {
 						r.recordHandlerFailure(pf.fn.Name, rule.Handler, 0)
 						return r.recordFailure(
-							ctx, invState, invocation, claim, rule.Retries,
+							ctx, invState, invocation, rule.InvocationIdentity(), claim, rule.Retries,
 							pf.fn.Name, rule.Handler, msgID, err,
 						)
 					}
@@ -811,7 +828,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					// others still run.
 					if hasState {
 						return r.recordFailure(
-							ctx, invState, invocation, claim, rule.Retries,
+							ctx, invState, invocation, rule.InvocationIdentity(), claim, rule.Retries,
 							pf.fn.Name, rule.Handler, msgID, result.Err,
 						)
 					}
@@ -993,9 +1010,8 @@ func unavailableMatchError(invocations []string) error {
 }
 
 // dedupeExhausted returns the exhausted invocations deduplicated by
-// "<app>/<handler>", preserving first-seen order. This is a defensive
-// backstop: a parsed template rejects duplicate event handlers, so the same
-// invocation should not appear twice in the aggregate, but hand-built
+// invocation identity, preserving first-seen order. This is a defensive
+// backstop: hand-built
 // templates and legacy aggregates may still carry duplicate metadata; the DLQ
 // contract is one entry per exhausted invocation, so it is collapsed here.
 func dedupeExhausted(invocations []stream.ExhaustedInvocation) []stream.ExhaustedInvocation {

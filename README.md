@@ -54,8 +54,8 @@ do not expose this stack to untrusted networks.
   Kubernetes, or another process manager.
 
 See [Apps](docs/apps.md), [Events](docs/events.md),
-[Schedules](docs/schedules.md), and [Services](docs/services.md) for workload
-behavior.
+[Schedules](docs/schedules.md), [Workflows](docs/workflows.md), and
+[Services](docs/services.md) for workload behavior.
 
 ## Guarantees
 
@@ -96,7 +96,8 @@ events:
 
 See [Apps](docs/apps.md) for the template reference, [Events](docs/events.md)
 for matching and delivery, [Schedules](docs/schedules.md) for cron triggers,
-and [Services](docs/services.md) for long-running workloads. Changes under
+[Workflows](docs/workflows.md) for declarative workflow graphs, and
+[Services](docs/services.md) for long-running workloads. Changes under
 `/apps` are applied live; see
 [Configuration](docs/configuration.md#hot-reload).
 
@@ -170,6 +171,7 @@ docker compose exec -T relay relay secret set API_KEY - < value.txt
 | [Apps](docs/apps.md)                   | Templates, runtimes, secrets, and resources |
 | [Events](docs/events.md)               | Event matching, retries, delivery, and DLQ  |
 | [Schedules](docs/schedules.md)         | Cron, timezones, and recovery               |
+| [Workflows](docs/workflows.md)         | Declarative workflow graphs and validation  |
 | [Services](docs/services.md)           | Services, replicas, networking, and routing |
 | [Operations](docs/operations.md)       | Monitoring, recovery, logs, and Git sync    |
 | [CLI](docs/cli.md)                     | Commands, flags, and prerequisites          |

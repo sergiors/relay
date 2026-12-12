@@ -50,9 +50,9 @@ func TestEnvMapParsesKeyValueAndLaterWins(t *testing.T) {
 }
 
 // TestTemplateHandlersExtraction pins the handler-module extraction: module
-// parts only (everything before the LAST dot), collected from events and
-// schedules, sorted and deduped, with malformed entries skipped and a nil
-// template yielding nil.
+// parts only (everything before the LAST dot), collected from events,
+// schedules, and workflow task steps, sorted and deduped, with malformed entries
+// skipped and a nil template yielding nil.
 func TestTemplateHandlersExtraction(t *testing.T) {
 	cases := []struct {
 		name string
@@ -83,6 +83,20 @@ func TestTemplateHandlersExtraction(t *testing.T) {
 				},
 			}},
 			want: []string{"handler", "jobs.report", "src.order"},
+		},
+		{
+			name: "workflow task modules",
+			fn: app.App{Template: &app.Template{
+				Events: []app.EventRule{{Workflow: "flow"}},
+				Workflows: []app.Workflow{{
+					Name: "flow",
+					Steps: []app.WorkflowStep{
+						{Kind: app.WorkflowStepTask, Task: "jobs.step.handler"},
+						{Kind: app.WorkflowStepSwitch},
+					},
+				}},
+			}},
+			want: []string{"jobs.step"},
 		},
 		{
 			name: "malformed handlers skipped",

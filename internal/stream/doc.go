@@ -109,8 +109,9 @@
 //     idempotent row. The payload is private JSONB; event/replay-payload/reason
 //     and broker diagnostic identity bytes are base64 inside it so arbitrary
 //     bytes (including NUL and invalid UTF-8) survive JSONB losslessly.
-//   - Invocation state: per-handler lifecycle is recorded in a Redis hash
-//     (relay:invocation:{stream}:{group}:{msgID}, field "<app>/<handler>" →
+//   - Invocation state: per-invocation lifecycle is recorded in a Redis hash
+//     (relay:invocation:{stream}:{group}:{msgID}, field
+//     "<app>/<rule-identity>" (or "<app>/<handler>" for unnamed rules and schedules) →
 //     "ok" when complete, "running:<deadline_ms>:<attempt>:<token>" while an
 //     attempt is protected, "next_attempt_at:<deadline_ms>:<attempt>:<token>"
 //     while a failed attempt waits out its retry backoff, or

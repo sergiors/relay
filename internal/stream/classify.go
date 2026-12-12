@@ -120,11 +120,9 @@ func dlqEntrySpecs(reason error) []dlqEntrySpec {
 	specs := make([]dlqEntrySpec, 0, len(invocations))
 	seen := make(map[string]bool, len(invocations))
 	for _, iv := range invocations {
-		// Duplicate "<app>/<handler>" metadata in the aggregate collapses
-		// to one entry: a parsed template rejects duplicate event handlers, but
-		// this defensive dedup keeps the contract ("one entry per exhausted
-		// invocation") explicit. The persistence-marker skip would also cover
-		// it.
+		// Duplicate invocation identities collapse to one entry. This defensive
+		// dedup keeps the contract ("one entry per exhausted invocation")
+		// explicit. The persistence-marker skip would also cover it.
 		if seen[iv.Invocation()] {
 			continue
 		}
