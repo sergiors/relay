@@ -93,6 +93,9 @@ make ci-local-integration
 make ci-local-e2e
 make ci-local
 make ci-local-full
+make ci-local-nats
+make ci-local-nats-down
+make ci-local-nats-clean
 ```
 
 Unit, Python, and Node-only commands do not start Docker-in-Docker, PostgreSQL,
@@ -101,10 +104,22 @@ PostgreSQL. Complete CI commands start both services. The runner starts its
 private Docker daemon only for Docker-backed suites. The standard `ci-local`
 mirrors pull-request CI, including
 unit race tests and normal integration/E2E tests. `ci-local-full` additionally
-runs integration and E2E race suites. `make ci-local-down` stops the local
-services while preserving caches. `make ci-local-clean` removes only this
-Compose project's containers and named volumes, including its private Docker
-image/build cache; it does not prune or affect the host Docker daemon.
+runs integration and E2E race suites. `make ci-local-down` stops all local
+services, including NATS when started, while preserving volumes. `make
+ci-local-clean` removes only this Compose project's containers and named volumes,
+including `nats-data` and its private Docker image/build cache; it does not prune
+or affect the host Docker daemon.
+NATS is available separately through `make ci-local-nats`, which starts the
+optional JetStream-enabled service and waits for readiness. Its data persists in
+the worktree-specific Compose volume; existing test targets do not start it.
+`make ci-local-nats-down` stops only NATS while preserving its data;
+`make ci-local-nats-clean` removes only the NATS container and its `nats-data`
+volume, preserving PostgreSQL, Redis, and CI caches. The project name defaults to
+`relay-ci-<directory>-<path-hash>` and can be overridden with
+`CI_LOCAL_PROJECT`. All local CI services and runners use this project, so NATS
+and the runner share a network without sharing state across worktrees. The local
+CI runner has `NATS_URI=nats://nats:4222` configured for tests that opt into
+NATS.
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.
 

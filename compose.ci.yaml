@@ -23,6 +23,19 @@ services:
       retries: 10
 
 
+  nats:
+    image: nats:2.11.8-alpine
+    profiles: ["nats"]
+    command: ["--jetstream", "--store_dir", "/data", "--http_port", "8222"]
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider 'http://127.0.0.1:8222/healthz?js-enabled-only=true'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+
   ci:
     build:
       context: .ci/local
@@ -38,6 +51,7 @@ services:
       GOTEST: "${GOTEST:-go test}"
       TEST_DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
       REDIS_TEST_ADDR: redis:6379
+      NATS_URI: nats://nats:4222
       NODE_ID: relay-ci-local
 
     working_dir: /src
@@ -57,3 +71,4 @@ volumes:
   uv-cache:
   pnpm-cache:
   dind-data:
+  nats-data:

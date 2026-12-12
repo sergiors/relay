@@ -2,13 +2,15 @@
 	test-e2e test-e2e-race test-e2e-incontainer test-all test-race \
 	fmt vet up down ci-local \
 	ci-local-unit ci-local-integration ci-local-e2e ci-local-python \
-	ci-local-node ci-local-full ci-local-down ci-local-clean
+	ci-local-node ci-local-full ci-local-nats ci-local-nats-down \
+	ci-local-nats-clean ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
 GO := go
 GOTEST ?= $(GO) test
 GOMODCACHE ?= $(shell $(GO) env GOMODCACHE)
 E2E_GO_IMAGE ?= golang:1.27
+CI_LOCAL_PROJECT ?= relay-ci-$(notdir $(CURDIR))-$(shell printf '%s' '$(CURDIR)' | shasum -a 256 | cut -c1-8)
 
 # White-box integration suites are package-local; update this list when adding
 # one.
@@ -72,32 +74,44 @@ down:
 	docker compose down
 
 ci-local:
-	docker compose -p relay-ci-local -f compose.ci.yaml up -d --wait postgres redis
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci all
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci all
 
 ci-local-unit:
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci unit
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci unit
 
 ci-local-integration:
-	docker compose -p relay-ci-local -f compose.ci.yaml up -d --wait postgres redis
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci integration
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci integration
 
 ci-local-e2e:
-	docker compose -p relay-ci-local -f compose.ci.yaml up -d --wait postgres
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci e2e
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e
 
 ci-local-python:
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci python
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci python
 
 ci-local-node:
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci node
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci node
 
 ci-local-full:
-	docker compose -p relay-ci-local -f compose.ci.yaml up -d --wait postgres redis
-	docker compose -p relay-ci-local -f compose.ci.yaml run --build --rm --no-deps ci full
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci full
+
+ci-local-nats:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats up -d --wait nats
+
+ci-local-nats-down:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats
+
+ci-local-nats-clean:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats rm -sf nats
+	@if docker volume inspect "$(CI_LOCAL_PROJECT)_nats-data" >/dev/null 2>&1; then \
+		docker volume rm "$(CI_LOCAL_PROJECT)_nats-data"; \
+	fi
 
 ci-local-down:
-	docker compose -p relay-ci-local -f compose.ci.yaml down
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats down
 
 ci-local-clean:
-	docker compose -p relay-ci-local -f compose.ci.yaml down --volumes
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats down --volumes

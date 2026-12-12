@@ -13,6 +13,7 @@ import (
 
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
+	"relay/internal/processing"
 	"relay/internal/schedule"
 )
 
@@ -164,6 +165,7 @@ type Consumer struct {
 	metricsInterval time.Duration
 	backoff         *backoff
 	invStateStore   invocationStateStore
+	processor       *processing.Processor
 	healthy         atomic.Bool
 	// groupGen advances on each local consumer-group recreation after NOGROUP.
 	// A delivery captures it before running so a completion that crosses a
@@ -293,6 +295,9 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 	// store. processMessage/processScheduleMessage/routeDeliveryToDLQ rely on it being
 	// present (no nil guard), so the seam must be injected here.
 	c.invStateStore = store
+	// The shared processing path owns decode/dispatch/disposition ordering; this
+	// adapter supplies the Redis coordination it cannot perform itself.
+	c.processor = processing.New(cfg.Log, cfg.Metrics, maxEventBytes)
 	c.healthy.Store(true)
 	c.metrics.SetGauge(metrics.MetricBufferedEvents, 0)
 	return c

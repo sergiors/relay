@@ -1,5 +1,14 @@
 package delivery
 
+import "errors"
+
+// ErrSuperseded reports that a broker adapter cannot settle a delivery because
+// the ownership scope that produced it is no longer current (for example, the
+// consumer group that delivered it was recreated while the handler ran). It is
+// not a transport failure: the adapter must leave the delivery pending, and the
+// completion must not be attributed to the replayed entry.
+var ErrSuperseded = errors.New("delivery superseded by ownership generation change")
+
 // Disposition is the broker-neutral settlement disposition of one logical
 // source delivery. It is deliberately richer than a boolean: "not pending" is
 // not proof of settlement.
