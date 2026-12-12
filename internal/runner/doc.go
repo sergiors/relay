@@ -40,7 +40,7 @@
 //   - Attempt boundary: the concurrency slots and the warm-container budget are
 //     admitted BEFORE the per-invocation attempt is claimed, so a capacity
 //     rejection (a slot timeout or a saturated warm budget) records no attempt
-//     and charges no retry or DLQ. The claim itself (stream.InvocationState.TryStart)
+//     and charges no retry or DLQ. The claim itself (invocation.State.TryStart)
 //     is the persisted attempt boundary: a crash after a confirmed claim but
 //     before the handler starts spends that attempt when its running deadline
 //     later elapses. That deadline is the handler timeout PLUS Relay's bounded
@@ -70,10 +70,10 @@
 //     message-level error: a retryable failure keeps the message pending; when
 //     every matched invocation is terminal (complete or exhausted) and at least
 //     one exhausted, the message is terminal and routed to the DLQ — the
-//     returned *stream.HandlerExhaustedError carries EVERY exhausted invocation
+//     returned *invocation.HandlerExhaustedError carries EVERY exhausted invocation
 //     (exact app/handler and handler attempt), so the stream writes one
 //     correctly-attributed DLQ entry per invocation; a protected or slot-timeout
-//     skip returns stream.ErrInvocationNotEligible so the message stays pending
+//     skip returns invocation.ErrInvocationNotEligible so the message stays pending
 //     (never acked while another replica may still be processing it, even if
 //     other invocations succeeded this delivery)
 //   - Panic boundary: each invocation's execution runs inside runInvocation,

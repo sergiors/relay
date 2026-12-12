@@ -25,8 +25,9 @@ worker; admin commands communicate with it or read persistent state.
   and fingerprinting; source selection policy is separate in `source`. `event`
   matches patterns; `envelope` decodes the transport payload (raw JSON,
   normalized Debezium, schedule claims, tombstones) before matching or
-  execution; `runner` dispatches and manages attempts; `stream` owns
-  consumption, recovery, invocation state, ACK, and DLQ.
+  execution; `runner` dispatches and manages attempts; `invocation` owns the
+  broker-neutral invocation lifecycle contract; `stream` owns Redis Stream
+  consumption, recovery, ACK, DLQ, and that contract's Redis implementation.
 - `schedule` owns occurrence identity/publication; `cron` owns timing,
   catch-up, and durable publication retry. `reconciler` owns reload and service
   convergence, including the Docker health observer that only hints pending

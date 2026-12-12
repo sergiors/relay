@@ -1,5 +1,6 @@
 // Package delivery defines the broker-neutral settlement disposition of one
-// logical source delivery.
+// logical source delivery and the delivery-attempt context used to attribute
+// retries.
 //
 // It deliberately contains no broker client, command, or interface: each broker
 // adapter translates its own delivery state into a Disposition, and consuming

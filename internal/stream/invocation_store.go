@@ -708,7 +708,7 @@ func (store *invocationStore) markComplete(
 	invocation string,
 	claim InvocationClaim,
 ) (bool, error) {
-	if !claim.valid() {
+	if !claim.Valid() {
 		return false, nil
 	}
 	key := invocationStateKey(stream, group, msgID)
@@ -1108,7 +1108,7 @@ func (store *invocationStore) finishFailure(
 	backoff time.Duration,
 	now time.Time,
 ) (bool, error) {
-	if !claim.valid() {
+	if !claim.Valid() {
 		return false, nil
 	}
 	key := invocationStateKey(stream, group, msgID)
@@ -1141,7 +1141,7 @@ func (store *invocationStore) markExhausted(
 	invocation string,
 	claim InvocationClaim,
 ) (bool, error) {
-	if !claim.valid() {
+	if !claim.Valid() {
 		return false, nil
 	}
 	key := invocationStateKey(stream, group, msgID)

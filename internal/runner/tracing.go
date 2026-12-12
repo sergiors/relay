@@ -7,8 +7,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	invstate "relay/internal/invocation"
 	"relay/internal/observability/tracing"
-	"relay/internal/stream"
 )
 
 // invocationTrace is the durable trace-identity seam for one invocation attempt:
@@ -25,7 +25,7 @@ import (
 // ever persisted; baggage is deliberately excluded (see
 // tracing.SpanContextToString).
 type invocationTrace struct {
-	state      stream.InvocationState
+	state      invstate.State
 	invocation string
 	// attempt is the 1-based handler attempt for this execution (0 when there is
 	// no invocation state to attribute one). It is emitted as the
