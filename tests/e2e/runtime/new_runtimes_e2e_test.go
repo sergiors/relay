@@ -129,17 +129,17 @@ async def ache(event, context):
 
 	// Sync execution imports the uv-installed dependency and reports the
 	// container's own interpreter version (3.15 — independent of the host).
-	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED","event_id":"p1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED","event_id":"p1"}`), nil, false); err != nil {
 		t.Fatalf("execute sync: %v", err)
 	}
 	// Async execution twice through the SAME warm container process: the second
 	// call must observe the first call's live event loop (call=2 reused=True),
 	// so a regression to a per-invocation loop or container fails Execute.
 	acheEvent := []byte(`{"status":"COMPLETED","event_id":"a1"}`)
-	if err := m.Execute(ctx, prepared, "handler.ache", acheEvent, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.ache", acheEvent, nil, false); err != nil {
 		t.Fatalf("execute async 1: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "handler.ache", []byte(`{"status":"COMPLETED","event_id":"a2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.ache", []byte(`{"status":"COMPLETED","event_id":"a2"}`), nil, false); err != nil {
 		t.Fatalf("execute async 2: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name,
@@ -241,14 +241,14 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	// JS execution twice: the second invocation must REUSE the warm container
 	// (id equality) and run in the SAME process (pid equality), with the
 	// dependency imported on each call.
-	if err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-0","status":"COMPLETED"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-0","status":"COMPLETED"}`), nil, false); err != nil {
 		t.Fatalf("execute js 1: %v", err)
 	}
 	id1 := waitForContainerByLabel(ctx, cli, labelApp, jsFn.Name)
 	if id1 == "" {
 		t.Fatal("warm execution container not found after the first invocation")
 	}
-	if err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-1","status":"COMPLETED"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.on", []byte(`{"event_id":"n26-1","status":"COMPLETED"}`), nil, false); err != nil {
 		t.Fatalf("execute js 2: %v", err)
 	}
 	id2 := waitForContainerByLabel(ctx, cli, labelApp, jsFn.Name)
@@ -296,7 +296,7 @@ export function tick(event: { event_id: string }, context: unknown): void {
 	if tsPrepared.Dependency != jsDep {
 		t.Fatalf("ts prepare dependency = %q, want the same content-addressed %q (identical manifest)", tsPrepared.Dependency, jsDep)
 	}
-	if err := m.Execute(ctx, tsPrepared, "index.tick", []byte(`{"event_id":"n26-ts0","status":"COMPLETED"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, tsPrepared, "index.tick", []byte(`{"event_id":"n26-ts0","status":"COMPLETED"}`), nil, false); err != nil {
 		t.Fatalf("execute ts: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, tsFn.Name, "ts tick n26 n26-ts0")
@@ -382,11 +382,11 @@ def run(event, context):
 	// output is asserted immediately after its own Execute while its container
 	// is still alive: switching to 3.15 supersedes (and discards) the old
 	// generation, so its Docker-native logs are gone afterward.
-	if err := m.Execute(ctx, prepared14, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-14"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared14, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-14"}`), nil, false); err != nil {
 		t.Fatalf("execute python3.14: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=3.14 six=1.16.0")
-	if err := m.Execute(ctx, prepared15, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-15"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared15, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-15"}`), nil, false); err != nil {
 		t.Fatalf("execute python3.15: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=3.15 six=1.16.0")
@@ -483,11 +483,11 @@ export function run(event, context) {
 	// generation is still alive; switching to v26 discards that generation and
 	// its Docker-native logs with it, so only the current generation's output
 	// is observable after the switch.
-	if err := m.Execute(ctx, prepared24, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-24"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared24, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-24"}`), nil, false); err != nil {
 		t.Fatalf("execute nodejs24.x: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=v24.")
-	if err := m.Execute(ctx, prepared26, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-26"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared26, "handler.run", []byte(`{"status":"COMPLETED","event_id":"sw-26"}`), nil, false); err != nil {
 		t.Fatalf("execute nodejs26.x: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fnName, "switch run ver=v26.")
@@ -609,7 +609,7 @@ keep_alive()
 		}
 
 		// The same image serves an invocation alongside the service.
-		if err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
+		if _, err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil, false); err != nil {
 			t.Fatalf("execute on service image: %v", err)
 		}
 		awaitAppLogsFor(t, ctx, cli, fn.Name, "hi-15")
@@ -695,7 +695,7 @@ setInterval(() => {}, 1 << 30);
 			t.Fatalf("service logs missing proof %q within 30s, got:\n%s", proof, logs)
 		}
 
-		if err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
+		if _, err := m.Execute(ctx, prepared, "index.hi", []byte(`{"status":"COMPLETED"}`), nil, false); err != nil {
 			t.Fatalf("execute on service image: %v", err)
 		}
 		awaitAppLogsFor(t, ctx, cli, fn.Name, "hi-26")

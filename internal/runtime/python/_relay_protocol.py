@@ -10,11 +10,11 @@ Wire format (both directions):
   rejected before allocation; reads are exact and writes complete.
 
 Handshake (once per connection, before any invocation):
-  Relay    -> {"type":"hello","version":1,"nonce":"<64 lowercase hex>"}
-  bootstrap-> {"type":"auth","version":1,"mac":"<64 lowercase hex>",
+  Relay    -> {"type":"hello","version":2,"nonce":"<64 lowercase hex>"}
+  bootstrap-> {"type":"auth","version":2,"mac":"<64 lowercase hex>",
                "nonce":"<64 lowercase hex>",
                "capabilities":["shutdown-grace-v1"]}
-  Relay    -> {"type":"ready","version":1,"mac":"<64 lowercase hex>"}
+  Relay    -> {"type":"ready","version":2,"mac":"<64 lowercase hex>"}
   Both MACs are HMAC-SHA256 keyed by the ASCII bytes of RELAY_EXECUTION_SECRET
   (64 lowercase hex chars): auth signs "relay-bootstrap-auth-v1:" plus the
   Relay nonce, ready signs "relay-client-auth-v1:" plus the bootstrap nonce.
@@ -26,7 +26,7 @@ Handshake (once per connection, before any invocation):
   running a handler; the listener stays available for Relay.
 
 Shutdown (at most once, after the last invocation, before the channel closes):
-  Relay    -> {"type":"shutdown","version":1,"graceMs":30000,
+  Relay    -> {"type":"shutdown","version":2,"graceMs":30000,
                "mac":"<64 lowercase hex>"}
   Relay sends this only to a bootstrap that advertised the capability and only
   for an idle container. graceMs is the effective remaining grace in
@@ -40,6 +40,7 @@ Shutdown (at most once, after the last invocation, before the channel closes):
 Invocation:
   Relay    -> {"type":"invoke","id":"<id>","handler":"mod.func",
                "event":<raw JSON>,"env":{"K":"V"},
+               "captureResult":true,
                "trace":{"traceparent":"...","tracestate":"...",
                         "baggage":"..."},
                "context":{"requestId":"<id>","attempt":1,
@@ -47,10 +48,20 @@ Invocation:
                           "messageId":"<optional>","traceId":"<optional>",
                           "app":"<app>","handler":"mod.func"}}
   bootstrap-> {"type":"result","id":"<same id>","ok":true}
+              {"type":"result","id":"<same id>","ok":true,"result":<raw JSON>}
               {"type":"result","id":"<same id>","ok":false,"error":"..."}
+              {"type":"result","id":"<same id>","ok":false,"error":"...",
+               "errorKind":"result_capture"}
   The id is echoed exactly. "trace" is omitted when Relay has no trace context;
-  "context" is always present. Error text is bounded so the serialized result
-  stays within the 1 MiB response cap (and never exceeds 64 KiB), with
+  "context" is always present. "captureResult" is always present and must be a
+  boolean; when true, a successful handler's return value is sent as "result"
+  (None becomes null) and is omitted for an uncaptured success. "errorKind" is
+  optional and present only when a handler returned successfully but its
+  captured result could not be serialized or fit the response frame; a handler
+  failure omits it. A result-capture error carries only the fixed reason
+  "unsupported captured result" or "captured result exceeds response limit";
+  it never includes result content. Error text is bounded so the serialized
+  result stays within the 1 MiB response cap (and never exceeds 64 KiB), with
   truncation on a Unicode code-point boundary.
 """
 
@@ -62,8 +73,9 @@ import struct
 
 # Relay's execution-channel contract (see internal/runtime/protocol.go in the
 # Relay source). The limits bound the JSON payload only, excluding the 4-byte
-# length header.
-PROTOCOL_VERSION = 1
+# length header. The handshake and the shutdown frame carry the same version;
+# version 2 adds opt-in invocation result capture.
+PROTOCOL_VERSION = 2
 MAX_HANDSHAKE_BYTES = 4 * 1024
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1 * 1024 * 1024
@@ -72,6 +84,13 @@ BOOTSTRAP_AUTH_CONTEXT = "relay-bootstrap-auth-v1:"
 CLIENT_AUTH_CONTEXT = "relay-client-auth-v1:"
 SHUTDOWN_AUTH_CONTEXT = "relay-shutdown-v1:"
 SHUTDOWN_GRACE_CAPABILITY = "shutdown-grace-v1"
+
+# errorKind classifies an ok:false result whose failure happened after the
+# handler returned: the captured result could not be serialized or did not fit
+# the response frame. Handler failures omit it, so Relay can distinguish a
+# capture problem from a handler problem without parsing error text. The token
+# is fixed and never contains result content.
+ERROR_KIND_RESULT_CAPTURE = "result_capture"
 
 # Relay and the bootstrap use the same safe-integer range for graceMs, so a
 # value outside it is malformed. A larger value is also unsafe to convert to a
@@ -111,23 +130,23 @@ def _json_escaped_bytes(ch):
     return len(json.dumps(ch)[1:-1].encode("utf-8"))
 
 
-def _bounded_error(req_id, message):
+def _bounded_error(req_id, message, error_kind=None):
     """Return an error string such that the whole serialized result payload
     fits in MAX_RESPONSE_BYTES and the error itself stays within MAX_ERROR_BYTES,
     while always remaining valid UTF-8.
 
     The budget is the smaller of the diagnostic cap and the response cap minus
-    the exact size of the envelope with an empty error. The message is then
-    accumulated one Unicode character at a time (including any JSON escaping of
-    quotes, backslashes, and control characters), so the payload is bounded
-    precisely, a multibyte character is never cut mid-byte, and the result always
+    the exact size of the envelope with an empty error (including an
+    errorKind member when one is present). The message is then accumulated one
+    Unicode character at a time (including any JSON escaping of quotes,
+    backslashes, and control characters), so the payload is bounded precisely,
+    a multibyte character is never cut mid-byte, and the result always
     round-trips through json.dumps (the emitted frame is parseable).
     """
-    overhead = len(
-        dumps({"type": "result", "id": req_id, "ok": False, "error": ""}).encode(
-            "utf-8"
-        )
-    )
+    envelope = {"type": "result", "id": req_id, "ok": False, "error": ""}
+    if error_kind is not None:
+        envelope["errorKind"] = error_kind
+    overhead = len(dumps(envelope).encode("utf-8"))
     budget = min(MAX_ERROR_BYTES, MAX_RESPONSE_BYTES - overhead)
     if budget <= 0:
         return ""
@@ -142,10 +161,16 @@ def _bounded_error(req_id, message):
     return "".join(parts)
 
 
-def result_payload(req_id, ok, error=None):
+def result_payload(req_id, ok, error=None, *, error_kind=None):
     """Build one result payload, bounding the error and enforcing the response
-    cap. A result that cannot fit is a protocol failure: Relay would reject an
-    oversized frame anyway."""
+    cap. Only a post-handler capture failure carries errorKind; an unknown kind
+    or a kind on a success is rejected instead of emitted. A result that cannot
+    fit is a protocol failure: Relay would reject an oversized frame anyway.
+    Captured success frames are encoded by _relay_capture and written as-is."""
+    if error_kind is not None and error_kind != ERROR_KIND_RESULT_CAPTURE:
+        raise ProtocolError("unknown result error kind")
+    if error_kind is not None and ok:
+        raise ProtocolError("successful result cannot carry an error kind")
     if ok:
         frame = {"type": "result", "id": req_id, "ok": True}
     else:
@@ -153,8 +178,12 @@ def result_payload(req_id, ok, error=None):
             "type": "result",
             "id": req_id,
             "ok": False,
-            "error": _bounded_error(req_id, "" if error is None else str(error)),
+            "error": _bounded_error(
+                req_id, "" if error is None else str(error), error_kind
+            ),
         }
+        if error_kind is not None:
+            frame["errorKind"] = error_kind
     payload = dumps(frame).encode("utf-8")
     if len(payload) > MAX_RESPONSE_BYTES:
         raise ProtocolError("result payload exceeds the response frame limit")

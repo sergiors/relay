@@ -32,11 +32,10 @@ func TestExecuteCarriedLeaseFromAnotherManagerAcquiresOwn(t *testing.T) {
 		return &fakeContainer{}, nil
 	})
 
-	if err := m.Execute(
+	if _, err := m.Execute(
 		WithImageLease(context.Background(), foreignLease),
 		&Prepared{Name: "a", Image: image, Concurrency: 1},
-		"h", nil, nil,
-	); err != nil {
+		"h", nil, nil, false); err != nil {
 		t.Fatalf("Execute with a foreign-manager lease: %v", err)
 	}
 	if ownDuringCreate != 1 {
@@ -179,11 +178,11 @@ func TestExecuteCarriedEntitlementReleasedOnFailedCreate(t *testing.T) {
 
 	execDone := make(chan error, 1)
 	go func() {
-		execDone <- m.Execute(
+		_, err := m.Execute(
 			WithImageLease(context.Background(), carried),
 			&Prepared{Name: "a", Image: image, Concurrency: 1},
-			"h", nil, nil,
-		)
+			"h", nil, nil, false)
+		execDone <- err
 	}()
 	select {
 	case <-createEntered:

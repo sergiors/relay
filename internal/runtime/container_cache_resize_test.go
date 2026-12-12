@@ -115,7 +115,8 @@ func TestPoolResizeIncreaseWakesWaiter(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-blocking.entered
 
@@ -289,7 +290,8 @@ func TestPoolResizeImageAndConcurrencyTogether(t *testing.T) {
 	}
 	busyDone := make(chan error, 1)
 	go func() {
-		busyDone <- cc.execute(context.Background(), "fn-a", "img-1", 3, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 3, ff.start(), "h", []byte(`{}`), nil, false)
+		busyDone <- err
 	}()
 	<-busy.entered
 	// Lease the other two slots concurrently so two distinct idle containers are

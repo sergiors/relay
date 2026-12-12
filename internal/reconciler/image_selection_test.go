@@ -50,8 +50,8 @@ func (b *liveSelectionBuilder) PrepareWithFingerprintAndSelection(
 	}, nil
 }
 
-func (b *liveSelectionBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *liveSelectionBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 func (b *liveSelectionBuilder) RefreshRuntimeImageSelections(context.Context) ([]string, error) {
@@ -231,8 +231,8 @@ func (b *stalePublisherBuilder) PrepareWithFingerprintAndSelection(
 	}, nil
 }
 
-func (b *stalePublisherBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *stalePublisherBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 func (b *stalePublisherBuilder) RefreshRuntimeImageSelections(context.Context) ([]string, error) {

@@ -125,8 +125,8 @@ func (b *statusProbeBuilder) Prepare(_ context.Context, fn app.App) (*runtime.Pr
 	return &runtime.Prepared{Name: fn.Name, Image: b.image}, nil
 }
 
-func (b *statusProbeBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *statusProbeBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // TestActualDesiredChangeRecordsPreparingBeforePrepare pins that the rebuild

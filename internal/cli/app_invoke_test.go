@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,29 +27,65 @@ import (
 
 // fakeInvoker records manual-invocation calls for CLI tests, so `relay app
 // invoke` can be exercised end to end through the real worker socket without
-// Docker or a live runtime pool.
+// Docker or a live runtime pool. It returns the captured handler results the
+// worker forwards to the command's stdout.
 type fakeInvoker struct {
 	mu      sync.Mutex
 	calls   int
 	name    string
 	event   map[string]any
 	invoked int
+	results []runner.ManualHandlerResult
 	err     error
 }
 
-func (f *fakeInvoker) InvokeApp(_ context.Context, name string, event map[string]any) (int, error) {
+func (f *fakeInvoker) InvokeAppStream(
+	_ context.Context, name string, event map[string]any,
+	onBegin func(invoked int) error,
+	onResult func(runner.ManualHandlerResult) error,
+) (int, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
 	f.name = name
 	f.event = event
-	return f.invoked, f.err
+	invoked, results, err := f.invoked, f.results, f.err
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if onBegin != nil {
+		if err := onBegin(invoked); err != nil {
+			return 0, err
+		}
+	}
+	for _, result := range results {
+		if onResult == nil {
+			continue
+		}
+		if err := onResult(result); err != nil {
+			return 0, err
+		}
+	}
+	return invoked, nil
 }
 
 func (f *fakeInvoker) snapshot() (calls int, name string, event map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls, f.name, f.event
+}
+
+// capturedHandler builds one conforming manual-invocation result: the manual
+// path always requests capture, so a successful handler carries raw result
+// JSON.
+func capturedHandler(handler, raw string) runner.ManualHandlerResult {
+	return runner.ManualHandlerResult{
+		Handler: handler,
+		Result: runtime.ExecutionResult{
+			Result:    json.RawMessage(raw),
+			HasResult: true,
+		},
+	}
 }
 
 // invokeDeps returns the minimal dependencies for `app invoke`, whose only
@@ -83,18 +121,27 @@ func (r *trackingReader) Read([]byte) (int, error) {
 }
 
 // TestAppInvokeInlineJSON verifies the positional JSON form: the event object
-// reaches the worker's invoker and the concise success line is written.
+// reaches the worker's invoker and the captured handler result is written
+// verbatim to stdout as raw JSON.
 func TestAppInvokeInlineJSON(t *testing.T) {
 	deps := invokeDeps(t)
-	inv := &fakeInvoker{invoked: 1}
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"status":"ok"}`),
+		},
+	}
 	startTestSocketWithInvoker(t, deps.SocketPath, inv)
 
-	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{"event_name":"INSERT"}`)
+	out, stderr, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{"event_name":"INSERT"}`)
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q, want %q", out, "Invoked 1 handler")
+	if out != "{\"status\":\"ok\"}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
 	}
 	calls, name, event := inv.snapshot()
 	if calls != 1 || name != "fn" {
@@ -105,49 +152,294 @@ func TestAppInvokeInlineJSON(t *testing.T) {
 	}
 }
 
-// TestAppInvokePluralOutput verifies the exact plural success line for more
-// than one handler.
-func TestAppInvokePluralOutput(t *testing.T) {
+// TestAppInvokeMultipleMatchesOrderedArray verifies several matching handlers
+// answer stdout as an ordered JSON array of {"handler","result"} objects,
+// preserving the runner's declaration order.
+func TestAppInvokeMultipleMatchesOrderedArray(t *testing.T) {
 	deps := invokeDeps(t)
-	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{invoked: 3})
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+		invoked: 3,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("a.one", `{"n":1}`),
+			capturedHandler("b.two", `{"n":2}`),
+			capturedHandler("c.three", `null`),
+		},
+	})
 
-	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	out, stderr, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 3 handlers" {
-		t.Fatalf("stdout = %q, want %q", out, "Invoked 3 handlers")
+	want := `[{"handler":"a.one","result":{"n":1}},{"handler":"b.two","result":{"n":2}},{"handler":"c.three","result":null}]` + "\n"
+	if out != want {
+		t.Fatalf("stdout = %q, want %q", out, want)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
 	}
 }
 
-// TestAppInvokeNoMatch verifies the exact no-match line when the worker
-// reports zero invoked handlers.
+// TestAppInvokeNoMatch verifies a zero-handler invocation keeps stdout free of
+// non-JSON output: the diagnostic goes to stderr.
 func TestAppInvokeNoMatch(t *testing.T) {
 	deps := invokeDeps(t)
 	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{invoked: 0})
 
-	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	out, stderr, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "No matching handlers" {
-		t.Fatalf("stdout = %q, want %q", out, "No matching handlers")
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty (stdout carries only JSON results)", out)
+	}
+	if stderr != "No matching handlers\n" {
+		t.Fatalf("stderr = %q, want the no-match line", stderr)
 	}
 }
 
-// TestAppInvokeStdinMarker verifies `NAME -` explicitly selects stdin and the
-// payload is forwarded to the worker.
+// TestAppInvokeInvokedWithoutCapture verifies a worker response that reports
+// handlers without their captured results is a hard failure: nonzero exit,
+// empty stdout — a missing result set is never presented as success.
+func TestAppInvokeInvokedWithoutCapture(t *testing.T) {
+	deps := invokeDeps(t)
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{invoked: 1})
+
+	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "app invoke") {
+		t.Fatalf("err = %v, want an app invoke error", err)
+	}
+	if !strings.Contains(err.Error(), "the handlers may have executed") {
+		t.Fatalf("err = %v, want the may-have-executed guidance", err)
+	}
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty (no partial or invalid JSON on failure)", out)
+	}
+}
+
+// TestAppInvokePartialResultSetRejected verifies a partial captured-result set
+// (fewer results than invoked handlers) exits nonzero and never emits a
+// completed JSON array: the opened array is left unterminated.
+func TestAppInvokePartialResultSetRejected(t *testing.T) {
+	deps := invokeDeps(t)
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+		invoked: 3,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("a.one", `{"n":1}`),
+			capturedHandler("b.two", `{"n":2}`),
+		},
+	})
+
+	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "app invoke") {
+		t.Fatalf("err = %v, want an app invoke error", err)
+	}
+	if !strings.Contains(err.Error(), "3 handler(s) but 2 result(s)") {
+		t.Fatalf("err = %v, want the result-count diagnostic", err)
+	}
+	if json.Valid([]byte(out)) {
+		t.Fatalf("stdout = %q, want incomplete JSON on a failed partial stream", out)
+	}
+}
+
+// TestAppInvokeEmptyCapturedResultRejected verifies HasResult=true with nil or
+// empty raw bytes is not interpreted as a captured null: the command exits
+// nonzero with empty stdout, while the literal null member stays valid
+// (TestAppInvokeMultipleMatchesOrderedArray).
+func TestAppInvokeEmptyCapturedResultRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"nil raw", nil},
+		{"empty raw", json.RawMessage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := invokeDeps(t)
+			startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+				invoked: 1,
+				results: []runner.ManualHandlerResult{
+					{Handler: "a.one", Result: runtime.ExecutionResult{HasResult: true, Result: tc.raw}},
+				},
+			})
+
+			out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+			if err == nil || !strings.Contains(err.Error(), "app invoke") {
+				t.Fatalf("err = %v, want an app invoke error", err)
+			}
+			if out != "" {
+				t.Fatalf("stdout = %q, want empty (an empty capture is never null)", out)
+			}
+		})
+	}
+}
+
+// TestAppInvokeRejectsUnvalidatedMismatchedResponse pins the CLI's local
+// guard: even a worker stream that bypasses the socket server's own validation —
+// a begin count with fewer result frames — exits nonzero and never emits a
+// completed JSON array.
+func TestAppInvokeRejectsUnvalidatedMismatchedResponse(t *testing.T) {
+	deps := invokeDeps(t)
+	ln, err := net.Listen("unix", deps.SocketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		if _, readErr := bufio.NewReader(conn).ReadBytes('\n'); readErr != nil {
+			return
+		}
+		// Deliberately inconsistent: 2 handlers reported, 1 result then end.
+		_, _ = io.WriteString(conn,
+			`{"type":"begin","invoked":2}`+"\n"+
+				`{"type":"result","index":0,"handler":"a.one","result":{"n":1}}`+"\n"+
+				`{"type":"end"}`+"\n")
+	}()
+
+	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "app invoke") {
+		t.Fatalf("err = %v, want an app invoke error", err)
+	}
+	if json.Valid([]byte(out)) && out != "" {
+		t.Fatalf("stdout = %q, want incomplete/empty output, never a completed JSON array", out)
+	}
+}
+
+// serveRawInvokeResponse accepts one invoke request and writes raw as the whole
+// response stream, then closes. It lets CLI tests model a transport that dies
+// before the terminal end frame.
+func serveRawInvokeResponse(t *testing.T, path, raw string) {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		if _, readErr := bufio.NewReader(conn).ReadBytes('\n'); readErr != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, raw)
+	}()
+}
+
+// TestAppInvokeTruncatedSingleResultLeavesEmptyStdout verifies the single-result
+// atomicity strategy: the one bounded result is buffered until the end frame, so
+// a transport failure leaves stdout empty and the command nonzero.
+func TestAppInvokeTruncatedSingleResultLeavesEmptyStdout(t *testing.T) {
+	deps := invokeDeps(t)
+	serveRawInvokeResponse(t, deps.SocketPath,
+		`{"type":"begin","invoked":1}`+"\n"+
+			`{"type":"result","index":0,"handler":"a.one","result":{"n":1}}`+"\n")
+
+	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "app invoke") {
+		t.Fatalf("err = %v, want an app invoke error", err)
+	}
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty (a single result is not written before end)", out)
+	}
+}
+
+// TestAppInvokeTruncatedMultiResultLeavesIncompleteJSON verifies the multi-result
+// strategy: results stream into an array, but the closing bracket is withheld
+// until the end frame, so a transport failure can only leave invalid JSON.
+func TestAppInvokeTruncatedMultiResultLeavesIncompleteJSON(t *testing.T) {
+	deps := invokeDeps(t)
+	serveRawInvokeResponse(t, deps.SocketPath,
+		`{"type":"begin","invoked":2}`+"\n"+
+			`{"type":"result","index":0,"handler":"a.one","result":{"n":1}}`+"\n"+
+			`{"type":"result","index":1,"handler":"b.two","result":{"n":2}}`+"\n")
+
+	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "app invoke") {
+		t.Fatalf("err = %v, want an app invoke error", err)
+	}
+	if json.Valid([]byte(out)) {
+		t.Fatalf("stdout = %q, want incomplete JSON after a truncated stream", out)
+	}
+	if !strings.Contains(out, `"a.one"`) || !strings.Contains(out, `"b.two"`) {
+		t.Fatalf("stdout = %q, want the streamed entries preserved before failure", out)
+	}
+}
+
+// TestAppInvokeAggregateBeyondOldLimit drives the real worker socket and real CLI
+// writer with nine individually valid ~1 MiB results. The aggregate output
+// exceeds the former 8 MiB ceiling and must still be one complete ordered JSON
+// array.
+func TestAppInvokeAggregateBeyondOldLimit(t *testing.T) {
+	deps := invokeDeps(t)
+	const count = 9
+	payload := `"` + strings.Repeat("x", (1<<20)-2) + `"`
+	results := make([]runner.ManualHandlerResult, count)
+	for i := range results {
+		results[i] = capturedHandler(fmt.Sprintf("handler.h%d", i), payload)
+	}
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+		invoked: count,
+		results: results,
+	})
+
+	out, stderr, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
+	if err != nil {
+		t.Fatalf("app invoke: %v (stderr %q)", err, stderr)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
+	}
+	if len(out) <= 8<<20 {
+		t.Fatalf("stdout = %d bytes, want the aggregate to exceed the former 8 MiB ceiling", len(out))
+	}
+	var decoded []struct {
+		Handler string          `json:"handler"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("stdout is not a complete JSON array: %v", err)
+	}
+	if len(decoded) != count {
+		t.Fatalf("decoded results = %d, want %d", len(decoded), count)
+	}
+	for i := range decoded {
+		if decoded[i].Handler != fmt.Sprintf("handler.h%d", i) {
+			t.Fatalf("decoded[%d].Handler = %q, want declaration order", i, decoded[i].Handler)
+		}
+		if string(decoded[i].Result) != payload {
+			t.Fatalf("decoded[%d] payload changed", i)
+		}
+	}
+}
+
+// TestAppInvokeStdinMarker verifies `NAME -` explicitly selects stdin, the
+// payload is forwarded to the worker, and the captured result reaches stdout.
 func TestAppInvokeStdinMarker(t *testing.T) {
 	deps := invokeDeps(t)
-	inv := &fakeInvoker{invoked: 1}
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"via":"stdin"}`),
+		},
+	}
 	startTestSocketWithInvoker(t, deps.SocketPath, inv)
 
-	out, _, err := runCLIWithDeps(t, deps, `{"event_name":"INSERT"}`, "app", "invoke", "fn", "-")
+	out, stderr, err := runCLIWithDeps(t, deps, `{"event_name":"INSERT"}`, "app", "invoke", "fn", "-")
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q", out)
+	if out != "{\"via\":\"stdin\"}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
 	}
 	if _, _, event := inv.snapshot(); event["event_name"] != "INSERT" {
 		t.Fatalf("invoker event = %#v", event)
@@ -155,10 +447,16 @@ func TestAppInvokeStdinMarker(t *testing.T) {
 }
 
 // TestAppInvokeStdinMultiline verifies a pretty-printed, multiline JSON object
-// on stdin is read whole and decoded by the worker's invoker.
+// on stdin is read whole, decoded by the worker's invoker, and answered with
+// the captured result on stdout.
 func TestAppInvokeStdinMultiline(t *testing.T) {
 	deps := invokeDeps(t)
-	inv := &fakeInvoker{invoked: 1}
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"nested":{"id":9}}`),
+		},
+	}
 	startTestSocketWithInvoker(t, deps.SocketPath, inv)
 
 	stdin := "{\n  \"event_name\": \"INSERT\",\n  \"nested\": {\"id\": 9}\n}\n"
@@ -166,8 +464,8 @@ func TestAppInvokeStdinMultiline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q", out)
+	if out != "{\"nested\":{\"id\":9}}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
 	}
 	_, _, event := inv.snapshot()
 	if event["event_name"] != "INSERT" {
@@ -200,7 +498,12 @@ func TestAppInvokeInvalidStdinJSON(t *testing.T) {
 // only `-` selects stdin.
 func TestAppInvokeInlineIgnoresNonemptyStdin(t *testing.T) {
 	deps := invokeDeps(t)
-	inv := &fakeInvoker{invoked: 1}
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"from":"argument"}`),
+		},
+	}
 	startTestSocketWithInvoker(t, deps.SocketPath, inv)
 
 	out, _, err := runCLIWithDeps(t, deps, `{"from":"stdin"}`,
@@ -208,8 +511,8 @@ func TestAppInvokeInlineIgnoresNonemptyStdin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q", out)
+	if out != "{\"from\":\"argument\"}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
 	}
 	calls, name, event := inv.snapshot()
 	if calls != 1 || name != "fn" {
@@ -241,15 +544,20 @@ func TestResolveInvokeEventInlineDoesNotReadStdin(t *testing.T) {
 // a competing source: the positional event is used.
 func TestAppInvokeInlineWithBlankStdin(t *testing.T) {
 	deps := invokeDeps(t)
-	inv := &fakeInvoker{invoked: 1}
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"from":"argument"}`),
+		},
+	}
 	startTestSocketWithInvoker(t, deps.SocketPath, inv)
 
 	out, _, err := runCLIWithDeps(t, deps, "  \n", "app", "invoke", "fn", `{"from":"argument"}`)
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q", out)
+	if out != "{\"from\":\"argument\"}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
 	}
 	if _, _, event := inv.snapshot(); event["from"] != "argument" {
 		t.Fatalf("invoker event = %#v, want the positional payload", event)
@@ -607,6 +915,7 @@ func TestAppInvokeHelp(t *testing.T) {
 		"stdin is never read implicitly",
 		"Requires a running worker",
 		"bypass retries and the dead-letter queue",
+		"result JSON is written to stdout",
 	} {
 		if !strings.Contains(flat, want) {
 			t.Fatalf("help missing %q:\n%s", want, out)
@@ -636,29 +945,39 @@ func TestAppHelpListsInvoke(t *testing.T) {
 // the socket.
 func TestAppInvokeDoesNotTouchStateDB(t *testing.T) {
 	deps := invokeDeps(t)
-	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{invoked: 1})
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"ok":true}`),
+		},
+	})
 
 	out, _, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
 	if err != nil {
 		t.Fatalf("err = %v, want nil (invoke must not open the state DB)", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q", out)
+	if out != "{\"ok\":true}\n" {
+		t.Fatalf("stdout = %q, want the raw captured result JSON", out)
 	}
 }
 
 // TestAppInvokeNoLogOnWriter verifies the command writer carries only the
-// concise result line: no internal details or log output.
+// captured result JSON: no internal details or log output.
 func TestAppInvokeNoLogOnWriter(t *testing.T) {
 	deps := invokeDeps(t)
-	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{invoked: 1})
+	startTestSocketWithInvoker(t, deps.SocketPath, &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{
+			capturedHandler("index.run", `{"status":"ok"}`),
+		},
+	})
 
 	out, stderr, err := runCLIWithDeps(t, deps, "", "app", "invoke", "fn", `{}`)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
-	if out != "Invoked 1 handler\n" {
-		t.Fatalf("stdout = %q, want exactly the success line", out)
+	if out != "{\"status\":\"ok\"}\n" {
+		t.Fatalf("stdout = %q, want exactly the result JSON", out)
 	}
 	if stderr != "" {
 		t.Fatalf("stderr = %q, want empty", stderr)
@@ -669,17 +988,27 @@ func TestAppInvokeNoLogOnWriter(t *testing.T) {
 // CLI test fake matches the worker's seam, so the socket wiring stays honest.
 var _ worker.AppInvoker = (*fakeInvoker)(nil)
 
-// cliTestExecutor is a minimal runner.Executor for the full-stack CLI test.
+// cliTestExecutor is a minimal runner.Executor for the full-stack CLI test. It
+// conforms to the capture contract: when capture is requested it returns raw
+// result JSON echoing the handler, otherwise it omits the result member.
 type cliTestExecutor struct {
 	mu       sync.Mutex
 	handlers []string
+	captures []bool
 }
 
-func (e *cliTestExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string) error {
+func (e *cliTestExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.handlers = append(e.handlers, handler)
-	return nil
+	e.captures = append(e.captures, captureResult)
+	if !captureResult {
+		return runtime.ExecutionResult{}, nil
+	}
+	return runtime.ExecutionResult{
+		Result:    json.RawMessage(`{"handler":"` + handler + `"}`),
+		HasResult: true,
+	}, nil
 }
 
 func (e *cliTestExecutor) got() []string {
@@ -688,11 +1017,18 @@ func (e *cliTestExecutor) got() []string {
 	return append([]string(nil), e.handlers...)
 }
 
+func (e *cliTestExecutor) gotCaptures() []bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]bool(nil), e.captures...)
+}
+
 // TestAppInvokeFullStack drives the real runner through the real worker socket
 // via the CLI command, proving the whole stack end to end without Docker: a
-// matching inline event invokes the rule's handler and prints the count, a
-// matching event supplied on stdin via `-` invokes it again, a non-matching
-// event prints "No matching handlers", and an unknown app surfaces the
+// singly matching event prints the handler's raw captured JSON (and proves the
+// manual path requested capture), a doubly matching event prints the ordered
+// {"handler","result"} array, stdin works identically, a non-matching event
+// reports on stderr with an empty stdout, and an unknown app surfaces the
 // worker's error.
 func TestAppInvokeFullStack(t *testing.T) {
 	deps := invokeDeps(t)
@@ -700,6 +1036,9 @@ func TestAppInvokeFullStack(t *testing.T) {
 	tmpl, err := app.ParseTemplate([]byte(`runtime: nodejs24.x
 events:
   - handler: events.created.handler
+    pattern:
+      event_name: [INSERT]
+  - handler: events.audit.handler
     pattern:
       event_name: [INSERT]
 `))
@@ -714,16 +1053,26 @@ events:
 	run := runner.New([]*runner.PreparedApp{prepared}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	startTestSocketWithInvoker(t, deps.SocketPath, run)
 
-	out, _, err := runCLIWithDeps(t, deps, "",
+	out, stderr, err := runCLIWithDeps(t, deps, "",
 		"app", "invoke", "user-events", `{"event_name":"INSERT"}`)
 	if err != nil {
 		t.Fatalf("matching inline invoke: %v", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q, want %q", out, "Invoked 1 handler")
+	want := `[{"handler":"events.created.handler","result":{"handler":"events.created.handler"}},{"handler":"events.audit.handler","result":{"handler":"events.audit.handler"}}]` + "\n"
+	if out != want {
+		t.Fatalf("stdout = %q, want the ordered result array %q", out, want)
 	}
-	if got := exec.got(); len(got) != 1 || got[0] != "events.created.handler" {
-		t.Fatalf("executed handlers = %v", got)
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
+	}
+	if got := exec.got(); len(got) != 2 ||
+		got[0] != "events.created.handler" || got[1] != "events.audit.handler" {
+		t.Fatalf("executed handlers = %v, want declaration order", got)
+	}
+	for i, captured := range exec.gotCaptures() {
+		if !captured {
+			t.Fatalf("handler %d ran without result capture; manual invocations must capture", i)
+		}
 	}
 
 	// The explicit stdin form must reach the same runner through the socket.
@@ -732,20 +1081,23 @@ events:
 	if err != nil {
 		t.Fatalf("stdin matching invoke: %v", err)
 	}
-	if strings.TrimSpace(out) != "Invoked 1 handler" {
-		t.Fatalf("stdout = %q, want %q", out, "Invoked 1 handler")
+	if out != want {
+		t.Fatalf("stdout = %q, want the same ordered result array", out)
 	}
-	if got := exec.got(); len(got) != 2 || got[1] != "events.created.handler" {
-		t.Fatalf("executed handlers = %v, want the handler to run again via stdin", got)
+	if got := exec.got(); len(got) != 4 {
+		t.Fatalf("executed handlers = %v, want the handlers to run again via stdin", got)
 	}
 
-	out, _, err = runCLIWithDeps(t, deps, "",
+	out, stderr, err = runCLIWithDeps(t, deps, "",
 		"app", "invoke", "user-events", `{"event_name":"MODIFY"}`)
 	if err != nil {
 		t.Fatalf("non-matching invoke: %v", err)
 	}
-	if strings.TrimSpace(out) != "No matching handlers" {
-		t.Fatalf("stdout = %q, want no-match line", out)
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty for no match", out)
+	}
+	if stderr != "No matching handlers\n" {
+		t.Fatalf("stderr = %q, want the no-match line", stderr)
 	}
 
 	_, _, err = runCLIWithDeps(t, deps, "", "app", "invoke", "ghost", `{}`)

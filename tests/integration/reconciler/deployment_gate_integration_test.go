@@ -84,8 +84,8 @@ func (b *advancingBuilder) PrepareWithFingerprintAndSelection(
 	return &runtime.Prepared{Name: fn.Name, Image: b.image}, nil
 }
 
-func (b *advancingBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *advancingBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // RefreshRuntimeImageSelections and PublishPrepared complete the

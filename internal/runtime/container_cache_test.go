@@ -45,7 +45,7 @@ type fakeContainer struct {
 	discardAttempts int
 }
 
-func (f *fakeContainer) Invoke(_ context.Context, _ string, _ []byte, _ map[string]string) error {
+func (f *fakeContainer) Invoke(_ context.Context, _ string, _ []byte, _ map[string]string, captureResult bool) (ExecutionResult, error) {
 	f.mu.Lock()
 	f.invocations++
 	f.mu.Unlock()
@@ -61,7 +61,7 @@ func (f *fakeContainer) Invoke(_ context.Context, _ string, _ []byte, _ map[stri
 	if f.selfDiscardReason != "" {
 		f.discard(f.selfDiscardReason)
 	}
-	return f.err
+	return ExecutionResult{}, f.err
 }
 
 func (f *fakeContainer) discard(reason string) bool {
@@ -217,7 +217,8 @@ func newTestCache() (*containerCache, *fakeFactory) {
 // runInvoke drives one invoke through the cache at max and returns its error.
 func runInvoke(t *testing.T, cc *containerCache, ff *fakeFactory, fnName, image string, max int, handler string) error {
 	t.Helper()
-	return cc.execute(context.Background(), fnName, image, max, ff.start(), handler, []byte(`{}`), nil)
+	_, err := cc.execute(context.Background(), fnName, image, max, ff.start(), handler, []byte(`{}`), nil, false)
+	return err
 }
 
 // newBlockingContainer returns a fakeContainer whose Invoke blocks until its
@@ -276,7 +277,7 @@ func TestContainerPoolConcurrentDistinctContainers(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil)
+			_, _ = cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil, false)
 		}()
 	}
 	// Wait for both lazy creations, then for both invocations to enter.
@@ -310,13 +311,15 @@ func TestContainerPoolBlocksAtCapacity(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-c1.entered // first is in flight, holding the sole slot
 
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 	select {
 	case err := <-secondDone:
@@ -351,14 +354,14 @@ func TestContainerPoolAcquireCanceled(t *testing.T) {
 
 	firstDone := make(chan struct{})
 	go func() {
-		_ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, _ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 		close(firstDone)
 	}()
 	<-c1.entered
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+	_, err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiter error = %v, want context.DeadlineExceeded", err)
 	}
@@ -413,11 +416,11 @@ func TestContainerPoolPanicInStartRollsBackReservation(t *testing.T) {
 				t.Fatal("expected the factory panic to propagate")
 			}
 		}()
-		_ = cc.execute(context.Background(), "fn-a", "img-1", 1, start, "h", []byte(`{}`), nil)
+		_, _ = cc.execute(context.Background(), "fn-a", "img-1", 1, start, "h", []byte(`{}`), nil, false)
 	}()
 
 	// The reservation must have rolled back: a fresh acquire starts.
-	if err := cc.execute(context.Background(), "fn-a", "img-1", 1, start, "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", "img-1", 1, start, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute after factory panic: %v", err)
 	}
 	if ff.count() != 1 {
@@ -465,7 +468,8 @@ func TestContainerPoolImageChangeRetiresBusy(t *testing.T) {
 
 	v1Done := make(chan error, 1)
 	go func() {
-		v1Done <- cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil, false)
+		v1Done <- err
 	}()
 	<-c1.entered
 
@@ -519,7 +523,8 @@ func TestContainerPoolImageTransitionRetiresIdleAndBusy(t *testing.T) {
 	}
 	busyDone := make(chan error, 1)
 	go func() {
-		busyDone <- cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil, false)
+		busyDone <- err
 	}()
 	<-busy1.entered
 
@@ -736,7 +741,8 @@ func TestContainerPoolInvalidationWhileInFlightDefers(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		errCh <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		errCh <- err
 	}()
 	<-c1.entered
 
@@ -780,7 +786,7 @@ func TestContainerPoolPanicDiscardsAndFreesCapacity(t *testing.T) {
 				t.Fatal("expected the invocation panic to propagate")
 			}
 		}()
-		_ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, _ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 	}()
 	if got := panicking.reasons(); len(got) != 1 || got[0] != "protocol_error" {
 		t.Fatalf("panicking container discards = %v, want [protocol_error]", got)
@@ -834,14 +840,16 @@ func TestContainerPoolCloseWakesWaitersAndDiscardsAll(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	busyDone := make(chan error, 1)
 	go func() {
-		busyDone <- cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		busyDone <- err
 	}()
 	<-busy.entered
 
 	// fn-b: a waiter blocked at capacity.
 	waiterDone := make(chan error, 1)
 	go func() {
-		waiterDone <- cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		waiterDone <- err
 	}()
 
 	cc.close()
@@ -949,7 +957,8 @@ func TestContainerPoolCloseDiscardsTransient(t *testing.T) {
 	ff.build = func() *fakeContainer { return transient }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-transient.entered
 

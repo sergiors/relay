@@ -27,7 +27,7 @@ type concurrencyTrackingExecutor struct {
 	calls    int
 }
 
-func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.running++
 	if f.running > f.peak {
@@ -43,7 +43,7 @@ func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Pr
 	f.mu.Lock()
 	f.running--
 	f.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (f *concurrencyTrackingExecutor) peakConcurrency() int {

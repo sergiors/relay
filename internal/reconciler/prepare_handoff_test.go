@@ -140,8 +140,8 @@ func (s *selectionOnlyBuilder) PrepareWithFingerprintAndSelection(
 	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name}, nil
 }
 
-func (s *selectionOnlyBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (s *selectionOnlyBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // TestReconcileFallsBackToPlainPrepareForIncompleteSelectionBuilder pins the

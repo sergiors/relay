@@ -15,12 +15,36 @@ import (
 	"relay/internal/stream"
 )
 
+// ManualHandlerResult is one successful matching handler's captured outcome
+// from a manual invocation. Result carries the raw JSON result member and is
+// meaningful only when Result.HasResult is true (the manual path always requests
+// capture, so every successful handler carries one).
+type ManualHandlerResult struct {
+	Handler string
+	Result  runtime.ExecutionResult
+}
+
+// ValidCapturedResult reports whether result is explicit, syntactically valid
+// JSON. An explicit JSON null is valid; absent (empty) bytes are not, because a
+// captured result must be encodable as the response's result member.
+func ValidCapturedResult(result json.RawMessage) bool {
+	return len(result) > 0 && json.Valid(result)
+}
+
 // InvokeApp executes every event rule of the named app whose pattern
 // matches event, in declaration order, and returns the number of handlers
-// invoked together with a concise error describing any failures. It is the
-// synchronous manual-invocation primitive behind `relay app invoke`,
-// driven by the worker over its query socket against the LIVE runner/runtime
-// pool.
+// invoked, each successful handler's captured result in the same order, and a
+// concise error describing any failures. It is the synchronous
+// manual-invocation primitive behind `relay app invoke`, driven by the worker
+// over its query socket against the LIVE runner/runtime pool.
+//
+// Manual invocations request result capture: their handler results are the
+// command's output, unlike broker-backed event/schedule executions which run
+// uncaptured. A no-match invocation returns (0, nil, nil). A successful
+// execution that lacks the requested captured result is a failure: the handler
+// may already have run, so it is reported as such instead of as a success.
+// Because a failure is reported through the error, the caller must ignore
+// partial results on error.
 //
 // It deliberately reuses the event execution path: the current registry
 // snapshot, the worker-global + per-app concurrency slots, the rule
@@ -49,8 +73,51 @@ import (
 // match validation, so an invalid app, an unavailable app, or a
 // no-match invocation is still traced (with its error recorded) without changing
 // any return semantics.
+//
+// InvokeApp is the collecting convenience form. InvokeAppStream is the
+// production path: it emits each successful captured result as it completes so
+// a caller can bound memory per result instead of retaining the whole set.
 func (r *Runner) InvokeApp(
 	ctx context.Context, name string, event map[string]any,
+) (count int, results []ManualHandlerResult, err error) {
+	count, err = r.InvokeAppStream(ctx, name, event, nil, func(result ManualHandlerResult) error {
+		results = append(results, result)
+		return nil
+	})
+	if err != nil {
+		return count, nil, err
+	}
+	return count, results, nil
+}
+
+// InvokeAppStream executes every event rule of the named app whose pattern
+// matches event, in declaration order, streaming each successful handler's
+// captured result to onResult as it completes.
+//
+// onBegin, when non-nil, receives the number of matching rules before any
+// handler runs. It lets a transport write its begin frame and correlate the
+// stream without knowing future results. An onBegin error aborts before any
+// handler executes.
+//
+// onResult is called once per successful handler in declaration order. It may
+// be nil. An onResult error aborts immediately and is returned as-is: callers
+// use it to stop work when the consumer (for example, a control-socket peer)
+// can no longer receive results. Handler failures do NOT abort the invocation:
+// every matching handler is still attempted, and the first failure is returned
+// after the loop. A caller must therefore treat a non-nil error as a failed
+// invocation and must not present already-streamed results as a success.
+//
+// A no-match invocation calls onBegin(0) and returns (0, nil). Manual
+// invocations request result capture; a successful execution that lacks a
+// valid captured result is a failure, so it is never streamed as a success.
+//
+// The return value is the number of handlers whose execution was attempted
+// (not including pre-claim slot/warm-budget refusals). It is only a success
+// count when err is nil.
+func (r *Runner) InvokeAppStream(
+	ctx context.Context, name string, event map[string]any,
+	onBegin func(invoked int) error,
+	onResult func(ManualHandlerResult) error,
 ) (count int, err error) {
 	// A worker-side root operation span around the whole manual invocation, so
 	// an operator `relay app invoke` is traced on the worker without the
@@ -78,6 +145,11 @@ func (r *Runner) InvokeApp(
 	// rule is a successful no-op.
 	rules := eventmatch.MatchingEventRules(pf.fn.Template.Events, event)
 	if len(rules) == 0 {
+		if onBegin != nil {
+			if err := onBegin(0); err != nil {
+				return 0, err
+			}
+		}
 		return 0, nil
 	}
 
@@ -89,6 +161,12 @@ func (r *Runner) InvokeApp(
 		return 0, fmt.Errorf("app %q: marshal event: %w", name, err)
 	}
 	eventID, eventName := eventFields(event)
+
+	if onBegin != nil {
+		if err := onBegin(len(rules)); err != nil {
+			return 0, err
+		}
+	}
 
 	var firstErr error
 	for _, rule := range rules {
@@ -127,11 +205,14 @@ func (r *Runner) InvokeApp(
 				"handler", rule.Handler,
 			)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("app %q handler %q: warm-container budget saturated", name, rule.Handler)
+				firstErr = fmt.Errorf(
+					"app %q handler %q: warm-container budget saturated", name, rule.Handler,
+				)
 			}
 			continue
 		}
 
+		var captured runtime.ExecutionResult
 		err := func() error {
 			defer releaseSlots()
 			defer runtime.WarmPermitFrom(warmCtx).Release()
@@ -176,9 +257,11 @@ func (r *Runner) InvokeApp(
 					Image:     toImage(pf),
 				},
 				HandlerContext: newHandlerContext(
-					stateFreeRequestID(), name, rule.Handler, "", 1, retry.MaxAttempts(rule.Retries),
+					stateFreeRequestID(), name, rule.Handler, "", 1,
+					retry.MaxAttempts(rule.Retries),
 				),
-				trace: invocationTrace{},
+				CaptureResult: true,
+				trace:         invocationTrace{},
 			})
 			if result.Panicked {
 				r.log.Error("App invoke: handler PANICKED",
@@ -195,7 +278,9 @@ func (r *Runner) InvokeApp(
 					"app", name,
 					"handler", rule.Handler,
 				)
-				return fmt.Errorf("app %q handler %q: warm-container budget saturated", name, rule.Handler)
+				return fmt.Errorf(
+					"app %q handler %q: warm-container budget saturated", name, rule.Handler,
+				)
 			}
 			if result.Err != nil {
 				r.recordHandlerFailure(name, rule.Handler, result.Duration)
@@ -207,7 +292,40 @@ func (r *Runner) InvokeApp(
 				)
 				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, result.Err)
 			}
+			if !result.Result.HasResult {
+				// Capture is requested for every manual handler, so a
+				// successful execution without it cannot produce the command's
+				// output. The handler may already have run: report a failure and
+				// let the remaining matching handlers run like any other failure.
+				r.recordHandlerFailure(name, rule.Handler, result.Duration)
+				r.log.Warn("App invoke: handler returned no captured result",
+					"app", name,
+					"handler", rule.Handler,
+					"duration", result.Duration,
+				)
+				return fmt.Errorf(
+					"app %q handler %q: successful execution returned no captured "+
+						"result; the handler may have executed",
+					name, rule.Handler)
+			}
+			if !ValidCapturedResult(result.Result.Result) {
+				// HasResult=true must carry explicit, valid JSON. Absent or
+				// malformed bytes cannot be emitted as the result member, so
+				// treat them as a failed execution rather than a success whose
+				// output cannot be returned.
+				r.recordHandlerFailure(name, rule.Handler, result.Duration)
+				r.log.Warn("App invoke: handler returned an invalid captured result",
+					"app", name,
+					"handler", rule.Handler,
+					"duration", result.Duration,
+				)
+				return fmt.Errorf(
+					"app %q handler %q: successful execution returned an invalid "+
+						"captured result; the handler may have executed",
+					name, rule.Handler)
+			}
 			r.recordHandlerSuccess(name, rule.Handler, result.Duration)
+			captured = result.Result
 			r.log.Info("App invoke: handler executed",
 				"app", name,
 				"handler", rule.Handler,
@@ -221,6 +339,16 @@ func (r *Runner) InvokeApp(
 		count++
 		if err != nil && firstErr == nil {
 			firstErr = err
+		}
+		if err == nil {
+			if onResult != nil {
+				if callbackErr := onResult(ManualHandlerResult{
+					Handler: rule.Handler,
+					Result:  captured,
+				}); callbackErr != nil {
+					return count, callbackErr
+				}
+			}
 		}
 	}
 
@@ -277,7 +405,10 @@ func (r *Runner) InvokeApp(
 // span is opened BEFORE registry/handler validation, so a removed app or
 // handler is still traced (with its error recorded) without changing any return
 // semantics.
-func (r *Runner) ReplayDLQ(ctx context.Context, fnName, handler string, event []byte, lineage, sourceMessageID string) (err error) {
+func (r *Runner) ReplayDLQ(
+	ctx context.Context, fnName, handler string, event []byte, lineage,
+	sourceMessageID string,
+) (err error) {
 	// The replay operation is a new root worker span; its child function.invoke
 	// (started via InvokeHandler below) inherits this context. It is opened
 	// before validation and records the terminal outcome through the deferred

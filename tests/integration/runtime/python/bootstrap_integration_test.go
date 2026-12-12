@@ -49,6 +49,11 @@ const (
 	bootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	clientAuthContext    = "relay-client-auth-v1:"
 	shutdownAuthContext  = "relay-shutdown-v1:"
+
+	// channelProtocolVersion is the version every handshake and shutdown frame
+	// carries. A peer offering any other integer version is rejected, which the
+	// v1-rejection tests pin explicitly.
+	channelProtocolVersion = 2
 )
 
 // reserveLoopbackPort reserves an ephemeral port bound on ALL interfaces (the
@@ -234,7 +239,7 @@ func (p *pyProc) sendShutdownFrame(t *testing.T, graceMS int64, mac string) erro
 			p.secret, shutdownAuthContext, strconv.FormatInt(graceMS, 10))
 	}
 	frame, err := json.Marshal(map[string]any{
-		"type": "shutdown", "version": 1,
+		"type": "shutdown", "version": channelProtocolVersion,
 		"graceMs": graceMS, "mac": mac,
 	})
 	if err != nil {
@@ -306,7 +311,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 	}
 	relayNonce := hex.EncodeToString(nonceBytes[:])
 	hello, err := json.Marshal(map[string]any{
-		"type": "hello", "version": 1, "nonce": relayNonce,
+		"type": "hello", "version": channelProtocolVersion, "nonce": relayNonce,
 	})
 	if err != nil {
 		t.Fatalf("marshal hello: %v", err)
@@ -327,7 +332,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return fmt.Errorf("malformed auth frame: %w", err)
 	}
-	if auth.Type != "auth" || auth.Version != 1 || len(auth.Nonce) != 64 {
+	if auth.Type != "auth" || auth.Version != channelProtocolVersion || len(auth.Nonce) != 64 {
 		return fmt.Errorf("unexpected auth frame: %q", raw)
 	}
 	want := channelChallengeMAC(secret, bootstrapAuthContext, relayNonce)
@@ -335,7 +340,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 		return fmt.Errorf("auth MAC does not verify (got %q)", auth.MAC)
 	}
 	ready, err := json.Marshal(map[string]any{
-		"type": "ready", "version": 1,
+		"type": "ready", "version": channelProtocolVersion,
 		"mac": channelChallengeMAC(secret, clientAuthContext, auth.Nonce),
 	})
 	if err != nil {
@@ -464,10 +469,12 @@ func spawnProcessEnv(t *testing.T, dir string, extraEnv []string) *pyProc {
 // invokeResult is one result frame plus the native stdout produced while the
 // invocation ran.
 type invokeResult struct {
-	OK    bool
-	Err   string
-	Out   string
-	Frame string
+	OK        bool
+	Err       string
+	ErrorKind string
+	Result    json.RawMessage
+	Out       string
+	Frame     string
 }
 
 // writeOtelStub writes a minimal stand-in for the OpenTelemetry API the runtime
@@ -587,20 +594,23 @@ func startUnauthenticatedPython(t *testing.T, dir string) *pyProc {
 }
 
 type reqFrame struct {
-	Type    string            `json:"type"`
-	ID      string            `json:"id"`
-	Handler string            `json:"handler"`
-	Event   json.RawMessage   `json:"event"`
-	Env     map[string]string `json:"env"`
-	Trace   map[string]string `json:"trace,omitempty"`
-	Context map[string]any    `json:"context,omitempty"`
+	Type          string            `json:"type"`
+	ID            string            `json:"id"`
+	Handler       string            `json:"handler"`
+	Event         json.RawMessage   `json:"event"`
+	Env           map[string]string `json:"env"`
+	Trace         map[string]string `json:"trace,omitempty"`
+	Context       map[string]any    `json:"context,omitempty"`
+	CaptureResult bool              `json:"captureResult"`
 }
 
 type respFrame struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	OK        bool            `json:"ok"`
+	Error     string          `json:"error"`
+	ErrorKind string          `json:"errorKind"`
+	Result    json.RawMessage `json:"result"`
 }
 
 // defaultHandlerContext returns a complete per-request context frame in the
@@ -633,6 +643,23 @@ func (p *pyProc) invokeTrace(t *testing.T, handler string, event string, env, tr
 
 func (p *pyProc) invokeFrame(t *testing.T, handler string, event string, env, trace map[string]string, ctxFrame map[string]any) invokeResult {
 	t.Helper()
+	return p.invokeFrameCapture(t, handler, event, env, trace, ctxFrame, false)
+}
+
+// invokeCaptured is invoke with result capture requested: the bootstrap must
+// carry the handler's raw return value in the result member.
+func (p *pyProc) invokeCaptured(t *testing.T, handler string, event string) invokeResult {
+	t.Helper()
+	return p.invokeFrameCapture(
+		t, handler, event, nil, nil, defaultHandlerContext(handler), true,
+	)
+}
+
+func (p *pyProc) invokeFrameCapture(
+	t *testing.T, handler string, event string, env, trace map[string]string,
+	ctxFrame map[string]any, captureResult bool,
+) invokeResult {
+	t.Helper()
 	if p.conn == nil {
 		t.Fatalf("invoke on a process without a channel")
 	}
@@ -641,6 +668,7 @@ func (p *pyProc) invokeFrame(t *testing.T, handler string, event string, env, tr
 	frame, err := json.Marshal(reqFrame{
 		Type: "invoke", ID: id, Handler: handler,
 		Event: json.RawMessage(event), Env: env, Trace: trace, Context: ctxFrame,
+		CaptureResult: captureResult,
 	})
 	if err != nil {
 		t.Fatalf("build request frame: %v", err)
@@ -673,6 +701,67 @@ func (p *pyProc) invokeFrame(t *testing.T, handler string, event string, env, tr
 	}
 	res.OK = resp.OK
 	res.Err = resp.Error
+	res.ErrorKind = resp.ErrorKind
+	res.Result = resp.Result
+	return res
+}
+
+// writeInvoke frames one invocation with an EXPLICIT request id — the
+// harness's generated ids (t0, t1, ...) are far too short to exercise the
+// response-cap bound on the echoed id — and writes it on the authenticated
+// channel under a 10s deadline.
+func (p *pyProc) writeInvoke(t *testing.T, id, handler, event string, captureResult bool) {
+	t.Helper()
+	if p.conn == nil {
+		t.Fatalf("invoke on a process without a channel")
+	}
+	frame, err := json.Marshal(reqFrame{
+		Type: "invoke", ID: id, Handler: handler,
+		Event: json.RawMessage(event), Context: defaultHandlerContext(handler),
+		CaptureResult: captureResult,
+	})
+	if err != nil {
+		t.Fatalf("build request frame: %v", err)
+	}
+	if err := p.conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set invoke deadline: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, frame); err != nil {
+		t.Fatalf("write invoke frame: %v", err)
+	}
+}
+
+// invokeWithID is invokeFrameCapture driven by an explicit request id, so a
+// test can pin the response-cap bound on the echoed id. The frame contract
+// (type, echoed id) is validated exactly as on the generated ids, and an
+// unparseable or oversized result frame fails the test loudly.
+func (p *pyProc) invokeWithID(t *testing.T, id, handler, event string, captureResult bool) invokeResult {
+	t.Helper()
+	off := p.stdoutLen()
+	p.writeInvoke(t, id, handler, event, captureResult)
+	raw, err := channelReadFrame(p.conn, channelResultCap)
+	if err != nil {
+		return invokeResult{Err: "read result frame: " + err.Error()}
+	}
+	if err := p.conn.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear invoke deadline: %v", err)
+	}
+	p.awaitStdoutQuiet()
+	res := invokeResult{Frame: string(raw), Out: p.stdoutSince(off)}
+	var resp respFrame
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("result frame is not parseable JSON (%d bytes): %v", len(raw), err)
+	}
+	if resp.Type != "result" {
+		t.Errorf("result type = %q, want %q", resp.Type, "result")
+	}
+	if resp.ID != id {
+		t.Errorf("result id length = %d, want the echoed request id length %d", len(resp.ID), len(id))
+	}
+	res.OK = resp.OK
+	res.Err = resp.Error
+	res.ErrorKind = resp.ErrorKind
+	res.Result = resp.Result
 	return res
 }
 
@@ -1421,6 +1510,32 @@ func TestPythonRuntimeHelloVersionBooleanRejected(t *testing.T) {
 	}
 }
 
+// TestPythonRuntimeHelloVersionLegacyRejected pins the version negotiation: a
+// well-formed hello carrying the legacy integer version 1 is rejected before
+// authentication, the listener survives, and a current-version peer connects.
+func TestPythonRuntimeHelloVersionLegacyRejected(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	writeHandler(t, dir, "handler", "def f(event, context):\n    pass\n")
+	p := startUnauthenticatedPython(t, dir)
+
+	conn := p.dialChannel(t, 5*time.Second)
+	raw := fmt.Sprintf(`{"type":"hello","version":1,"nonce":%q}`, strings.Repeat("a", 64))
+	if err := channelWriteFrame(conn, []byte(raw)); err != nil {
+		t.Fatalf("write legacy-version hello: %v", err)
+	}
+	expectFrameReadFails(t, conn, 5*time.Second)
+	_ = conn.Close()
+
+	conn2 := p.reconnect(t)
+	defer conn2.Close()
+	p.conn = conn2
+	r := p.invoke(t, "handler.f", `{}`, nil)
+	if !r.OK {
+		t.Fatalf("invoke after the rejected legacy hello failed: %s", r.Err)
+	}
+}
+
 // TestPythonRuntimeReadyVersionBooleanRejected pins the same strict typing on
 // Relay's ready frame: version:true fails authentication, the peer is closed,
 // and the listener survives for the correct ready.
@@ -1435,7 +1550,7 @@ func TestPythonRuntimeReadyVersionBooleanRejected(t *testing.T) {
 		t.Fatalf("set deadline: %v", err)
 	}
 	nonce := strings.Repeat("b", 64)
-	hello, _ := json.Marshal(map[string]any{"type": "hello", "version": 1, "nonce": nonce})
+	hello, _ := json.Marshal(map[string]any{"type": "hello", "version": channelProtocolVersion, "nonce": nonce})
 	if err := channelWriteFrame(conn, hello); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
@@ -1711,6 +1826,345 @@ def mark(event, context):
 	expectFrameReadFails(t, p.conn, 5*time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("a malformed frame must not run a handler")
+	}
+	_ = p.closeChannel()
+	_ = p.waitExit(t, 10*time.Second)
+}
+
+// TestPythonRuntimeMissingCaptureResultIsRejectedBeforeHandler pins the
+// required field: an invocation frame without the explicit boolean
+// captureResult is a protocol violation — the channel closes and the handler
+// never runs.
+func TestPythonRuntimeMissingCaptureResultIsRejectedBeforeHandler(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "RAN")
+	writeHandler(t, dir, "handler", fmt.Sprintf(`
+def mark(event, context):
+    with open(%q, "w") as fh:
+        fh.write("ran")
+`, marker))
+	p := startPython(t, dir)
+
+	req, err := json.Marshal(map[string]any{
+		"type": "invoke", "id": "missing-capture", "handler": "handler.mark",
+		"event": map[string]any{}, "env": nil,
+		"context": defaultHandlerContext("handler.mark"),
+	})
+	if err != nil {
+		t.Fatalf("marshal invocation without captureResult: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, req); err != nil {
+		t.Fatalf("write invocation without captureResult: %v", err)
+	}
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("handler ran before missing captureResult was rejected")
+	}
+	_ = p.closeChannel()
+	_ = p.waitExit(t, 10*time.Second)
+}
+
+// TestPythonRuntimeCapturedResultMatrixAndPreservesWireValues pins the
+// capture contract end to end: an exact-1 MiB success frame carries the value
+// byte-for-byte, unicode arrives as raw UTF-8 on the wire (the capture
+// encoder uses ensure_ascii=False, so nothing is \u-escaped), negative zero
+// keeps its sign, and unsupported or oversized values fail that invocation with
+// the bounded result_capture discriminator without killing the channel.
+func TestPythonRuntimeCapturedResultMatrixAndPreservesWireValues(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	writeHandler(t, dir, "handler", `
+def value(event, context):
+    mode = event.get("mode")
+    if mode == "unsupported":
+        return object()
+    if mode == "oversized":
+        return "x" * (1024 * 1024)
+    if mode == "negative_zero":
+        return -0.0
+    return event.get("value")
+`)
+	p := startPython(t, dir)
+
+	// The compact success frame for the FIRST captured invoke (id t0) must fit
+	// exactly at the response cap: head + value + tail == channelResultCap.
+	const frameHead = `{"type":"result","id":"t0","ok":true,"result":"`
+	const frameTail = `"}`
+	value := strings.Repeat("a", channelResultCap-len(frameHead)-len(frameTail))
+	event, err := json.Marshal(map[string]string{"value": value})
+	if err != nil {
+		t.Fatalf("marshal large event: %v", err)
+	}
+	got := p.invokeCaptured(t, "handler.value", string(event))
+	if !got.OK {
+		t.Fatalf("near-limit captured result failed: %s", got.Err)
+	}
+	if len(got.Frame) != channelResultCap {
+		t.Fatalf("captured frame bytes = %d, want exact limit %d", len(got.Frame), channelResultCap)
+	}
+	var decoded string
+	if err := json.Unmarshal(got.Result, &decoded); err != nil {
+		t.Fatalf("decode captured string: %v", err)
+	}
+	if decoded != value {
+		t.Fatal("captured near-limit string differs from the handler result")
+	}
+
+	accented := p.invokeCaptured(t, "handler.value", `{"value":"héllo🙂"}`)
+	if !accented.OK {
+		t.Fatalf("unicode capture failed: %s", accented.Err)
+	}
+	// Raw wire bytes: the result member carries the UTF-8 characters
+	// themselves, never \u escapes.
+	rawUnicode := string(accented.Result)
+	if !strings.Contains(rawUnicode, "héllo🙂") {
+		t.Fatalf("raw unicode result = %.80q, want the raw UTF-8 characters", rawUnicode)
+	}
+	if strings.Contains(rawUnicode, `\u`) {
+		t.Fatalf("raw unicode result = %.80q, want no \\u escapes (ensure_ascii=False)", rawUnicode)
+	}
+	var gotUnicode string
+	if err := json.Unmarshal(accented.Result, &gotUnicode); err != nil {
+		t.Fatalf("decode unicode capture: %v", err)
+	}
+	if gotUnicode != "héllo🙂" {
+		t.Fatalf("unicode capture = %q, want the handler result verbatim", gotUnicode)
+	}
+
+	negativeZero := p.invokeCaptured(t, "handler.value", `{"mode":"negative_zero"}`)
+	if !negativeZero.OK || string(negativeZero.Result) != "-0.0" {
+		t.Fatalf("captured negative zero = %s (ok=%t), want -0.0", negativeZero.Result, negativeZero.OK)
+	}
+
+	unsupported := p.invokeCaptured(t, "handler.value", `{"mode":"unsupported"}`)
+	if unsupported.OK || unsupported.ErrorKind != "result_capture" ||
+		unsupported.Err != "unsupported captured result" {
+		t.Fatalf("unsupported capture = %+v, want safe result_capture diagnostic", unsupported)
+	}
+
+	oversized := p.invokeCaptured(t, "handler.value", `{"mode":"oversized"}`)
+	if oversized.OK || oversized.ErrorKind != "result_capture" ||
+		oversized.Err != "captured result exceeds response limit" {
+		t.Fatalf("oversized capture = %+v, want bounded result_capture diagnostic", oversized)
+	}
+
+	// Capture failures are invocation-scoped: the channel stays healthy and a
+	// later capture succeeds.
+	after := p.invokeCaptured(t, "handler.value", `{"value":"still-alive"}`)
+	if !after.OK || string(after.Result) != `"still-alive"` {
+		t.Fatalf("post-failure capture = %+v, want a healthy channel", after)
+	}
+}
+
+// TestPythonRuntimeEventValueMatrixPreservedAndObservedNatively pins the
+// arbitrary-JSON event contract: every value shape Relay may carry internally
+// reaches the handler as its exact native Python value (the appended
+// observation log proves the type the handler saw) and the captured result
+// returns the event's exact wire bytes unchanged.
+func TestPythonRuntimeEventValueMatrixPreservedAndObservedNatively(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "observed.log")
+	writeHandler(t, dir, "handler", fmt.Sprintf(`
+import json
+
+def observe(event, context):
+    with open(%q, "a") as fh:
+        fh.write(
+            type(event).__name__ + "\t"
+            + json.dumps(event, separators=(",", ":"), ensure_ascii=False)
+            + "\n"
+        )
+    return event
+`, logPath))
+	p := startPython(t, dir)
+
+	matrix := []struct {
+		event string
+		kind  string
+	}{
+		{`{"k":"v"}`, "dict"},
+		{`[1,2]`, "list"},
+		{`"hello"`, "str"},
+		{`42`, "int"},
+		{`true`, "bool"},
+		{`false`, "bool"},
+		{`null`, "NoneType"},
+		{`0`, "int"},
+		{`""`, "str"},
+		{`[]`, "list"},
+		{`{}`, "dict"},
+	}
+	for _, tc := range matrix {
+		got := p.invokeCaptured(t, "handler.observe", tc.event)
+		if !got.OK {
+			t.Fatalf("event %s: capture failed: %s", tc.event, got.Err)
+		}
+		if string(got.Result) != tc.event {
+			t.Errorf(
+				"event %s: captured result = %s, want the event bytes unchanged",
+				tc.event, got.Result,
+			)
+		}
+	}
+
+	// The handler's own observation, in invocation order: the native type name
+	// plus the value rendered the way it arrived on the wire.
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read observation log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != len(matrix) {
+		t.Fatalf("observation lines = %d, want %d: %q", len(lines), len(matrix), raw)
+	}
+	for i, tc := range matrix {
+		want := tc.kind + "\t" + tc.event
+		if lines[i] != want {
+			t.Errorf("observation %d = %q, want %q", i, lines[i], want)
+		}
+	}
+}
+
+// TestPythonRuntimeMissingEventRejectedBeforeHandler pins presence versus
+// value: an invoke frame with no "event" member at all is a protocol
+// violation — the channel closes and the handler never runs — while the
+// matrix test above shows an explicit "event":null is an accepted payload.
+func TestPythonRuntimeMissingEventRejectedBeforeHandler(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "RAN")
+	writeHandler(t, dir, "handler", fmt.Sprintf(`
+def mark(event, context):
+    with open(%q, "w") as fh:
+        fh.write("ran")
+`, marker))
+	p := startPython(t, dir)
+
+	req, err := json.Marshal(map[string]any{
+		"type": "invoke", "id": "missing-event", "handler": "handler.mark",
+		"env": nil, "captureResult": true,
+		"context": defaultHandlerContext("handler.mark"),
+	})
+	if err != nil {
+		t.Fatalf("marshal invocation without event: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, req); err != nil {
+		t.Fatalf("write invocation without event: %v", err)
+	}
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("handler ran before the missing event was rejected")
+	}
+	_ = p.closeChannel()
+	_ = p.waitExit(t, 10*time.Second)
+}
+
+// TestPythonRuntimeUncapturedUnsupportedAndOversizedReturnsSucceed pins the
+// captureResult=false boundary: capture is never attempted, so a return value
+// that COULD NOT be framed (a class instance, a result over the response cap)
+// still succeeds with the result member omitted and no result_capture
+// discriminator. A later captured invocation then returns its own fresh value,
+// proving neither the uncaptured returns nor an earlier capture leaves a
+// stale result member on the channel.
+func TestPythonRuntimeUncapturedUnsupportedAndOversizedReturnsSucceed(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	writeHandler(t, dir, "handler", `
+def value(event, context):
+    mode = event.get("mode")
+    if mode == "unsupported":
+        return object()
+    if mode == "oversized":
+        return "x" * (1024 * 1024)
+    return event.get("value")
+`)
+	p := startPython(t, dir)
+
+	uncaptured := []struct {
+		name  string
+		event string
+	}{
+		{"unsupported return", `{"mode":"unsupported"}`},
+		{"oversized return", `{"mode":"oversized"}`},
+		{"ordinary return", `{"value":"plain"}`},
+	}
+	// given one genuinely captured result before the uncaptured runs
+	before := p.invokeWithID(t, "cap-before", "handler.value",
+		`{"value":"before"}`, true)
+	if !before.OK || string(before.Result) != `"before"` {
+		t.Fatalf("baseline capture = %+v, want the raw result", before)
+	}
+	for _, tc := range uncaptured {
+		// when the handler returns without result capture requested
+		got := p.invokeWithID(t, "uncap", "handler.value", tc.event, false)
+		// then the invocation succeeds with NO result member at all
+		if !got.OK {
+			t.Fatalf("%s: uncaptured invoke failed: %s", tc.name, got.Err)
+		}
+		if got.ErrorKind != "" {
+			t.Errorf("%s: errorKind = %q, want no capture failure", tc.name, got.ErrorKind)
+		}
+		if got.Result != nil {
+			t.Errorf("%s: result = %s, want the member omitted", tc.name, got.Result)
+		}
+	}
+
+	// when the next invocation requests capture again
+	fresh := p.invokeWithID(t, "cap-fresh", "handler.value",
+		`{"value":"fresh"}`, true)
+	// then it carries exactly its own value: no stale result leaks
+	if !fresh.OK || string(fresh.Result) != `"fresh"` {
+		t.Fatalf("captured reuse = %+v, want a fresh exact result", fresh)
+	}
+}
+
+// TestPythonRuntimeInvocationIdBoundByResultCaptureEnvelope pins the id bound
+// against the LARGEST fixed result envelope: an ASCII id of length
+// channelResultCap-47 (1,048,529) still fits an ordinary empty error frame
+// (47+L == 1 MiB exactly) but overflows the result_capture error envelope
+// (76+L == 1,048,605), so it must be refused BEFORE the handler runs. The
+// largest id that still fits the result_capture envelope (76+L == 1 MiB
+// exactly) is accepted and executes, which pins the bound to that envelope.
+func TestPythonRuntimeInvocationIdBoundByResultCaptureEnvelope(t *testing.T) {
+	requirePython(t)
+	dir := t.TempDir()
+	fittingMarker := filepath.Join(dir, "ran-fitting")
+	oversizedMarker := filepath.Join(dir, "ran-oversized")
+	writeHandler(t, dir, "handler", `
+def mark(event, context):
+    with open(event["marker"], "w") as fh:
+        fh.write("ran")
+`)
+	p := startPython(t, dir)
+
+	// given the largest id whose empty result_capture envelope still fits
+	fittingID := strings.Repeat("a", channelResultCap-76)
+	// when a captured invoke carries it
+	got := p.invokeWithID(t, fittingID, "handler.mark",
+		fmt.Sprintf(`{"marker":%q}`, fittingMarker), true)
+	// then it is accepted and the handler runs
+	if !got.OK {
+		t.Fatalf("id at the result_capture envelope bound must be accepted: %s", got.Err)
+	}
+	if _, err := os.Stat(fittingMarker); err != nil {
+		t.Fatalf("handler did not run for the accepted id: %v", err)
+	}
+
+	// given an id that fits ONLY the ordinary empty error frame (47+L == 1 MiB)
+	oversizedID := strings.Repeat("a", channelResultCap-47)
+	if len(oversizedID) != 1_048_529 {
+		t.Fatalf("oversized id length = %d, want 1048529", len(oversizedID))
+	}
+	// when a captured invoke carries it
+	p.writeInvoke(t, oversizedID, "handler.mark",
+		fmt.Sprintf(`{"marker":%q}`, oversizedMarker), true)
+	// then the protocol rejects it and closes the channel
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	_ = p.conn.SetDeadline(time.Time{})
+	if _, err := os.Stat(oversizedMarker); err == nil {
+		t.Fatal("handler ran before the oversized id was rejected")
 	}
 	_ = p.closeChannel()
 	_ = p.waitExit(t, 10*time.Second)

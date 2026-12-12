@@ -107,7 +107,7 @@ type stateAwareExecutor struct {
 	releaseCall <-chan struct{} // when non-nil, the (fail+1)-th call blocks until released
 }
 
-func (e *stateAwareExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *stateAwareExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	n := e.calls
 	e.calls++
@@ -115,14 +115,14 @@ func (e *stateAwareExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ s
 	releaseCall := e.releaseCall
 	e.mu.Unlock()
 	if n < failN {
-		return fmt.Errorf("injected failure")
+		return runtime.ExecutionResult{}, fmt.Errorf("injected failure")
 	}
 	// The first successful (non-failing) call blocks until the test releases it,
 	// holding the running marker observable in Redis.
 	if releaseCall != nil && n == failN {
 		<-releaseCall
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *stateAwareExecutor) count() int {
@@ -784,15 +784,15 @@ type firstFailExecutor struct {
 	failFirst int
 }
 
-func (e *firstFailExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (e *firstFailExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	n := e.calls
 	e.calls++
 	e.mu.Unlock()
 	if n < e.failFirst {
-		return fmt.Errorf("injected failure")
+		return runtime.ExecutionResult{}, fmt.Errorf("injected failure")
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *firstFailExecutor) count() int {

@@ -271,7 +271,7 @@ func TestExecuteRotatesGenerationOnMovedTag(t *testing.T) {
 
 	exec := func() {
 		t.Helper()
-		if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+		if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 	}
@@ -322,7 +322,10 @@ func TestExecuteMovedTagBusyDrainsAndStaleCannotReacquire(t *testing.T) {
 	prepared := &Prepared{Name: "fn", Image: "relay-app-fn:tag", Fingerprint: "fp", Concurrency: 2}
 
 	busyDone := make(chan error, 1)
-	go func() { busyDone <- m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil) }()
+	go func() {
+		_, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false)
+		busyDone <- err
+	}()
 	busy := <-start.created
 	<-busy.entered
 
@@ -331,7 +334,7 @@ func TestExecuteMovedTagBusyDrainsAndStaleCannotReacquire(t *testing.T) {
 	// one is untouched.
 	start.block = nil
 	res.set("sha256:v2")
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute v2: %v", err)
 	}
 	if got := busy.reasons(); len(got) != 0 {
@@ -354,7 +357,7 @@ func TestExecuteMovedTagBusyDrainsAndStaleCannotReacquire(t *testing.T) {
 	// reacquire a pooled v1 container: it runs on a throwaway, and v2 stays warm.
 	res.set("sha256:v1")
 	beforeStarts := start.starts()
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("stale v1 execute: %v", err)
 	}
 	if start.starts() != beforeStarts+1 {
@@ -367,7 +370,7 @@ func TestExecuteMovedTagBusyDrainsAndStaleCannotReacquire(t *testing.T) {
 	// v2 is still the active generation: a v2 execute reuses its warm container.
 	res.set("sha256:v2")
 	warmStarts := start.starts()
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("v2 reuse execute: %v", err)
 	}
 	if start.starts() != warmStarts {
@@ -390,7 +393,10 @@ func TestExecuteResolutionPrecedesConcurrentCreates(t *testing.T) {
 	const n = 2
 	done := make(chan error, n)
 	for i := 0; i < n; i++ {
-		go func() { done <- m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil) }()
+		go func() {
+			_, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false)
+			done <- err
+		}()
 	}
 	// Both cold starts park in the (blocking) start seam, each already holding its
 	// own resolved content identity.
@@ -443,7 +449,7 @@ func TestExecuteIdentityHelperReusedWithServices(t *testing.T) {
 	}
 	prepared := &Prepared{Name: "fn", Image: "ghcr.io/acme/api:1", Concurrency: 1}
 
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute external image: %v", err)
 	}
 	if len(created) != 1 || created[0] != "sha256:ext" {
@@ -462,7 +468,7 @@ func TestExecuteSameContentResourceChangeStillPooled(t *testing.T) {
 	prepared := &Prepared{Name: "fn", Image: "relay-app-fn:tag", Fingerprint: "fp", Concurrency: 1}
 
 	m.SetAppResources("fn", app.DefaultResourceLimits())
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute defaults: %v", err)
 	}
 	if start.starts() != 1 {
@@ -470,7 +476,7 @@ func TestExecuteSameContentResourceChangeStillPooled(t *testing.T) {
 	}
 
 	// An unchanged resource config does not churn.
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute again: %v", err)
 	}
 	if start.starts() != 1 {
@@ -484,14 +490,14 @@ func TestExecuteSameContentResourceChangeStillPooled(t *testing.T) {
 	if got := old.reasons(); len(got) != 1 || got[0] != reasonResourcesChanged {
 		t.Fatalf("resource change discards = %v, want [%s]", got, reasonResourcesChanged)
 	}
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute after resource change: %v", err)
 	}
 	if start.starts() != 2 || start.lastImage() != "sha256:v1" {
 		t.Fatalf("resource change create = %q (starts %d), want the same content id sha256:v1", start.lastImage(), start.starts())
 	}
 	before := start.starts()
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute reuse after resource change: %v", err)
 	}
 	if start.starts() != before {
@@ -513,7 +519,7 @@ func TestExecuteIdentityResolutionFailureStillServes(t *testing.T) {
 		return &fakeContainer{}, nil
 	}
 	prepared := &Prepared{Name: "fn", Image: "relay-app-fn:tag", Fingerprint: "fp", Concurrency: 1}
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute with resolution failure: %v", err)
 	}
 	if len(created) != 1 || created[0] != "relay-app-fn:tag" {
@@ -533,7 +539,7 @@ func TestCacheInvalidateImageRetiresEveryContentOfReference(t *testing.T) {
 	idV2 := imageIdentityKey(ref, "sha256:v2", "fp")
 
 	// Seed a warm container for the v1 content.
-	if err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	old := ff.lastContainer()
@@ -546,7 +552,7 @@ func TestCacheInvalidateImageRetiresEveryContentOfReference(t *testing.T) {
 
 	// A stale request resolving the SAME tag to a NEW image ID is still retired:
 	// throwaway, never pooled.
-	if err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("stale new-content acquire: %v", err)
 	}
 	if got := ff.lastContainer().reasons(); len(got) != 1 || got[0] != reasonImageChanged {
@@ -555,7 +561,7 @@ func TestCacheInvalidateImageRetiresEveryContentOfReference(t *testing.T) {
 
 	// A second stale request must start a NEW throwaway (the first was not pooled).
 	before := ff.count()
-	if err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("second stale acquire: %v", err)
 	}
 	if ff.count() != before+1 {
@@ -573,13 +579,13 @@ func TestCacheRetagThenActivateRevertWarms(t *testing.T) {
 	idV1 := imageIdentityKey(ref, "sha256:v1", "fp")
 	idV2 := imageIdentityKey(ref, "sha256:v2", "fp")
 
-	if err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("seed v1: %v", err)
 	}
 	old := ff.lastContainer()
 
 	// Retag to v2: the old idle container is discarded, v2 warms.
-	if err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV2, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("v2: %v", err)
 	}
 	if got := old.reasons(); len(got) != 1 || got[0] != reasonImageChanged {
@@ -587,7 +593,7 @@ func TestCacheRetagThenActivateRevertWarms(t *testing.T) {
 	}
 
 	// A stale v1 request is a throwaway (the old content is retired).
-	if err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("stale v1: %v", err)
 	}
 	if got := ff.lastContainer().reasons(); len(got) != 1 || got[0] != reasonImageChanged {
@@ -598,13 +604,13 @@ func TestCacheRetagThenActivateRevertWarms(t *testing.T) {
 	// warms again.
 	cc.activateApp("fn-a", ref)
 	before := ff.count()
-	if err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("reverted v1: %v", err)
 	}
 	if got := ff.lastContainer().reasons(); len(got) != 0 {
 		t.Fatalf("reverted content must warm, but was discarded: %v", got)
 	}
-	if err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(context.Background(), "fn-a", idV1, 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("reverted v1 reuse: %v", err)
 	}
 	if ff.count() != before+1 {

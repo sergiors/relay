@@ -90,7 +90,10 @@ func TestExecuteContainerCreateVsRetire(t *testing.T) {
 
 	prepared := &Prepared{Name: "a", Image: image}
 	execDone := make(chan error, 1)
-	go func() { execDone <- m.Execute(context.Background(), prepared, "h", nil, nil) }()
+	go func() {
+		_, err := m.Execute(context.Background(), prepared, "h", nil, nil, false)
+		execDone <- err
+	}()
 
 	// The invocation's cold container creation is now parked inside the daemon
 	// call, holding its admitted image lease.

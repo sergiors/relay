@@ -329,15 +329,16 @@ type interruptThenFailExecutor struct {
 	saturate   int
 }
 
-func (e *interruptThenFailExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string) error {
+func (e *interruptThenFailExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.saturateMu.Lock()
 	if e.saturate > 0 {
 		e.saturate--
 		e.saturateMu.Unlock()
-		return runtime.ErrWarmBudgetSaturated
+		return runtime.ExecutionResult{}, runtime.ErrWarmBudgetSaturated
 	}
 	e.saturateMu.Unlock()
-	return e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env)
+	res, err := e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env, false)
+	return res, err
 }
 
 // TestHandleRepeatedUnexecutedClaimsAdvanceAttemptUntilRealFailureExhausts pins

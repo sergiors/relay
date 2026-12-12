@@ -30,7 +30,7 @@ type horizonCaptureExecutor struct {
 	invocations int
 }
 
-func (e *horizonCaptureExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *horizonCaptureExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	wall, hasWall := ctx.Deadline()
 	timeout, hasTimeout := runtime.ExecutionTimeoutFrom(ctx)
 	e.mu.Lock()
@@ -38,7 +38,7 @@ func (e *horizonCaptureExecutor) Execute(ctx context.Context, _ *runtime.Prepare
 	e.timeout, e.hasTimeout = timeout, hasTimeout
 	e.invocations++
 	e.mu.Unlock()
-	return nil
+	return conformingCapture(captureResult), nil
 }
 
 // observed returns what the LAST dispatch carried.
@@ -127,7 +127,7 @@ func TestExecutorContextCarriesWallHorizonAndHandlerTimeoutOnEveryPath(t *testin
 				exec := &horizonCaptureExecutor{}
 				r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", handlerTimeout, exec)},
 					testutil.DiscardLogger(), nil)
-				invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"})
+				invoked, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"})
 				if err != nil {
 					t.Fatalf("InvokeApp: %v", err)
 				}
@@ -223,11 +223,11 @@ type fixedErrorExecutor struct {
 	calls int
 }
 
-func (e *fixedErrorExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (e *fixedErrorExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
-	return e.err
+	return runtime.ExecutionResult{}, e.err
 }
 
 func (e *fixedErrorExecutor) callCount() int {

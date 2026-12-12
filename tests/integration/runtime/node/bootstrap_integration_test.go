@@ -47,6 +47,11 @@ const (
 	bootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	clientAuthContext    = "relay-client-auth-v1:"
 	shutdownAuthContext  = "relay-shutdown-v1:"
+
+	// channelProtocolVersion is the version every handshake and shutdown frame
+	// carries. A peer offering any other integer version is rejected, which the
+	// legacy-version rejection tests pin explicitly.
+	channelProtocolVersion = 2
 )
 
 // nodeProc is a live bootstrap process driven over its authenticated channel:
@@ -70,10 +75,12 @@ type nodeProc struct {
 // invokeResult is one result frame plus the native stdout produced while the
 // invocation ran.
 type invokeResult struct {
-	OK    bool
-	Err   string
-	Out   string
-	Frame string
+	OK        bool
+	Err       string
+	ErrorKind string
+	Result    json.RawMessage
+	Out       string
+	Frame     string
 }
 
 func (r invokeResult) hasErrorText(frag string) bool { return strings.Contains(r.Err, frag) }
@@ -161,7 +168,7 @@ func (p *nodeProc) sendShutdown(t *testing.T, grace time.Duration) error {
 	}
 	graceMS := grace.Milliseconds()
 	frame, err := json.Marshal(map[string]any{
-		"type": "shutdown", "version": 1, "graceMs": graceMS,
+		"type": "shutdown", "version": channelProtocolVersion, "graceMs": graceMS,
 		"mac": channelChallengeMAC(
 			p.secret, shutdownAuthContext, strconv.FormatInt(graceMS, 10)),
 	})
@@ -631,7 +638,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 	}
 	relayNonce := hex.EncodeToString(nonceBytes[:])
 	hello, err := json.Marshal(map[string]any{
-		"type": "hello", "version": 1, "nonce": relayNonce,
+		"type": "hello", "version": channelProtocolVersion, "nonce": relayNonce,
 	})
 	if err != nil {
 		t.Fatalf("marshal hello: %v", err)
@@ -653,7 +660,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 	if err := json.Unmarshal(raw, &auth); err != nil {
 		return fmt.Errorf("malformed auth frame: %w", err)
 	}
-	if auth.Type != "auth" || auth.Version != 1 || len(auth.Nonce) != 64 {
+	if auth.Type != "auth" || auth.Version != channelProtocolVersion || len(auth.Nonce) != 64 {
 		return fmt.Errorf("unexpected auth frame: %q", raw)
 	}
 	if !slices.Contains(auth.Capabilities, "shutdown-grace-v1") {
@@ -664,7 +671,7 @@ func clientHandshake(t *testing.T, conn net.Conn, secret string) error {
 		return fmt.Errorf("auth MAC does not verify (got %q)", auth.MAC)
 	}
 	ready, err := json.Marshal(map[string]any{
-		"type": "ready", "version": 1,
+		"type": "ready", "version": channelProtocolVersion,
 		"mac": channelChallengeMAC(secret, clientAuthContext, auth.Nonce),
 	})
 	if err != nil {
@@ -706,13 +713,14 @@ func expectFrameReadFails(t *testing.T, conn net.Conn, bound time.Duration) {
 }
 
 type reqFrame struct {
-	Type    string            `json:"type"`
-	ID      string            `json:"id"`
-	Handler string            `json:"handler"`
-	Event   json.RawMessage   `json:"event"`
-	Env     map[string]string `json:"env"`
-	Trace   map[string]string `json:"trace,omitempty"`
-	Context any               `json:"context,omitempty"`
+	Type          string            `json:"type"`
+	ID            string            `json:"id"`
+	Handler       string            `json:"handler"`
+	Event         json.RawMessage   `json:"event"`
+	Env           map[string]string `json:"env"`
+	Trace         map[string]string `json:"trace,omitempty"`
+	Context       any               `json:"context,omitempty"`
+	CaptureResult bool              `json:"captureResult"`
 }
 
 // defaultHandlerContext returns a complete per-request context frame in the
@@ -731,10 +739,12 @@ func defaultHandlerContext(handler string) map[string]any {
 }
 
 type respFrame struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	OK        bool            `json:"ok"`
+	Error     string          `json:"error"`
+	ErrorKind string          `json:"errorKind"`
+	Result    json.RawMessage `json:"result"`
 }
 
 func quote(s string) string {
@@ -759,6 +769,20 @@ func (p *nodeProc) invokeTrace(t *testing.T, handler string, event string, env, 
 // ctxFrame omits the field entirely (a protocol violation the bootstrap must
 // reject by closing the channel).
 func (p *nodeProc) invokeFrame(t *testing.T, handler string, event string, env, trace map[string]string, ctxFrame any) invokeResult {
+	return p.invokeFrameCapture(t, handler, event, env, trace, ctxFrame, false)
+}
+
+func (p *nodeProc) invokeCaptured(t *testing.T, handler string, event string) invokeResult {
+	t.Helper()
+	return p.invokeFrameCapture(
+		t, handler, event, nil, nil, defaultHandlerContext(handler), true,
+	)
+}
+
+func (p *nodeProc) invokeFrameCapture(
+	t *testing.T, handler string, event string, env, trace map[string]string,
+	ctxFrame any, captureResult bool,
+) invokeResult {
 	t.Helper()
 	if p.conn == nil {
 		t.Fatalf("invoke on a process without a channel")
@@ -768,6 +792,7 @@ func (p *nodeProc) invokeFrame(t *testing.T, handler string, event string, env, 
 	frame, err := json.Marshal(reqFrame{
 		Type: "invoke", ID: id, Handler: handler,
 		Event: json.RawMessage(event), Env: env, Trace: trace, Context: ctxFrame,
+		CaptureResult: captureResult,
 	})
 	if err != nil {
 		t.Fatalf("build request frame: %v", err)
@@ -800,6 +825,67 @@ func (p *nodeProc) invokeFrame(t *testing.T, handler string, event string, env, 
 	}
 	res.OK = resp.OK
 	res.Err = resp.Error
+	res.ErrorKind = resp.ErrorKind
+	res.Result = resp.Result
+	return res
+}
+
+// writeInvoke frames one invocation with an EXPLICIT request id — the
+// harness's generated ids (t0, t1, ...) are far too short to exercise the
+// response-cap bound on the echoed id — and writes it on the authenticated
+// channel under a 10s deadline.
+func (p *nodeProc) writeInvoke(t *testing.T, id, handler, event string, captureResult bool) {
+	t.Helper()
+	if p.conn == nil {
+		t.Fatalf("invoke on a process without a channel")
+	}
+	frame, err := json.Marshal(reqFrame{
+		Type: "invoke", ID: id, Handler: handler,
+		Event: json.RawMessage(event), Context: defaultHandlerContext(handler),
+		CaptureResult: captureResult,
+	})
+	if err != nil {
+		t.Fatalf("build request frame: %v", err)
+	}
+	if err := p.conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set invoke deadline: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, frame); err != nil {
+		t.Fatalf("write invoke frame: %v", err)
+	}
+}
+
+// invokeWithID is invokeFrameCapture driven by an explicit request id, so a
+// test can pin the response-cap bound on the echoed id. The frame contract
+// (type, echoed id) is validated exactly as on the generated ids, and an
+// unparseable or oversized result frame fails the test loudly.
+func (p *nodeProc) invokeWithID(t *testing.T, id, handler, event string, captureResult bool) invokeResult {
+	t.Helper()
+	off := p.stdoutLen()
+	p.writeInvoke(t, id, handler, event, captureResult)
+	raw, err := channelReadFrame(p.conn, channelResultCap)
+	if err != nil {
+		return invokeResult{Err: "read result frame: " + err.Error()}
+	}
+	if err := p.conn.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear invoke deadline: %v", err)
+	}
+	p.awaitStdoutQuiet()
+	res := invokeResult{Frame: string(raw), Out: p.stdoutSince(off)}
+	var resp respFrame
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("result frame is not parseable JSON (%d bytes): %v", len(raw), err)
+	}
+	if resp.Type != "result" {
+		t.Errorf("result type = %q, want %q", resp.Type, "result")
+	}
+	if resp.ID != id {
+		t.Errorf("result id length = %d, want the echoed request id length %d", len(resp.ID), len(id))
+	}
+	res.OK = resp.OK
+	res.Err = resp.Error
+	res.ErrorKind = resp.ErrorKind
+	res.Result = resp.Result
 	return res
 }
 
@@ -864,7 +950,7 @@ func TestNodeRuntimeShutdownFrameRequiresAuthentication(t *testing.T) {
 	root := appRoot(t)
 	p := startNode(t, root)
 	frame, err := json.Marshal(map[string]any{
-		"type": "shutdown", "version": 1, "graceMs": int64(3000),
+		"type": "shutdown", "version": channelProtocolVersion, "graceMs": int64(3000),
 		"mac": strings.Repeat("0", 64),
 	})
 	if err != nil {
@@ -1709,6 +1795,315 @@ export async function async_handler(event, context) {
 	}
 }
 
+func TestNodeRuntimeCapturedResultSegmentsAndPreservesWireValues(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `
+export function value(event) {
+  if (event.mode === "unsupported") return 1n;
+  if (event.mode === "oversized") return "x".repeat(1024 * 1024);
+  return event.value;
+}
+`)
+	p := startNode(t, root)
+
+	const framePrefix = `{"type":"result","id":"t0","ok":true,"result":""}`
+	valueBytes := channelResultCap - len(framePrefix)
+	value := strings.Repeat("a", 4095) + "🙂" +
+		strings.Repeat("a", valueBytes-4099)
+	event, err := json.Marshal(map[string]string{"value": value})
+	if err != nil {
+		t.Fatalf("marshal large event: %v", err)
+	}
+	got := p.invokeCaptured(t, "index.value", string(event))
+	if !got.OK {
+		t.Fatalf("near-limit captured result failed: %s", got.Err)
+	}
+	if len(got.Frame) != channelResultCap {
+		t.Fatalf("captured frame bytes = %d, want exact limit %d", len(got.Frame), channelResultCap)
+	}
+	var decoded string
+	if err := json.Unmarshal(got.Result, &decoded); err != nil {
+		t.Fatalf("decode captured string: %v", err)
+	}
+	if decoded != value {
+		t.Fatal("captured near-limit string differs from the handler result")
+	}
+
+	negativeZero := p.invokeCaptured(t, "index.value", `{"value":-0}`)
+	if !negativeZero.OK || string(negativeZero.Result) != "-0" {
+		t.Fatalf("captured negative zero = %s (ok=%t), want -0", negativeZero.Result, negativeZero.OK)
+	}
+
+	unsupported := p.invokeCaptured(t, "index.value", `{"mode":"unsupported"}`)
+	if unsupported.OK || unsupported.ErrorKind != "result_capture" ||
+		unsupported.Err != "unsupported captured result" {
+		t.Fatalf("unsupported capture = %+v, want safe result_capture diagnostic", unsupported)
+	}
+
+	oversized := p.invokeCaptured(t, "index.value", `{"mode":"oversized"}`)
+	if oversized.OK || oversized.ErrorKind != "result_capture" ||
+		oversized.Err != "captured result exceeds response limit" {
+		t.Fatalf("oversized capture = %+v, want bounded result_capture diagnostic", oversized)
+	}
+}
+
+// TestNodeRuntimeEventValueMatrixPreservedAndObservedNatively pins the
+// arbitrary-JSON event contract: every value shape Relay may carry internally
+// reaches the handler as its exact native JS value (the appended observation
+// log proves the shape the handler saw, distinguishing null, arrays, and
+// plain objects) and the captured result returns the event's exact wire bytes
+// unchanged.
+func TestNodeRuntimeEventValueMatrixPreservedAndObservedNatively(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	logPath := filepath.Join(root, "observed.log")
+	writeModule(t, root, "index.mjs", fmt.Sprintf(`
+import fs from "node:fs";
+
+export function observe(event) {
+  const kind =
+    event === null ? "null"
+    : Array.isArray(event) ? "array"
+    : typeof event;
+  fs.appendFileSync(%q, kind + "\t" + JSON.stringify(event) + "\n");
+  return event;
+}
+`, logPath))
+	p := startNode(t, root)
+
+	matrix := []struct {
+		event string
+		kind  string
+	}{
+		{`{"k":"v"}`, "object"},
+		{`[1,2]`, "array"},
+		{`"hello"`, "string"},
+		{`42`, "number"},
+		{`true`, "boolean"},
+		{`false`, "boolean"},
+		{`null`, "null"},
+		{`0`, "number"},
+		{`""`, "string"},
+		{`[]`, "array"},
+		{`{}`, "object"},
+	}
+	for _, tc := range matrix {
+		got := p.invokeCaptured(t, "index.observe", tc.event)
+		if !got.OK {
+			t.Fatalf("event %s: capture failed: %s", tc.event, got.Err)
+		}
+		if string(got.Result) != tc.event {
+			t.Errorf(
+				"event %s: captured result = %s, want the event bytes unchanged",
+				tc.event, got.Result,
+			)
+		}
+	}
+
+	// The handler's own observation, in invocation order: the native shape
+	// plus the value rendered the way it arrived on the wire.
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read observation log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != len(matrix) {
+		t.Fatalf("observation lines = %d, want %d: %q", len(lines), len(matrix), raw)
+	}
+	for i, tc := range matrix {
+		want := tc.kind + "\t" + tc.event
+		if lines[i] != want {
+			t.Errorf("observation %d = %q, want %q", i, lines[i], want)
+		}
+	}
+}
+
+// TestNodeRuntimeMissingEventRejectedBeforeHandler pins presence versus
+// value: an invoke frame with no "event" member at all is a protocol
+// violation — the bootstrap terminates without running the handler — while
+// the matrix test above shows an explicit "event":null is an accepted payload.
+func TestNodeRuntimeMissingEventRejectedBeforeHandler(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `export function f() { console.log("handler-ran"); }`)
+	p := startNode(t, root)
+	req, err := json.Marshal(map[string]any{
+		"type": "invoke", "id": "missing-event", "handler": "index.f",
+		"env": nil, "captureResult": true,
+		"context": defaultHandlerContext("index.f"),
+	})
+	if err != nil {
+		t.Fatalf("marshal invocation without event: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, req); err != nil {
+		t.Fatalf("write invocation without event: %v", err)
+	}
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	_ = p.closeChannel()
+	if err := p.waitExit(t, 10*time.Second); err == nil {
+		t.Fatalf("missing event must terminate the bootstrap; stderr:\n%s", p.stderrString())
+	}
+	if strings.Contains(p.stdoutString(), "handler-ran") {
+		t.Fatal("handler ran before the missing event was rejected")
+	}
+}
+
+// TestNodeRuntimeUncapturedUnsupportedAndOversizedReturnsSucceed pins the
+// captureResult=false boundary: capture is never attempted, so a return value
+// that COULD NOT be framed (a BigInt, a result over the response cap) still
+// succeeds with the result member omitted and no result_capture
+// discriminator. A later captured invocation then returns its own fresh
+// value, proving neither the uncaptured returns nor an earlier capture
+// leaves a stale result member on the channel.
+func TestNodeRuntimeUncapturedUnsupportedAndOversizedReturnsSucceed(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `
+export function value(event) {
+  if (event.mode === "unsupported") return 1n;
+  if (event.mode === "oversized") return "x".repeat(1024 * 1024);
+  return event.value;
+}
+`)
+	p := startNode(t, root)
+
+	uncaptured := []struct {
+		name  string
+		event string
+	}{
+		{"unsupported return", `{"mode":"unsupported"}`},
+		{"oversized return", `{"mode":"oversized"}`},
+		{"ordinary return", `{"value":"plain"}`},
+	}
+	// given one genuinely captured result before the uncaptured runs
+	before := p.invokeWithID(t, "cap-before", "index.value",
+		`{"value":"before"}`, true)
+	if !before.OK || string(before.Result) != `"before"` {
+		t.Fatalf("baseline capture = %+v, want the raw result", before)
+	}
+	for _, tc := range uncaptured {
+		// when the handler returns without result capture requested
+		got := p.invokeWithID(t, "uncap", "index.value", tc.event, false)
+		// then the invocation succeeds with NO result member at all
+		if !got.OK {
+			t.Fatalf("%s: uncaptured invoke failed: %s", tc.name, got.Err)
+		}
+		if got.ErrorKind != "" {
+			t.Errorf("%s: errorKind = %q, want no capture failure", tc.name, got.ErrorKind)
+		}
+		if got.Result != nil {
+			t.Errorf("%s: result = %s, want the member omitted", tc.name, got.Result)
+		}
+	}
+
+	// when the next invocation requests capture again
+	fresh := p.invokeWithID(t, "cap-fresh", "index.value",
+		`{"value":"fresh"}`, true)
+	// then it carries exactly its own value: no stale result leaks
+	if !fresh.OK || string(fresh.Result) != `"fresh"` {
+		t.Fatalf("captured reuse = %+v, want a fresh exact result", fresh)
+	}
+}
+
+// TestNodeRuntimeInvocationIdBoundByResultCaptureEnvelope pins the id bound
+// against the LARGEST fixed result envelope: an ASCII id of length
+// channelResultCap-47 (1,048,529) still fits an ordinary empty error frame
+// (47+L == 1 MiB exactly) but overflows the result_capture error envelope
+// (76+L == 1,048,605), so it must be refused as a protocol failure BEFORE the
+// handler runs. The largest id that still fits the result_capture envelope
+// (76+L == 1 MiB exactly) is accepted and executes, which pins the bound to
+// that envelope rather than to "ids above some other size".
+func TestNodeRuntimeInvocationIdBoundByResultCaptureEnvelope(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	fittingMarker := filepath.Join(root, "ran-fitting")
+	oversizedMarker := filepath.Join(root, "ran-oversized")
+	writeModule(t, root, "index.mjs", `
+import { writeFileSync } from "node:fs";
+export function mark(event, context) {
+  writeFileSync(event.marker, "ran");
+}
+`)
+	p := startNode(t, root)
+
+	// given the largest id whose empty result_capture envelope still fits
+	fittingID := strings.Repeat("a", channelResultCap-76)
+	// when a captured invoke carries it
+	got := p.invokeWithID(t, fittingID, "index.mark",
+		`{"marker":`+quote(fittingMarker)+`}`, true)
+	// then it is accepted and the handler runs
+	if !got.OK {
+		t.Fatalf("id at the result_capture envelope bound must be accepted: %s", got.Err)
+	}
+	if _, err := os.Stat(fittingMarker); err != nil {
+		t.Fatalf("handler did not run for the accepted id: %v", err)
+	}
+
+	// given an id that fits ONLY the ordinary empty error frame (47+L == 1 MiB)
+	oversizedID := strings.Repeat("a", channelResultCap-47)
+	if len(oversizedID) != 1_048_529 {
+		t.Fatalf("oversized id length = %d, want 1048529", len(oversizedID))
+	}
+	// when a captured invoke carries it
+	p.writeInvoke(t, oversizedID, "index.mark",
+		`{"marker":`+quote(oversizedMarker)+`}`, true)
+	// then the protocol rejects it and closes the channel
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	_ = p.conn.SetDeadline(time.Time{})
+	if _, err := os.Stat(oversizedMarker); err == nil {
+		t.Fatal("handler ran before the oversized id was rejected")
+	}
+	_ = p.closeChannel()
+	if err := p.waitExit(t, 10*time.Second); err == nil {
+		t.Fatalf("an id past the response cap must terminate the bootstrap; stderr:\n%s", p.stderrString())
+	}
+}
+
+// TestNodeRuntimeOversizedCaptureAtExactResponseCap pins the bounded capture
+// diagnostic AT the response limit: an ASCII id of length
+// channelResultCap-76-len(captureError) (1,048,462) leaves exactly the
+// diagnostic's bytes inside the 1 MiB cap, so an oversized captured return must
+// still be emitted as a result_capture error frame of EXACTLY channelResultCap
+// bytes — parseable, carrying the echoed id and the untruncated diagnostic —
+// instead of being dropped or tearing the channel down.
+func TestNodeRuntimeOversizedCaptureAtExactResponseCap(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `
+export function value(event) {
+  if (event.mode === "oversized") return "x".repeat(1024 * 1024);
+  return event.value;
+}
+`)
+	p := startNode(t, root)
+
+	const captureError = "captured result exceeds response limit"
+	id := strings.Repeat("a", channelResultCap-76-len(captureError))
+	if len(id) != 1_048_462 {
+		t.Fatalf("id length = %d, want 1048462", len(id))
+	}
+
+	// when the captured return is too large to encode, then the bounded
+	// result_capture error frame lands exactly on the cap and stays parseable
+	// (invokeWithID parses it and fails the test if it does not).
+	got := p.invokeWithID(t, id, "index.value", `{"mode":"oversized"}`, true)
+	if len(got.Frame) != channelResultCap {
+		t.Fatalf("result frame bytes = %d, want exactly the response cap %d", len(got.Frame), channelResultCap)
+	}
+	if got.OK || got.ErrorKind != "result_capture" || got.Err != captureError {
+		t.Fatalf("oversized capture = ok:%t kind:%q err:%q, want the bounded result_capture diagnostic",
+			got.OK, got.ErrorKind, got.Err)
+	}
+
+	// the exact-cap frame is not a channel failure: the warm process keeps
+	// serving.
+	after := p.invokeCaptured(t, "index.value", `{"value":"still-alive"}`)
+	if !after.OK || string(after.Result) != `"still-alive"` {
+		t.Fatalf("post-cap invoke = %+v, want a healthy channel", after)
+	}
+}
+
 func TestNodeRuntimeTraceContextIsolatedAcrossInvocations(t *testing.T) {
 	requireNode(t)
 	root := appRoot(t)
@@ -2056,6 +2451,32 @@ func TestNodeRuntimeMalformedFrameIsFatal(t *testing.T) {
 	_ = p.closeChannel()
 	if err := p.waitExit(t, 10*time.Second); err == nil {
 		t.Fatalf("a malformed authenticated frame must exit nonzero; stderr:\n%s", p.stderrString())
+	}
+}
+
+func TestNodeRuntimeMissingCaptureResultIsFatalBeforeHandler(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `export function f() { console.log("handler-ran"); }`)
+	p := startNode(t, root)
+	req, err := json.Marshal(map[string]any{
+		"type": "invoke", "id": "missing-capture", "handler": "index.f",
+		"event": map[string]any{}, "env": nil,
+		"context": defaultHandlerContext("index.f"),
+	})
+	if err != nil {
+		t.Fatalf("marshal invocation without captureResult: %v", err)
+	}
+	if err := channelWriteFrame(p.conn, req); err != nil {
+		t.Fatalf("write invocation without captureResult: %v", err)
+	}
+	expectFrameReadFails(t, p.conn, 5*time.Second)
+	_ = p.closeChannel()
+	if err := p.waitExit(t, 10*time.Second); err == nil {
+		t.Fatalf("missing captureResult must terminate the bootstrap; stderr:\n%s", p.stderrString())
+	}
+	if strings.Contains(p.stdoutString(), "handler-ran") {
+		t.Fatal("handler ran before missing captureResult was rejected")
 	}
 }
 
@@ -2448,6 +2869,32 @@ func TestNodeRuntimeHelloVersionBooleanRejected(t *testing.T) {
 	}
 }
 
+// TestNodeRuntimeHelloVersionLegacyOneRejected pins the version negotiation: a
+// well-formed hello carrying the legacy integer version 1 is rejected before
+// authentication, the listener survives, and a current-version peer connects.
+func TestNodeRuntimeHelloVersionLegacyOneRejected(t *testing.T) {
+	requireNode(t)
+	root := appRoot(t)
+	writeModule(t, root, "index.mjs", `export function f(event, context) {}`)
+	p := startNodeUnauthenticated(t, root)
+
+	conn := p.dialChannel(t, 5*time.Second)
+	raw := fmt.Sprintf(`{"type":"hello","version":1,"nonce":%q}`, strings.Repeat("a", 64))
+	if err := channelWriteFrame(conn, []byte(raw)); err != nil {
+		t.Fatalf("write legacy-version hello: %v", err)
+	}
+	expectFrameReadFails(t, conn, 5*time.Second)
+	_ = conn.Close()
+
+	conn2 := p.reconnect(t)
+	defer conn2.Close()
+	p.conn = conn2
+	r := p.invoke(t, "index.f", `{}`, nil)
+	if !r.OK {
+		t.Fatalf("invoke after the rejected legacy hello failed: %s", r.Err)
+	}
+}
+
 // TestNodeRuntimeReadyVersionBooleanRejected pins the same strict typing on
 // Relay's ready frame: version:true fails authentication, the peer is closed,
 // and the listener survives for the correct ready.
@@ -2462,7 +2909,7 @@ func TestNodeRuntimeReadyVersionBooleanRejected(t *testing.T) {
 		t.Fatalf("set deadline: %v", err)
 	}
 	hello, _ := json.Marshal(map[string]any{
-		"type": "hello", "version": 1, "nonce": strings.Repeat("b", 64),
+		"type": "hello", "version": channelProtocolVersion, "nonce": strings.Repeat("b", 64),
 	})
 	if err := channelWriteFrame(conn, hello); err != nil {
 		t.Fatalf("write hello: %v", err)

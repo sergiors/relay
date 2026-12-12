@@ -165,14 +165,18 @@ func (r *Runner) executeWithRefs(
 	eventJSON []byte,
 	extraEnv []string,
 	lease *runtime.ImageLease,
-) error {
+	captureResult bool,
+) (runtime.ExecutionResult, error) {
 	image := toImage(pf)
 	r.refs.acquire(image)
 	defer r.refs.release(image)
 	if lease != nil {
 		invokeCtx = runtime.WithSnapshotLease(invokeCtx, lease)
 	}
-	return pf.executor.Execute(invokeCtx, pf.prepared, handler, eventJSON, extraEnv)
+
+	return pf.executor.Execute(
+		invokeCtx, pf.prepared, handler, eventJSON, extraEnv, captureResult,
+	)
 }
 
 // invokeOnce is the single-handler execution path used by InvokeHandler (with
@@ -259,7 +263,9 @@ func (r *Runner) invokeOnce(
 	}
 	if result.Err != nil {
 		if result.Preparation {
-			result.Err = fmt.Errorf("schedule invocation: app %q handler %q: %w", pf.fn.Name, handler, result.Err)
+			result.Err = fmt.Errorf(
+				"schedule invocation: app %q handler %q: %w", pf.fn.Name, handler, result.Err,
+			)
 		}
 		// A preparation failure carries a zero duration (nothing was dispatched).
 		r.recordHandlerFailure(pf.fn.Name, handler, result.Duration)
@@ -280,7 +286,9 @@ func (r *Runner) invokeOnce(
 	// the message pending rather than ACK a superseded claim's outcome.
 	if invState != nil {
 		if !invState.MarkComplete(invocation, claim) {
-			return fmt.Errorf("%w: completion superseded for %v", stream.ErrInvocationNotEligible, invocation)
+			return fmt.Errorf(
+				"%w: completion superseded for %v", stream.ErrInvocationNotEligible, invocation,
+			)
 		}
 	}
 	r.recordHandlerSuccess(pf.fn.Name, handler, result.Duration)
@@ -298,7 +306,10 @@ func (r *Runner) invokeOnce(
 // Redis-backed handler attempt (the count that drives retry/exhaustion); without
 // it there is no handler attempt to attribute, so the message delivery attempt is
 // reported instead. It never presents a delivery count as a handler attempt.
-func handlerLogFields(hasState bool, fnName, handler, msgID string, handlerAttempt int, deliveryAttempt int64) []any {
+func handlerLogFields(
+	hasState bool, fnName, handler, msgID string, handlerAttempt int,
+	deliveryAttempt int64,
+) []any {
 	fields := []any{
 		"app", fnName,
 		"handler", handler,
@@ -550,7 +561,9 @@ func (r *Runner) resolveExtraEnv(ctx context.Context, tmpl *app.Template) ([]str
 	}
 	for _, sb := range tmpl.SecretList() {
 		if r.secrets == nil {
-			return nil, fmt.Errorf("app references secret %q but no secret provider is configured", sb.Ref)
+			return nil, fmt.Errorf(
+				"app references secret %q but no secret provider is configured", sb.Ref,
+			)
 		}
 		val, err := r.secrets.Resolve(ctx, sb.Ref.String())
 		if err != nil {

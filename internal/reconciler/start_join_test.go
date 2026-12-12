@@ -87,9 +87,9 @@ func (b *blockingBuilder) Prepare(
 }
 
 func (b *blockingBuilder) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
-	return nil
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // TestReconcilerStartIdempotentSecondStartAfterJoin is a regression guard for the

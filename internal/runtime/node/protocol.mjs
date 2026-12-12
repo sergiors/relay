@@ -10,6 +10,7 @@ const HANDSHAKE_TIMEOUT_MS = 2000;
 const MAX_PENDING_HANDSHAKES = 8;
 const PROCESS_SHUTDOWN_TIMEOUT_MS = 10000;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const nativeJSONStringify = JSON.stringify;
 
 class ProtocolError extends Error {}
 
@@ -75,7 +76,14 @@ async function readFrame(reader, limit, allowCleanEnd = false) {
 }
 
 async function writeFrame(socket, value, limit) {
-  const payload = Buffer.from(JSON.stringify(value), "utf8");
+  let encoded = value;
+  if (!Buffer.isBuffer(value)) {
+    if (isObject(value) && value.type === "result") {
+      encoded = Object.assign(Object.create(null), value);
+    }
+    encoded = nativeJSONStringify(encoded);
+  }
+  const payload = Buffer.isBuffer(value) ? value : Buffer.from(encoded, "utf8");
   if (payload.length === 0 || payload.length > limit) {
     throw new ProtocolError("response frame too large");
   }
@@ -98,6 +106,8 @@ function parseInvoke(value) {
     typeof value.id !== "string" ||
     value.id.length === 0 ||
     typeof value.handler !== "string" ||
+    !Object.hasOwn(value, "captureResult") ||
+    typeof value.captureResult !== "boolean" ||
     (value.env !== null && !isObject(value.env)) ||
     !Object.hasOwn(value, "event") ||
     !isObject(value.context)
@@ -132,7 +142,13 @@ function parseInvoke(value) {
   }
   if (
     Buffer.byteLength(
-      JSON.stringify({ type: "result", id: value.id, ok: false, error: "" }),
+      JSON.stringify({
+        type: "result",
+        id: value.id,
+        ok: false,
+        error: "",
+        errorKind: "result_capture",
+      }),
       "utf8",
     ) > MAX_RESPONSE_BYTES
   ) {
@@ -161,7 +177,7 @@ function parseShutdown(value) {
     Object.keys(value).length !== fields.length ||
     fields.some((field) => !Object.hasOwn(value, field)) ||
     value.type !== "shutdown" ||
-    value.version !== 1 ||
+    value.version !== 2 ||
     !Number.isSafeInteger(value.graceMs) ||
     value.graceMs < 0 ||
     !validMac(
@@ -318,7 +334,7 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
       if (
         !isObject(hello) ||
         hello.type !== "hello" ||
-        hello.version !== 1 ||
+        hello.version !== 2 ||
         typeof hello.nonce !== "string" ||
         !/^[0-9a-f]{64}$/.test(hello.nonce)
       ) {
@@ -330,7 +346,7 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
         socket,
         {
           type: "auth",
-          version: 1,
+          version: 2,
           mac: macFor("relay-bootstrap-auth-v1:", hello.nonce).toString("hex"),
           nonce,
           capabilities: ["shutdown-grace-v1"],
@@ -342,7 +358,7 @@ export async function runProtocol(invoke, onShutdown = () => {}) {
       if (
         !isObject(ready) ||
         ready.type !== "ready" ||
-        ready.version !== 1 ||
+        ready.version !== 2 ||
         !validMac(ready.mac, macFor("relay-client-auth-v1:", nonce))
       ) {
         throw new ProtocolError("invalid authentication");

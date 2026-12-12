@@ -49,7 +49,7 @@ func TestIntegrationSourceMountPythonReflectsSourceChange(t *testing.T) {
 	defer cleanupImage(cli, ctx, first.Image)
 
 	event := []byte(`{"kind":"ping"}`)
-	if err := m.Execute(ctx, first, "handler.run", event, nil); err == nil || !strings.Contains(err.Error(), "V1") {
+	if _, err := m.Execute(ctx, first, "handler.run", event, nil, false); err == nil || !strings.Contains(err.Error(), "V1") {
 		t.Fatalf("first execute error = %v, want it to mention V1", err)
 	}
 
@@ -68,7 +68,7 @@ func TestIntegrationSourceMountPythonReflectsSourceChange(t *testing.T) {
 	if second.Fingerprint == first.Fingerprint {
 		t.Fatal("source-only change must advance the content fingerprint")
 	}
-	if err := m.Execute(ctx, second, "handler.run", event, nil); err == nil || !strings.Contains(err.Error(), "V2") {
+	if _, err := m.Execute(ctx, second, "handler.run", event, nil, false); err == nil || !strings.Contains(err.Error(), "V2") {
 		t.Fatalf("second execute error = %v, want it to mention V2 (live source mount)", err)
 	}
 }
@@ -113,7 +113,7 @@ export function handler(event, context) {
 	if first.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	// picocolors.red wraps the text in ANSI escapes; match the inner text, which
@@ -151,7 +151,7 @@ export function handler(event, context) {
 	if second.Fingerprint == first.Fingerprint {
 		t.Fatal("source-only change must advance the content fingerprint")
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "js V2 2")
@@ -196,7 +196,7 @@ exports.handler = function (event, context) {
 	if first.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "cjs V1 1")
@@ -216,7 +216,7 @@ exports.handler = function (event, context) {
 	if second.Image != first.Image {
 		t.Fatalf("source-only change moved the image tag: %q -> %q", first.Image, second.Image)
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "cjs V2 2")
@@ -272,7 +272,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if first.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	// "otel=true" proves the bundle's external @opentelemetry/api import resolved
@@ -296,7 +296,7 @@ export function message(event: { event_id: string }): string {
 	if second.Fingerprint == first.Fingerprint {
 		t.Fatal("source-only change must advance the content fingerprint")
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "ts V2 2")
@@ -367,7 +367,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if first.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "SELF V1 1")
@@ -392,7 +392,7 @@ export function where(): string {
 	if second.Fingerprint == first.Fingerprint {
 		t.Fatal("source-only change must advance the content fingerprint")
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "SELF V2 2")
@@ -446,7 +446,7 @@ export function handler(event, context) {
 	if prepared.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "shadow=", "V1")
@@ -489,7 +489,7 @@ export function handler(event, context) {
 		t.Fatalf("prepare: %v", err)
 	}
 	defer cleanupImage(cli, ctx, prepared.Image)
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.handler", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "cwd=/app/src", "data=relative-ok")
@@ -640,7 +640,7 @@ export function handler(event, context) {
 	if first.Dependency == "" {
 		t.Fatal("expected the Node app to build FROM a dependency image")
 	}
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "dep-v1 1")
@@ -673,7 +673,7 @@ export function handler(event, context) {
 	if !imageExistsInDaemon(cli, ctx, second.Dependency) {
 		t.Fatalf("new dependency image %q was not built on the daemon", second.Dependency)
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	// ms(1500) => "2s"; its resolution proves the new dependency image is in
@@ -809,7 +809,10 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 	v1Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: first.Image})
 	v1Done := make(chan error, 1)
-	go func() { v1Done <- m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil) }()
+	go func() {
+		_, err := m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil, false)
+		v1Done <- err
+	}()
 
 	// Output gate: START v1 means the handler is mid-flight and its container is
 	// leased (busy).
@@ -838,7 +841,7 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 	// busy v1 drains; the old container is never discarded mid-invocation.
 	v2Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: second.Image})
-	if err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("execute v2 while v1 busy: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2 2")
@@ -868,7 +871,7 @@ func TestIntegrationSourceMountBusyGenerationAdvanceDrains(t *testing.T) {
 	}
 
 	// A later invocation uses the updated mounted source.
-	if err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"3"}`), nil); err != nil {
+	if _, err := m.Execute(v2Ctx, second, "index.run", []byte(`{"event_id":"3"}`), nil, false); err != nil {
 		t.Fatalf("execute after drain: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2 3")
@@ -909,7 +912,10 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 	v1Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: first.Image})
 	v1Done := make(chan error, 1)
-	go func() { v1Done <- m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil) }()
+	go func() {
+		_, err := m.Execute(v1Ctx, first, "index.run", []byte(`{"event_id":"1"}`), nil, false)
+		v1Done <- err
+	}()
 
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START v1")
 	id1 := reusedContainerID(t, ctx, m, fn.Name)
@@ -946,7 +952,8 @@ func TestIntegrationSourceMountWarmBoundBackpressuresBusyGeneration(t *testing.T
 		defer permit.Release()
 		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: fn.Name, Handler: "index.run", Image: second.Image})
-		v2Done <- m.Execute(WithWarmPermit(execCtx, permit), second, "index.run", []byte(`{"event_id":"2"}`), nil)
+		_, err := m.Execute(WithWarmPermit(execCtx, permit), second, "index.run", []byte(`{"event_id":"2"}`), nil, false)
+		v2Done <- err
 	}()
 
 	// Warm-budget backpressure: with the only warm container busy, pre-admission
@@ -1390,7 +1397,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 		t.Fatalf("prepare: %v", err)
 	}
 	defer cleanupImage(cli, ctx, first.Image)
-	if err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, first, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "alias V1 1")
@@ -1426,7 +1433,7 @@ export function message(event: { event_id: string }): string {
 	if second.Fingerprint == first.Fingerprint {
 		t.Fatal("source-only change must advance the content fingerprint")
 	}
-	if err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, second, "index.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "alias V2 2")

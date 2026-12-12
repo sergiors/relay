@@ -29,13 +29,13 @@ type externalExecutor struct {
 func (e *externalExecutor) Execute(
 	ctx context.Context, _ *runtime.Prepared, handler string, payload []byte,
 	_ []string,
-) error {
+	captureResult bool) (runtime.ExecutionResult, error) {
 	e.calls++
 	e.handler = handler
 	e.payload = string(payload)
 	e.meta = runtime.RunMetaFrom(ctx)
 	e.handlerCtx = runtime.HandlerContextFrom(ctx)
-	return e.err
+	return runtime.ExecutionResult{}, e.err
 }
 
 // unclaimedBrokerState embeds a nil InvocationState. ExecuteAttempt must never

@@ -72,7 +72,7 @@ def completed(event, context):
 	}
 
 	eventJSON := []byte(`{"event_id":"1757-0","status":"COMPLETED"}`)
-	if err := m.Execute(ctx, prepared, "handler.completed", eventJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.completed", eventJSON, nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 }
@@ -110,7 +110,7 @@ async def completed(event, context):
 	}
 
 	eventJSON := []byte(`{"event_id":"1757-0","status":"COMPLETED"}`)
-	if err := m.Execute(ctx, prepared, "handler.completed", eventJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.completed", eventJSON, nil, false); err != nil {
 		t.Fatalf("execute async: %v", err)
 	}
 }
@@ -164,7 +164,7 @@ async def touch(event, context):
 		t.Fatalf("prepare: %v", err)
 	}
 	for _, id := range []string{"1757-0", "1757-1"} {
-		if err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"`+id+`","status":"COMPLETED"}`), nil); err != nil {
+		if _, err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"`+id+`","status":"COMPLETED"}`), nil, false); err != nil {
 			t.Fatalf("execute %s: %v", id, err)
 		}
 	}
@@ -207,7 +207,7 @@ export async function created(event, context) {
 	}
 
 	eventJSON := []byte(`{"event_id":"1757-0","event_name":"INSERT"}`)
-	if err := m.Execute(ctx, prepared, "index.created", eventJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.created", eventJSON, nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 }
@@ -232,7 +232,7 @@ func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
 	}
 
 	// INSERT -> events.created.handler uses newImage.id.
-	if err := m.Execute(ctx, prepared, "events.created.handler", []byte(devEventJSON), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "events.created.handler", []byte(devEventJSON), nil, false); err != nil {
 		t.Fatalf("execute events.created.handler: %v", err)
 	}
 
@@ -243,7 +243,7 @@ func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
 	  "table_name": "users",
 	  "newImage": {"id": "user_123", "name": "John Doe", "email": "john@example.com"}
 	}`)
-	if err := m.Execute(ctx, prepared, "events.updated.handler", modifiedJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "events.updated.handler", modifiedJSON, nil, false); err != nil {
 		t.Fatalf("execute events.updated.handler: %v", err)
 	}
 
@@ -255,7 +255,7 @@ func TestIntegrationRealUserEventsPythonEndToEnd(t *testing.T) {
 	  "table_name": "users",
 	  "oldImage": {"id": "user_123", "name": "John Doe", "email": "john@example.com"}
 	}`)
-	if err := m.Execute(ctx, prepared, "events.deleted.handler", deletedJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "events.deleted.handler", deletedJSON, nil, false); err != nil {
 		t.Fatalf("execute events.deleted.handler: %v", err)
 	}
 
@@ -287,7 +287,7 @@ func TestIntegrationRealWelcomeEmailNodeEndToEnd(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	if err := m.Execute(ctx, prepared, "handler.handler", []byte(devEventJSON), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.handler", []byte(devEventJSON), nil, false); err != nil {
 		t.Fatalf("execute handler.handler: %v", err)
 	}
 
@@ -328,7 +328,7 @@ export function run(event, context) {
 	}
 
 	eventJSON := []byte(`{"event_id":"1","event_name":"INSERT"}`)
-	err = m.Execute(ctx, prepared, "index.run", eventJSON, nil)
+	_, err = m.Execute(ctx, prepared, "index.run", eventJSON, nil, false)
 	if err == nil {
 		t.Fatalf("expected execute to fail for broken dependency")
 	}
@@ -403,7 +403,7 @@ export function message(event: { event_id: string }): string {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1757-0","event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1757-0","event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	// The transpiled handler's stdout is observable in the container's native Docker logs.
@@ -449,7 +449,7 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if prepared.Dependency == "" {
 		t.Fatal("expected the function to be built FROM a dependency image")
 	}
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1757-0","event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1757-0","event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	// picocolors.red wraps the text in ANSI escapes; match the inner text. The
@@ -482,7 +482,7 @@ func TestIntegrationNodeTSExampleEndToEnd(t *testing.T) {
 	  "customer_email": "jane@example.com",
 	  "total": 99.5
 	}`)
-	if err := m.Execute(ctx, prepared, "src.handler.handler", eventJSON, nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "src.handler.handler", eventJSON, nil, false); err != nil {
 		t.Fatalf("execute src.handler.handler: %v", err)
 	}
 
@@ -539,10 +539,10 @@ export function handler(event: { event_id: string }, context: unknown): void {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "events.created.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "events.created.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("execute events.created.handler: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "events.deleted.handler", []byte(`{"event_id":"2"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "events.deleted.handler", []byte(`{"event_id":"2"}`), nil, false); err != nil {
 		t.Fatalf("execute events.deleted.handler: %v", err)
 	}
 

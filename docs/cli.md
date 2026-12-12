@@ -122,8 +122,30 @@ relay app invoke my-app - < event.json
 
 The input must be a JSON object. Use `-` to read from stdin; stdin is never read
 implicitly. Manual invocation does not use stream retries or the DLQ. The event
-must match the app's patterns to invoke a handler. In Docker, use `-T` to keep
-stdin as a pipe:
+must match the app's patterns to invoke a handler.
+
+On success, the handler's return value is written to stdout as JSON. When
+exactly one handler matches, its result is written verbatim. When several
+handlers match, stdout is an ordered JSON array of `{"handler":"...","result":...}`
+objects in declaration order. Handler results must be JSON-serializable; a
+handler that returns nothing yields `null`. Results are streamed one handler at
+a time, so the invocation is not subject to a fixed aggregate output limit; each
+individual result remains bounded by the runtime's result-frame limit.
+
+If request transmission or the response exchange fails after connecting to the
+worker, the command reports an unknown outcome because the worker may have
+received the request and handlers may already have run. A dial failure or an
+explicit answer that no invoker is available is reported as did-not-start. Keep
+handlers idempotent so an uncertain invocation can be retried safely.
+
+A no-match invocation exits successfully with empty stdout and a `No matching
+handlers` diagnostic on stderr. Diagnostics and error messages never go to
+stdout, so a successful output can be piped into another command. A failed
+handler, or a worker stream whose results do not match the number of handlers it
+ran, exits nonzero without writing a completed result: a single result is held
+until the stream completes, and a multi-result array is left unterminated if the
+stream fails. Truncated output is therefore never valid JSON that could be
+mistaken for success.
 
 ```sh
 docker compose exec -T relay relay app invoke my-app - < event.json

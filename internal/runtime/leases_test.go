@@ -138,7 +138,7 @@ func TestManagerExecuteRetiringImageRejected(t *testing.T) {
 	// needed: acquire must reject immediately.
 	m.leaseCoord().beginRetire("relay-app-a:x")
 
-	err := m.Execute(context.Background(), &Prepared{Name: "a", Image: "relay-app-a:x"}, "h", nil, nil)
+	_, err := m.Execute(context.Background(), &Prepared{Name: "a", Image: "relay-app-a:x"}, "h", nil, nil, false)
 	if err == nil || !errors.Is(err, ErrImageRetiring) {
 		t.Fatalf("Execute against a retiring image = %v, want wrapped ErrImageRetiring", err)
 	}

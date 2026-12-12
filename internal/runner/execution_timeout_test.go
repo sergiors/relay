@@ -25,7 +25,7 @@ type blockingInvokeExecutor struct {
 	calls   atomic.Int32
 }
 
-func (e *blockingInvokeExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *blockingInvokeExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.calls.Add(1)
 	select {
 	case e.entered <- struct{}{}:
@@ -33,9 +33,9 @@ func (e *blockingInvokeExecutor) Execute(ctx context.Context, _ *runtime.Prepare
 	}
 	select {
 	case <-e.release:
-		return nil
+		return runtime.ExecutionResult{}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return runtime.ExecutionResult{}, ctx.Err()
 	}
 }
 
@@ -162,11 +162,11 @@ type wallProbeExecutor struct {
 
 func (e *wallProbeExecutor) Execute(
 	ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
-) error {
+	captureResult bool) (runtime.ExecutionResult, error) {
 	e.calls.Add(1)
 	e.deadline, e.hasDeadline = ctx.Deadline()
 	e.handlerTimeout, _ = runtime.ExecutionTimeoutFrom(ctx)
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 // secretFn builds a prepared app with a secret reference and the given handler

@@ -64,7 +64,7 @@ export function env(event, context) {
 	// Inject the template env value via extraEnv (the runner's per-invocation
 	// path).
 	event := []byte(`{"event_name":"INSERT"}`)
-	if err := m.Execute(ctx, prepared, "index.env", event, []string{"GREETING=hello"}); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.env", event, []string{"GREETING=hello"}, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	logs := awaitAppLogsFor(t, ctx, cli, fn.Name, "GREETING=hello")
@@ -109,14 +109,14 @@ export function secret(event, context) {
 
 	// First execution with secret value v1.
 	event := []byte(`{"event_name":"INSERT"}`)
-	if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v1"}); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v1"}, false); err != nil {
 		t.Fatalf("execute v1: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=v1")
 
 	// Rotate the value; the second execution sees v2 with NO rebuild (the
 	// prepared image and fingerprint are unchanged).
-	if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v2"}); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=v2"}, false); err != nil {
 		t.Fatalf("execute v2: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=v2")
@@ -173,7 +173,7 @@ export function secret(event, context) {
 	// Same injection path the runner uses: the extraEnv entry carries the exact
 	// fixture (no trailing newline stripped here — raw injection).
 	event := []byte(`{"event_name":"INSERT"}`)
-	if err := m.Execute(ctx, prepared, "index.secret", event, []string{"PRIVATE_KEY=" + pemValue}); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.secret", event, []string{"PRIVATE_KEY=" + pemValue}, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	// The handler writes one logical line, "PK<begin>" + value + "<end>",
@@ -235,7 +235,7 @@ export function secret(event, context) {
 				t.Fatalf("prepare: %v", err)
 			}
 			event := []byte(`{"event_name":"INSERT"}`)
-			if err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=shared-value"}); err != nil {
+			if _, err := m.Execute(ctx, prepared, "index.secret", event, []string{"TOKEN=shared-value"}, false); err != nil {
 				t.Fatalf("execute: %v", err)
 			}
 			_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "TOKEN=shared-value")
@@ -289,7 +289,7 @@ export async function emit(event, context) {
 		t.Fatalf("prepare: %v", err)
 	}
 
-	if err := m.Execute(ctx, prepared, "index.emit", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.emit", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 

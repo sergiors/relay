@@ -51,8 +51,8 @@ func (v *versionedBuilder) Prepare(ctx context.Context, fn app.App) (*runtime.Pr
 	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name + "-v" + strconv.Itoa(ver)}, nil
 }
 
-func (v *versionedBuilder) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string) error {
-	return nil
+func (v *versionedBuilder) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // When an app's image changes on reconcile, the Retire hook fires with the

@@ -66,7 +66,8 @@ func (r *Runner) runInvocation(
 	extraEnv []string,
 	lease *runtime.ImageLease,
 	trace invocationTrace,
-) (panicked bool, panicValue any, err error) {
+	captureResult bool,
+) (result runtime.ExecutionResult, panicked bool, panicValue any, err error) {
 	// The end-to-end invocation span, shared by the event-rule, schedule, and
 	// manual paths (all funnel through here). It is a child of the delivery
 	// (or replay/manual operation) context, and its span context is propagated
@@ -90,7 +91,9 @@ func (r *Runner) runInvocation(
 	if pf != nil {
 		fnName = pf.fn.Name
 	}
-	spanCtx, span := startInvocationSpan(invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...)
+	spanCtx, span := startInvocationSpan(
+		invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...,
+	)
 	trace.record(span.SpanContext())
 	defer func() {
 		if panicked {
@@ -106,7 +109,9 @@ func (r *Runner) runInvocation(
 			err = fmt.Errorf("executor panic: %v", pv)
 		}
 	}()
-	return false, nil, r.executeWithRefs(pf, spanCtx, handler, eventJSON, extraEnv, lease)
+	res, err := r.executeWithRefs(
+		pf, spanCtx, handler, eventJSON, extraEnv, lease, captureResult)
+	return res, false, nil, err
 }
 
 // Handle evaluates the event against all loaded apps and executes every
@@ -499,7 +504,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// nothing, and leaves the message pending in the PEL for reclaim.
 				// The slots are released via defer as soon as THIS invocation
 				// finishes.
-				releaseSlots, waited := r.reserveSlots(ctx, pf.fn.Name, pf.fn.Template.Concurrency)
+				releaseSlots, waited := r.reserveSlots(
+					ctx, pf.fn.Name, pf.fn.Template.Concurrency,
+				)
 				if releaseSlots == nil {
 					// No slot freed in time: skip this invocation without marking
 					// it failed, leave the message pending (reclaim replays it
@@ -580,7 +587,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// own read also covers "ok" and the same case, so the two are
 				// consistent.
 				if hasState {
-					started, startClaim, wait, startErr := invState.TryStart(invocation, claimProtectionHorizon(timeout))
+					started, startClaim, wait, startErr := invState.TryStart(
+						invocation, claimProtectionHorizon(timeout),
+					)
 					if startErr != nil {
 						// The claim outcome is unknown (Redis/transport or
 						// token-generation error): do NOT run the handler (an
@@ -685,7 +694,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 							pf.fn.Name, rule.Handler, msgID, err,
 						)
 					}
-					return outcomeRetryable, fmt.Errorf("app %q handler %q: marshal event: %w", pf.fn.Name, rule.Handler, err)
+					return outcomeRetryable, fmt.Errorf(
+						"app %q handler %q: marshal event: %w", pf.fn.Name, rule.Handler, err,
+					)
 				}
 				// Stamp the handler-visible execution identity. Any source broker
 				// message ID anchors a deterministic request ID, so it survives
@@ -839,7 +850,8 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				r.recordHandlerSuccess(pf.fn.Name, rule.Handler, result.Duration)
 				r.log.Info("App handler: executed for event",
 					append(handlerLogFields(
-						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt, deliveryAttempt),
+						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt,
+						deliveryAttempt),
 						"duration", result.Duration,
 					)...,
 				)
@@ -932,7 +944,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		//    and wraps stream.ErrInvocationExhausted, so the stream layer writes
 		//    one correctly-attributed DLQ entry per exhausted invocation.
 		if anyExhausted && allMatchedTerminal(invState, matched) {
-			return &stream.HandlerExhaustedError{Invocations: dedupeExhausted(exhaustedInvocations)}
+			return &stream.HandlerExhaustedError{
+				Invocations: dedupeExhausted(exhaustedInvocations),
+			}
 		}
 		// 4. Any matched invocation was protected- or slot-timeout-skipped
 		//    (unresolved) → the message stays pending with NO retry accounting.
@@ -972,7 +986,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 // treats this exactly like any other retryable failure. The invocation IDs are
 // included so the log line names the outstanding app/handler.
 func unavailableMatchError(invocations []string) error {
-	return fmt.Errorf("%w: matched but unavailable: %s", ErrAppUnavailable, strings.Join(invocations, ", "))
+	return fmt.Errorf(
+		"%w: matched but unavailable: %s",
+		ErrAppUnavailable, strings.Join(invocations, ", "),
+	)
 }
 
 // dedupeExhausted returns the exhausted invocations deduplicated by

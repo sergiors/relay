@@ -73,7 +73,8 @@ export async function env(event, context) {
 		RunMeta{NodeID: "test-host", App: "env-boundary-e2e", Handler: "index.env", Image: prepared.Image})
 	done := make(chan error, 1)
 	go func() {
-		done <- m.Execute(execCtx, prepared, "index.env", []byte(`{"event_name":"INSERT","blockMs":2000}`), extraEnv)
+		_, err := m.Execute(execCtx, prepared, "index.env", []byte(`{"event_name":"INSERT","blockMs":2000}`), extraEnv, false)
+		done <- err
 	}()
 
 	// Wait for both values to be observed, then inspect the live container.

@@ -73,10 +73,9 @@ export function quick() {
 		handlerTimeout,
 	)
 	started := time.Now()
-	err = m.Execute(
+	_, err = m.Execute(
 		invokeCtx, prepared, "index.quick",
-		[]byte(`{"event_name":"INSERT"}`), nil,
-	)
+		[]byte(`{"event_name":"INSERT"}`), nil, false)
 	elapsed := time.Since(started)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {

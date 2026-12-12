@@ -26,7 +26,7 @@ type stateProbeExecutor struct {
 	probe     func() (bool, bool) // returns (running, ok) for the invocation
 }
 
-func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string) error {
+func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
@@ -36,7 +36,7 @@ func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prep
 			e.runningAt = running
 		}
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *stateProbeExecutor) got() (int, bool) {

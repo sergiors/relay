@@ -232,12 +232,12 @@ type deadlineProbeExecutor struct {
 	ok         bool
 }
 
-func (e *deadlineProbeExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (e *deadlineProbeExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	dl, ok := e.prog.runningDeadline(e.invocation)
 	e.mu.Lock()
 	e.dl, e.ok = dl, ok
 	e.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *deadlineProbeExecutor) observed() (time.Time, bool) {

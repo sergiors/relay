@@ -4,8 +4,11 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,7 +50,7 @@ events:
 `, exec)}, testutil.DiscardLogger(), m)
 
 	event := map[string]any{"event_name": "INSERT", "id": 7}
-	invoked, err := r.InvokeApp(context.Background(), "fn", event)
+	invoked, _, err := r.InvokeApp(context.Background(), "fn", event)
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
@@ -99,7 +102,7 @@ events:
       event_name: [MODIFY]
 `, exec)}, testutil.DiscardLogger())
 
-	invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	invoked, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
@@ -111,6 +114,60 @@ events:
 	// single-rule and failure tests, which observe the handler identity).
 	if _, payload := exec.got(); len(payload) == 0 {
 		t.Fatal("executor was not invoked")
+	}
+}
+
+// TestInvokeAppCapturesResultsInDeclarationOrder pins the manual path's
+// capture contract: every matching handler executes with capture requested,
+// and InvokeApp returns each successful handler's raw result in declaration
+// order — including a JSON null — without re-decoding it.
+func TestInvokeAppCapturesResultsInDeclarationOrder(t *testing.T) {
+	exec := &captureExecutor{}
+	exec.setResult("first.run", `{"n":1}`)
+	exec.setResult("second.run", `null`)
+	r := New([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+  - handler: skipped.run
+    pattern:
+      event_name: [MODIFY]
+`, exec)}, testutil.DiscardLogger())
+
+	invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	if err != nil {
+		t.Fatalf("InvokeApp: %v", err)
+	}
+	if invoked != 2 {
+		t.Fatalf("invoked = %d, want 2", invoked)
+	}
+	for i, captured := range exec.gotCaptures() {
+		if !captured {
+			t.Fatalf("handler call %d ran without result capture; manual invocations must capture", i)
+		}
+	}
+	if len(results) != 2 {
+		t.Fatalf("results = %+v, want 2 entries", results)
+	}
+	want := []struct{ handler, raw string }{
+		{"first.run", `{"n":1}`},
+		{"second.run", `null`},
+	}
+	for i, w := range want {
+		got := results[i]
+		if got.Handler != w.handler {
+			t.Fatalf("results[%d].Handler = %q, want %q (declaration order)", i, got.Handler, w.handler)
+		}
+		if !got.Result.HasResult {
+			t.Fatalf("results[%d].HasResult = false, want the captured member", i)
+		}
+		if string(got.Result.Result) != w.raw {
+			t.Fatalf("results[%d].Result = %s, want raw %s", i, got.Result.Result, w.raw)
+		}
 	}
 }
 
@@ -126,7 +183,7 @@ events:
       event_name: [INSERT]
 `, exec)}, testutil.DiscardLogger(), m)
 
-	invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "DELETE"})
+	invoked, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "DELETE"})
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
@@ -158,12 +215,15 @@ events:
       event_name: [INSERT]
 `, failing)}, testutil.DiscardLogger())
 
-	invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
 	if err == nil {
 		t.Fatal("expected a failure error")
 	}
 	if invoked != 2 {
 		t.Fatalf("invoked = %d, want 2 (both handlers attempted)", invoked)
+	}
+	if results != nil {
+		t.Fatalf("results = %+v, want nil when any matching handler fails", results)
 	}
 	if failing.count() != 2 {
 		t.Fatalf("executor calls = %d, want 2 (failure must not stop later handlers)", failing.count())
@@ -183,7 +243,7 @@ events:
     pattern: {}
 `, exec)}, testutil.DiscardLogger())
 
-	invoked, err := r.InvokeApp(context.Background(), "ghost", map[string]any{"x": 1})
+	invoked, _, err := r.InvokeApp(context.Background(), "ghost", map[string]any{"x": 1})
 	if !errors.Is(err, ErrAppNotFound) {
 		t.Fatalf("err = %v, want ErrAppNotFound", err)
 	}
@@ -202,7 +262,7 @@ func TestInvokeAppUnavailableApp(t *testing.T) {
 		NewUnavailable(app.App{Name: "broken", Template: &app.Template{Runtime: "nodejs24.x"}}),
 	}, testutil.DiscardLogger())
 
-	invoked, err := r.InvokeApp(context.Background(), "broken", map[string]any{"x": 1})
+	invoked, _, err := r.InvokeApp(context.Background(), "broken", map[string]any{"x": 1})
 	if !errors.Is(err, ErrAppUnavailable) {
 		t.Fatalf("err = %v, want ErrAppUnavailable", err)
 	}
@@ -226,7 +286,7 @@ events:
 	prog := newFakeInvocationState()
 	ctx := stream.WithInvocationState(context.Background(), prog)
 
-	invoked, err := r.InvokeApp(ctx, "fn", map[string]any{"event_name": "INSERT"})
+	invoked, _, err := r.InvokeApp(ctx, "fn", map[string]any{"event_name": "INSERT"})
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
@@ -259,7 +319,7 @@ events:
     pattern: {}
 `, &countingExecutor{})}, testutil.DiscardLogger(), m)
 
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
 
@@ -293,7 +353,7 @@ events:
     pattern: {}
 `, &countingExecutor{fail: true})}, testutil.DiscardLogger(), m)
 
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err == nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err == nil {
 		t.Fatal("expected failure")
 	}
 	got := m.Snapshot()
@@ -316,7 +376,7 @@ func TestInvokeAppResolvesEnvAndSecrets(t *testing.T) {
 	r := New([]*PreparedApp{pf}, testutil.DiscardLogger())
 	r.SetSecretProvider(&fakeProvider{vals: map[string]string{"db-url": "postgres://secret"}})
 
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"x": 1}); err != nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"x": 1}); err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
 	joined := strings.Join(exec.gotEnv(), " ")
@@ -337,7 +397,7 @@ func TestInvokeAppTimeoutCap(t *testing.T) {
 	r.SetMaxHandlerTimeout(50 * time.Millisecond)
 
 	start := time.Now()
-	_, err := r.InvokeApp(context.Background(), "fn", map[string]any{"x": 1})
+	_, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"x": 1})
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected a deadline error from the capped handler")
@@ -366,7 +426,7 @@ events:
       event_name: [INSERT]
 `, exec)}, testutil.DiscardLogger(), m)
 
-	invoked, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	invoked, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
 	if err == nil {
 		t.Fatal("expected the first handler to fail")
 	}
@@ -398,10 +458,288 @@ type flipExecutor struct {
 	calls int
 }
 
-func (f *flipExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (f *flipExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.calls++
 	if f.calls == 1 {
-		return errors.New("first fails")
+		return runtime.ExecutionResult{}, errors.New("first fails")
 	}
-	return nil
+	return conformingCapture(captureResult), nil
+}
+
+// scriptedCaptureExecutor returns a scripted ExecutionResult (or error) per
+// handler, so a manual-invocation test can exercise a missing capture, an
+// invalid captured member, or an oversized payload that the shared fakes
+// cannot express.
+type scriptedCaptureExecutor struct {
+	mu       sync.Mutex
+	handlers []string
+	results  map[string]runtime.ExecutionResult
+	fail     map[string]error
+}
+
+func (e *scriptedCaptureExecutor) Execute(
+	_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string,
+	captureResult bool,
+) (runtime.ExecutionResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.handlers = append(e.handlers, handler)
+	if err := e.fail[handler]; err != nil {
+		return runtime.ExecutionResult{}, err
+	}
+	if !captureResult {
+		return runtime.ExecutionResult{}, nil
+	}
+	return e.results[handler], nil
+}
+
+// executed returns the handlers dispatched so far, in order.
+func (e *scriptedCaptureExecutor) executed() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.handlers...)
+}
+
+// TestInvokeAppMissingCapturedResultFailsAndRunsLaterMatches pins the runner's
+// capture guard: a successful execution without the requested captured result
+// is reported as a failure (the handler may already have run), the remaining
+// matching handlers still run exactly once each, and no results are retained.
+func TestInvokeAppMissingCapturedResultFailsAndRunsLaterMatches(t *testing.T) {
+	// first.run maps to the zero result: success WITHOUT its capture. second.run
+	// is conforming, proving a capture failure does not stop later matches.
+	exec := &scriptedCaptureExecutor{
+		results: map[string]runtime.ExecutionResult{
+			"second.run": {Result: json.RawMessage(`{"n":2}`), HasResult: true},
+		},
+	}
+	m := metrics.New()
+	r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+`, exec)}, testutil.DiscardLogger(), m)
+
+	invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	if err == nil || !strings.Contains(err.Error(), "no captured result") {
+		t.Fatalf("err = %v, want the missing-capture failure", err)
+	}
+	if invoked != 2 {
+		t.Fatalf("invoked = %d, want 2 (every matching handler is attempted)", invoked)
+	}
+	if results != nil {
+		t.Fatalf("results = %+v, want none when a handler fails", results)
+	}
+	want := []string{"first.run", "second.run"}
+	got := exec.executed()
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("executed = %v, want %v (later matches still run, each once)", got, want)
+	}
+	failure := m.CounterLabels(metrics.MetricFunctionHandlerFailure, []metrics.Label{{Name: "app", Value: "fn"}})
+	success := m.CounterLabels(metrics.MetricFunctionHandlerSuccess, []metrics.Label{{Name: "app", Value: "fn"}})
+	if failure != 1 || success != 1 {
+		t.Fatalf("handler success/failure = %d/%d, want 1/1", success, failure)
+	}
+}
+
+// TestInvokeAppInvalidCapturedResultFailsAndRunsLaterMatches pins that
+// HasResult=true without explicit, valid JSON bytes is never read as a
+// captured null: nil, empty, and malformed raw all fail the invocation while
+// the remaining matching handlers still run exactly once each.
+func TestInvokeAppInvalidCapturedResultFailsAndRunsLaterMatches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"nil raw", nil},
+		{"empty raw", json.RawMessage{}},
+		{"malformed raw", json.RawMessage(`{`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &scriptedCaptureExecutor{
+				results: map[string]runtime.ExecutionResult{
+					"first.run":  {Result: tc.raw, HasResult: true},
+					"second.run": {Result: json.RawMessage(`{"n":2}`), HasResult: true},
+				},
+			}
+			r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+`, exec)}, testutil.DiscardLogger(), metrics.New())
+
+			invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+			if err == nil || !strings.Contains(err.Error(), "invalid captured result") {
+				t.Fatalf("err = %v, want the invalid-capture failure", err)
+			}
+			if invoked != 2 {
+				t.Fatalf("invoked = %d, want 2 (every matching handler is attempted)", invoked)
+			}
+			if results != nil {
+				t.Fatalf("results = %+v, want none when a handler fails", results)
+			}
+			got := exec.executed()
+			if len(got) != 2 || got[0] != "first.run" || got[1] != "second.run" {
+				t.Fatalf("executed = %v, want both handlers once, in order", got)
+			}
+		})
+	}
+}
+
+// TestInvokeAppReturnsAllIndividuallyValidResults pins that the runner has no
+// aggregate response cap: many captures whose total exceeds the old 8 MiB
+// ceiling are all returned, and every matching handler runs exactly once.
+func TestInvokeAppReturnsAllIndividuallyValidResults(t *testing.T) {
+	exec := &captureExecutor{}
+	const handlerCount = 9
+	// Each result is individually valid: just under the runtime's 1 MiB result
+	// frame. Together they exceed any former aggregate ceiling.
+	big := `"` + strings.Repeat("x", (1<<20)-2) + `"`
+	var events strings.Builder
+	events.WriteString("runtime: nodejs24.x\nevents:\n")
+	for i := range handlerCount {
+		handler := fmt.Sprintf("handler.h%d", i)
+		exec.setResult(handler, big)
+		fmt.Fprintf(&events, "  - handler: %s\n    pattern:\n      event_name: [INSERT]\n", handler)
+	}
+	r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", events.String(), exec)},
+		testutil.DiscardLogger(), metrics.New())
+
+	invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	if err != nil {
+		t.Fatalf("InvokeApp: %v", err)
+	}
+	if invoked != handlerCount {
+		t.Fatalf("invoked = %d, want %d", invoked, handlerCount)
+	}
+	if len(results) != handlerCount {
+		t.Fatalf("results = %d, want all %d individually valid captures", len(results), handlerCount)
+	}
+	for i, result := range results {
+		want := fmt.Sprintf("handler.h%d", i)
+		if result.Handler != want {
+			t.Fatalf("result[%d].Handler = %q, want %q (declaration order)", i, result.Handler, want)
+		}
+		if string(result.Result.Result) != big {
+			t.Fatalf("result[%d] payload changed", i)
+		}
+	}
+	if got := exec.count(); got != handlerCount {
+		t.Fatalf("executor calls = %d, want each handler exactly once", got)
+	}
+}
+
+// TestInvokeAppStreamEmitsInOrderWithoutCollecting pins the streaming API used
+// by the worker: onBegin reports the full match count before any handler runs,
+// onResult receives each successful result in declaration order, and no
+// aggregate slice is needed to consume them.
+func TestInvokeAppStreamEmitsInOrderWithoutCollecting(t *testing.T) {
+	exec := &captureExecutor{}
+	exec.setResult("first.run", `{"n":1}`)
+	exec.setResult("second.run", `{"n":2}`)
+	r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+`, exec)}, testutil.DiscardLogger(), metrics.New())
+
+	var begun int
+	var streamed []ManualHandlerResult
+	invoked, err := r.InvokeAppStream(context.Background(), "fn",
+		map[string]any{"event_name": "INSERT"},
+		func(count int) error { begun = count; return nil },
+		func(result ManualHandlerResult) error {
+			streamed = append(streamed, result)
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("InvokeAppStream: %v", err)
+	}
+	if begun != 2 || invoked != 2 {
+		t.Fatalf("begin/invoked = %d/%d, want 2/2", begun, invoked)
+	}
+	if len(streamed) != 2 || streamed[0].Handler != "first.run" || streamed[1].Handler != "second.run" {
+		t.Fatalf("streamed = %+v, want both handlers in declaration order", streamed)
+	}
+}
+
+// TestInvokeAppStreamCallbackErrorStopsWithoutRerun pins the transport-abort
+// contract: an onResult error (the consumer can no longer receive results) is
+// returned as-is, stops execution immediately, and is never treated as a
+// handler failure or retried.
+func TestInvokeAppStreamCallbackErrorStopsWithoutRerun(t *testing.T) {
+	exec := &captureExecutor{}
+	exec.setResult("first.run", `{"n":1}`)
+	exec.setResult("second.run", `{"n":2}`)
+	r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+`, exec)}, testutil.DiscardLogger(), metrics.New())
+
+	sentinel := errors.New("transport gone")
+	invoked, err := r.InvokeAppStream(context.Background(), "fn",
+		map[string]any{"event_name": "INSERT"}, nil,
+		func(ManualHandlerResult) error { return sentinel })
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want the callback error as-is", err)
+	}
+	if invoked != 1 {
+		t.Fatalf("invoked = %d, want 1 (aborted after the first result)", invoked)
+	}
+	if got := exec.count(); got != 1 {
+		t.Fatalf("executor calls = %d, want 1 (no rerun after a transport error)", got)
+	}
+}
+
+// TestInvokeAppHandlerFailureRunsEveryHandlerOnce pins the failure semantics:
+// a handler failure is the invocation's reported error, every matching handler
+// (including later ones) still runs exactly once, and no partial result set is
+// presented as success.
+func TestInvokeAppHandlerFailureRunsEveryHandlerOnce(t *testing.T) {
+	exec := &scriptedCaptureExecutor{
+		fail: map[string]error{"first.run": errors.New("boom")},
+		results: map[string]runtime.ExecutionResult{
+			"second.run": {Result: json.RawMessage(`{"n":2}`), HasResult: true},
+		},
+	}
+	r := NewWithMetrics([]*PreparedApp{invokeFn(t, "fn", `runtime: nodejs24.x
+events:
+  - handler: first.run
+    pattern:
+      event_name: [INSERT]
+  - handler: second.run
+    pattern:
+      event_name: [INSERT]
+`, exec)}, testutil.DiscardLogger(), metrics.New())
+
+	invoked, results, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"})
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err = %v, want the handler failure", err)
+	}
+	if invoked != 2 {
+		t.Fatalf("invoked = %d, want 2 (every matching handler is attempted)", invoked)
+	}
+	if results != nil {
+		t.Fatalf("results = %+v, want none on error", results)
+	}
+	got := exec.executed()
+	if len(got) != 2 || got[0] != "first.run" || got[1] != "second.run" {
+		t.Fatalf("executed = %v, want both handlers once, in order", got)
+	}
 }

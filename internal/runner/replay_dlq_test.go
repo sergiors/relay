@@ -25,12 +25,12 @@ type recordingExecutor struct {
 	payloads [][]byte
 }
 
-func (e *recordingExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, eventJSON []byte, _ []string) error {
+func (e *recordingExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, eventJSON []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.handlers = append(e.handlers, handler)
 	e.payloads = append(e.payloads, append([]byte(nil), eventJSON...))
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *recordingExecutor) got() ([]string, [][]byte) {
@@ -109,7 +109,7 @@ type deadlineExecutor struct {
 	has      bool
 }
 
-func (e *deadlineExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *deadlineExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	// The executor context's own deadline is the wider wall-clock backstop; the
 	// handler deadline is the timeout carried by the runner and applied by the
 	// runtime at dispatch. Prefer the latter so these assertions stay exact.
@@ -120,7 +120,7 @@ func (e *deadlineExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ s
 	e.mu.Lock()
 	e.deadline, e.has = dl, ok
 	e.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *deadlineExecutor) got() (time.Time, bool) {

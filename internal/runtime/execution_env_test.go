@@ -20,7 +20,7 @@ type capturingContainer struct {
 	dying bool
 }
 
-func (c *capturingContainer) Invoke(_ context.Context, _ string, _ []byte, env map[string]string) error {
+func (c *capturingContainer) Invoke(_ context.Context, _ string, _ []byte, env map[string]string, captureResult bool) (ExecutionResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cp := make(map[string]string, len(env))
@@ -28,7 +28,7 @@ func (c *capturingContainer) Invoke(_ context.Context, _ string, _ []byte, env m
 		cp[k] = v
 	}
 	c.envs = append(c.envs, cp)
-	return nil
+	return ExecutionResult{}, nil
 }
 
 func (c *capturingContainer) discard(string) bool {
@@ -67,7 +67,7 @@ func TestExecuteDynamicEnvNotAttachedToSpans(t *testing.T) {
 	}
 	prepared := &Prepared{Name: "fn", Image: "relay-app-fn:tag", Fingerprint: "fp", Concurrency: 1}
 	const secret = "CANARY-SECRET-VALUE-in-spans"
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"SECRET=" + secret}); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"SECRET=" + secret}, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	spans := rec.spans(t)
@@ -112,7 +112,7 @@ func TestExecuteContainerEnvIsPlanOnlyDynamicEnvIsFrameOnly(t *testing.T) {
 		Concurrency: 1,
 	}
 	extraEnv := []string{"FOO=bar", "SECRET=" + secretCanary}
-	if err := m.Execute(context.Background(), prepared, "index.handler", []byte(`{}`), extraEnv); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "index.handler", []byte(`{}`), extraEnv, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 
@@ -152,20 +152,20 @@ func TestExecuteDynamicEnvChangesPerInvocationFrame(t *testing.T) {
 	}
 	prepared := &Prepared{Name: "fn", Image: "relay-app-fn:tag", Fingerprint: "fp", Concurrency: 1}
 
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"TOKEN=v1"}); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"TOKEN=v1"}, false); err != nil {
 		t.Fatalf("execute v1: %v", err)
 	}
 	if got := c.lastEnv(); got["TOKEN"] != "v1" {
 		t.Fatalf("frame v1 TOKEN = %q, want v1", got["TOKEN"])
 	}
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"TOKEN=v2"}); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{"TOKEN=v2"}, false); err != nil {
 		t.Fatalf("execute v2: %v", err)
 	}
 	if got := c.lastEnv(); got["TOKEN"] != "v2" {
 		t.Fatalf("frame v2 TOKEN = %q, want v2 (rotated per invocation)", got["TOKEN"])
 	}
 	// A frame with no dynamic env carries an empty map.
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute nil: %v", err)
 	}
 	if got := c.lastEnv(); len(got) != 0 {

@@ -45,12 +45,12 @@ func newSchedLeaseExecutor() *schedLeaseExecutor {
 	return &schedLeaseExecutor{leaseExecutor: newLeaseExecutor()}
 }
 
-func (e *schedLeaseExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string) error {
+func (e *schedLeaseExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	e.handler = handler
 	e.calls++
 	e.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *schedLeaseExecutor) got() string {

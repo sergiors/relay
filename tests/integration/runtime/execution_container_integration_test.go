@@ -95,7 +95,8 @@ export function run(event, context) {
 	go func() {
 		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "proc-exit-e2e", Handler: "index.die", Image: prepared.Image})
-		done <- m.Execute(execCtx, prepared, "index.die", []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := m.Execute(execCtx, prepared, "index.die", []byte(`{"event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 	id1 = reusedContainerID(t, ctx, m, "proc-exit-e2e")
 	if err := <-done; err == nil {
@@ -111,7 +112,7 @@ export function run(event, context) {
 	// Next invocation: fresh container.
 	secondCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "proc-exit-e2e", Handler: "index.run", Image: prepared.Image})
-	if err := m.Execute(secondCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(secondCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after process exit: %v", err)
 	}
 	id2 := reusedContainerID(t, ctx, m, "proc-exit-e2e")
@@ -150,7 +151,7 @@ events:
 
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "img-change", Image: p1.Image})
-	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute v1: %v", err)
 	}
 	id1 := reusedContainerID(t, ctx, m, "img-change")
@@ -168,7 +169,7 @@ events:
 		t.Fatalf("v2 image = %q, want a different tag than v1", p2.Image)
 	}
 
-	if err := m.Execute(execCtx, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute v2: %v", err)
 	}
 	id2 := reusedContainerID(t, ctx, m, "img-change")
@@ -204,7 +205,7 @@ events:
 		}
 		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: name, Image: prepared.Image})
-		if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+		if _, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 			t.Fatalf("execute %s: %v", name, err)
 		}
 		ids = append(ids, reusedContainerID(t, ctx, m, name))
@@ -270,7 +271,8 @@ export async function c(event, context) {
 	exec := func(handler, event string) error {
 		execCtx := WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "concurrent-e2e", Handler: handler, Image: prepared.Image})
-		return m.Execute(execCtx, prepared, handler, []byte(event), nil)
+		_, err := m.Execute(execCtx, prepared, handler, []byte(event), nil, false)
+		return err
 	}
 
 	// A and B occupy both pool slots and block in their handlers long enough
@@ -363,7 +365,8 @@ export async function run(event, context) {
 			defer wg.Done()
 			execCtx := WithRunMeta(context.Background(),
 				RunMeta{NodeID: "test-host", App: "bounded-e2e", Image: prepared.Image})
-			errCh <- m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+			_, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
+			errCh <- err
 		}()
 	}
 	wg.Wait()
@@ -403,7 +406,7 @@ events:
 	}
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "invalidate-e2e", Image: prepared.Image})
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	id1 := reusedContainerID(t, ctx, m, "invalidate-e2e")
@@ -425,7 +428,7 @@ events:
 
 	// A following sweep clean invocation starts a new container (the entry was
 	// cleared) and succeeds.
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after invalidation: %v", err)
 	}
 }
@@ -460,7 +463,7 @@ events:
 
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "idle-evict-e2e", Image: prepared.Image})
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	id1 := reusedContainerID(t, ctx, m, "idle-evict-e2e")
@@ -475,7 +478,7 @@ events:
 	}
 
 	// The next invocation starts a fresh, distinct container.
-	if err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after eviction: %v", err)
 	}
 	id2 := reusedContainerID(t, ctx, m, "idle-evict-e2e")
@@ -525,7 +528,8 @@ export async function run(event, context) {
 		RunMeta{NodeID: "test-host", App: "busy-change", Handler: "index.run", Image: p1.Image})
 	v1Done := make(chan error, 1)
 	go func() {
-		v1Done <- m.Execute(v1Ctx, p1, "index.run", []byte(`{"event_name":"INSERT","blockMs":4000}`), nil)
+		_, err := m.Execute(v1Ctx, p1, "index.run", []byte(`{"event_name":"INSERT","blockMs":4000}`), nil, false)
+		v1Done <- err
 	}()
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "START v1")
 
@@ -544,7 +548,7 @@ export async function run(event, context) {
 	// container must not be discarded mid-invocation.
 	v2Ctx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "busy-change", Handler: "index.run", Image: p2.Image})
-	if err := m.Execute(v2Ctx, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(v2Ctx, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute v2 while v1 busy: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "v2")
@@ -603,7 +607,8 @@ export async function slow(event, context) {
 			ectx, cancelFn = context.WithTimeout(ectx, timeout)
 			defer cancelFn()
 		}
-		return m.Execute(ectx, prepared, handler, []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := m.Execute(ectx, prepared, handler, []byte(`{"event_name":"INSERT"}`), nil, false)
+		return err
 	}
 
 	// First invocation: cold.
@@ -718,7 +723,8 @@ export async function sleep(event, context) {
 			defer wg.Done()
 			ectx := WithRunMeta(context.Background(),
 				RunMeta{NodeID: "test-host", App: "pool-metrics-conc", Handler: "index.sleep", Image: prepared.Image})
-			errCh <- m.Execute(ectx, prepared, "index.sleep", []byte(`{"event_name":"INSERT"}`), nil)
+			_, err := m.Execute(ectx, prepared, "index.sleep", []byte(`{"event_name":"INSERT"}`), nil, false)
+			errCh <- err
 		}()
 	}
 	// Wait until both containers are leased (busy == 2).
@@ -786,7 +792,7 @@ events:
 	// Warm the pool at 1.
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "prepare-resize-e2e", Image: p1.Image})
-	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute at concurrency 1: %v", err)
 	}
 	if s, ok := m.PoolSnapshot("prepare-resize-e2e"); !ok || s.Capacity != 1 {
@@ -825,7 +831,7 @@ events:
 	// Admission opened: the new image's containers now fit up to 3 concurrently.
 	execCtx2 := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "prepare-resize-e2e", Image: p2.Image})
-	if err := m.Execute(execCtx2, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx2, p2, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after re-prepare: %v", err)
 	}
 }
@@ -866,7 +872,7 @@ events:
 	// Warm the pool and verify the clipped bound, not 15.
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "clip-e2e", Image: p1.Image})
-	if err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, p1, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute at clipped concurrency 8: %v", err)
 	}
 	if got := reg.GaugeLabels(metrics.MetricRuntimePoolCapacity,
@@ -1033,7 +1039,8 @@ export async function slow(event, context) {
 		})
 	done := make(chan error, 1)
 	go func() {
-		done <- m.Execute(execCtx, prepared, "index.slow", []byte(`{"event_id":"evt_777","event_name":"INSERT"}`), nil)
+		_, err := m.Execute(execCtx, prepared, "index.slow", []byte(`{"event_id":"evt_777","event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 
 	// Poll while the handler runs (sleeps 1.5s) for the container carrying our
@@ -1086,7 +1093,7 @@ export async function slow(event, context) {
 	// ... and the container persists for reuse: a second invocation must use
 	// the SAME container.
 	event778 := []byte(`{"event_id":"evt_778","event_name":"INSERT"}`)
-	if err := m.Execute(execCtx, prepared, "index.slow", event778, nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.slow", event778, nil, false); err != nil {
 		t.Fatalf("execute 2: %v", err)
 	}
 	id2 := waitForContainerByLabel(ctx, cli, labelApp, "labels-e2e")
@@ -1136,7 +1143,7 @@ export function quick(event, context) {
 	invokeCtx, invokeCancel := context.WithTimeout(
 		WithRunMeta(context.Background(), timeoutMeta), 1*time.Second)
 	defer invokeCancel()
-	err = m.Execute(invokeCtx, prepared, "index.sleeper", []byte(`{"event_name":"INSERT"}`), nil)
+	_, err = m.Execute(invokeCtx, prepared, "index.sleeper", []byte(`{"event_name":"INSERT"}`), nil, false)
 	if err == nil {
 		t.Fatal("expected execute to fail on timeout")
 	}
@@ -1154,7 +1161,7 @@ export function quick(event, context) {
 	// one) and succeeds.
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "timeout-e2e", Handler: "index.quick", Image: prepared.Image})
-	if err := m.Execute(execCtx, prepared, "index.quick", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.quick", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after timeout: %v", err)
 	}
 	if id := waitForContainerByLabel(ctx, cli, labelApp, "timeout-e2e"); id == "" {
@@ -1310,7 +1317,8 @@ export function check(event, context) {
 				RunMeta{NodeID: "test-host", App: "harden-" + tc.name, Image: prepared.Image})
 			done := make(chan error, 1)
 			go func() {
-				done <- m.Execute(execCtx, prepared, tc.handler, tc.event, nil)
+				_, err := m.Execute(execCtx, prepared, tc.handler, tc.event, nil, false)
+				done <- err
 			}()
 
 			// Poll for the running container (the reused container stays

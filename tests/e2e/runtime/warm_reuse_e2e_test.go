@@ -59,7 +59,7 @@ export function ok(event, context) {
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "no-remove-e2e", Handler: "index.ok", Image: prepared.Image})
 	event1 := []byte(`{"event_id":"evt_1","event_name":"INSERT"}`)
-	if err := m.Execute(execCtx, prepared, "index.ok", event1, nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.ok", event1, nil, false); err != nil {
 		t.Fatalf("execute 1: %v", err)
 	}
 
@@ -78,7 +78,7 @@ export function ok(event, context) {
 	// equality already proves.
 
 	event2 := []byte(`{"event_id":"evt_2","event_name":"INSERT"}`)
-	if err := m.Execute(execCtx, prepared, "index.ok", event2, nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.ok", event2, nil, false); err != nil {
 		t.Fatalf("execute 2: %v", err)
 	}
 	id2 := waitForContainerByLabel(ctx, cli, labelApp, "no-remove-e2e")
@@ -134,7 +134,7 @@ export function ok(event, context) {
 
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "fail-e2e", Handler: "index.fail", Image: prepared.Image})
-	err = m.Execute(execCtx, prepared, "index.fail", []byte(`{"event_name":"INSERT"}`), nil)
+	_, err = m.Execute(execCtx, prepared, "index.fail", []byte(`{"event_name":"INSERT"}`), nil, false)
 	if err == nil {
 		t.Fatal("expected execute to fail for the erroring handler")
 	}
@@ -156,7 +156,7 @@ export function ok(event, context) {
 	// The next invocation succeeds on the SAME container.
 	okCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "fail-e2e", Handler: "index.ok", Image: prepared.Image})
-	if err := m.Execute(okCtx, prepared, "index.ok", []byte(`{"n":1}`), nil); err != nil {
+	if _, err := m.Execute(okCtx, prepared, "index.ok", []byte(`{"n":1}`), nil, false); err != nil {
 		t.Fatalf("execute after failure: %v", err)
 	}
 	id2 := waitForContainerByLabel(ctx, cli, labelApp, "fail-e2e")

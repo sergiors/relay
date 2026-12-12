@@ -259,7 +259,7 @@ func newBlockingReplayExecutor() *blockingReplayExecutor {
 
 func (e *blockingReplayExecutor) Execute(
 	_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string,
-) error {
+	captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	e.handlers = append(e.handlers, handler)
 	e.mu.Unlock()
@@ -268,7 +268,7 @@ func (e *blockingReplayExecutor) Execute(
 	e.mu.Lock()
 	e.completed = true
 	e.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 // Release unblocks the executing handler (idempotent: every caller shares one
@@ -305,15 +305,15 @@ type dlqReplayExecutor struct {
 	fail     bool
 }
 
-func (e *dlqReplayExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, eventJSON []byte, _ []string) error {
+func (e *dlqReplayExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, eventJSON []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.handlers = append(e.handlers, handler)
 	e.payloads = append(e.payloads, append([]byte(nil), eventJSON...))
 	if e.fail {
-		return fmt.Errorf("handler boom")
+		return runtime.ExecutionResult{}, fmt.Errorf("handler boom")
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *dlqReplayExecutor) got() ([]string, [][]byte) {

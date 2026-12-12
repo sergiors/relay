@@ -185,17 +185,17 @@ func TestIntegrationPythonZuvloopEndToEndWarmLoop(t *testing.T) {
 
 	// First invocation is SYNCHRONOUS: the plain function must already observe
 	// the real zuvloop loop via asyncio.get_running_loop().
-	if err := m.Execute(ctx, prepared, "handler.sync_probe", []byte(`{"tag":"sync"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.sync_probe", []byte(`{"tag":"sync"}`), nil, false); err != nil {
 		t.Fatalf("execute sync handler: %v", err)
 	}
 	// The async event handler continues on the same loop, reusing the Queue
 	// that first bound under the sync handler.
-	if err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"1757-0","status":"COMPLETED","tag":"event"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"1757-0","status":"COMPLETED","tag":"event"}`), nil, false); err != nil {
 		t.Fatalf("execute event handler: %v", err)
 	}
 	// The scheduled handler must also stay on the same process-lifetime loop
 	// and resource.
-	if err := m.Execute(ctx, prepared, "handler.tick", []byte(`{"tag":"schedule"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.tick", []byte(`{"tag":"schedule"}`), nil, false); err != nil {
 		t.Fatalf("execute schedule handler: %v", err)
 	}
 
@@ -246,18 +246,18 @@ func TestIntegrationPythonZuvloopSlowCallbackBaselineWarm(t *testing.T) {
 	}
 
 	// Worker baseline, with no application env.
-	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute baseline: %v", err)
 	}
 	// The app overrides both values for one invocation on the same warm process.
-	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), []string{
+	if _, err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), []string{
 		"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION=0.05",
 		"PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME=false",
-	}); err != nil {
+	}, false); err != nil {
 		t.Fatalf("execute override: %v", err)
 	}
 	// Removing the app values restores the worker baseline.
-	if err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.inspect", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute restored baseline: %v", err)
 	}
 
@@ -288,10 +288,10 @@ func TestIntegrationPythonZuvloopDisabledKeepsAsyncio(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"1757-0","status":"COMPLETED","tag":"event"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.touch", []byte(`{"event_id":"1757-0","status":"COMPLETED","tag":"event"}`), nil, false); err != nil {
 		t.Fatalf("execute event handler: %v", err)
 	}
-	if err := m.Execute(ctx, prepared, "handler.tick", []byte(`{"tag":"schedule"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.tick", []byte(`{"tag":"schedule"}`), nil, false); err != nil {
 		t.Fatalf("execute schedule handler: %v", err)
 	}
 

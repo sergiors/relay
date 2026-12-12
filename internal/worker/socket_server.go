@@ -127,16 +127,20 @@ type GlobalStatsResetter interface {
 }
 
 // AppInvoker is the minimal live-runner view the manual-invocation command
-// needs. *runner.Runner satisfies it via its InvokeApp method, which
-// selects one named app's matching event rules and executes them without
-// touching the broker lifecycle. Keeping the interface local (and the event as a
-// plain map) means the socket dispatches through a narrow seam rather than the
-// runner's concrete type. The socket does import runner to classify the
-// sentinel errors the runner returns (ErrAppNotFound /
-// ErrAppUnavailable) onto stable wire codes; that import is for the error
-// contract, not dispatch.
+// needs. *runner.Runner satisfies it via InvokeAppStream, which selects one
+// named app's matching event rules and executes them without touching the broker
+// lifecycle, emitting each successful result as it completes. Keeping the
+// interface local (and the event as a plain map) means the socket dispatches
+// through a narrow seam rather than the runner's concrete type. The socket does
+// import runner to classify the sentinel errors the runner returns
+// (ErrAppNotFound / ErrAppUnavailable) onto stable wire codes and to name the
+// streamed result type; that import is for the contract, not dispatch.
 type AppInvoker interface {
-	InvokeApp(ctx context.Context, name string, event map[string]any) (int, error)
+	InvokeAppStream(
+		ctx context.Context, name string, event map[string]any,
+		onBegin func(invoked int) error,
+		onResult func(runner.ManualHandlerResult) error,
+	) (int, error)
 }
 
 // HandlerReplayer is the minimal live-runner view the DLQ-replay command needs.
@@ -571,25 +575,38 @@ func (s *SocketServer) handleRuntimeState(conn net.Conn, name string) {
 	}})
 }
 
+// errInvokeStreamWrite marks a failure to write the manual-invocation stream.
+// It is a transport failure, never a handler failure: it stops execution and is
+// never counted or retried as a handler attempt.
+var errInvokeStreamWrite = errors.New("invoke result stream write failed")
+
 // handleInvokeApp answers the synchronous manual-invocation command for one
-// app. An empty app name or an absent/invalid event object is
-// malformed. A nil runner answers invoke_unavailable (the CLI has no offline
-// fallback, so this is a hard error). The runner selects the app's matching
-// event rules and executes them through the live runtime pool, bounded by
-// invokeTimeout on the worker side; a handler count answers with an
-// invoke_result, while a runner error is classified:
+// app. An empty app name or an absent/invalid event object is malformed. A
+// nil runner answers invoke_unavailable (the CLI has no offline fallback, so
+// this is a hard error that it treats as a definitive no-start). The runner
+// selects the app's matching event rules and executes them with result
+// capture through the live runtime pool, bounded by invokeTimeout on the
+// worker side. A successful answer streams a begin frame, one bounded result
+// frame per matching handler in declaration order, and an end frame, so any
+// number of individually valid results can be returned without an aggregate
+// response ceiling. A runner error is classified:
 //
 //   - an unknown app answers unknown_app;
 //   - a registered but unrunnable app answers app_unavailable;
+//   - a successful response whose result count, presence, validity, or single
+//     frame size is invalid answers invoke_failed, because the handlers may
+//     have executed;
 //   - any other error answers invoke_failed.
 //
-// The error's text is carried in Message (and logged) so the CLI can surface a
-// clear cause, while Error stays the stable code it classifies on. It
-// deliberately never touches Redis, ACK/retry, invocation state, or the DLQ:
-// dispatch is entirely within the runner's broker-free manual path.
+// Every failure is written as a single error frame before any result frame, so
+// a failed invocation never leaves partial result JSON on the wire. The error's
+// text is carried in Message (and logged) so the CLI can surface a clear cause,
+// while Error stays the stable code it classifies on. It deliberately never
+// touches Redis, ACK/retry, invocation state, or the DLQ: dispatch is entirely
+// within the runner's broker-free manual path.
 func (s *SocketServer) handleInvokeApp(conn net.Conn, name string, rawEvent json.RawMessage) {
 	if name == "" || len(rawEvent) == 0 {
-		s.respond(conn, socketResponse{Error: errCodeMalformedRequest})
+		s.respondInvokeError(conn, errCodeMalformedRequest, "")
 		return
 	}
 	// The event must be a JSON object because the matcher is defined over a
@@ -597,13 +614,13 @@ func (s *SocketServer) handleInvokeApp(conn net.Conn, name string, rawEvent json
 	// CLI's validation and the worker's agree.
 	var event map[string]any
 	if err := json.Unmarshal(rawEvent, &event); err != nil || event == nil {
-		s.respond(conn, socketResponse{Error: errCodeMalformedRequest})
+		s.respondInvokeError(conn, errCodeMalformedRequest, "")
 		return
 	}
 
 	invoker := s.currentInvoker()
 	if invoker == nil {
-		s.respond(conn, socketResponse{Error: errCodeInvokeUnavailable})
+		s.respondInvokeError(conn, errCodeInvokeUnavailable, "")
 		return
 	}
 
@@ -621,18 +638,162 @@ func (s *SocketServer) handleInvokeApp(conn net.Conn, name string, rawEvent json
 	// promptly instead of waiting for invokeTimeout.
 	ctx, cancel := context.WithTimeout(s.baseCtx, invokeTimeout)
 	defer cancel()
-	invoked, err := invoker.InvokeApp(ctx, name, event)
+	enc := json.NewEncoder(conn)
+	enc.SetEscapeHTML(false)
+
+	var (
+		streamErr    error
+		began        bool
+		beginInvoked int
+		resultIndex  int
+	)
+	count, err := invoker.InvokeAppStream(ctx, name, event,
+		func(invoked int) error {
+			if invoked < 0 {
+				return fmt.Errorf(
+					"app %q: invocation reported %d matching handlers", name, invoked)
+			}
+			began = true
+			beginInvoked = invoked
+			if err := enc.Encode(invokeWireFrame{Type: invokeFrameBegin, Invoked: invoked}); err != nil {
+				return fmt.Errorf("%w: %v", errInvokeStreamWrite, err)
+			}
+			return nil
+		},
+		func(result runner.ManualHandlerResult) error {
+			if streamErr != nil {
+				// A previous result already invalidated the stream. Keep draining
+				// the runner so every matching handler is still attempted, but
+				// emit no further results.
+				return nil
+			}
+			if resultIndex >= beginInvoked {
+				streamErr = fmt.Errorf(
+					"app %q: invocation produced more results than the %d reported "+
+						"handler(s); the handlers may have executed",
+					name, beginInvoked)
+				return nil
+			}
+			if err := validateInvokeResult(name, resultIndex, result); err != nil {
+				streamErr = err
+				return nil
+			}
+			if err := enc.Encode(invokeWireFrame{
+				Type:    invokeFrameResult,
+				Index:   resultIndex,
+				Handler: result.Handler,
+				Result:  result.Result.Result,
+			}); err != nil {
+				return fmt.Errorf("%w: %v", errInvokeStreamWrite, err)
+			}
+			resultIndex++
+			return nil
+		},
+	)
 	if err != nil {
+		if errors.Is(err, errInvokeStreamWrite) {
+			// The peer is gone or the exchange was cancelled. There is no
+			// connection left to carry a terminal frame, so stop without
+			// classifying this as a handler failure or attempting an error write.
+			s.log.Warn("App invoke: result stream write failed",
+				"app", name,
+				"error", err,
+			)
+			return
+		}
 		code := invokeErrorCode(err)
 		s.log.Warn("App invoke: manual invocation failed",
 			"app", name,
 			"code", code,
 			"error", err,
 		)
-		s.respond(conn, socketResponse{Error: code, Message: err.Error()})
+		if !began {
+			s.respondInvokeError(conn, code, err.Error())
+			return
+		}
+		// Results may already be on the wire. A terminal error frame prevents the
+		// stream from looking like a successfully completed response.
+		_ = enc.Encode(invokeWireFrame{Type: invokeFrameError, Error: code, Message: err.Error()})
 		return
 	}
-	s.respond(conn, socketResponse{InvokeResult: &InvokeResult{Invoked: invoked}})
+	if !began {
+		s.respondInvokeError(conn, errCodeInvokeFailed,
+			fmt.Sprintf("app %q: invocation did not begin; the handlers may have executed", name))
+		return
+	}
+	if streamErr != nil {
+		s.log.Warn("App invoke: invalid invocation result",
+			"app", name,
+			"error", streamErr,
+		)
+		_ = enc.Encode(invokeWireFrame{
+			Type:    invokeFrameError,
+			Error:   errCodeInvokeFailed,
+			Message: streamErr.Error(),
+		})
+		return
+	}
+	if count != beginInvoked || resultIndex != beginInvoked {
+		message := fmt.Sprintf(
+			"app %q: invocation reported %d handler(s) but %d result(s); "+
+				"the handlers may have executed",
+			name, beginInvoked, resultIndex)
+		s.log.Warn("App invoke: invocation result count does not match the handler count",
+			"app", name,
+			"invoked", beginInvoked,
+			"attempted", count,
+			"results", resultIndex,
+		)
+		_ = enc.Encode(invokeWireFrame{
+			Type:    invokeFrameError,
+			Error:   errCodeInvokeFailed,
+			Message: message,
+		})
+		return
+	}
+	_ = enc.Encode(invokeWireFrame{Type: invokeFrameEnd})
+}
+
+// validateInvokeResult proves one streamed result frame can be emitted: it has a
+// captured result, that result is explicit valid JSON, and the exact encoded
+// frame fits the per-frame ceiling. A failure invalidates the stream but does
+// not stop the runner from attempting the remaining handlers.
+func validateInvokeResult(name string, index int, result runner.ManualHandlerResult) error {
+	if !result.Result.HasResult {
+		return fmt.Errorf(
+			"app %q handler %q: successful invocation returned no captured "+
+				"result; the handler may have executed",
+			name, result.Handler)
+	}
+	if !runner.ValidCapturedResult(result.Result.Result) {
+		return fmt.Errorf(
+			"app %q handler %q: successful invocation returned an invalid "+
+				"captured result; the handler may have executed",
+			name, result.Handler)
+	}
+	size, err := invokeResultFrameBytes(index, result.Handler, result.Result.Result)
+	if err != nil {
+		return fmt.Errorf(
+			"app %q handler %q: could not encode the captured result: %w; "+
+				"the handler may have executed",
+			name, result.Handler, err)
+	}
+	if size > invokeMaxResultFrame {
+		return fmt.Errorf(
+			"app %q handler %q: captured result frame is %d bytes, exceeding "+
+				"the %d-byte control-socket frame limit; the handler may have executed",
+			name, result.Handler, size, invokeMaxResultFrame)
+	}
+	return nil
+}
+
+// respondInvokeError writes one invoke error frame. message is optional; an
+// empty message leaves only the stable error code. The frame uses the same
+// no-HTML-escaping encoder as the result stream.
+func (s *SocketServer) respondInvokeError(conn net.Conn, code, message string) {
+	enc := json.NewEncoder(conn)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(invokeWireFrame{Type: invokeFrameError, Error: code, Message: message})
 }
 
 // handleReplayDLQ answers the synchronous DLQ-replay command for the exact
@@ -765,6 +926,34 @@ func (s *SocketServer) handleServiceEndpoints(conn net.Conn, name string) {
 	s.respond(conn, socketResponse{ServiceEndpointsResult: result})
 }
 
+// invokeResultFrameBytes returns the exact encoded size of one streamed result
+// frame, including the trailing newline. It mirrors the socket encoder (HTML
+// escaping disabled, raw result compacted) so the preflight bound matches the
+// bytes actually written.
+func invokeResultFrameBytes(index int, handler string, result json.RawMessage) (int, error) {
+	var size frameByteCounter
+	enc := json.NewEncoder(&size)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(invokeWireFrame{
+		Type:    invokeFrameResult,
+		Index:   index,
+		Handler: handler,
+		Result:  result,
+	}); err != nil {
+		return 0, err
+	}
+	return int(size), nil
+}
+
+// frameByteCounter counts encoded output without retaining it, so a per-frame
+// size preflight never allocates the frame it is measuring.
+type frameByteCounter int
+
+func (c *frameByteCounter) Write(p []byte) (int, error) {
+	*c += frameByteCounter(len(p))
+	return len(p), nil
+}
+
 // replayErrorCode maps a runner DLQ-replay error onto a stable wire code. The
 // runner's sentinels are recognized with errors.Is; everything else is a handler
 // failure. It keeps the wire classification independent of error prose.
@@ -798,9 +987,12 @@ func invokeErrorCode(err error) string {
 
 // respond writes one newline-JSON frame. json.Encoder appends the trailing
 // newline the line protocol expects; a write error is ignored because the peer
-// is already gone and there is nothing to recover.
+// is already gone and there is nothing to recover. HTML escaping is disabled so
+// a captured result's raw JSON is not inflated by escaping its characters.
 func (s *SocketServer) respond(conn net.Conn, resp socketResponse) {
-	_ = json.NewEncoder(conn).Encode(resp)
+	enc := json.NewEncoder(conn)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(resp)
 }
 
 // untrack removes conn from the in-flight set after its handler returns.

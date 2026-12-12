@@ -506,12 +506,12 @@ events:
 
 			// the endpoint and batch delay arrive as per-invocation frame env —
 			// the same production channel-template env values take
-			execErr := m.Execute(runCtx, prepared, "handler.on",
+			_, execErr := m.Execute(runCtx, prepared, "handler.on",
 				[]byte(`{"status":"COMPLETED","event_id":"`+tc.eventID+`","step":"a"}`),
 				[]string{
 					"OTEL_EXPORTER_OTLP_ENDPOINT=" + endpoint,
 					"OTEL_BSP_SCHEDULE_DELAY=50",
-				})
+				}, false)
 			span.End()
 			if execErr != nil {
 				t.Fatalf("execute under the worker-created invocation trace: %v", execErr)

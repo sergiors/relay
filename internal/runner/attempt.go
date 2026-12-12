@@ -18,8 +18,10 @@ type AttemptOutcome uint8
 const (
 	// AttemptSucceeded means the handler ran and returned success.
 	AttemptSucceeded AttemptOutcome = iota
-	// AttemptFailed means preparation failed or the runtime returned an explicit
-	// handler failure result. The result carries the cause.
+	// AttemptFailed means preparation failed, the runtime returned an explicit
+	// handler failure, the handler completed but its requested result could not
+	// be captured, or the invocation was rejected before dispatch. The result
+	// carries the cause.
 	AttemptFailed
 	// AttemptBackpressured means the runtime rejected container creation
 	// because the warm budget saturated at create time. It is not a handler
@@ -49,6 +51,10 @@ type AttemptRequest struct {
 	Lease          *runtime.ImageLease
 	RunMeta        runtime.RunMeta
 	HandlerContext runtime.HandlerContext
+	// CaptureResult requests the handler's structured result. Broker-backed
+	// event and schedule executions leave it false; the synchronous manual
+	// invocation path enables it.
+	CaptureResult bool
 
 	// trace is the confirmed claim's trace lineage. It stays package-private
 	// because only the broker-backed runner paths have one.
@@ -58,10 +64,13 @@ type AttemptRequest struct {
 // AttemptResult is the execution outcome of one attempt, deliberately separate
 // from settlement. Duration covers only the handler dispatch (it is zero when
 // preparation failed); the caller records success/failure metrics and, when it
-// holds a claim, applies MarkComplete, RecordFailure, or MarkExhausted.
+// holds a claim, applies MarkComplete, RecordFailure, or MarkExhausted. Result
+// carries the raw captured handler result and is meaningful only for a
+// successful attempt that requested capture.
 type AttemptResult struct {
 	Outcome     AttemptOutcome
 	Err         error
+	Result      runtime.ExecutionResult
 	Panicked    bool
 	PanicValue  any
 	Duration    time.Duration
@@ -113,13 +122,14 @@ func (r *Runner) ExecuteAttempt(
 	invokeCtx = runtime.WithHandlerContext(invokeCtx, req.HandlerContext)
 
 	start := time.Now()
-	panicked, panicValue, err := r.runInvocation(
+	execResult, panicked, panicValue, err := r.runInvocation(
 		req.App, invokeCtx, req.Handler, req.Payload, extraEnv, req.Lease,
-		req.trace,
+		req.trace, req.CaptureResult,
 	)
 	result := AttemptResult{
 		Outcome:    AttemptSucceeded,
 		Err:        err,
+		Result:     execResult,
 		Panicked:   panicked,
 		PanicValue: panicValue,
 		Duration:   time.Since(start),
@@ -128,22 +138,42 @@ func (r *Runner) ExecuteAttempt(
 	case err == nil:
 	case warmSaturated(err):
 		result.Outcome = AttemptBackpressured
-	case isHandlerFailure(err), isInfrastructureFailure(err):
+	case isHandlerFailure(err), isInfrastructureFailure(err), isNotDispatched(err):
 		result.Outcome = AttemptFailed
 	default:
 		result.Outcome = AttemptAmbiguous
 	}
+	if err != nil {
+		// A failed or ambiguous attempt never exposes a captured result.
+		result.Result = runtime.ExecutionResult{}
+	}
 	return result
 }
 
+// isHandlerFailure reports a definitive handler-side failure: the handler either
+// raised (HandlerError) or completed without a captureable result
+// (ResultCaptureError). Both are definitive failures; the distinct types let
+// callers tell them apart.
 func isHandlerFailure(err error) bool {
 	var handlerErr *runtime.HandlerError
-	return errors.As(err, &handlerErr)
+	if errors.As(err, &handlerErr) {
+		return true
+	}
+	var captureErr *runtime.ResultCaptureError
+	return errors.As(err, &captureErr)
 }
 
 func isInfrastructureFailure(err error) bool {
 	var infrastructureErr *runtime.InfrastructureError
 	return errors.As(err, &infrastructureErr)
+}
+
+// isNotDispatched reports a failure in which no request frame reached the
+// bootstrap, so the handler definitively did not run. It must not be classified
+// as ambiguous.
+func isNotDispatched(err error) bool {
+	var notDispatched *runtime.NotDispatchedError
+	return errors.As(err, &notDispatched)
 }
 
 // checkAttemptRequest enforces the observable admission inputs of an attempt.

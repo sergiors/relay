@@ -47,7 +47,7 @@ schedules:
 	}
 
 	// Manual path (InvokeApp).
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
 	if got := exec.gotPrepared(); got != shared {

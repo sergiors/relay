@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 	"github.com/redis/go-redis/v9"
 
@@ -151,6 +152,15 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 				}
 			}
 		})
+		// Remove this run's test-only control network. Production keeps the
+		// node's control network forever (EnsureControlNetwork never removes it),
+		// but this harness uses a unique per-run NODE_ID, so every run would
+		// otherwise leave one empty bridge network behind on the shared daemon.
+		// Registered here (before manager.Close below) so cleanup LIFO runs it
+		// AFTER the manager has torn down its execution containers; removal is
+		// strictly scoped to the exact name and ownership labels and only
+		// happens when no container remains attached.
+		t.Cleanup(func() { removeTestControlNetwork(t, cfg.docker, cfg.consumerName) })
 	}
 
 	m := metrics.New()
@@ -367,6 +377,49 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 		nodeID: cfg.consumerName, stateDSN: cfg.stateDSN,
 		ready: ready, loss: loss, monitorDone: monitorDone,
 		metricsDone: metricsDone, statsDone: statsDone, statsRestore: statsRestore,
+	}
+}
+
+// removeTestControlNetwork removes this test run's execution-control network
+// after the manager has closed and its execution containers are gone. It is
+// test infrastructure only: production deliberately keeps the node's control
+// network across restarts, but this harness gives each run a unique NODE_ID
+// (the consumer name), so without cleanup one empty bridge network accumulates
+// per run on the shared daemon.
+//
+// Removal is strictly scoped to the network this run created: the exact
+// deterministic name (relay-control-<nodeID>) AND all three ownership labels
+// must match, and removal happens only when no container is attached. Any
+// mismatch or a still-attached network is logged and left in place, so a
+// production network or another node's network is never touched.
+func removeTestControlNetwork(t *testing.T, cli *client.Client, nodeID string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	name := "relay-control-" + nodeID
+	insp, err := cli.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
+	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			return
+		}
+		t.Logf("integration cleanup: inspect control network %s: %v", name, err)
+		return
+	}
+	nw := insp.Network
+	if nw.Name != name ||
+		nw.Labels["relay.network.role"] != "execution-control" ||
+		nw.Labels["relay.node_id"] != nodeID ||
+		!strings.EqualFold(nw.Labels["relay.managed"], "true") {
+		t.Logf("integration cleanup: control network %s is not this test's Relay-owned network; leaving it in place", name)
+		return
+	}
+	if len(nw.Containers) != 0 {
+		t.Logf("integration cleanup: control network %s still has %d attached container(s); leaving it in place", name, len(nw.Containers))
+		return
+	}
+	if _, err := cli.NetworkRemove(ctx, nw.ID, client.NetworkRemoveOptions{}); err != nil {
+		t.Logf("integration cleanup: remove control network %s: %v", name, err)
 	}
 }
 

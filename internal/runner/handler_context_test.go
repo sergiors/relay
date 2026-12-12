@@ -22,15 +22,15 @@ type handlerContextProbe struct {
 	failFirst bool
 }
 
-func (p *handlerContextProbe) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (p *handlerContextProbe) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	p.mu.Lock()
 	p.contexts = append(p.contexts, runtime.HandlerContextFrom(ctx))
 	fail := p.failFirst && len(p.contexts) == 1
 	p.mu.Unlock()
 	if fail {
-		return errors.New("transient handler failure")
+		return runtime.ExecutionResult{}, errors.New("transient handler failure")
 	}
-	return nil
+	return conformingCapture(captureResult), nil
 }
 
 func (p *handlerContextProbe) at(i int) runtime.HandlerContext {
@@ -217,7 +217,7 @@ func TestInvokeAppHandlerContextFreshPerInvocation(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", 2, exec)}, testutil.DiscardLogger(), nil)
 
 	for i := 0; i < 2; i++ {
-		if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"}); err != nil {
+		if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"status": "ok"}); err != nil {
 			t.Fatalf("InvokeApp %d: %v", i+1, err)
 		}
 		hc := exec.at(i)

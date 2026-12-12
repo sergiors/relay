@@ -20,7 +20,7 @@ import (
 // panic-boundary paths.
 type panicExecutor struct{}
 
-func (panicExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (panicExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	panic("executor boom")
 }
 

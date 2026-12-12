@@ -20,12 +20,12 @@ type deadlineRecordingContainer struct {
 	discarded bool
 }
 
-func (c *deadlineRecordingContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string) error {
+func (c *deadlineRecordingContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string, captureResult bool) (ExecutionResult, error) {
 	deadline, ok := ctx.Deadline()
 	c.mu.Lock()
 	c.invokeAt, c.deadline, c.has = time.Now(), deadline, ok
 	c.mu.Unlock()
-	return nil
+	return ExecutionResult{}, nil
 }
 
 func (c *deadlineRecordingContainer) discard(string) bool {
@@ -87,10 +87,9 @@ func TestExecuteVersionSlowPreparationKeepsHandlerTimeout(t *testing.T) {
 	}
 
 	startAt := time.Now()
-	if err := cc.executeVersion(
+	if _, err := cc.executeVersion(
 		infraCtx, invokeParent, handlerTimeout,
-		"fn", "img", "cfg", 1, start, "handler", []byte(`{}`), nil,
-	); err != nil {
+		"fn", "img", "cfg", 1, start, "handler", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("executeVersion: %v", err)
 	}
 
@@ -119,10 +118,9 @@ func TestExecuteVersionPreparationDeadlineIsInfrastructureTimeout(t *testing.T) 
 		<-infraCtx.Done()
 		return nil, infraCtx.Err()
 	}
-	err := cc.executeVersion(
+	_, err := cc.executeVersion(
 		infraCtx, context.Background(), time.Second,
-		"fn", "img", "cfg", 1, start, "handler", []byte(`{}`), nil,
-	)
+		"fn", "img", "cfg", 1, start, "handler", []byte(`{}`), nil, false)
 	if !errors.Is(err, ErrInfrastructureTimeout) {
 		t.Fatalf("error = %v, want ErrInfrastructureTimeout", err)
 	}

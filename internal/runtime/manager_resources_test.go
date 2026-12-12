@@ -37,7 +37,7 @@ func TestExecutePublishesResourcesAndRotatesGeneration(t *testing.T) {
 	prepared := &Prepared{Name: "fn", Image: "img-1", Concurrency: 2}
 	exec := func() {
 		t.Helper()
-		if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+		if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 	}
@@ -103,7 +103,8 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	busyDone := make(chan error, 1)
 	ff.build = func() *fakeContainer { return busy }
 	go func() {
-		busyDone <- cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil, false)
+		busyDone <- err
 	}()
 	<-busy.entered
 
@@ -115,7 +116,7 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	if got := busy.reasons(); len(got) != 0 {
 		t.Fatalf("busy old-config container discarded mid-invocation: %v", got)
 	}
-	if err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", newConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", newConfig, 2, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute under new config: %v", err)
 	}
 
@@ -135,7 +136,7 @@ func TestResourceGenerationDrainsBusyOldContainer(t *testing.T) {
 	throwaway := &fakeContainer{}
 	ff.build = func() *fakeContainer { return throwaway }
 	before := ff.count()
-	if err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.executeVersion(context.Background(), context.Background(), 0, "fn-a", "img-1", oldConfig, 2, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("stale old-config execute: %v", err)
 	}
 	if ff.count() != before+1 {

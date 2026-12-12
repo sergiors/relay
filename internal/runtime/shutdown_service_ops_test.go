@@ -65,7 +65,8 @@ func TestManagerOrdinaryEntryPointsRefusedAfterLifecycleCancelled(t *testing.T) 
 		{"SweepOrphanContainers", func() error { _, err := m.SweepOrphanContainers(ctx, "host"); return err }},
 		{"RemoveImage", func() error { return m.RemoveImage(ctx, "relay-app-a:v1") }},
 		{"Execute", func() error {
-			return m.Execute(ctx, &Prepared{Name: "a", Image: "relay-app-a:x"}, "h", nil, nil)
+			_, err := m.Execute(ctx, &Prepared{Name: "a", Image: "relay-app-a:x"}, "h", nil, nil, false)
+			return err
 		}},
 	}
 	for _, tc := range calls {
@@ -112,7 +113,7 @@ func TestManagerExecuteRefusesWarmCachedContainerAfterLifecycleCancelled(t *test
 
 	cancelLifecycle()
 
-	err = m.Execute(context.Background(), prepared, "h", nil, nil)
+	_, err = m.Execute(context.Background(), prepared, "h", nil, nil, false)
 	if !errors.Is(err, ErrManagerShuttingDown) {
 		t.Fatalf("Execute with a warm cached container after lifecycle cancel = %v, want ErrManagerShuttingDown", err)
 	}

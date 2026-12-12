@@ -44,7 +44,7 @@ type countingExecutor struct {
 	hold time.Duration
 }
 
-func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
 	fail := f.fail
@@ -54,13 +54,13 @@ func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ s
 		select {
 		case <-time.After(hold):
 		case <-ctx.Done():
-			return ctx.Err()
+			return runtime.ExecutionResult{}, ctx.Err()
 		}
 	}
 	if fail {
-		return fmt.Errorf("boom")
+		return runtime.ExecutionResult{}, fmt.Errorf("boom")
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (f *countingExecutor) count() int {
@@ -87,22 +87,22 @@ func newBlockingExecutor(release chan struct{}) *blockingExecutor {
 	return &blockingExecutor{release: release, entered: make(chan struct{})}
 }
 
-func (f *blockingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *blockingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
 	release, entered := f.release, f.entered
 	f.mu.Unlock()
 	if release == nil {
-		return nil
+		return runtime.ExecutionResult{}, nil
 	}
 	if entered != nil {
 		f.enteredOnce.Do(func() { close(entered) })
 	}
 	select {
 	case <-release:
-		return nil
+		return runtime.ExecutionResult{}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return runtime.ExecutionResult{}, ctx.Err()
 	}
 }
 

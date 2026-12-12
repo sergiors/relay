@@ -176,10 +176,11 @@ type executionContainer struct {
 
 	// pendingMu guards the result correlation state below. The single reader
 	// goroutine is the only sender; Invoke registers and clears.
-	pendingMu sync.Mutex
-	pendingID string
-	pendingCh chan invokeResponse
-	hasPend   bool
+	pendingMu      sync.Mutex
+	pendingID      string
+	pendingCh      chan invokeResponse
+	pendingCapture bool
+	hasPend        bool
 	// pendingDelivered records that the first matching result was already
 	// accepted for the current pending invocation. It is reset with the pending
 	// registration so a later result with the same id is always a protocol
@@ -485,13 +486,17 @@ func (c *executionContainer) signalProtocolErr(err error) {
 	}
 }
 
-// setPending registers the in-flight invocation's result channel. It must be
-// called before the request frame is written.
-func (c *executionContainer) setPending(id string, ch chan invokeResponse) {
+// setPending registers the in-flight invocation's result channel and whether it
+// requested result capture. It must be called before the request frame is
+// written.
+func (c *executionContainer) setPending(
+	id string, captureResult bool, ch chan invokeResponse,
+) {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
 	c.pendingID = id
 	c.pendingCh = ch
+	c.pendingCapture = captureResult
 	c.hasPend = true
 	c.pendingDelivered = false
 }
@@ -503,6 +508,7 @@ func (c *executionContainer) clearPending() {
 	defer c.pendingMu.Unlock()
 	c.pendingID = ""
 	c.pendingCh = nil
+	c.pendingCapture = false
 	c.hasPend = false
 	c.pendingDelivered = false
 }
@@ -531,7 +537,9 @@ func (c *executionContainer) pendingAwaitingResult() bool {
 // later result for that same pending id even after Invoke consumed the first
 // value from the channel, so a duplicate cannot be silently stranded. A
 // duplicate or an uncorrelated/wrong-id result is a protocol error, never
-// silently dropped.
+// silently dropped. The result member must agree with the pending invocation's
+// capture request: a captured success must carry one, and an uncaptured success
+// must omit it.
 func (c *executionContainer) deliverResponse(resp invokeResponse) error {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
@@ -543,6 +551,14 @@ func (c *executionContainer) deliverResponse(resp invokeResponse) error {
 	}
 	if c.pendingDelivered {
 		return errors.New("duplicate result frame for the pending invocation")
+	}
+	if resp.OK {
+		if c.pendingCapture && !resp.hasResult {
+			return errors.New("result frame is missing the requested result")
+		}
+		if !c.pendingCapture && resp.hasResult {
+			return errors.New("result frame carries an unrequested result")
+		}
 	}
 	c.pendingDelivered = true
 	select {
@@ -677,6 +693,9 @@ func exitEvent(info exitInfo) error {
 // blocks for the result, the container's death, a channel failure, or ctx
 // cancellation. It is called by the pool on a container leased to exactly one
 // invocation; ioMu additionally prevents any racing exchange on this container.
+// captureResult requests the handler's structured result; a successful
+// invocation then returns it raw, and the matching presence rule is enforced on
+// the response frame.
 //
 // Timeout: ctx.Done while in flight closes the connection, kills + removes +
 // discards the container (reason "timeout"), and returns the ctx error wrapped
@@ -692,7 +711,8 @@ func (c *executionContainer) Invoke(
 	ctx context.Context,
 	handler string, eventJSON []byte,
 	env map[string]string,
-) error {
+	captureResult bool,
+) (ExecutionResult, error) {
 	c.ioMu.Lock()
 	defer c.ioMu.Unlock()
 
@@ -702,31 +722,39 @@ func (c *executionContainer) Invoke(
 	if ctx.Err() != nil {
 		// Pre-cancelled/deadline-expired before acquiring the serialized
 		// protocol slot: this call never sent a request, so the container is
-		// NOT ours to discard. Report cancellation like the one-shot path.
-		return fmt.Errorf("docker run: %w", ctx.Err())
+		// NOT ours to discard. The handler definitively did not run, so this is
+		// a not-dispatched failure rather than an ambiguous dispatch.
+		return ExecutionResult{}, &NotDispatchedError{
+			Err: fmt.Errorf("docker run: %w", ctx.Err())}
 	}
 
 	id := newRequestID()
 	respCh := make(chan invokeResponse, 1)
-	c.setPending(id, respCh)
+	c.setPending(id, captureResult, respCh)
 	defer c.clearPending()
 
 	// The request frame carries the invocation identity, the verbatim event
-	// payload, the per-invocation env, the optional W3C trace carrier, and the
-	// per-invocation HandlerContext metadata (see encodeInvokeRequest) so a
-	// container-side propagator can parent its spans to this invocation and the
-	// handler sees the execution identity.
-	frame, err := encodeInvokeRequest(ctx, id, handler, eventJSON, env)
+	// payload, the per-invocation env, the optional result capture request, the
+	// optional W3C trace carrier, and the per-invocation HandlerContext metadata
+	// (see encodeInvokeRequest) so a container-side propagator can parent its
+	// spans to this invocation and the handler sees the execution identity.
+	frame, err := encodeInvokeRequest(
+		ctx, id, handler, eventJSON, env, captureResult)
 	if err != nil {
 		// Event JSON is always marshalled by the runner before reaching here;
-		// a failure is a bug in the caller's contract, not container state.
-		return fmt.Errorf("docker run: marshal request frame: %w", err)
+		// a failure is a bug in the caller's contract, not container state. No
+		// frame was written, so the handler definitively did not run.
+		return ExecutionResult{}, &NotDispatchedError{
+			Err: fmt.Errorf("docker run: marshal request frame: %w", err)}
 	}
 	if len(frame) > maxRequestFrame {
 		// Caller-contract failure, not container state: report it without
-		// poisoning a healthy container.
-		return fmt.Errorf("docker run: request frame of %d bytes exceeds the %d-byte limit",
-			len(frame), maxRequestFrame)
+		// poisoning a healthy container. The oversized frame is rejected before
+		// the write, so the handler definitively did not run.
+		return ExecutionResult{}, &NotDispatchedError{
+			Err: fmt.Errorf(
+				"docker run: request frame of %d bytes exceeds the %d-byte limit",
+				len(frame), maxRequestFrame)}
 	}
 
 	// Cancellation unblocker (see the method comment). The callback claims the
@@ -764,12 +792,12 @@ func (c *executionContainer) Invoke(
 			// The cancellation callback closed the channel under us: report the
 			// invocation as the timeout with the wrapped ctx error, never a
 			// write failure — the close surfaces here as an I/O error.
-			return fmt.Errorf("docker run: %w", ctx.Err())
+			return ExecutionResult{}, fmt.Errorf("docker run: %w", ctx.Err())
 		}
 		// The conn is broken (process died, daemon hiccup): the container is
 		// unusable. Kill + remove (idempotent) and discard.
 		c.discard("protocol_error")
-		return fmt.Errorf("docker run: write request frame: %w", err)
+		return ExecutionResult{}, fmt.Errorf("docker run: write request frame: %w", err)
 	}
 
 	const (
@@ -799,7 +827,7 @@ func (c *executionContainer) Invoke(
 		// to pick. The callback has already closed the channel and poisoned the
 		// container with reason "timeout". stop() reporting false implies ctx
 		// is done, so ctx.Err() is non-nil.
-		return fmt.Errorf("docker run: %w", ctx.Err())
+		return ExecutionResult{}, fmt.Errorf("docker run: %w", ctx.Err())
 	}
 	// A valid result may have been delivered just before the reader observed
 	// EOF and queued a failure, making both respCh and c.fail ready; Go's
@@ -848,23 +876,38 @@ func (c *executionContainer) Invoke(
 				"app", c.fn, "image", c.image, "container", c.id)
 		}
 		if resp.OK {
-			return nil
+			if !resp.hasResult {
+				return ExecutionResult{}, nil
+			}
+			return ExecutionResult{
+				Result:    resp.Result,
+				HasResult: true,
+			}, nil
 		}
 		// Handler failure: the PROCESS is healthy; the container is kept.
-		// The error string is bounded (see clampResponseError).
-		return &HandlerError{Handler: handler, Message: clampResponseError(resp.Error)}
+		// The error string is bounded (see clampResponseError). A
+		// result_capture discriminator means the handler completed but its
+		// value could not be serialized; it stays a definitive failure, but is
+		// typed so callers can distinguish it from a handler exception.
+		if resp.errorKind == errorKindResultCapture {
+			return ExecutionResult{}, &ResultCaptureError{
+				Handler: handler, Message: clampResponseError(resp.Error)}
+		}
+		return ExecutionResult{}, &HandlerError{
+			Handler: handler, Message: clampResponseError(resp.Error)}
 	case outcomeFail:
 		c.discard(ev.reason)
-		return fmt.Errorf("docker run: %s", ev.err)
+		return ExecutionResult{}, fmt.Errorf("docker run: %s", ev.err)
 	case outcomeCancel:
 		// Defensive: a ctx.Done selection normally means the callback already
 		// ran and settle reported true above. If the callback was suppressed in
 		// the settle/ctx race, the invocation is still unresolved, so discard
 		// with the same timeout semantics here.
 		c.discard("timeout")
-		return fmt.Errorf("docker run: %w", ctx.Err())
+		return ExecutionResult{}, fmt.Errorf("docker run: %w", ctx.Err())
 	default: // outcomeClosed
-		return fmt.Errorf("docker run: container discarded (%s)", c.discardReason())
+		return ExecutionResult{}, fmt.Errorf(
+			"docker run: container discarded (%s)", c.discardReason())
 	}
 }
 

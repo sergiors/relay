@@ -46,8 +46,8 @@ events:
 	execCtx := WithRunMeta(context.Background(), RunMeta{
 		NodeID: "test-host", App: "remove-fn-e2e", Image: prepared.Image,
 	})
-	if err := m.Execute(execCtx, prepared, "index.run",
-		[]byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run",
+		[]byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	if id := waitForContainerByLabel(ctx, cli, labelApp, "remove-fn-e2e"); id == "" {
@@ -61,8 +61,8 @@ events:
 
 	// A new execute for the removed app must fail without running a throwaway
 	// container (the invocation stays pending for replay).
-	err = m.Execute(execCtx, prepared, "index.run",
-		[]byte(`{"event_name":"INSERT"}`), nil)
+	_, err = m.Execute(execCtx, prepared, "index.run",
+		[]byte(`{"event_name":"INSERT"}`), nil, false)
 	if err == nil {
 		t.Fatal("execute after RemoveApp succeeded; want a refusal for a removed app")
 	}
@@ -74,8 +74,8 @@ events:
 	if _, err := m.Prepare(ctx, fn); err != nil {
 		t.Fatalf("re-prepare: %v", err)
 	}
-	if err := m.Execute(execCtx, prepared, "index.run",
-		[]byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.run",
+		[]byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after reactivation: %v", err)
 	}
 	if id := waitForContainerByLabel(ctx, cli, labelApp, "remove-fn-e2e"); id == "" {

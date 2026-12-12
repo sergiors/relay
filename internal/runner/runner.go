@@ -86,6 +86,8 @@ var (
 // Executor is the subset of the runtime Manager that invocations need. It is a
 // small interface so Handle and PreparedApp construction can be exercised
 // in tests without a Docker daemon; the concrete *runtime.Manager satisfies it.
+// captureResult is the per-invocation result capture option; a successful
+// captured execution returns the raw result member via runtime.ExecutionResult.
 type Executor interface {
 	Execute(
 		ctx context.Context,
@@ -93,7 +95,8 @@ type Executor interface {
 		handler string,
 		eventJSON []byte,
 		extraEnv []string,
-	) error
+		captureResult bool,
+	) (runtime.ExecutionResult, error)
 }
 
 // Orchestrates the flow: for each decoded event it evaluates all loaded

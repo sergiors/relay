@@ -156,9 +156,9 @@ func (p *mutatingPreparer) PrepareWithFingerprintAndSelection(
 func (p *mutatingPreparer) MaxConcurrentBuilds() int { return 1 }
 
 func (p *mutatingPreparer) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
-	return nil
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // suppliedFingerprint returns the validated scan fingerprint Prepare was

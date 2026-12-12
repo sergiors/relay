@@ -83,14 +83,15 @@ func TestReserveWarmFailureReleasesConcurrencySlots(t *testing.T) {
 	}
 }
 
-func (e *warmAdmitterExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string) error {
+func (e *warmAdmitterExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string, captureResult bool) (runtime.ExecutionResult, error) {
 	if e.executeErr != nil {
 		e.mu.Lock()
 		e.calls++
 		e.mu.Unlock()
-		return e.executeErr
+		return runtime.ExecutionResult{}, e.executeErr
 	}
-	return e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env)
+	res, err := e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env, false)
+	return res, err
 }
 
 // TestRunnerWarmBudgetSaturationLeavesPendingWithoutAttempt pins the core

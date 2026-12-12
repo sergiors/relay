@@ -16,6 +16,9 @@ Process-model notes (intended semantics, not a bug):
     stderr log) and the loop continues: the container is kept healthy. Task
     cancellation is control flow, not a handler failure, and is re-raised so the
     connection loop can shut down and join its tasks.
+  - A result requested with ``captureResult`` is validated before this function
+    returns. An unsupported or oversized value fails only that invocation; it
+    is never sent as a partial result and never closes the channel.
   - A fresh HandlerContext is built from the frame for this call and passed as
     the handler's second argument, so the signature is ``func(event, context)``.
     The trace context is attached before the handler module is imported and
@@ -38,9 +41,11 @@ Process-model notes (intended semantics, not a bug):
 import asyncio
 import inspect
 
+import _relay_capture as capture
 import _relay_handlers as handlers
 import _relay_logging_context as logging_context
 import _relay_loop as loop_config
+import _relay_protocol as protocol
 import _relay_tracing as tracing
 from _relay_context import build_handler_context
 
@@ -49,12 +54,27 @@ from _relay_context import build_handler_context
 _UNPRINTABLE_ERROR = "an unprintable error"
 
 
-async def invoke(handler, event, context_frame, trace=None):
+async def invoke(
+    handler,
+    event,
+    context_frame,
+    trace=None,
+    *,
+    capture_result=False,
+    result_id="",
+):
     """Run one handler on the process-lifetime loop.
 
     Handler and resolution errors are converted to ONE operator-visible string
-    here. The caller both logs that string and returns it as the ok:false
-    result, so the text is formatted exactly once. Return None on success.
+    here. Capture failures use a fixed safe reason instead of a handler prefix;
+    the caller logs and returns the resulting string.
+
+    Return ``(error, result, error_kind)``. ``error`` is None on success.
+    ``result`` is the exact encoded success-frame payload only when
+    ``capture_result`` requested it; otherwise it is None and the caller must
+    omit the result field. ``error_kind`` classifies a post-handler capture
+    serialization/size failure; every handler failure leaves it None. A
+    captured value Relay cannot frame is reported as a result-capture failure.
     """
     log_token = logging_context.begin(context_frame)
     try:
@@ -66,7 +86,7 @@ async def invoke(handler, event, context_frame, trace=None):
             try:
                 cpu_changed = loop_config.configure()
             except ValueError as exc:
-                return _configuration_failure(_error_text(exc))
+                return _configuration_failure(_error_text(exc)), None, None
             if cpu_changed:
                 # zuvloop samples slow_callback_cpu_time_enabled at callback
                 # start. Yield once so the handler callback starts with the
@@ -76,22 +96,27 @@ async def invoke(handler, event, context_frame, trace=None):
             try:
                 func = handlers.load(handler)
             except handlers.HandlerLoadError as exc:
-                return _handler_failure(handler, _error_text(exc))
+                return _handler_failure(handler, _error_text(exc)), None, None
 
             try:
                 context = build_handler_context(context_frame)
             except (TypeError, ValueError) as exc:
-                return _handler_failure(
-                    handler,
-                    f"invalid handler context: {_error_text(exc)}",
+                return (
+                    _handler_failure(
+                        handler,
+                        f"invalid handler context: {_error_text(exc)}",
+                    ),
+                    None,
+                    None,
                 )
 
             try:
                 result = func(event, context)
                 if inspect.isawaitable(result):
-                    await result  # on the process-lifetime loop, never a fresh one
+                    # on the process-lifetime loop, never a fresh one
+                    result = await result
             except SystemExit as exc:
-                return _exit_message(handler, exc.code)
+                return _exit_message(handler, exc.code), None, None
             except asyncio.CancelledError:
                 # Task cancellation is control flow, not a handler failure:
                 # re-raise so asyncio.run can shut the connection loop down and
@@ -101,9 +126,17 @@ async def invoke(handler, event, context_frame, trace=None):
                 # BaseException: SystemExit is handled above, KeyboardInterrupt
                 # and anything the handler raises is a failed INVOCATION, not a
                 # fatality.
-                return _handler_failure(handler, _error_text(exc))
+                return _handler_failure(handler, _error_text(exc)), None, None
 
-            return None
+            if not capture_result:
+                return None, None, None
+            try:
+                return None, capture.capture(result, result_id), None
+            except capture.CaptureError as exc:
+                reason = _error_text(exc)
+                if reason not in (capture.UNSUPPORTED, capture.TOO_LARGE):
+                    reason = capture.UNSUPPORTED
+                return reason, None, protocol.ERROR_KIND_RESULT_CAPTURE
         finally:
             tracing.detach_invocation_context(trace_token)
     finally:

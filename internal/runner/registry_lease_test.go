@@ -21,8 +21,8 @@ type leaseExecutor struct{ mgr *runtime.Manager }
 
 func newLeaseExecutor() *leaseExecutor { return &leaseExecutor{mgr: &runtime.Manager{}} }
 
-func (e *leaseExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (e *leaseExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // preparedWithLease builds a PreparedApp whose publication carries a real
@@ -169,13 +169,13 @@ type blockingExec struct {
 	once    sync.Once
 }
 
-func (e *blockingExec) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *blockingExec) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.once.Do(func() { close(e.entered) })
 	select {
 	case <-e.release:
-		return nil
+		return runtime.ExecutionResult{}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return runtime.ExecutionResult{}, ctx.Err()
 	}
 }
 

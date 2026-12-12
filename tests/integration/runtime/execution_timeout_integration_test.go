@@ -64,7 +64,7 @@ export function quick(event, context) {
 		WithRunMeta(context.Background(), meta), 1*time.Second)
 
 	start := time.Now()
-	err = m.Execute(invokeCtx, prepared, "index.sleeper", []byte(`{"event_name":"INSERT"}`), nil)
+	_, err = m.Execute(invokeCtx, prepared, "index.sleeper", []byte(`{"event_name":"INSERT"}`), nil, false)
 	if err == nil {
 		t.Fatal("expected the carried handler timeout to fail the invocation")
 	}
@@ -91,7 +91,7 @@ export function quick(event, context) {
 		WithRunMeta(context.Background(),
 			RunMeta{NodeID: "test-host", App: "dispatch-timeout-e2e", Handler: "index.quick", Image: prepared.Image}),
 		10*time.Second)
-	if err := m.Execute(execCtx, prepared, "index.quick", []byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(execCtx, prepared, "index.quick", []byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute after timeout: %v", err)
 	}
 	if id := waitForContainerByLabel(ctx, cli, labelApp, "dispatch-timeout-e2e"); id == "" {

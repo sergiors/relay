@@ -340,7 +340,8 @@ func TestShutdownTeardownBusyContainerSkipsDrain(t *testing.T) {
 	// exchange, so the drain's try-lock must fail.
 	invokeDone := make(chan error, 1)
 	go func() {
-		invokeDone <- f.c.Invoke(context.Background(), "index.run", []byte(`{}`), nil)
+		_, err := f.c.Invoke(context.Background(), "index.run", []byte(`{}`), nil, false)
+		invokeDone <- err
 	}()
 	// The request frame arriving on the peer proves the exchange is in flight
 	// (and holds the container's io slot).

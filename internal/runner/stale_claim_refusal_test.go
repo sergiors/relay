@@ -35,14 +35,14 @@ type supersedingExecutor struct {
 }
 
 func (e *supersedingExecutor) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
 	e.calls++
 	e.prog.advance(2 * time.Hour)
 	started, _, _, err := e.prog.TryStart(e.invocation, time.Hour)
 	e.reclaimStarted = started
 	e.reclaimErr = err
-	return e.execErr
+	return runtime.ExecutionResult{}, e.execErr
 }
 
 // assertSupersedingClaim pins the test's own precondition: the mid-execution

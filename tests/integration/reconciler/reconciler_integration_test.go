@@ -132,8 +132,9 @@ func (a dockerManagerAdapter) Execute(
 	handler string,
 	eventJSON []byte,
 	extraEnv []string,
-) error {
-	return a.m.Execute(ctx, prepared, handler, eventJSON, extraEnv)
+	captureResult bool) (runtime.ExecutionResult, error) {
+	res, err := a.m.Execute(ctx, prepared, handler, eventJSON, extraEnv, false)
+	return res, err
 }
 
 // The adapter must forward BOTH halves of the fenced preparation/publication
@@ -188,7 +189,7 @@ func runHandlerWith(
 	if err != nil {
 		t.Fatalf("prepare %s: %v", fn.Name, err)
 	}
-	if err := m.Execute(context.Background(), prepared, hndlr, []byte(eventJSON), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, hndlr, []byte(eventJSON), nil, false); err != nil {
 		t.Fatalf("execute %s: %v", fn.Name, err)
 	}
 }
@@ -324,8 +325,8 @@ func TestReconcilerReloadIntegration(t *testing.T) {
 	if pf == nil || pf.Prepared() == nil {
 		t.Fatal("broken template must not drop the active version")
 	}
-	if err := m.Execute(context.Background(), pf.Prepared(), "index.hi",
-		[]byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), pf.Prepared(), "index.hi",
+		[]byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute retained v2 snapshot: %v", err)
 	}
 	_ = awaitReconcilerAppLogs(t, ctx, cleanupCli, name, "hello-v2", 2)

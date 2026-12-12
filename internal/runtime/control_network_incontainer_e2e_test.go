@@ -428,8 +428,8 @@ func executeFixtureApp(
 	ctx context.Context, t *testing.T, mgr *Manager, prepared *Prepared, handler string,
 ) {
 	t.Helper()
-	if err := mgr.Execute(ctx, prepared, handler,
-		[]byte(`{"event_name":"INSERT"}`), nil); err != nil {
+	if _, err := mgr.Execute(ctx, prepared, handler,
+		[]byte(`{"event_name":"INSERT"}`), nil, false); err != nil {
 		t.Fatalf("execute %s (%s): %v", prepared.Name, handler, err)
 	}
 }

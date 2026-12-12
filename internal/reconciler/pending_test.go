@@ -36,11 +36,11 @@ type countingExec struct {
 	calls int
 }
 
-func (e *countingExec) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (e *countingExec) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *countingExec) count() int {

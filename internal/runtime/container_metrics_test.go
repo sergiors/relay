@@ -107,7 +107,7 @@ func TestPoolMetricsConcurrentCold(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil)
+			_, _ = cc.execute(context.Background(), "fn-a", "img-1", max, ff.start(), "h", []byte(`{}`), nil, false)
 		}()
 	}
 	c1 := <-ff.created
@@ -140,13 +140,15 @@ func TestPoolMetricsWaitThenReuseIsWarm(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-c1.entered
 
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 
 	// Wait for the waiter to reach the capacity wait (bounded, no fixed soak).
@@ -261,14 +263,14 @@ func TestPoolMetricsCancellationRecordsNoAcquire(t *testing.T) {
 	ff.build = func() *fakeContainer { return c1 }
 	firstDone := make(chan struct{})
 	go func() {
-		_ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, _ = cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 		close(firstDone)
 	}()
 	<-c1.entered
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
-	err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+	_, err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiter error = %v, want deadline exceeded", err)
 	}
@@ -378,7 +380,8 @@ func TestPoolMetricsDiscardCountedOnce(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
@@ -482,7 +485,7 @@ func TestPoolMetricsSelfTerminatedReleaseAttribution(t *testing.T) {
 	c := &fakeContainer{selfDiscardReason: reasonTimeout, err: errors.New("handler timed out")}
 	ff.build = func() *fakeContainer { return c }
 
-	err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+	_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 	if err == nil {
 		t.Fatal("expected the invocation error to surface")
 	}
@@ -629,7 +632,8 @@ func TestPoolMetricsLateReleaseAfterRemovalDoesNotRecreateSeries(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- m.containers.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := m.containers.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 

@@ -57,13 +57,13 @@ import (
 //
 // Handshake (once per connection, before any invocation)
 //
-//	Relay    -> bootstrap: {"type":"hello","version":1,
+//	Relay    -> bootstrap: {"type":"hello","version":2,
 //	                        "nonce":"<64 lowercase hex chars>"}
-//	bootstrap -> Relay:    {"type":"auth","version":1,
+//	bootstrap -> Relay:    {"type":"auth","version":2,
 //	                        "mac":"<64 lowercase hex chars>",
 //	                        "nonce":"<64 lowercase hex chars>",
 //	                        "capabilities":["shutdown-grace-v1"]}
-//	Relay    -> bootstrap: {"type":"ready","version":1,
+//	Relay    -> bootstrap: {"type":"ready","version":2,
 //	                        "mac":"<64 lowercase hex chars>"}
 //
 // Both MACs use HMAC-SHA256 with the SAME key: the ASCII bytes of
@@ -87,7 +87,7 @@ import (
 //
 // Shutdown (at most once, after the last invocation, before the channel closes)
 //
-//	Relay -> bootstrap: {"type":"shutdown","version":1,"graceMs":30000,
+//	Relay -> bootstrap: {"type":"shutdown","version":2,"graceMs":30000,
 //	                     "mac":"<64 lowercase hex chars>"}
 //
 // Relay sends this only for an IDLE container during its final cache teardown;
@@ -112,6 +112,7 @@ import (
 //
 //	Relay    -> bootstrap: {"type":"invoke","id":"<id>","handler":"mod.func",
 //	                        "event":<raw JSON>,"env":{"K":"V"},
+//	                        "captureResult":true,
 //	                        "trace":{"traceparent":"…","tracestate":"…",
 //	                                 "baggage":"…"},
 //	                        "context":{"requestId":"…","attempt":1,
@@ -120,13 +121,40 @@ import (
 //	                                   "messageId":"…","traceId":"…",
 //	                                   "app":"…","handler":"mod.func"}}
 //	bootstrap -> Relay:    {"type":"result","id":"<id>","ok":true}
+//	                       {"type":"result","id":"<id>","ok":true,
+//	                        "result":<raw JSON>}
 //	                       {"type":"result","id":"<id>","ok":false,"error":"…"}
+//	                       {"type":"result","id":"<id>","ok":false,"error":"…",
+//	                        "errorKind":"result_capture"}
 //
 // event is passed through verbatim. trace is omitted when there is no trace
-// context; context is always present. The bootstrap must echo the request id
-// exactly and must not put Docker/container identifiers into any frame. A result
-// must carry type "result", a nonempty id, and an explicit boolean "ok"; a
-// missing/null "ok" is a malformed frame, never an implied handler failure.
+// context; captureResult is always present; context is always present. The
+// bootstrap must echo the request id exactly and must not put Docker/container
+// identifiers into any frame.
+//
+// A result must carry type "result", a nonempty id, and an explicit boolean
+// "ok"; a missing/null "ok" is a malformed frame, never an implied handler
+// failure. The result member is governed by the request's captureResult:
+//
+//   - an uncaptured successful result MUST omit result;
+//   - a captured successful result MUST include result, whose value may be any
+//     valid JSON value including null; and
+//   - a failed (ok:false) result MUST omit result.
+//
+// A successful result MUST omit both error and errorKind. A failed result MUST
+// carry a string error (a diagnostic; it may be empty) and MAY carry
+// the optional, bounded errorKind discriminator. The only defined value is
+// "result_capture": the handler completed, but its return value could not be
+// serialized within the response limits. The "error" is one of the fixed reasons
+// "unsupported captured result" or "captured result exceeds response limit";
+// an absent errorKind means the handler itself failed. errorKind MUST be a string
+// when present, MUST NOT appear on a successful result, and any other value is a
+// protocol violation, not a handler failure. Relay renders a result_capture
+// failure as a handler-specific ResultCaptureError, distinct from HandlerError.
+//
+// A missing, unexpected, or malformed result member is a protocol violation,
+// never an implied success or failure. Relay preserves the result member as raw
+// JSON and never decodes it into a generic map or floating-point value.
 //
 // A handler exception is a normal ok:false result and the container stays
 // healthy. A malformed frame, a duplicate result, a result with no pending
@@ -139,7 +167,7 @@ import (
 //
 //	maxHandshakeFrame 4 KiB
 //	maxRequestFrame   8 MiB
-//	maxResponseFrame  1 MiB
+//	maxResponseFrame  1 MiB (including a captured result member)
 //	maxResponseError  64 KiB (Relay's diagnostic truncation of an error string)
 //
 // Limits are the JSON payload size, excluding the 4-byte header.
@@ -155,13 +183,21 @@ const (
 	executionEnvPort   = "RELAY_EXECUTION_PORT"
 	executionEnvSecret = "RELAY_EXECUTION_SECRET"
 
-	// executionProtocolVersion is carried by every handshake frame.
-	executionProtocolVersion = 1
+	// executionProtocolVersion is carried by every handshake frame and the
+	// shutdown frame. Version 2 adds opt-in invocation result capture; an
+	// incompatible version fails the handshake instead of being negotiated.
+	executionProtocolVersion = 2
 
 	maxHandshakeFrame = 4 << 10  // 4 KiB
 	maxRequestFrame   = 8 << 20  // 8 MiB
 	maxResponseFrame  = 1 << 20  // 1 MiB
 	maxResponseError  = 64 << 10 // 64 KiB
+
+	// MaxExecutionResponseBytes is the maximum size of one execution-channel
+	// response frame, including a captured result member. The worker control
+	// socket exposes the same ceiling so one streamed manual-invocation result
+	// frame stays bounded even when the aggregate response spans many frames.
+	MaxExecutionResponseBytes = maxResponseFrame
 
 	frameTypeHello    = "hello"
 	frameTypeAuth     = "auth"
@@ -169,6 +205,11 @@ const (
 	frameTypeInvoke   = "invoke"
 	frameTypeResult   = "result"
 	frameTypeShutdown = "shutdown"
+
+	// errorKindResultCapture is the only defined failure discriminator. It
+	// marks a completed handler whose requested result could not be serialized
+	// within the response limits, not a handler exception.
+	errorKindResultCapture = "result_capture"
 
 	executionBootstrapAuthContext = "relay-bootstrap-auth-v1:"
 	executionClientAuthContext    = "relay-client-auth-v1:"
@@ -243,6 +284,10 @@ func executionShutdownMAC(secret string, graceMS int64) string {
 // invokeRequest is one request frame. Event is the raw event JSON passed through
 // verbatim (json.RawMessage), so Relay never re-encodes or mutates the payload.
 //
+// CaptureResult is the explicit per-invocation result capture option. It is
+// always emitted (protocol version 2), so the bootstrap never has to infer an
+// option from absence.
+//
 // Trace is the optional W3C trace-context carrier (traceparent/tracestate/
 // baggage) injected from the invocation's context under the single "trace"
 // object field. It is omitempty, so no trace object is emitted when there is no
@@ -254,13 +299,14 @@ func executionShutdownMAC(secret string, graceMS int64) string {
 // HandlerContext), including the stable request ID, attempt/budget, effective
 // deadline, and the optional source message and trace IDs.
 type invokeRequest struct {
-	Type    string               `json:"type"`
-	ID      string               `json:"id"`
-	Handler string               `json:"handler"`
-	Event   json.RawMessage      `json:"event"`
-	Env     map[string]string    `json:"env"`
-	Trace   *traceFrame          `json:"trace,omitempty"`
-	Context *handlerContextFrame `json:"context"`
+	Type          string               `json:"type"`
+	ID            string               `json:"id"`
+	Handler       string               `json:"handler"`
+	Event         json.RawMessage      `json:"event"`
+	Env           map[string]string    `json:"env"`
+	CaptureResult bool                 `json:"captureResult"`
+	Trace         *traceFrame          `json:"trace,omitempty"`
+	Context       *handlerContextFrame `json:"context"`
 }
 
 // handlerContextFrame is the per-invocation execution metadata nested under the
@@ -336,35 +382,69 @@ func newTraceFrame(ctx context.Context) *traceFrame {
 
 // encodeInvokeRequest renders one request frame payload from the invocation
 // identity, the verbatim event payload, the per-invocation env, the trace context
-// carried by ctx, and ctx's HandlerContext metadata. The event JSON is passed
-// through untouched (json.RawMessage) and the trace object is omitted when ctx
-// carries no trace context. The context object is always present: it is
-// execution metadata, not payload, and a handler side may depend on its identity
-// fields.
+// carried by ctx, ctx's HandlerContext metadata, and the per-invocation result
+// capture option. The event JSON is passed through untouched (json.RawMessage)
+// and the trace object is omitted when ctx carries no trace context. The context
+// object is always present: it is execution metadata, not payload, and a handler
+// side may depend on its identity fields.
 func encodeInvokeRequest(
-	ctx context.Context, id, handler string, eventJSON []byte, env map[string]string,
+	ctx context.Context, id, handler string, eventJSON []byte,
+	env map[string]string, captureResult bool,
 ) ([]byte, error) {
+	if !json.Valid(eventJSON) {
+		return nil, errors.New("invoke event payload must be valid JSON")
+	}
 	return json.Marshal(invokeRequest{
-		Type:    frameTypeInvoke,
-		ID:      id,
-		Handler: handler,
-		Event:   json.RawMessage(eventJSON),
-		Env:     env,
-		Trace:   newTraceFrame(ctx),
-		Context: newHandlerContextFrame(ctx, handler),
+		Type:          frameTypeInvoke,
+		ID:            id,
+		Handler:       handler,
+		Event:         json.RawMessage(eventJSON),
+		Env:           env,
+		CaptureResult: captureResult,
+		Trace:         newTraceFrame(ctx),
+		Context:       newHandlerContextFrame(ctx, handler),
 	})
 }
 
-// invokeResponse is one result frame payload.
+// ExecutionResult is the captured outcome of one handler invocation. It is the
+// runtime-facing counterpart of the result frame's optional result member; it
+// never decodes, re-encodes, or normalizes the handler's JSON. It is populated
+// only for a successful invocation that requested capture and whose frame
+// satisfied the capture contract. A handler's explicit ok:false is reported as
+// *HandlerError with no result; a completed handler whose requested result
+// could not be captured is reported as *ResultCaptureError with no result; and a
+// capture-contract violation (missing, unexpected, or malformed result, or a
+// failure carrying a result) is a plain protocol error with no result: Relay
+// discards that container and never retries the invocation inside the runtime.
+type ExecutionResult struct {
+	// Result is the exact result member JSON from the result frame. It is
+	// meaningful only when HasResult is true and may be the JSON null value.
+	Result json.RawMessage
+	// HasResult reports whether the result frame carried a result member. It
+	// distinguishes an absent result from a captured JSON null.
+	HasResult bool
+}
+
+// invokeResponse is one result frame payload. Result is the raw captured result
+// member; hasResult distinguishes an absent member from a JSON null. As a
+// non-pointer json.RawMessage, Result is non-nil for an explicit null and nil
+// when the member is absent. Error is present only on a failed result and
+// errorKind is empty unless the bootstrap marked the failure as a post-handler
+// result-capture failure.
 type invokeResponse struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	Type   string          `json:"type"`
+	ID     string          `json:"id"`
+	OK     bool            `json:"ok"`
+	Error  string          `json:"error,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+
+	errorKind string
+	hasResult bool
 }
 
 // HandlerError is returned only after the runtime receives an explicit
-// unsuccessful result frame from the handler process.
+// unsuccessful result frame from the handler process, without a result-capture
+// discriminator.
 type HandlerError struct {
 	Handler string
 	Message string
@@ -374,18 +454,51 @@ func (e *HandlerError) Error() string {
 	return fmt.Sprintf("handler %q failed: %s", e.Handler, e.Message)
 }
 
+// ResultCaptureError reports that the handler completed but its requested result
+// could not be serialized within the response limits. Message is the fixed
+// capture reason supplied by the bootstrap, never handler result content. The
+// handler may already have produced side effects, so the invocation is a
+// definitive failure, not an ambiguous one, but it is distinguishable from
+// HandlerError.
+type ResultCaptureError struct {
+	Handler string
+	Message string
+}
+
+func (e *ResultCaptureError) Error() string {
+	return fmt.Sprintf("handler %q result capture failed: %s", e.Handler, e.Message)
+}
+
+// NotDispatchedError reports an invocation failure that occurred before its
+// request frame was written to the bootstrap: the request could not be encoded
+// or exceeded the request-frame limit, or the invocation was already cancelled
+// before dispatch. The handler definitively did not run, so callers must treat
+// this as a definitive failure, never as an ambiguous dispatch.
+type NotDispatchedError struct {
+	Err error
+}
+
+func (e *NotDispatchedError) Error() string { return e.Err.Error() }
+func (e *NotDispatchedError) Unwrap() error { return e.Err }
+
 // UnmarshalJSON decodes a result frame strictly enough that a missing required
 // field can never be mistaken for a handler failure. In particular, a missing or
 // null "ok" would otherwise leave the bool false and look like a normal
 // ok:false response, keeping a malformed frame's container alive. Type, a
-// nonempty id, and a present boolean ok are required; unknown fields remain
-// forward-compatible.
+// nonempty id, and a present boolean ok are required. A successful result must
+// omit error and errorKind; a failed result must carry a string error and may
+// carry only the single defined errorKind. A failed result must not carry a
+// result member (which would make its meaning ambiguous), a present result must
+// be valid JSON, and a JSON null is never a valid error or errorKind. Unknown
+// fields remain forward-compatible.
 func (r *invokeResponse) UnmarshalJSON(data []byte) error {
 	var wire struct {
-		Type  *string `json:"type"`
-		ID    *string `json:"id"`
-		OK    *bool   `json:"ok"`
-		Error string  `json:"error,omitempty"`
+		Type      *string         `json:"type"`
+		ID        *string         `json:"id"`
+		OK        *bool           `json:"ok"`
+		Error     json.RawMessage `json:"error"`
+		ErrorKind json.RawMessage `json:"errorKind"`
+		Result    json.RawMessage `json:"result"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -397,14 +510,61 @@ func (r *invokeResponse) UnmarshalJSON(data []byte) error {
 		return errors.New("result frame has no id")
 	case wire.OK == nil:
 		return errors.New("result frame has no ok field")
+	case *wire.OK && wire.Error != nil:
+		return errors.New("result frame has an error with ok:true")
+	case *wire.OK && wire.ErrorKind != nil:
+		return errors.New("result frame has an errorKind with ok:true")
+	case !*wire.OK && wire.Result != nil:
+		return errors.New("result frame has a result with ok:false")
+	case wire.Result != nil && !json.Valid(wire.Result):
+		return errors.New("result frame has malformed result JSON")
 	}
+
+	var errorText string
+	if !*wire.OK {
+		if wire.Error == nil {
+			return errors.New("result frame has no error field")
+		}
+		value, ok := resultStringMember(wire.Error)
+		if !ok {
+			return errors.New("result frame has a non-string error")
+		}
+		errorText = value
+	}
+
+	var errorKind string
+	if wire.ErrorKind != nil {
+		value, ok := resultStringMember(wire.ErrorKind)
+		if !ok {
+			return errors.New("result frame has a non-string errorKind")
+		}
+		if value != errorKindResultCapture {
+			return errors.New("result frame has an unknown errorKind")
+		}
+		errorKind = value
+	}
+
 	*r = invokeResponse{
-		Type:  *wire.Type,
-		ID:    *wire.ID,
-		OK:    *wire.OK,
-		Error: wire.Error,
+		Type:      *wire.Type,
+		ID:        *wire.ID,
+		OK:        *wire.OK,
+		Error:     errorText,
+		errorKind: errorKind,
+		Result:    wire.Result,
+		hasResult: wire.Result != nil,
 	}
 	return nil
+}
+
+// resultStringMember decodes a present JSON string member. It rejects null and
+// non-string values, both of which would otherwise collapse into an empty
+// string and erase the distinction between an absent member and a malformed one.
+func resultStringMember(raw json.RawMessage) (string, bool) {
+	var value *string
+	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+		return "", false
+	}
+	return *value, true
 }
 
 // clampResponseError bounds a response error string to maxResponseError bytes.
