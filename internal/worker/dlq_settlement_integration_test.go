@@ -15,9 +15,9 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -49,7 +49,7 @@ func newSettlementEnv(t *testing.T) *settlementEnv {
 
 	streamName := "itest-settle-" + time.Now().Format("20060102150405.000000000")
 	group := "settle-group"
-	if err := stream.EnsureGroup(ctx, cli, streamName, group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, cli, streamName, group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 	t.Cleanup(func() {
@@ -134,7 +134,7 @@ func TestIntegrationDLQSettlementReconcilerRepairsCrashBeforeSettle(t *testing.T
 	ctx := context.Background()
 
 	now := time.Date(2026, 10, 28, 12, 0, 0, 0, time.UTC)
-	dlqSettlementTick(ctx, e.st, stream.NewDeliveryInspector(e.cli), "", func() time.Time { return now }, testutil.DiscardLogger())
+	dlqSettlementTick(ctx, e.st, brokerredis.NewDeliveryInspector(e.cli), "", func() time.Time { return now }, testutil.DiscardLogger())
 
 	// The confirmed delivery is repaired: its rows are settled with the
 	// recorded instant and its delivery no longer reconciles.
@@ -171,7 +171,7 @@ func TestIntegrationDLQSettlementReconcilerRepairsCrashBeforeSettle(t *testing.T
 
 	// The reconciliation is idempotent: a later pass re-settles nothing and
 	// preserves the rest.
-	dlqSettlementTick(ctx, e.st, stream.NewDeliveryInspector(e.cli), "", time.Now, testutil.DiscardLogger())
+	dlqSettlementTick(ctx, e.st, brokerredis.NewDeliveryInspector(e.cli), "", time.Now, testutil.DiscardLogger())
 	if settled, _, _ := e.st.GetDLQEntry(ctx, e.confirmed.ID); settled.SettledAt == "" {
 		t.Fatal("the confirmed delivery must stay settled")
 	}

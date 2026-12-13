@@ -8,32 +8,6 @@ import (
 	"time"
 )
 
-// TestInvocationStateKeyLayout pins the exact Redis key layout so a change to
-// the namespace is a deliberate, reviewed decision. Colon-free names keep their
-// readable form; colons in stream/group names are percent-encoded so two
-// distinct (stream, group) pairs can never alias onto one key.
-func TestInvocationStateKeyLayout(t *testing.T) {
-	got := invocationStateKey("orders", "orders-group", "1757-0")
-	want := "relay:invocation:orders:orders-group:1757-0"
-	if got != want {
-		t.Fatalf("invocationStateKey = %q, want %q", got, want)
-	}
-
-	// Injectivity: a colon in the stream vs a colon in the group must not
-	// produce the same key for the same msgID.
-	a := invocationStateKey("a:b", "c", "1-0")
-	b := invocationStateKey("a", "b:c", "1-0")
-	if a == b {
-		t.Fatalf("invocationStateKey aliased distinct (stream, group) pairs: both %q", a)
-	}
-	if a != "relay:invocation:a%3Ab:c:1-0" {
-		t.Fatalf("invocationStateKey(\"a:b\",\"c\",\"1-0\") = %q, want %q", a, "relay:invocation:a%3Ab:c:1-0")
-	}
-	if b != "relay:invocation:a:b%3Ac:1-0" {
-		t.Fatalf("invocationStateKey(\"a\",\"b:c\",\"1-0\") = %q, want %q", b, "relay:invocation:a:b%3Ac:1-0")
-	}
-}
-
 // TestInvocationStateContextRoundTrip verifies the WithInvocationState /
 // InvocationStateFrom contract: a present value round-trips to the same
 // instance, an absent value yields (nil, false), and a nil interface value

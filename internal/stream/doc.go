@@ -1,10 +1,17 @@
 // Package stream owns Redis Stream consumption and recovery.
 //
+// The Redis adapter primitives that are separable from the consumer loop — the
+// key/field grammar, consumer-group bootstrap and generation fencing,
+// source-stream retention trimming, and read-only settlement inspection — live
+// in internal/broker/redis. This package consumes them; it does not duplicate
+// their scripts or persisted formats.
+//
 // This package manages the consumer-group lifecycle and message delivery:
 //   - Group creation: XGROUP CREATE with MKSTREAM and an opaque Redis
 //     stream/group generation token are updated atomically, tolerating
 //     BUSYGROUP without rotating the token, via the package-level EnsureGroup
-//     (Consumer.EnsureGroup delegates to it). The
+//     (Consumer.EnsureGroup delegates to it; both delegate to
+//     internal/broker/redis). The
 //     worker runs it as the FIRST step of its external-dependency preflight,
 //     before any app is loaded or fingerprinted and before the state DB and
 //     runtime workload initialization (the Redis client and tracing already
@@ -90,7 +97,8 @@
 //   - DLQ settlement: every row for one logical source delivery shares a
 //     delivery_id and starts UNSETTLED. Only after a settled ACK result does the
 //     stream mark that delivery settled. If the process crashes between the ACK
-//     and that update, a bounded worker reconciliation asks Redis for the exact
+//     and that update, a bounded worker reconciliation asks Redis (through the
+//     internal/broker/redis inspector) for the exact
 //     source stream/group/message disposition in one atomic read: PENDING
 //     (still in the PEL), UNREAD (body exists and the group has not reached it),
 //     SETTLED (the group passed a body that still exists, or an ACK receipt
@@ -274,8 +282,9 @@
 //     success: it is counted as missing_payload_total, never run through a
 //     handler, and never turned into a fabricated payload or DLQ entry.
 //   - Source-stream retention is opt-in and only trims ACKED entries once the
-//     Relay consumer group and every other group have acknowledged them. Group
-//     existence and XTRIM ... ACKED are one atomic script; a missing Relay group
+//     Relay consumer group and every other group have acknowledged them. The
+//     production trimmer lives in internal/broker/redis. Group existence and
+//     XTRIM ... ACKED are one atomic script; a missing Relay group
 //     skips the trim (it never trims without the group and never recreates it).
 //     When Redis does not support ACKED (pre-8.2), retention disables itself.
 //   - Transient Redis failures are logged and retried, never fatal
@@ -315,8 +324,8 @@
 //
 // Usage: NewConsumer, then EnsureGroup, then Consume with a Handler. The
 // group bootstrap may be done either through Consumer.EnsureGroup or the
-// package-level EnsureGroup(ctx, client, stream, group) (the single
-// implementation Consumer.EnsureGroup delegates to); the worker runs the
+// package-level EnsureGroup(ctx, client, stream, group); both delegate to the
+// single implementation in internal/broker/redis. The worker runs the
 // package-level form as the first external-dependency preflight step before
 // Consume. A later NOGROUP is repaired by the same implementation, without any
 // distributed coordination.

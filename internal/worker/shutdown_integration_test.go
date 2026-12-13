@@ -30,6 +30,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
@@ -165,11 +166,11 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 
 	// Mirror the FIRST step of Run()'s external-dependency preflight: the
 	// Redis stream/group bootstrap runs before apps are loaded or the
-	// state DB is opened. Run uses the package-level stream.EnsureGroup (the
+	// state DB is opened. Run uses the package-level brokerredis.EnsureGroup (the
 	// consumer method delegates to it), so this exercises the same path. The
 	// remaining wiring below is bespoke to this shutdown test (it needs concrete
 	// handles for its assertions), not a line-for-line copy of Run.
-	if err := stream.EnsureGroup(ctx, rdb, cfg.stream, cfg.group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, rdb, cfg.stream, cfg.group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 

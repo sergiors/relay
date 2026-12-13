@@ -28,8 +28,8 @@ type dlqSettlementStore interface {
 }
 
 // deliveryInspector is the broker side of reconciliation. It is owned by the
-// worker and expressed in the broker-neutral delivery model; the stream
-// package's DeliveryInspector is the production Redis translation.
+// worker and expressed in the broker-neutral delivery model; the
+// internal/broker/redis DeliveryInspector is the production Redis translation.
 type deliveryInspector interface {
 	Inspect(ctx context.Context, source, group, messageID string) (delivery.Disposition, error)
 }

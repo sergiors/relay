@@ -1,4 +1,4 @@
-package stream
+package redis
 
 import (
 	"context"
@@ -9,11 +9,10 @@ import (
 	"relay/internal/delivery"
 )
 
-// DeliveryState is the stream package's name for the broker-neutral disposition
+// DeliveryState is the Redis adapter's name for the broker-neutral disposition
 // defined by internal/delivery. The Redis inspector translates its atomic
-// script result into this type; callers that already use the stream-facing names
-// can keep doing so while settlement reconciliation depends only on the neutral
-// type.
+// script result into this type, so settlement reconciliation depends only on
+// the neutral type.
 type DeliveryState = delivery.Disposition
 
 const (
@@ -188,8 +187,8 @@ return 4
 // DeliveryInspector answers the broker question settlement reconciliation
 // needs: is one logical source delivery still recoverable from its consumer
 // group, already settled, not yet delivered, or unknown? It is a read-only
-// Redis adapter owned by the stream layer; the PostgreSQL DLQ store never
-// performs broker I/O.
+// Redis adapter owned by this package; the PostgreSQL DLQ store never performs
+// broker I/O.
 type DeliveryInspector struct {
 	client *redis.Client
 }
@@ -221,8 +220,8 @@ func (i *DeliveryInspector) Inspect(
 		return delivery.Unknown, fmt.Errorf("delivery inspector: incomplete source delivery identity")
 	}
 	status, err := deliveryInspectScript.Run(ctx, i.client,
-		[]string{source, invocationStateKey(source, group, messageID)},
-		group, messageID, ackReceiptField).Int64()
+		[]string{source, InvocationStateKey(source, group, messageID)},
+		group, messageID, AckReceiptField).Int64()
 	if err != nil {
 		return delivery.Unknown, fmt.Errorf("inspect source delivery %s/%s/%s: %w",
 			source, group, messageID, err)

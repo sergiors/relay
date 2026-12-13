@@ -1,4 +1,4 @@
-package stream
+package redis
 
 import (
 	"context"
@@ -127,10 +127,10 @@ func (t *AckedTrimmer) XTrimMinIDApproxMode(
 			"retention trim: unexpected script reply of length %d", len(res)))
 		return cmd
 	}
-	if toInt64(res[0]) == 0 {
+	if ToInt64(res[0]) == 0 {
 		cmd.SetErr(ErrRetentionGroupAbsent)
 		return cmd
 	}
-	cmd.SetVal(toInt64(res[1]))
+	cmd.SetVal(ToInt64(res[1]))
 	return cmd
 }

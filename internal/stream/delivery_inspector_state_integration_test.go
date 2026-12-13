@@ -30,6 +30,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -47,9 +48,9 @@ func newInspectorStream(t *testing.T, cli *redis.Client) (streamName, group stri
 }
 
 // requireState asserts the exact Inspect disposition for one identity.
-func requireState(t *testing.T, cli *redis.Client, stream, group, msgID string, want DeliveryState) {
+func requireState(t *testing.T, cli *redis.Client, stream, group, msgID string, want brokerredis.DeliveryState) {
 	t.Helper()
-	got, err := NewDeliveryInspector(cli).Inspect(context.Background(), stream, group, msgID)
+	got, err := brokerredis.NewDeliveryInspector(cli).Inspect(context.Background(), stream, group, msgID)
 	if err != nil {
 		t.Fatalf("Inspect(%s/%s/%s) error = %v, want state %v", stream, group, msgID, err, want)
 	}
@@ -77,14 +78,14 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		}).Result(); err != nil {
 			t.Fatalf("xreadgroup: %v", err)
 		}
-		requireState(t, cli, streamName, group, id, DeliveryPending)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliveryPending)
 
 		// Deleting the body does not un-pend the reference: it stays
 		// recoverable (and never settled).
 		if err := cli.XDel(ctx, streamName, id).Err(); err != nil {
 			t.Fatalf("xdel: %v", err)
 		}
-		requireState(t, cli, streamName, group, id, DeliveryPending)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliveryPending)
 	})
 
 	t.Run("unread before the group reaches it", func(t *testing.T) {
@@ -95,7 +96,7 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("xadd: %v", err)
 		}
-		requireState(t, cli, streamName, group, id, DeliveryUnread)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliveryUnread)
 	})
 
 	t.Run("settled after acknowledgement and after its trim", func(t *testing.T) {
@@ -116,14 +117,14 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		if err != nil || !result.Settled || !result.Removed {
 			t.Fatalf("confirmed ACK = (%+v, %v), want settled+removed", result, err)
 		}
-		requireState(t, cli, streamName, group, id, DeliverySettled)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliverySettled)
 
 		// ACKED retention later trims the acknowledged body. The receipt proves
 		// this was settled rather than purged from the PEL without an XACK.
 		if err := cli.XDel(ctx, streamName, id).Err(); err != nil {
 			t.Fatalf("xdel: %v", err)
 		}
-		requireState(t, cli, streamName, group, id, DeliverySettled)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliverySettled)
 	})
 
 	t.Run("unknown when the body vanished before delivery", func(t *testing.T) {
@@ -156,11 +157,11 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		}).Result(); err != nil {
 			t.Fatalf("xreadgroup: %v", err)
 		}
-		requireState(t, cli, streamName, group, delivered, DeliveryPending)
-		requireState(t, cli, streamName, group, advanced, DeliveryPending)
+		requireState(t, cli, streamName, group, delivered, brokerredis.DeliveryPending)
+		requireState(t, cli, streamName, group, advanced, brokerredis.DeliveryPending)
 		// Missing data with no proof of ACK is unknown even though the group
 		// has passed its ID.
-		requireState(t, cli, streamName, group, vanished, DeliveryUnknown)
+		requireState(t, cli, streamName, group, vanished, brokerredis.DeliveryUnknown)
 	})
 
 	t.Run("XAUTOCLAIM purges a dangling PEL without ACK proof", func(t *testing.T) {
@@ -189,7 +190,7 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		if len(deleted) != 1 || deleted[0] != id {
 			t.Fatalf("XAUTOCLAIM deleted IDs = %v, want [%s]", deleted, id)
 		}
-		requireState(t, cli, streamName, group, id, DeliveryUnknown)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliveryUnknown)
 	})
 
 	t.Run("expired ACK receipt returns bodyless delivery to unknown", func(t *testing.T) {
@@ -217,7 +218,7 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 			exists, err := cli.Exists(ctx, invocationStateKey(streamName, group, id)).Result()
 			return err == nil && exists == 0
 		})
-		requireState(t, cli, streamName, group, id, DeliveryUnknown)
+		requireState(t, cli, streamName, group, id, brokerredis.DeliveryUnknown)
 	})
 
 	t.Run("stream IDs compare component-wise", func(t *testing.T) {
@@ -240,7 +241,7 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 			if err := cli.XAck(ctx, streamName, group, "999-0").Err(); err != nil {
 				t.Fatalf("xack: %v", err)
 			}
-			requireState(t, cli, streamName, group, "999-0", DeliverySettled)
+			requireState(t, cli, streamName, group, "999-0", brokerredis.DeliverySettled)
 		})
 
 		t.Run("sequence component dominates", func(t *testing.T) {
@@ -262,13 +263,13 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 			if err := cli.XAck(ctx, streamName, group, "1-9").Err(); err != nil {
 				t.Fatalf("xack: %v", err)
 			}
-			requireState(t, cli, streamName, group, "1-10", DeliveryUnread)
+			requireState(t, cli, streamName, group, "1-10", brokerredis.DeliveryUnread)
 		})
 	})
 
 	t.Run("missing group and missing stream are errors, never settled", func(t *testing.T) {
 		streamName, _ := newInspectorStream(t, cli)
-		inspector := NewDeliveryInspector(cli)
+		inspector := brokerredis.NewDeliveryInspector(cli)
 		if state, err := inspector.Inspect(ctx, streamName, "no-such-group", "1-0"); err == nil {
 			t.Fatalf("Inspect(missing group) = (%v, nil), want an error", state)
 		}
@@ -284,11 +285,11 @@ func TestIntegrationDeliveryInspectorClassifiesDispositions(t *testing.T) {
 		if err := dead.Close(); err != nil {
 			t.Fatalf("close client: %v", err)
 		}
-		if state, err := NewDeliveryInspector(dead).Inspect(ctx, streamName, group, "1-0"); err == nil {
+		if state, err := brokerredis.NewDeliveryInspector(dead).Inspect(ctx, streamName, group, "1-0"); err == nil {
 			t.Fatalf("Inspect(closed client) = (%v, nil), want an error", state)
 		}
 
-		inspector := NewDeliveryInspector(cli)
+		inspector := brokerredis.NewDeliveryInspector(cli)
 		for _, parts := range [][3]string{
 			{"", group, "1-0"},
 			{streamName, "", "1-0"},

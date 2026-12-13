@@ -26,8 +26,11 @@ worker; admin commands communicate with it or read persistent state.
   matches patterns; `envelope` decodes the transport payload (raw JSON,
   normalized Debezium, schedule claims, tombstones) before matching or
   execution; `runner` dispatches and manages attempts; `invocation` owns the
-  broker-neutral invocation lifecycle contract; `stream` owns Redis Stream
-  consumption, recovery, ACK, DLQ, and that contract's Redis implementation.
+  broker-neutral invocation lifecycle contract; `broker/redis` owns the Redis
+  adapter primitives separable from the consumer (key grammar, consumer-group
+  bootstrap/fencing, retention trimming, settlement inspection); `stream` owns
+  Redis Stream consumption, recovery, ACK, DLQ, and that contract's Redis
+  implementation, consuming those primitives rather than duplicating them.
 - `schedule` owns occurrence identity/publication; `cron` owns timing,
   catch-up, and durable publication retry. `reconciler` owns reload and service
   convergence, including the Docker health observer that only hints pending

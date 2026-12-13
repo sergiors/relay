@@ -23,6 +23,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -180,7 +181,7 @@ func TestIntegrationDLQSettlementFollowsAckDisposition(t *testing.T) {
 
 		e.consumer.processMessage(ctx, msg, 1, exhaustion())
 		requireUnsettledDLQ(t, e, id, key)
-		if state, err := NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != DeliveryUnknown {
+		if state, err := brokerredis.NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != brokerredis.DeliveryUnknown {
 			t.Fatalf("Inspect(external bare XACK and trimmed body) = (%v, %v), want unknown", state, err)
 		}
 	})
@@ -211,7 +212,7 @@ func TestIntegrationDLQSettlementFollowsAckDisposition(t *testing.T) {
 		}).Result(); err != nil {
 			t.Fatalf("advance recreated group: %v", err)
 		}
-		if state, err := NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != DeliveryUnknown {
+		if state, err := brokerredis.NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != brokerredis.DeliveryUnknown {
 			t.Fatalf("Inspect(missing pre-delivery body) = (%v, %v), want unknown", state, err)
 		}
 		if !streamPending(t, e.client, e.stream, e.group, advancedID) {
@@ -244,7 +245,7 @@ func TestIntegrationDLQSettlementFollowsAckDisposition(t *testing.T) {
 
 		e.consumer.processMessage(ctx, msg, 1, exhaustion())
 		requireUnsettledDLQ(t, e, id, key)
-		if state, err := NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != DeliveryUnknown {
+		if state, err := brokerredis.NewDeliveryInspector(e.client).Inspect(ctx, e.stream, e.group, id); err != nil || state != brokerredis.DeliveryUnknown {
 			t.Fatalf("Inspect(purged dangling PEL) = (%v, %v), want unknown", state, err)
 		}
 	})

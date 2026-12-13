@@ -11,7 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	streampkg "relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 )
 
 // trimModeAcked is the XTRIM trim-reference mode Relay requires. Unlike the
@@ -38,7 +38,7 @@ var errTrimModeUnsupported = errors.New("redis XTRIM does not support the ACKED 
 
 // streamTrimmer is the narrow seam the retention loop needs from Redis: a
 // single approximate MINID trim carrying an explicit trim-reference mode.
-// *redis.Client satisfies it, and stream.AckedTrimmer is the production
+// *redis.Client satisfies it, and brokerredis.AckedTrimmer is the production
 // implementation that also verifies the Relay group in the same script; a test
 // stub can implement it with a canned *redis.IntCmd, so unit tests never need a
 // real Redis.
@@ -86,8 +86,8 @@ func retentionCutoffID(now time.Time) string {
 // mode. It is a thin typed wrapper over the trimmer seam
 // (XTRIM <stream> MINID ~ <minID> ACKED, LIMIT omitted because limit==0) so the
 // retention loop never touches raw commands. The production trimmer is
-// stream.AckedTrimmer, which checks the Relay consumer group and trims in one
-// atomic script; a missing group yields stream.ErrRetentionGroupAbsent and no
+// brokerredis.AckedTrimmer, which checks the Relay consumer group and trims in one
+// atomic script; a missing group yields brokerredis.ErrRetentionGroupAbsent and no
 // trim. It returns the number of entries removed (approximate under the "~"
 // rule).
 //
@@ -155,7 +155,7 @@ func retentionTick(
 	cutoffID := retentionCutoffID(now().Add(-retention))
 	n, err := trimStream(ctx, client, stream, cutoffID)
 	if err != nil {
-		if errors.Is(err, streampkg.ErrRetentionGroupAbsent) {
+		if errors.Is(err, brokerredis.ErrRetentionGroupAbsent) {
 			return errRetentionGroupAbsent
 		}
 		if isUnsupportedTrimMode(err) {

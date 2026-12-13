@@ -21,6 +21,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/stream"
 	"relay/internal/testutil"
@@ -99,7 +100,7 @@ func TestIntegrationDLQSettlementClassifiesDispositions(t *testing.T) {
 
 	streamName := "itest-settledisp-" + time.Now().Format("20060102150405.000000000")
 	group := "settledisp-group"
-	if err := stream.EnsureGroup(ctx, cli, streamName, group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, cli, streamName, group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 	t.Cleanup(func() { cleanupDLQSettlementRedis(ctx, cli, streamName, group) })
@@ -171,7 +172,7 @@ func TestIntegrationDLQSettlementClassifiesDispositions(t *testing.T) {
 	unknown := seedRow(unknownID, "unknown")
 	unread := seedRow(unreadID, "unread")
 
-	inspector := stream.NewDeliveryInspector(cli)
+	inspector := brokerredis.NewDeliveryInspector(cli)
 	tick := func() {
 		t.Helper()
 		dlqSettlementTick(ctx, st, inspector, "", time.Now, testutil.DiscardLogger())
@@ -223,7 +224,7 @@ func TestIntegrationDLQSettlementPreservedOnInspectionFailure(t *testing.T) {
 
 	streamName := "itest-settlecomm-" + time.Now().Format("20060102150405.000000000")
 	group := "settlecomm-group"
-	if err := stream.EnsureGroup(ctx, cli, streamName, group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, cli, streamName, group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 	t.Cleanup(func() { cleanupDLQSettlementRedis(ctx, cli, streamName, group) })
@@ -264,7 +265,7 @@ func TestIntegrationDLQSettlementPreservedOnInspectionFailure(t *testing.T) {
 	if err := dead.Close(); err != nil {
 		t.Fatalf("close client: %v", err)
 	}
-	dlqSettlementTick(ctx, st, stream.NewDeliveryInspector(dead), "", time.Now, testutil.DiscardLogger())
+	dlqSettlementTick(ctx, st, brokerredis.NewDeliveryInspector(dead), "", time.Now, testutil.DiscardLogger())
 
 	got, ok, err := st.GetDLQEntry(ctx, entry.ID)
 	if err != nil || !ok {

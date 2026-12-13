@@ -303,19 +303,6 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 	return c
 }
 
-// GroupCreation reports what an ensure-group call observed. It lets the
-// consumer-group recovery metric distinguish a group this process actually
-// created from one another actor had already created (BUSYGROUP).
-type GroupCreation int
-
-const (
-	// GroupCreated means XGROUP CREATE succeeded: the group did not exist.
-	GroupCreated GroupCreation = iota
-	// GroupAlreadyExists means Redis answered BUSYGROUP: the group was already
-	// present, so nothing was created.
-	GroupAlreadyExists
-)
-
 // EnsureGroup creates the consumer group if it does not exist, tolerating a
 // group that already exists (BUSYGROUP). MKSTREAM creates the stream if
 // needed; the group starts at "0", so its consumers see every entry already in
@@ -323,12 +310,12 @@ const (
 // an existing stream therefore replays the backlog. Group creation and its
 // opaque fencing-token update are atomic; BUSYGROUP preserves the current token.
 //
-// It delegates to ensureGroup, the single authoritative implementation, and
-// preserves the error-only bootstrap contract used by the worker's
-// external-dependency preflight and by embedders. The worker runs it as a
-// startup prerequisite before any app is loaded or fingerprinted and before
-// the state DB and runtime workload initialization (the Redis client and
-// tracing already exist; the Docker manager is opened afterwards, see
+// It delegates to internal/broker/redis, the single authoritative group
+// implementation, and preserves the error-only bootstrap contract used by the
+// worker's external-dependency preflight and by embedders. The worker runs it
+// as a startup prerequisite before any app is loaded or fingerprinted and
+// before the state DB and runtime workload initialization (the Redis client
+// and tracing already exist; the Docker manager is opened afterwards, see
 // internal/worker); an embedder invokes it before Consume.
 func EnsureGroup(ctx context.Context, client groupCreator, stream, group string) error {
 	_, _, err := ensureGroup(ctx, client, stream, group)

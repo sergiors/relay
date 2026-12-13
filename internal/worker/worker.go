@@ -55,6 +55,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/bytesize"
 	"relay/internal/config"
 	"relay/internal/deployment"
@@ -264,7 +265,7 @@ func RunPhaseOf(err error) (RunPhase, bool) {
 // the ordering is the point, and it must stay visible in one place.
 type preflightDeps struct {
 	// EnsureGroup establishes Redis stream/consumer-group readiness by
-	// delegating to stream.EnsureGroup.
+	// delegating to broker/redis EnsureGroup.
 	EnsureGroup func(ctx context.Context) error
 	// OpenManager establishes Docker readiness and returns the runtime manager
 	// every later phase uses. The implementation registers the manager's
@@ -580,7 +581,7 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	// graceful shutdown.
 	manager, err := runExternalPreflight(startupCtx, logger, preflightDeps{
 		EnsureGroup: func(ctx context.Context) error {
-			return stream.EnsureGroup(ctx, client, cfg.RedisStream, cfg.RedisGroup)
+			return brokerredis.EnsureGroup(ctx, client, cfg.RedisStream, cfg.RedisGroup)
 		},
 		// Root the manager in the worker lifecycle, not the preflight span, so
 		// builds and the startup ping observe SIGTERM/SIGINT.

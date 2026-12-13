@@ -1,6 +1,6 @@
 //go:build !integration && !e2e
 
-package stream
+package redis
 
 import (
 	"context"

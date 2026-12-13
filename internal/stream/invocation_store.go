@@ -2,30 +2,20 @@ package stream
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	brokerredis "relay/internal/broker/redis"
 )
-
-const opaqueTokenBytes = 16
-
-func newOpaqueToken(purpose string) (string, error) {
-	var b [opaqueTokenBytes]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate %s token: %w", purpose, err)
-	}
-	return hex.EncodeToString(b[:]), nil
-}
 
 // newClaimToken returns a fresh opaque claim token. A failure is returned (never
 // a panic) so the caller can fail the claim closed.
 func newClaimToken() (string, error) {
-	return newOpaqueToken("invocation claim")
+	return brokerredis.NewOpaqueToken("invocation claim")
 }
 
 // scheduleStartOutcome classifies one evaluation of the schedule admission
@@ -188,8 +178,9 @@ const terminalField = "__terminal"
 // ackReceiptField proves source settlement for DLQ reconciliation. It is also
 // added when re-ACKing an already-terminal hash that lacks a receipt. It shares
 // the invocation hash and its retention, so a missing body without this receipt
-// remains unknown.
-const ackReceiptField = "__ack_confirmed"
+// remains unknown. The field name is part of the persisted key grammar owned by
+// internal/broker/redis.
+const ackReceiptField = brokerredis.AckReceiptField
 
 // retentionTTLMillis returns the terminal retention TTL in integer milliseconds
 // for the PEXPIRE argument passed to the retain script. Zero means terminal
@@ -200,58 +191,17 @@ func retentionTTLMillis(retention time.Duration) int64 {
 	return ttlMillis(retention)
 }
 
-// toInt64 coerces a value returned from a Lua EVAL reply (an int64 by default,
-// but possibly a string or float depending on the go-redis decoder) to int64.
-// It is defensive: a reply that cannot be represented yields 0, which the
-// callers treat as a script-protocol violation (caught by length/position
-// checks) rather than a valid result.
-func toInt64(v any) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case int:
-		return int64(n)
-	case uint64:
-		return int64(n)
-	case float64:
-		return int64(n)
-	case string:
-		parsed, err := strconv.ParseInt(n, 10, 64)
-		if err != nil {
-			return 0
-		}
-		return parsed
-	default:
-		return 0
-	}
-}
-
 // invocationStateKey returns the Redis key holding a message's invocation-state
-// hash. The key is scoped by stream and group so multiple groups/consumers
-// reading the same message ID never collide, and by msgID so each message has
-// its own hash. The "relay:" prefix keeps the namespace Relay-owned.
-//
-// WHY percent-encoding: Redis stream/group names are arbitrary strings and
-// colons are legal in them, so raw concatenation could alias two distinct
-// (stream, group) pairs onto one key (e.g. stream="a:b", group="c" vs
-// stream="a", group="b:c"), cross-linking invocation state between groups for
-// the same msgID. Percent-encoding the components makes the encoding injective:
-// the ":" separators are unambiguous because any literal ":" in a component is
-// escaped as "%3A" (and "%" as "%25" so the escape itself cannot be forged by a
-// name containing "%3A"). msgID is a Redis stream ID ("<ms>-<seq>", digits and
-// dashes only, as reported verbatim by go-redis), so it is safe to leave raw; it
-// is encoded too only for uniformity.
+// hash. The persisted layout and its injective percent-encoding are owned by
+// internal/broker/redis; this alias keeps the stream lifecycle readable.
 func invocationStateKey(stream, group, msgID string) string {
-	return "relay:invocation:" + encodeComponent(stream) + ":" + encodeComponent(group) + ":" + encodeComponent(msgID)
+	return brokerredis.InvocationStateKey(stream, group, msgID)
 }
 
-// encodeComponent percent-encodes a single key component so the ":" separators
-// in invocationStateKey are unambiguous. Only "%" and ":" need escaping: "%"
-// first so a name containing a literal "%3A" cannot be mistaken for an escaped
-// ":".
+// encodeComponent percent-encodes a single key component. It delegates to the
+// shared key grammar so the escape rules are defined once.
 func encodeComponent(s string) string {
-	s = strings.ReplaceAll(s, "%", "%25")
-	return strings.ReplaceAll(s, ":", "%3A")
+	return brokerredis.EncodeComponent(s)
 }
 
 // invocationKind is the parsed lifecycle state of a single invocation's field
@@ -785,8 +735,8 @@ func (store *invocationStore) tryStart(
 		// violation, so treat the claim as unconfirmed rather than guess.
 		return false, InvocationClaim{}, 0, fmt.Errorf("tryStart: unexpected script reply of length %d", len(res))
 	}
-	started = toInt64(res[0]) == 1
-	attempt := int(toInt64(res[1]))
+	started = brokerredis.ToInt64(res[0]) == 1
+	attempt := int(brokerredis.ToInt64(res[1]))
 	if started {
 		claim = InvocationClaim{Attempt: attempt, Token: token}
 		return true, claim, 0, nil
@@ -866,8 +816,8 @@ func (store *invocationStore) tryStartScheduled(
 		// protocol violation, so treat the claim as unconfirmed rather than guess.
 		return scheduleStartResult{}, fmt.Errorf("tryStartScheduled: unexpected script reply of length %d", len(res))
 	}
-	outcomeCode := toInt64(res[0])
-	attempt := int(toInt64(res[1]))
+	outcomeCode := brokerredis.ToInt64(res[0])
+	attempt := int(brokerredis.ToInt64(res[1]))
 	dlStr, ok := res[2].(string)
 	if !ok {
 		return scheduleStartResult{}, fmt.Errorf("tryStartScheduled: unexpected deadline reply type %T", res[2])
@@ -960,7 +910,7 @@ func (store *invocationStore) reserveScheduleRejection(
 		// guess.
 		return scheduleRejectionResult{}, fmt.Errorf("reserveScheduleRejection: unexpected script reply of length %d", len(res))
 	}
-	code := toInt64(res[0])
+	code := brokerredis.ToInt64(res[0])
 	value, ok := res[1].(string)
 	if !ok {
 		return scheduleRejectionResult{}, fmt.Errorf("reserveScheduleRejection: unexpected reply type %T", res[1])
@@ -1070,7 +1020,7 @@ func decodeScheduleMarkers(rest []any) ([]scheduleMarker, error) {
 		if inv == "" {
 			return nil, fmt.Errorf("reserveScheduleRejection: exhausted reply has an empty invocation")
 		}
-		attempt := int(toInt64(rest[i+1]))
+		attempt := int(brokerredis.ToInt64(rest[i+1]))
 		if attempt < 1 {
 			return nil, fmt.Errorf("reserveScheduleRejection: exhausted invocation %q has attempt %d, want >= 1", inv, attempt)
 		}
@@ -1239,7 +1189,7 @@ func (store *invocationStore) ackAndRetainTerminal(
 		// violation, so treat the outcome as unconfirmed rather than guess.
 		return terminalAckResult{}, fmt.Errorf("ackAndRetainTerminal: unexpected script reply of length %d", len(res))
 	}
-	status := toInt64(res[0])
+	status := brokerredis.ToInt64(res[0])
 	var disposition deliveryDisposition
 	switch status {
 	case 0:
@@ -1258,8 +1208,8 @@ func (store *invocationStore) ackAndRetainTerminal(
 	return terminalAckResult{
 		Settled:     disposition == dispositionSettled,
 		Disposition: disposition,
-		Removed:     toInt64(res[1]) == 1,
-		Retained:    toInt64(res[2]) == 1,
+		Removed:     brokerredis.ToInt64(res[1]) == 1,
+		Retained:    brokerredis.ToInt64(res[2]) == 1,
 	}, nil
 }
 

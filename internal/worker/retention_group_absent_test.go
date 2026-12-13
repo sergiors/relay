@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -19,7 +19,7 @@ import (
 // itself still happened exactly once (the check and the trim are one atomic
 // script — the script refused, no separate check ran).
 func TestRetentionTickGroupAbsentIsSkipNotDisable(t *testing.T) {
-	stub := &stubTrimmer{err: stream.ErrRetentionGroupAbsent}
+	stub := &stubTrimmer{err: brokerredis.ErrRetentionGroupAbsent}
 	now := func() time.Time { return time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC) }
 
 	err := retentionTick(context.Background(), stub, "relay:events", time.Hour, now, testutil.DiscardLogger())
@@ -39,7 +39,7 @@ func TestRetentionTickGroupAbsentIsSkipNotDisable(t *testing.T) {
 // retention loop (only an unsupported trim mode does) — the loop stays alive
 // so trimming resumes on a later tick once the group is back.
 func TestRetentionLoopKeepsTickingWhileGroupAbsent(t *testing.T) {
-	stub := &stubTrimmer{err: stream.ErrRetentionGroupAbsent}
+	stub := &stubTrimmer{err: brokerredis.ErrRetentionGroupAbsent}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})

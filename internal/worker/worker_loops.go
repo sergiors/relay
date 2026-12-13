@@ -6,9 +6,9 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/config"
 	"relay/internal/state"
-	"relay/internal/stream"
 )
 
 // startBackgroundLoops launches the worker-owned background loops and registers
@@ -67,7 +67,7 @@ func startBackgroundLoops(
 			// trims in one atomic script, so retention never trims a stream whose
 			// group was removed between a check and the trim.
 			retentionLoop(ctx,
-				stream.NewAckedTrimmer(client, cfg.RedisGroup),
+				brokerredis.NewAckedTrimmer(client, cfg.RedisGroup),
 				cfg.RedisStream, cfg.StreamRetention, logger)
 		}()
 	}
@@ -80,7 +80,7 @@ func startBackgroundLoops(
 		loopDones = append(loopDones, settlementDone)
 		go func() {
 			defer close(settlementDone)
-			dlqSettlementLoop(ctx, st, stream.NewDeliveryInspector(client), logger)
+			dlqSettlementLoop(ctx, st, brokerredis.NewDeliveryInspector(client), logger)
 		}()
 	}
 
