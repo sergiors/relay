@@ -276,6 +276,167 @@
 // generation ordering and runtime base-image pin CAS never substitute for one
 // another.
 //
+// Workflow execution persistence:
+//
+// This package stores durable workflow execution primitives; it does not
+// schedule, poll, notify, or execute them. No broker, LISTEN/NOTIFY, engine,
+// CLI, event/schedule wiring, or cancellation/redrive operation is implemented
+// here. Initialization is direct current-schema DDL under the transaction-scoped
+// schema lock. An older Workflow table shape is incompatible and is neither
+// detected nor auto-repaired.
+//
+// workflow_executions is the durable root. Its immutable definition is a JSONB
+// snapshot of the caller's validated app.Workflow. input is the original trigger
+// JSON text and never changes; payload starts as the same exact input text at
+// creation and is snapshotted into each step occurrence; task results and step
+// outputs are TEXT so exact valid JSON (ordering, duplicate keys, number
+// spelling, escaped U+0000) survives byte-for-byte. An execution does not retain
+// a separate definition hash or a duplicate final output: the definition
+// snapshot is the definition, and a successful task result stays on its attempt
+// row. Definitions and normalized metadata use JSONB.
+//
+// activity is the single persisted execution state: pending, ready, running,
+// waiting, retrying, and the terminal activities. The public status (RUNNING,
+// WAITING, SUCCEEDED, FAILED, TIMED_OUT, CANCELED) is derived from activity in
+// Go and is never stored, so the two can never disagree. Readiness, publication,
+// and claim state never masquerade as public status. A new execution is initially
+// public RUNNING (activity pending); a wait step projects WAITING; deadline expiry
+// is TIMED_OUT. terminal_reason is a finite structured classification
+// (succeeded, task_failure, fail_step, cancelled, deadline_exceeded,
+// step_entry_limit) while last_error holds human-readable detail. CHECK
+// constraints keep terminal finish/reason, eligibility, deadlines, and the
+// running/publishing leases mutually consistent.
+//
+// Trigger deduplication is UNIQUE (app_name, trigger_kind, trigger_identity), so
+// the same caller identity in different trigger kinds cannot collide. The
+// caller supplies the complete canonical identity verbatim. For events it is
+// WorkflowEventTriggerIdentity(source stream, consumer group, message ID,
+// app.EventRule.InvocationIdentity): InvocationIdentity identifies only the
+// effective rule, while the delivery tuple identifies the logical event, so a
+// rule identity alone is insufficient. The helper length-frames each component
+// to stay collision-safe. Schedule callers pass schedule.Occurrence.ID (stable
+// app/schedule/UTC instant). trigger_name is diagnostics only and is not part of
+// the key.
+//
+// Creation uses PostgreSQL clock_timestamp() (tests may install State.nowFn),
+// derives deadline = created_at + definition timeout capped at 90 days, and
+// atomically records the start-step occurrence. Every transition reads the
+// database clock after locking the execution row.
+//
+// Publication is a separate PG-native state machine: unpublished -> pending
+// (MarkReady) -> publishing (ClaimWorkflowPublications, generation/token/lease)
+// -> published (RecordWorkflowPublication confirmed). publication_generation is
+// the readiness epoch: it increments whenever new work is armed (initial
+// readiness, a task/switch entry, wait start, retry scheduling, or claim
+// release). A broker delivery carries that generation, and execution claims are
+// fenced to it; there is no unfenced execution claim. A confirmed publication is
+// durable, and a repeat confirmation with the same generation and token returns
+// the committed row as a readback. An uncertain publisher crash leaves an
+// expired publishing lease that a later publisher can reclaim. Task claims
+// require publication_state='published', so publication and task execution
+// authority never conflict.
+//
+// Task claim authority uses claim_token + claim_lease_until. The lease length is
+// fixed from the shared handler/preparation/teardown budgets. Every fresh
+// claim-bound mutation (renew, release, begin, attempt start/settle, transition)
+// locks the execution row, reads clock_timestamp() after the lock, and rejects an
+// expired lease with a typed WorkflowClaimExpiredError even if no reclaimer has
+// won yet. Renewal extends an unexpired lease; it never revives one.
+//
+// Settlements and transitions are replay-safe. The stable physical attempt
+// reference is workflow_task_attempts.sequence, allocated by attempt_started;
+// callers settle by that sequence rather than by a numeric ordinal within the
+// current graph position. The settled attempt row itself is the durable outcome
+// proof: an identical success/failure reads it back, while a different result,
+// error, or disposition is a mismatch. A transition's committed decision is
+// proven by transition_to on the occurrence, or, for a terminal decision, by
+// the completion event immediately preceding the execution's final history
+// event. Those two rows are read by primary key at history_seq-1 and
+// history_seq; terminal status, the current occurrence, or a history scan are
+// not proof. Deadline expiry and entering a fail/succeed step can terminalize
+// the same occurrence without a caller transition. If the occurrence already
+// committed the same decision, the call returns the current execution and
+// stored row without writing, even when the presented claim token is stale. A
+// committed mismatch returns ErrWorkflowReplayMismatch. Only a non-replay path
+// enforces the claim token, live lease, current occurrence, and deadline, so
+// stale authority can read a committed outcome but cannot overwrite it or
+// acknowledge work it did not commit.
+//
+// Callers observe committed outcomes, not writer identity. A nil error means the
+// requested decision/outcome is durably committed, whether this call wrote it or
+// read back an identical earlier attempt; the returned execution/attempt is
+// authoritative and replay writes nothing. Trigger creation is the exception:
+// inserted=false reports a deduplicated key. ErrWorkflowReplayMismatch means a
+// different decision/outcome already committed for that identity.
+// ErrWorkflowFence and WorkflowClaimExpiredError mean the presented authority is
+// stale or its lease expired. ErrWorkflowTerminal, ErrWorkflowStepNotCurrent, and
+// ErrWorkflowInvalidState mean the current state rejects the request. A requested
+// transition that loses a race to a durable terminalization returns
+// ErrWorkflowDeadline or ErrWorkflowStepLimit together with that terminal
+// execution. Any other database or transport error, including an unacknowledged
+// commit, leaves the outcome unknown. For the mutations above with a replay
+// readback — attempt settlements, step transitions, and publication
+// confirmations — retry the identical request with the same fence/attempt
+// identity once the database is reachable, and that readback resolves whether
+// the earlier attempt committed. StartWorkflowTaskAttempt has no such readback:
+// it allocates a new physical attempt, so a retry of an ambiguous start reports
+// ErrWorkflowAttemptInProgress (or a step-terminal error) rather than replaying.
+// A caller resolves that ambiguity by listing the durable attempts
+// (ListWorkflowTaskAttempts) and, after claim recovery, starting the next
+// attempt. Input validation errors are rejected before any transaction writes.
+// New versus replay is intentionally not exposed for transitions or
+// settlements: the committed row is the postcondition and all replay-visible
+// decisions are idempotent. Add an outcome flag only when a caller must
+// distinguish a writer from a reader.
+//
+// workflow_step_occurrences records every logical step entry; step_entry_count
+// enforces the independent 10,000-entry limit. History events and task attempts
+// do not consume that limit. Each occurrence captures exact input payload at
+// entry, switch selected case/default, wait instants, and transition state.
+// SelectedBranch is derived from TransitionTo for switch steps. Its successful
+// output is derived from the latest successful attempt by retry_cycle; a partial
+// unique index enforces at most one success per retry cycle. A later cycle's
+// success supersedes the prior output while earlier attempts remain
+// inspectable, and output is absent unless the occurrence itself is succeeded.
+// The attempt owns the exact result TEXT, so the result is not duplicated and
+// HasOutput remains distinct from a captured JSON null. attempt_count counts
+// started physical invocations, including abandoned ones; failure_count counts
+// definitive handler failures only. The task retry budget is compared against
+// failure_count, so infrastructure recovery never consumes a retry.
+//
+// WorkflowTaskAttempts records physical invocations with the stable sequence,
+// the step occurrence it belongs to, its retry cycle (redrive generation) and
+// physical ordinal, optional execution metadata (worker/revision/runtime/trace/
+// error class), exact result TEXT, and derived duration. Its natural identity is
+// (execution, step occurrence, retry cycle, attempt); settlement history also
+// records the concrete attempt sequence. A retry cycle has at most one successful
+// attempt, so later successes supersede the occurrence's derived output without
+// removing prior attempts. Only a successful attempt carries a result (SQL NOT
+// NULL); running, failed, and abandoned attempts have SQL NULL. A captured JSON
+// null is the exact text "null", not an absent result, so no separate presence
+// flag is stored. redrive_generation exists for a future redrive cycle but no
+// redrive operation is implemented here. status abandoned means a lease expiry or
+// execution deadline interrupted the attempt and its outcome is unknown. An
+// abandoned attempt is not a definitive handler failure: the occurrence returns
+// to retrying at the same logical position, no catch transition is available,
+// and only the execution deadline bounds repeated recovery.
+//
+// workflow_history is the append-only event log; event sequence is the history
+// ID and step_sequence references the occurrence's step_entered event. Details
+// JSONB carries compact event facts (attempt sequence, branch, retry instants,
+// terminal reason); payloads/results stay in TEXT columns.
+//
+// ExpireWorkflowDeadlines terminalizes overdue work as TIMED_OUT, marking any
+// in-flight attempt abandoned without consulting the handler retry budget.
+// Retention is explicit and bounded via PruneWorkflowExecutions;
+// WorkflowRetention is policy, not an automatic timer. NextWorkflowActivityAt and
+// ListDueWorkflowExecutions expose DB-clock wake-up/due discovery without
+// claiming or polling; ClaimWorkflowExecutions remains the only task claim.
+// Wake-up discovery covers unpublished eligibility, running lease expiry, and the
+// deadline only: already-published due work is woken by its broker message, so a
+// healthy published backlog does not spin a timer. Pending executions contribute
+// only their deadline because readiness is an external decision.
+//
 // Global node registry and service endpoint publication:
 //
 // nodes(node_id PRIMARY KEY, instance, incarnation, heartbeat_at,
