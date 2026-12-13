@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -30,7 +30,7 @@ import (
 // PEL empties and the whole stream is consumed).
 func TestIntegrationBufferFullPausesReading(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{MaxBufferedEvents: 2, Count: 10})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxBufferedEvents: 2, Count: 10})
 	const n = 5
 
 	// Handler blocks until release closes, then succeeds (→ ACK). It tracks its
@@ -72,7 +72,7 @@ func TestIntegrationBufferFullPausesReading(t *testing.T) {
 	}
 
 	// Add n events; with a 2-slot buffer, the consumer reads at most 2 before
-	// pausing, leaving the rest unread in the stream.
+	// pausing, leaving the rest unread in the brokerredis.
 	for i := 0; i < n; i++ {
 		e.xadd(t, fmt.Sprintf(`{"i":%d}`, i))
 	}
@@ -87,7 +87,7 @@ func TestIntegrationBufferFullPausesReading(t *testing.T) {
 
 	// While the buffer is full, the consumer must NOT read further: at most 2
 	// messages are in the PEL (held locally, in flight) and the rest stay
-	// unread in the stream. The in-flight occupancy never exceeds capacity.
+	// unread in the brokerredis. The in-flight occupancy never exceeds capacity.
 	testutil.WaitFor(t, 8*time.Second, "reading paused: unread backlog stays in stream", func() bool {
 		return unread() >= int64(n-2) && len(e.pending()) <= 2
 	})
@@ -123,7 +123,7 @@ func TestIntegrationReclaimSkipsWhenBufferFull(t *testing.T) {
 	// Fast reclaim cadence, tiny idle threshold: reclaimed quickly while the
 	// buffer is saturated.
 	m := metrics.New()
-	e := newEnv(t, stream.ConsumerConfig{MaxBufferedEvents: 1, Metrics: m})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxBufferedEvents: 1, Metrics: m})
 	const n = 3
 
 	// Handler 1 blocks holding the only buffer slot; the other messages stay in

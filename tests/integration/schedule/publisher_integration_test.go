@@ -21,6 +21,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/schedule"
 	"relay/internal/testutil"
 )
@@ -53,7 +54,7 @@ func newPTestEnv(t *testing.T, cli *redis.Client) *ptestEnv {
 // ("relay:schedule:<app>:<handler>:<instant>"), never by the stream prefix, so
 // the scan is bounded to `relay:schedule:<prefix>:*` — this test's own keys
 // only. The prefix is generated from [0-9-] so it needs no percent-encoding
-// (unlike arbitrary user names in the stream package), and no separator it
+// (unlike arbitrary user names in the consumer's key grammar), and no separator it
 // contains can collide with another test's. Tests discover the key a publish
 // wrote through this scan instead of the private key derivation.
 //
@@ -158,7 +159,7 @@ func newUniqueOccurrence(prefix string) schedule.Occurrence {
 func TestIntegrationPublishIfNewWritesEntryAndTTLedDedupKey(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 
 	ctx := context.Background()
 	o := newUniqueOccurrence(e.prefix)
@@ -194,7 +195,7 @@ func TestIntegrationPublishIfNewWritesEntryAndTTLedDedupKey(t *testing.T) {
 func TestIntegrationDuplicateIsNoOp(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 
 	ctx := context.Background()
 	o := newUniqueOccurrence(e.prefix)
@@ -220,7 +221,7 @@ func TestIntegrationDuplicateIsNoOp(t *testing.T) {
 func TestIntegrationDuplicateDoesNotRefreshTTL(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 
 	ctx := context.Background()
 	o := newUniqueOccurrence(e.prefix)
@@ -259,7 +260,7 @@ func TestIntegrationDuplicateDoesNotRefreshTTL(t *testing.T) {
 func TestIntegrationAmbiguousPublishRetryIsDuplicate(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 	ctx := context.Background()
 	o := newUniqueOccurrence(e.prefix)
 
@@ -295,7 +296,7 @@ func TestIntegrationAmbiguousPublishRetryIsDuplicate(t *testing.T) {
 func TestIntegrationDifferentOccurrencesPublishIndependently(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 
 	o1 := newUniqueOccurrence(e.prefix)
 	o2 := schedule.Occurrence{App: e.prefix, Schedule: "cleanup", Handler: "jobs.cleanup.handler", ScheduledAt: o1.ScheduledAt.Add(time.Minute)}
@@ -336,7 +337,7 @@ func TestIntegrationDifferentOccurrencesPublishIndependently(t *testing.T) {
 func TestIntegrationPublishFailureLeavesNoKey(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 
 	ctx := context.Background()
 	// Make the stream name a wrong-type key so the script's XADD errors.
@@ -360,7 +361,7 @@ func TestIntegrationPublishFailureLeavesNoKey(t *testing.T) {
 func TestIntegrationPublishFailureThenRetryPublishesOnce(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 	ctx := context.Background()
 	o := newUniqueOccurrence(e.prefix)
 
@@ -409,7 +410,7 @@ func TestIntegrationPublishFailureThenRetryPublishesOnce(t *testing.T) {
 func TestIntegrationPublishWritesTraceFieldsBesideEvent(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	e := newPTestEnv(t, cli)
-	p := schedule.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
+	p := brokerredis.NewPublisher(cli, e.stream, testutil.DiscardLogger(), nil)
 	ctx := context.Background()
 
 	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"

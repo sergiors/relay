@@ -1,11 +1,11 @@
-// Package schedule owns the identity and cluster-wide publication of cron
-// schedule occurrences.
+// Package schedule owns the identity and semantic validation of cron schedule
+// occurrences.
 //
 // Every Relay worker evaluates schedules locally through internal/cron, but a
 // logical occurrence is published to the shared Redis stream at most once
-// cluster-wide:
+// cluster-wide by the publish-if-new adapter in internal/broker/redis:
 //
-//	gocron -> schedule.Publisher -> Redis stream -> consumer group -> runner
+//	gocron -> broker/redis publisher -> Redis stream -> consumer group -> runner
 //
 // Publication is deduplicated atomically before the stream entry is admitted.
 // No leader election or execution lock is required; once published, the
@@ -33,12 +33,12 @@
 // schedule definition. This validation is not cryptographic: it establishes
 // structural and semantic integrity, not provenance.
 //
-// Deduplication and stream publication happen in one Redis Lua script. The
-// dedup key and XADD therefore succeed or fail as one atomic operation: Relay
-// never records an occurrence as published without also admitting its stream
-// entry. Dedup keys remain for a bounded TTL so retries, other workers, and
-// startup catch-up cannot republish the same occurrence during the recovery
-// window.
+// The internal/broker/redis publisher implements deduplication and stream
+// publication in one Redis Lua script. The dedup key and XADD therefore succeed
+// or fail as one atomic operation: Relay never records an occurrence as
+// published without also admitting its stream entry. Dedup keys remain for a
+// bounded TTL so retries, other workers, and startup catch-up cannot republish
+// the same occurrence during the recovery window.
 //
 // A duplicate publication is a successful no-op. The cron scheduler retries
 // transient publication failures and may republish the latest missed occurrence

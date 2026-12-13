@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -26,11 +26,11 @@ import (
 // claim is refused (already terminal), so it re-reports exhaustion from the
 // retained attempt without a new execution. successfulCounts, when non-nil,
 // counts the claims that actually started (a fresh execution).
-func exhaustion(successfulCounts *atomic.Int64) stream.Handler {
+func exhaustion(successfulCounts *atomic.Int64) brokerredis.Handler {
 	return func(ctx context.Context, _ string, _ map[string]any) error {
-		p, ok := stream.InvocationStateFrom(ctx)
+		p, ok := brokerredis.InvocationStateFrom(ctx)
 		if !ok {
-			return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
+			return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
 				{App: "fn", Handler: "h", Attempts: 1},
 			}}
 		}
@@ -38,7 +38,7 @@ func exhaustion(successfulCounts *atomic.Int64) stream.Handler {
 		if err != nil || !started {
 			// Already terminal (or protected): the runner would report it
 			// without a new execution.
-			return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
+			return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
 				{App: "fn", Handler: "h", Attempts: claim.Attempt},
 			}}
 		}
@@ -47,8 +47,8 @@ func exhaustion(successfulCounts *atomic.Int64) stream.Handler {
 		}
 		p.RecordTrace("fn/h", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 		p.MarkExhausted("fn/h", claim)
-		return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
-			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: stream.ErrInvocationExhausted},
+		return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
+			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: brokerredis.ErrInvocationExhausted},
 		}}
 	}
 }
@@ -59,7 +59,7 @@ func exhaustion(successfulCounts *atomic.Int64) stream.Handler {
 // operation — no reconciliation needed.
 func TestIntegrationDLQSuccessPathSettlesDelivery(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 	id := e.xadd(t, `{"a":1}`)
 
 	e.start(exhaustion(nil))
@@ -100,7 +100,7 @@ func TestIntegrationDLQPostgresUnavailableLeavesPendingAndNoReexecution(t *testi
 	// The seam starts down over a healthy per-test schema handle; heal()
 	// models the server returning for the SAME schema.
 	outage := &failSaveDLQStore{Store: testutil.NewState(t)}
-	e := newEnv(t, stream.ConsumerConfig{DLQStore: outage})
+	e := newEnv(t, brokerredis.ConsumerConfig{DLQStore: outage})
 	id := e.xadd(t, `{"a":1}`)
 
 	var successful atomic.Int64

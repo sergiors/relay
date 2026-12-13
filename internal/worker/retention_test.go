@@ -15,30 +15,23 @@ import (
 	"relay/internal/testutil"
 )
 
-// stubTrimmer is a test double for streamTrimmer. It records every
-// XTrimMinIDApproxMode call (stream key, cutoff ID, and mode) and returns a
-// canned result (value or error) so unit tests never need a real Redis.
+// stubTrimmer is a test double for streamTrimmer. It records every TrimAcked
+// call (stream key and cutoff ID) and returns a canned result (value or error)
+// so unit tests never need a real Redis.
 type stubTrimmer struct {
 	mu       sync.Mutex
 	streams  []string
 	cutoffID []string
-	modes    []string
 	val      int64
 	err      error
 }
 
-func (s *stubTrimmer) XTrimMinIDApproxMode(ctx context.Context, key string, minID string, limit int64, mode string) *redis.IntCmd {
+func (s *stubTrimmer) TrimAcked(ctx context.Context, stream, cutoffID string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.streams = append(s.streams, key)
-	s.cutoffID = append(s.cutoffID, minID)
-	s.modes = append(s.modes, mode)
-	cmd := redis.NewIntCmd(ctx)
-	cmd.SetVal(s.val)
-	if s.err != nil {
-		cmd.SetErr(s.err)
-	}
-	return cmd
+	s.streams = append(s.streams, stream)
+	s.cutoffID = append(s.cutoffID, cutoffID)
+	return s.val, s.err
 }
 
 // stubDLQPruner is a test double for dlqPruner. It records every bounded
@@ -126,15 +119,6 @@ func (s *stubTrimmer) lastCutoffID() string {
 	return s.cutoffID[len(s.cutoffID)-1]
 }
 
-func (s *stubTrimmer) lastMode() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.modes) == 0 {
-		return ""
-	}
-	return s.modes[len(s.modes)-1]
-}
-
 // TestRetentionTickInterval pins the pure interval derivation: 6h → 15m, small
 // values clamp to the 1m floor, huge values clamp to the 1h ceiling.
 func TestRetentionTickInterval(t *testing.T) {
@@ -172,8 +156,8 @@ func TestRetentionCutoffID(t *testing.T) {
 // TestRetentionTickTrimsConfiguredStream verifies retentionTick issues an ACKED
 // trim against the configured stream with the correct approximate-MINID cutoff —
 // (now - retention) rendered as the "<unix-milliseconds>-0" form — using an
-// injected now for determinism. The mode is pinned to ACKED so a regression to
-// the unsafe default (KEEPREF) or a mode-less command fails loudly.
+// injected now for determinism. The ACKED mode is pinned by the production
+// trimmer (brokerredis.AckedTrimmer), whose own tests cover it.
 func TestRetentionTickTrimsConfiguredStream(t *testing.T) {
 	stub := &stubTrimmer{val: 3}
 	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
@@ -187,9 +171,6 @@ func TestRetentionTickTrimsConfiguredStream(t *testing.T) {
 	}
 	if got := stub.lastStream(); got != "relay:events" {
 		t.Fatalf("trimmed stream = %q, want %q", got, "relay:events")
-	}
-	if got := stub.lastMode(); got != trimModeAcked {
-		t.Fatalf("trim mode = %q, want %q", got, trimModeAcked)
 	}
 	// now(2026-09-10 12:00 UTC) - 6h = 06:00 UTC = 1789019... millis.
 	wantCutoff := retentionCutoffID(now.Add(-retention))
@@ -305,9 +286,6 @@ func TestRetentionLoopDisablesOnUnsupportedMode(t *testing.T) {
 	}
 	if got := stub.calls(); got != 1 {
 		t.Fatalf("trim calls = %d, want exactly 1 (the capability probe, then disable)", got)
-	}
-	if got := stub.lastMode(); got != trimModeAcked {
-		t.Fatalf("probe mode = %q, want %q (never a fallback mode)", got, trimModeAcked)
 	}
 }
 

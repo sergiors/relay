@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -89,7 +89,7 @@ func TestHandleSecretResolutionFailureSchedulesRetry(t *testing.T) {
 	r.SetSecretProvider(prov)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if err == nil {

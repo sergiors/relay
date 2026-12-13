@@ -158,7 +158,7 @@ func (r *Runner) runInvocation(
 // running deadline later elapses. The configured retry budget bounds normal
 // failing executions but does not cap admitted claims across repeated crashes, so
 // the persisted count can exceed 1+retries before any real failure (see
-// internal/stream/doc.go). TryStart itself never exhausts, though: exhaustion is
+// internal/broker/redis/doc.go). TryStart itself never exhausts, though: exhaustion is
 // recorded here only when a later attempt actually runs and fails with the
 // persisted count already at or above 1+retries, so a crash alone cannot DLQ a
 // message.

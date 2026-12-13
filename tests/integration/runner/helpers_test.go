@@ -3,7 +3,7 @@
 // Test fixtures for the black-box runner integration suite: prepared-app
 // builders over the public registry constructors, recording executors over the
 // public Executor interface, and the self-contained event-path harness (a real
-// stream.Consumer with the real runner's Handle on a unique stream/group and a
+// brokerredis.Consumer with the real runner's Handle on a unique stream/group and a
 // fresh per-test PostgreSQL DLQ schema). Everything here drives exported
 // production API only; private runner seams stay with the package-local tests
 // in internal/runner.
@@ -20,13 +20,13 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -227,7 +227,7 @@ type eventEnv struct {
 	pg       *state.State
 	ctx      context.Context
 	cancel   func()
-	c        *stream.Consumer
+	c        *brokerredis.Consumer
 	done     chan struct{}
 	errCh    chan error
 }
@@ -258,12 +258,12 @@ func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry
 
 // newScheduleEventEnv builds the event-path harness with r wired as the
 // consumer's ScheduleRunner — the production schedule-dispatch wiring the
-// worker performs (the stream package cannot import runner, so the real-runner
+// worker performs (the Redis adapter cannot import runner, so the real-runner
 // schedule aggregate lives in this suite) — on its own unique stream/group.
 // Publish occurrences with the returned env's xaddSchedule.
 func newScheduleEventEnv(t *testing.T, r *runner.Runner) *eventEnv {
 	t.Helper()
-	return newEventEnvConfigured(t, 0, nil, nil, func(cfg *stream.ConsumerConfig) {
+	return newEventEnvConfigured(t, 0, nil, nil, func(cfg *brokerredis.ConsumerConfig) {
 		cfg.ScheduleRunner = r.InvokeOccurrence
 	})
 }
@@ -271,7 +271,7 @@ func newScheduleEventEnv(t *testing.T, r *runner.Runner) *eventEnv {
 // newEventEnvConfigured is newEventEnvWithDLQ with a config mutation applied
 // after the harness defaults and before the consumer is built. mutate may be
 // nil.
-func newEventEnvConfigured(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store, mutate func(*stream.ConsumerConfig)) *eventEnv {
+func newEventEnvConfigured(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store, mutate func(*brokerredis.ConsumerConfig)) *eventEnv {
 	t.Helper()
 	cli := testutil.RequireRedis(t)
 	cctx, cancel := context.WithCancel(context.Background())
@@ -285,7 +285,7 @@ func newEventEnvConfigured(t *testing.T, maxBufferedEvents int, m *metrics.Regis
 	if decorate != nil {
 		dlqStore = decorate(pg)
 	}
-	cfg := stream.ConsumerConfig{
+	cfg := brokerredis.ConsumerConfig{
 		Client:            cli,
 		Stream:            streamName,
 		Group:             groupName,
@@ -301,7 +301,7 @@ func newEventEnvConfigured(t *testing.T, maxBufferedEvents int, m *metrics.Regis
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	c := stream.NewConsumer(cfg)
+	c := brokerredis.NewConsumer(cfg)
 	if err := c.EnsureGroup(cctx); err != nil {
 		cancel()
 		t.Fatalf("ensure group: %v", err)
@@ -353,7 +353,7 @@ func (e *eventEnv) cleanup() {
 	// this cleanup (t.Cleanup is LIFO).
 }
 
-func (e *eventEnv) start(handler stream.Handler) {
+func (e *eventEnv) start(handler brokerredis.Handler) {
 	e.t.Helper()
 	e.done = make(chan struct{})
 	e.errCh = make(chan error, 1)

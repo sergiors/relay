@@ -21,7 +21,7 @@ integration-packages := \
 	./internal/runner \
 	./internal/runtime \
 	./internal/state \
-	./internal/stream \
+	./internal/broker/redis \
 	./internal/worker
 
 E2E_RACE_FLAG ?=

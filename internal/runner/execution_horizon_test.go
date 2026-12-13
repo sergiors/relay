@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -115,7 +115,7 @@ func TestExecutorContextCarriesWallHorizonAndHandlerTimeoutOnEveryPath(t *testin
 				r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, handlerTimeout, 1)},
 					testutil.DiscardLogger(), nil)
 				prog := newFakeInvocationState()
-				ctx := stream.WithInvocationState(context.Background(), prog)
+				ctx := brokerredis.WithInvocationState(context.Background(), prog)
 				if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 					t.Fatalf("InvokeHandler: %v", err)
 				}
@@ -157,7 +157,7 @@ func TestScheduleClaimHorizonOutlivesHandlerTimeout(t *testing.T) {
 		schedFnRetries(t, "fn", exec, handlerTimeout, app.DefaultRetries),
 	}, testutil.DiscardLogger(), nil)
 	r.SetMaxConcurrentInvocations(2) // the protected redelivery must reach the claim gate
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	firstDone := make(chan error, 1)
 	go func() {
@@ -179,7 +179,7 @@ func TestScheduleClaimHorizonOutlivesHandlerTimeout(t *testing.T) {
 	// remain protected, because the invocation may still be preparing its
 	// container (or executing). It must not execute again.
 	prog.advance(handlerTimeout + time.Second)
-	if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("redelivery inside the horizon = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := exec.callCount(); got != 1 {
@@ -253,13 +253,13 @@ func TestInfrastructureTimeoutErrorFollowsRetryRules(t *testing.T) {
 		r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "fn", time.Second, exec)},
 			testutil.DiscardLogger(), nil)
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(context.Background(), prog)
+		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
 		if err == nil {
 			t.Fatal("Handle after a preparation timeout = nil, want a retryable error")
 		}
-		if errors.Is(err, stream.ErrInvocationNotEligible) {
+		if errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("Handle = %v, want a recorded retry (a preparation timeout is not a protected skip)", err)
 		}
 		if !errors.Is(err, runtime.ErrInfrastructureTimeout) {
@@ -290,15 +290,15 @@ func TestInfrastructureTimeoutErrorFollowsRetryRules(t *testing.T) {
 		r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", 0, exec)},
 			testutil.DiscardLogger(), nil)
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(context.Background(), prog)
+		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
 		if err == nil {
 			t.Fatal("Handle after a preparation timeout with no retries = nil, want exhaustion")
 		}
-		var exhausted *stream.HandlerExhaustedError
+		var exhausted *brokerredis.HandlerExhaustedError
 		if !errors.As(err, &exhausted) {
-			t.Fatalf("Handle = %v (%T), want *stream.HandlerExhaustedError", err, err)
+			t.Fatalf("Handle = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 		}
 		if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 1 {
 			t.Fatalf("exhausted invocations = %+v, want one at attempt 1", exhausted.Invocations)

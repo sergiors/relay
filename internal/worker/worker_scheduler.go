@@ -8,13 +8,13 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/config"
 	"relay/internal/cron"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
-	"relay/internal/schedule"
 	"relay/internal/state"
-	"relay/internal/stream"
 )
 
 // newWorkerScheduler constructs and wires the cron scheduler, then returns it
@@ -42,14 +42,14 @@ func newWorkerScheduler(
 	client *redis.Client,
 	st *state.State,
 	metricsInstance *metrics.Registry,
-	consumer *stream.Consumer,
+	consumer *brokerredis.Consumer,
 	apps []app.App,
 	shutdown *shutdownRegistry,
 ) *cron.Scheduler {
 	// The schedule publisher atomically publishes one stream entry per logical
 	// occurrence cluster-wide (publish-if-new Lua script) into the same stream
 	// the consumer reads, and wires into the scheduler below.
-	publisher := schedule.NewPublisher(
+	publisher := brokerredis.NewPublisher(
 		client, cfg.RedisStream, logger, metricsInstance,
 	)
 

@@ -1,7 +1,7 @@
 //go:build integration
 
 // These tests drive the full schedule-occurrence path against real Redis end to
-// end (the package-local remainder): a real stream.Consumer is wired with a
+// end (the package-local remainder): a real brokerredis.Consumer is wired with a
 // ScheduleRunner that dispatches to runner.InvokeOccurrence, whose path
 // executes the fake executor as the stream ACKs, leaves pending, and manages
 // the invocation-state key. They live in the runner package (rather than the
@@ -31,11 +31,11 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -160,7 +160,7 @@ func newScheduleEnv(t *testing.T, r *Runner) *scheduleEnv {
 	// The durable DLQ store: fresh per-test PostgreSQL schema, exactly the
 	// production wiring.
 	pg := testutil.NewState(t)
-	cfg := stream.ConsumerConfig{
+	cfg := brokerredis.ConsumerConfig{
 		Client:          cli,
 		Stream:          streamName,
 		Group:           prefix + "-group",
@@ -172,7 +172,7 @@ func newScheduleEnv(t *testing.T, r *Runner) *scheduleEnv {
 		ScheduleRunner:  r.InvokeOccurrence,
 		DLQStore:        pg,
 	}
-	c := stream.NewConsumer(cfg)
+	c := brokerredis.NewConsumer(cfg)
 	if err := c.EnsureGroup(cctx); err != nil {
 		cancel()
 		t.Fatalf("ensure group: %v", err)
@@ -241,9 +241,9 @@ func (e *scheduleEnv) start() {
 }
 
 // consumer holds the Consumer built by newScheduleEnv so start() can drive it.
-type consumerHolder struct{ c *stream.Consumer }
+type consumerHolder struct{ c *brokerredis.Consumer }
 
-func (e *scheduleEnv) consumer() *stream.Consumer { return e.holder.c }
+func (e *scheduleEnv) consumer() *brokerredis.Consumer { return e.holder.c }
 
 func (e *scheduleEnv) stop(t *testing.T) {
 	t.Helper()
@@ -870,7 +870,7 @@ func TestIntegrationScheduleForgedTimestampNeverExecutesAndDLQs(t *testing.T) {
 	// and is rejected there as ErrScheduleInvalid because it is not a firing of
 	// the every-minute cron. Both the semantic rejection and a generic invalid
 	// claim are the terminal, non-retryable DLQ path.
-	if !strings.Contains(m.Reason, stream.ErrScheduleInvalid.Error()) &&
+	if !strings.Contains(m.Reason, brokerredis.ErrScheduleInvalid.Error()) &&
 		!strings.Contains(m.Reason, "schedule claim") {
 		t.Fatalf("DLQ reason = %q, want it to name the invalid schedule claim", m.Reason)
 	}
@@ -994,7 +994,7 @@ func TestIntegrationScheduleReservedInvalidRetryCompletesDLQ(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected a DLQ entry for %s", id)
 	}
-	if !strings.Contains(m.Reason, stream.ErrScheduleInvalid.Error()) {
+	if !strings.Contains(m.Reason, brokerredis.ErrScheduleInvalid.Error()) {
 		t.Fatalf("DLQ reason = %q, want it to name the invalid rejection", m.Reason)
 	}
 	// Exactly one entry (no duplicate on the retry): the stable identity makes

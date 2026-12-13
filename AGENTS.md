@@ -26,13 +26,16 @@ worker; admin commands communicate with it or read persistent state.
   matches patterns; `envelope` decodes the transport payload (raw JSON,
   normalized Debezium, schedule claims, tombstones) before matching or
   execution; `runner` dispatches and manages attempts; `invocation` owns the
-  broker-neutral invocation lifecycle contract; `broker/redis` owns the Redis
-  adapter primitives separable from the consumer (key grammar, consumer-group
-  bootstrap/fencing, retention trimming, settlement inspection); `stream` owns
-  Redis Stream consumption, recovery, ACK, DLQ, and that contract's Redis
-  implementation, consuming those primitives rather than duplicating them.
-- `schedule` owns occurrence identity/publication; `cron` owns timing,
-  catch-up, and durable publication retry. `reconciler` owns reload and service
+  broker-neutral invocation lifecycle contract; `processing` and `delivery` own
+  the broker-neutral decode/dispatch/disposition path; `broker/redis` owns every
+  Redis adapter: key and field grammar, consumer-group bootstrap/fencing,
+  retention trimming, settlement inspection, the XREADGROUP consumer/recovery
+  loop, ACK/DLQ coordination, the invocation-state store with its Lua
+  transitions, consumer readiness/metrics, and cluster-wide schedule
+  publication.
+- `schedule` owns occurrence identity and semantic validation; `broker/redis`
+  owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
+  durable publication retry. `reconciler` owns reload and service
   convergence, including the Docker health observer that only hints pending
   healthcheck candidates. `runtime` owns Docker integration; language engines
   live in `runtime/python` and `runtime/node`. `state` owns PostgreSQL, including
@@ -70,8 +73,8 @@ worker; admin commands communicate with it or read persistent state.
 - Schedule identity is app + stable schedule name + absolute scheduled instant.
   Persist the exact intent to the PostgreSQL outbox before Redis publication;
   the execution descriptor is pinned at the first successful claim
-  (`TryStartScheduled`). See `schedule`, `cron`, and `stream` package docs for
-  lifecycle details.
+  (`TryStartScheduled`). See `schedule`, `cron`, and `broker/redis` package
+  docs for lifecycle details.
 - Docker cleanup is restricted to strict Relay ownership labels, never names or
   global pruning. Keep invocation secret values out of Docker config, labels,
   logs, metrics, traces, and state; service environment is the documented
@@ -238,6 +241,6 @@ remove only the local CI Compose project's named volumes and cached images.
 
 For behavior and detailed contracts, consult `README.md`, `docs/*.md`, relevant
 `internal/*/doc.go` files, `Makefile`, and `.github/workflows/ci.yaml`. In
-particular, see the `app`, `source`, `event`, `runner`, `stream`, `schedule`,
+particular, see the `app`, `source`, `event`, `runner`, `broker/redis`, `schedule`,
 `cron`, `runtime`, `reconciler`, and `state` package docs rather than duplicating
 their implementation details here.

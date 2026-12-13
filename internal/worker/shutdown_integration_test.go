@@ -36,7 +36,6 @@ import (
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -268,7 +267,7 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 		prepared = append(prepared, runner.NewPrepared(fn, p, manager))
 	}
 
-	consumer := stream.NewConsumer(stream.ConsumerConfig{
+	consumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:   rdb,
 		Stream:   cfg.stream,
 		Group:    cfg.group,
@@ -324,7 +323,7 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 
 	runWorker := runner.NewWithMetrics(prepared, logger, m)
 	runWorker.SetNodeID(cfg.consumerName)
-	runWorker.SetMaxHandlerTimeout(stream.MaxRuleTimeout)
+	runWorker.SetMaxHandlerTimeout(brokerredis.MaxRuleTimeout)
 
 	rec := reconciler.New(
 		reconciler.Config{
@@ -671,7 +670,7 @@ export async function slow(event, context) {
 
 	var bCalls atomic.Int64
 	bCtx, bCancel := context.WithCancel(context.Background())
-	bConsumer := stream.NewConsumer(stream.ConsumerConfig{
+	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:          env.client,
 		Stream:          streamName,
 		Group:           groupName,

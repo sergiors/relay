@@ -1,11 +1,11 @@
 //go:build integration
 
 // These tests drive the full event path against real Redis end to end: a real
-// stream.Consumer is wired with runner.Handle, and the real runner executes
+// brokerredis.Consumer is wired with runner.Handle, and the real runner executes
 // (fake) handlers and drives the invocation-state lifecycle while the stream
 // ACKs, leaves pending, and routes exhausted messages to the DLQ. They live in
-// the runner test tree (rather than the stream test tree) because the stream
-// package cannot import the runner (an import cycle), and because the
+// the runner test tree (rather than the broker test tree) because the Redis
+// adapter cannot import the runner (an import cycle), and because the
 // semantics under test are the runner's message-level aggregate: a single
 // message matching TWO invocations where one succeeds and the other exhausts
 // after its configured retries. That aggregate decides whether the message is

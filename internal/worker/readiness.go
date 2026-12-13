@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 )
 
 // readinessProbeTimeout bounds the live dependency probe a `relay health` query
@@ -20,7 +20,7 @@ import (
 const readinessProbeTimeout = 2 * time.Second
 
 // consumerHealth is the narrow live-consumer view the readiness probe needs:
-// whether the stream consumer's last Redis operation succeeded. *stream.Consumer
+// whether the stream consumer's last Redis operation succeeded. *brokerredis.Consumer
 // satisfies it via its Healthy accessor, which is fed by real operations.
 type consumerHealth interface {
 	Healthy() bool
@@ -30,7 +30,7 @@ type consumerHealth interface {
 // a fixed, low-cardinality reason for a not-ready consumer, so a readiness
 // response can distinguish a consumer-group recovery from a generic Redis
 // outage. It is optional so existing narrow test probes stay valid;
-// *stream.Consumer implements it.
+// *brokerredis.Consumer implements it.
 type consumerReadinessReason interface {
 	ReadinessReason() (bool, string)
 }
@@ -58,8 +58,8 @@ type controlNetworkReadiness interface {
 
 // The production seams must satisfy the readiness probe's narrow views.
 var (
-	_ consumerHealth          = (*stream.Consumer)(nil)
-	_ consumerReadinessReason = (*stream.Consumer)(nil)
+	_ consumerHealth          = (*brokerredis.Consumer)(nil)
+	_ consumerReadinessReason = (*brokerredis.Consumer)(nil)
 	_ dockerReadinessProbe    = (*runtime.Manager)(nil)
 )
 

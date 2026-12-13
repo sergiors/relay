@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -21,7 +22,7 @@ import (
 // creates no state.
 func requireAckedTrimMode(t *testing.T, cli *redis.Client) {
 	t.Helper()
-	if err := cli.XTrimMinIDApproxMode(context.Background(), "relay:retention-probe-nonexistent", "0-0", 0, trimModeAcked).Err(); err != nil {
+	if err := cli.XTrimMinIDApproxMode(context.Background(), "relay:retention-probe-nonexistent", "0-0", 0, "ACKED").Err(); err != nil {
 		if isUnsupportedTrimMode(err) {
 			t.Fatalf("retention integration test requires a Redis server supporting XTRIM ... ACKED (Redis 8.2+); got %v", err)
 		}
@@ -43,7 +44,15 @@ func TestIntegrationRetentionTrimsOldEntries(t *testing.T) {
 	requireAckedTrimMode(t, cli)
 
 	stream := fmt.Sprintf("relay:retention-test:%d", time.Now().UnixNano())
+	group := stream + "-relay"
 	t.Cleanup(func() { _ = cli.Del(context.Background(), stream).Err() })
+
+	// The production trimmer binds the Relay group and skips a stream without
+	// it, so create the group at 0 before any entry exists: every entry is then
+	// beyond its last-delivered-id and eligible for an ACKED trim.
+	if err := cli.XGroupCreateMkStream(context.Background(), stream, group, "0").Err(); err != nil {
+		t.Fatalf("xgroup create: %v", err)
+	}
 
 	now := time.Now()
 	oldMillis := now.Add(-2 * time.Hour).UnixMilli()
@@ -75,9 +84,31 @@ func TestIntegrationRetentionTrimsOldEntries(t *testing.T) {
 		t.Fatalf("xadd recent: %v", err)
 	}
 
+	// ACKED only evicts entries every group has read and acknowledged: the
+	// Relay group reads the old node and acks it, leaving the recent entry
+	// unread.
+	res, err := cli.XReadGroup(context.Background(), &redis.XReadGroupArgs{
+		Group: group, Consumer: "c", Streams: []string{stream, ">"}, Count: oldCount,
+	}).Result()
+	if err != nil {
+		t.Fatalf("xreadgroup: %v", err)
+	}
+	var oldIDs []string
+	for _, s := range res {
+		for _, m := range s.Messages {
+			oldIDs = append(oldIDs, m.ID)
+		}
+	}
+	if len(oldIDs) != oldCount {
+		t.Fatalf("read %d old entries, want %d", len(oldIDs), oldCount)
+	}
+	if err := cli.XAck(context.Background(), stream, group, oldIDs...).Err(); err != nil {
+		t.Fatalf("xack: %v", err)
+	}
+
 	// Trim with a 1h window: the full leading node of old entries (2h old) must
 	// be removed, the recent entry (1s old) must remain.
-	if err := retentionTick(context.Background(), cli, stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
+	if err := retentionTick(context.Background(), brokerredis.NewAckedTrimmer(cli, group), stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
 		t.Fatalf("retentionTick: %v", err)
 	}
 
@@ -154,7 +185,7 @@ func TestIntegrationRetentionAckedProtectsPending(t *testing.T) {
 
 	// ACKED trim at a cutoff past both old nodes: only the fully-acked node may
 	// be removed; the pending-referenced node and the recent entry must remain.
-	if err := retentionTick(ctx, cli, stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
+	if err := retentionTick(ctx, brokerredis.NewAckedTrimmer(cli, group), stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
 		t.Fatalf("retentionTick: %v", err)
 	}
 
@@ -229,7 +260,7 @@ func TestIntegrationRetentionAckedMultipleGroups(t *testing.T) {
 	if err := cli.XAck(ctx, stream, groupA, oldIDs...).Err(); err != nil {
 		t.Fatalf("xack A: %v", err)
 	}
-	if err := retentionTick(ctx, cli, stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
+	if err := retentionTick(ctx, brokerredis.NewAckedTrimmer(cli, groupA), stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
 		t.Fatalf("retentionTick (B untouched): %v", err)
 	}
 	msgs, err := cli.XRange(ctx, stream, "-", "+").Result()
@@ -250,7 +281,7 @@ func TestIntegrationRetentionAckedMultipleGroups(t *testing.T) {
 	if err := cli.XAck(ctx, stream, groupB, oldIDs...).Err(); err != nil {
 		t.Fatalf("xack B: %v", err)
 	}
-	if err := retentionTick(ctx, cli, stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
+	if err := retentionTick(ctx, brokerredis.NewAckedTrimmer(cli, groupA), stream, time.Hour, time.Now, testutil.DiscardLogger()); err != nil {
 		t.Fatalf("retentionTick (both acked): %v", err)
 	}
 	msgs, err = cli.XRange(ctx, stream, "-", "+").Result()

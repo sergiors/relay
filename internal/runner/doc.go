@@ -60,7 +60,7 @@
 //     budget bounds normal failing executions but does NOT cap admitted claims
 //     across repeated crashes, so the persisted count can exceed 1+retries before
 //     any real failure — the accepted at-least-once window (see
-//     internal/stream/doc.go). TryStart claims without a retry budget and never
+//     internal/broker/redis/doc.go). TryStart claims without a retry budget and never
 //     writes a terminal marker, so a crash alone cannot DLQ: exhaustion is
 //     recorded here only after a later real execution fails with the persisted
 //     attempt already at or above 1+retries

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -78,10 +78,10 @@ func TestRunnerWarmBudgetSaturationLeavesPendingWithoutAttempt(t *testing.T) {
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle under warm saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.calls != 0 {
@@ -107,7 +107,7 @@ func TestRunnerWarmBudgetAdmissionSuccessExecutes(t *testing.T) {
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("Handle = %v, want nil", err)
@@ -133,10 +133,10 @@ func TestRunnerWarmBudgetScheduleSaturationLeavesPending(t *testing.T) {
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("InvokeHandler under saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.calls != 0 {
@@ -162,11 +162,11 @@ func TestRunnerWarmBudgetAdmissionWaitBoundedBySlotWait(t *testing.T) {
 	r.warmWait = 40 * time.Millisecond
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	start := time.Now()
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle with blocked admission = %v, want ErrInvocationNotEligible", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -196,10 +196,10 @@ func TestRunnerWarmBudgetCreateSaturationLeavesPendingWithoutCharge(t *testing.T
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle on create-time saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := prog.attempts["fn/index.run"]; got != 1 {
@@ -223,10 +223,10 @@ func TestRunnerWarmBudgetScheduleCreateSaturationLeavesPending(t *testing.T) {
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("InvokeHandler on create-time saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := prog.attempts["fn/index.run"]; got != 1 {
@@ -253,10 +253,10 @@ func TestRunnerWarmBudgetScheduleCreateSaturationIsNotHandlerFailure(t *testing.
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("InvokeHandler on create-time saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := prog.attempts["fn/index.run"]; got != 1 {
@@ -280,7 +280,7 @@ func TestRunnerWarmBudgetNilAdmitterIsUnconditional(t *testing.T) {
 	r.SetMaxConcurrentInvocations(2)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("Handle = %v, want nil", err)
 	}

@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -29,7 +29,7 @@ import (
 // oversized payload, and the entry is non-replayable through the read model.
 func TestIntegrationOversizedEventRoutesToDLQImmediately(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 64})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxEventBytes: 64})
 	// A deterministic payload larger than the cap. It is valid JSON, so only the
 	// byte cap can reject it.
 	payload := `{"event_name":"INSERT","blob":"` + strings.Repeat("a", 256) + `"}`
@@ -107,7 +107,7 @@ func TestIntegrationOversizedEventRoutesToDLQImmediately(t *testing.T) {
 func TestIntegrationOversizedCounterIncrementsOnce(t *testing.T) {
 	testutil.RequireRedis(t)
 	m := metrics.New()
-	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 32, Metrics: m})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxEventBytes: 32, Metrics: m})
 	id := e.xadd(t, `{"blob":"`+strings.Repeat("a", 128)+`"}`)
 	e.start(func(ctx context.Context, msgID string, ev map[string]any) error {
 		return nil
@@ -138,7 +138,7 @@ func TestIntegrationOversizedCounterIncrementsOnce(t *testing.T) {
 func TestIntegrationOversizedDLQWriteFailureLeavesPending(t *testing.T) {
 	testutil.RequireRedis(t)
 	outage := &failSaveDLQStore{Store: testutil.NewState(t)}
-	e := newEnv(t, stream.ConsumerConfig{MaxEventBytes: 32, DLQStore: outage})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxEventBytes: 32, DLQStore: outage})
 	id := e.xadd(t, `{"blob":"`+strings.Repeat("a", 128)+`"}`)
 
 	var handlerRan atomic.Bool

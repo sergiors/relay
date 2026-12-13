@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/bytesize"
 	"relay/internal/config"
 	"relay/internal/runner"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 )
 
 // TestEffectiveMaxConcurrentInvocationsNormalizes verifies the "Concurrency limits" log
@@ -70,8 +70,8 @@ func TestEffectiveMaxBufferedNormalizes(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"zero falls back to default", 0, stream.DefaultMaxBufferedEvents},
-		{"negative falls back to default", -1, stream.DefaultMaxBufferedEvents},
+		{"zero falls back to default", 0, brokerredis.DefaultMaxBufferedEvents},
+		{"negative falls back to default", -1, brokerredis.DefaultMaxBufferedEvents},
 		{"positive passes through", 32, 32},
 	}
 	for _, tc := range cases {
@@ -92,8 +92,8 @@ func TestEffectiveMaxEventBytesNormalizes(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"zero falls back to default", 0, stream.DefaultMaxEventBytes},
-		{"negative falls back to default", -1, stream.DefaultMaxEventBytes},
+		{"zero falls back to default", 0, brokerredis.DefaultMaxEventBytes},
+		{"negative falls back to default", -1, brokerredis.DefaultMaxEventBytes},
 		{"positive passes through", 1024, 1024},
 	}
 	for _, tc := range cases {

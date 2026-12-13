@@ -5,12 +5,12 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/config"
 	"relay/internal/observability/metrics"
 	"relay/internal/runner"
 	"relay/internal/secrets"
 	"relay/internal/state"
-	"relay/internal/stream"
 )
 
 // newWorkerRunnerShell constructs the live runner with an EMPTY registry. The
@@ -51,7 +51,7 @@ func wireWorkerRunner(
 	// Cap every rule's handler timeout at the value template validation enforces
 	// (app.MaxTimeout). Defense in depth: a misconfigured or hot-swapped
 	// template can never run a handler past the cap.
-	runWorker.SetMaxHandlerTimeout(stream.MaxRuleTimeout)
+	runWorker.SetMaxHandlerTimeout(brokerredis.MaxRuleTimeout)
 	// Bound the number of invocations executing concurrently
 	// (MAX_CONCURRENT_INVOCATIONS); a value < 1 falls back to the runner's
 	// default.
@@ -79,8 +79,8 @@ func newStreamConsumer(
 	metricsInstance *metrics.Registry,
 	st *state.State,
 	runWorker *runner.Runner,
-) *stream.Consumer {
-	return stream.NewConsumer(stream.ConsumerConfig{
+) *brokerredis.Consumer {
+	return brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:            client,
 		Stream:            cfg.RedisStream,
 		Group:             cfg.RedisGroup,

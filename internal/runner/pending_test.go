@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	eventmatch "relay/internal/event"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -88,13 +88,13 @@ func TestHandlePendingOnlyRuleIsUnavailableAndNotExecuted(t *testing.T) {
 	r.Registry().SetPending("brand-new", pendingApp("brand-new", pendingTmplV1, t))
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "m", map[string]any{"event_name": "created"})
 	if !errors.Is(err, ErrAppUnavailable) {
 		t.Fatalf("handle error = %v, want ErrAppUnavailable", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("pending match must never be exhausted: %v", err)
 	}
 	if exec.count() != 0 {
@@ -131,7 +131,7 @@ func TestHandlePendingRuleDedupedAgainstActive(t *testing.T) {
 	r.Registry().SetPending("alpha", pendingApp("alpha", pendingTmplV2, t))
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "m", map[string]any{"event_name": "created"}); err != nil {
 		t.Fatalf("handle error = %v, want nil (active rule dedupes the identical pending rule)", err)
@@ -158,7 +158,7 @@ func TestHandleMixedActiveAndPendingFanOut(t *testing.T) {
 	r.Registry().SetPending("alpha", pendingApp("alpha", pendingTmplV2, t))
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Event matches ONLY the active created rule: executes and ACKs.
 	if err := r.Handle(ctx, "m1", map[string]any{"event_name": "created"}); err != nil {
@@ -197,7 +197,7 @@ func TestHandleMixedFanOutAvailableCompletesPendingHoldsNoRerun(t *testing.T) {
 	r.Registry().SetPending("alpha", pendingApp("alpha", pendingTmplDistinctSamePattern, t))
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	event := map[string]any{"event_name": "created"}
 
 	err := r.Handle(ctx, "m", event)
@@ -277,10 +277,10 @@ events:
 	r.Registry().SetPending("alpha", pendingApp("alpha", pendingTmpl, t))
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "m", map[string]any{"event_name": "x"})
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("must NOT DLQ while a pending-only sibling is unresolved: %v", err)
 	}
 	if !errors.Is(err, ErrAppUnavailable) {

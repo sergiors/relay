@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -53,7 +53,7 @@ func TestHandleHandlerContextStableAcrossRetries(t *testing.T) {
 	prog := newFakeInvocationState()
 	exec := &handlerContextProbe{failFirst: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", 2, exec)}, testutil.DiscardLogger(), nil)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	event := map[string]any{"status": "ok"}
 
 	if err := r.Handle(ctx, "1757-0", event); err == nil {
@@ -94,11 +94,11 @@ func TestHandleHandlerContextStableAcrossRedelivery(t *testing.T) {
 	event := map[string]any{"status": "ok"}
 
 	prog := newFakeInvocationState()
-	if err := r.Handle(stream.WithInvocationState(context.Background(), prog), "1757-0", event); err != nil {
+	if err := r.Handle(brokerredis.WithInvocationState(context.Background(), prog), "1757-0", event); err != nil {
 		t.Fatalf("first delivery: %v", err)
 	}
 	restarted := newFakeInvocationState()
-	if err := r.Handle(stream.WithInvocationState(context.Background(), restarted), "1757-0", event); err != nil {
+	if err := r.Handle(brokerredis.WithInvocationState(context.Background(), restarted), "1757-0", event); err != nil {
 		t.Fatalf("redelivery: %v", err)
 	}
 
@@ -281,7 +281,7 @@ func TestInvokeHandlerHandlerContextStableAcrossRetries(t *testing.T) {
 	prog := newFakeInvocationState()
 	exec := &handlerContextProbe{failFirst: true}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, 2)}, testutil.DiscardLogger(), nil)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1757-0", "fn", "sched", "index.run", []byte(`{}`)); err == nil {
 		t.Fatal("first attempt returned nil, want a retryable failure")

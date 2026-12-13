@@ -30,8 +30,8 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/event"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -178,7 +178,7 @@ func (e *testEnv) xaddDebezium(
 // collectionName), handed to the matcher, and acknowledged.
 func TestIntegrationDebeziumPostgresCreateRoutesNormalizedEvent(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	value := dbzSchemaValue(t, dbzChange("c", nil,
 		dbzCustomersRow(1, "sally.thomas@acme.com"), dbzPostgresSource("customers")))
@@ -212,7 +212,7 @@ func TestIntegrationDebeziumPostgresCreateRoutesNormalizedEvent(t *testing.T) {
 // handler on update, and a snapshot read is delivered as an INSERT.
 func TestIntegrationDebeziumUpdateAndSnapshotRead(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	schemaless := func(payload map[string]any) string {
 		return marshalDBZ(t, payload)
@@ -295,7 +295,7 @@ func TestIntegrationDebeziumUpdateAndSnapshotRead(t *testing.T) {
 // is preserved losslessly.
 func TestIntegrationDebeziumMongoImagesNormalized(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	const oid = "663c9c0f0000000000000111"
 	doc := dbzOrderDoc(oid)
@@ -350,7 +350,7 @@ func dbzNormalizedCompletedAt(ms int64) string {
 // outside the cutoff, so the result cannot depend on test timing.
 func TestIntegrationMongoUpdateCompletedAtTemporalMatching(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	// One pinned clock for the whole test: the temporal cutoff is recomputed
 	// from this closure at match time, so it is deterministic.
@@ -449,7 +449,7 @@ events:
 // RFC3339 UTC string.
 func TestIntegrationMongoUpdateExhaustedCarriesWireValueAndNormalizedReplay(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	const oid = "663c9c0f0000000000000111"
 	completedMS := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute).UnixMilli()
@@ -483,11 +483,11 @@ func TestIntegrationMongoUpdateExhaustedCarriesWireValueAndNormalizedReplay(t *t
 		}
 		started, claim, _, _ := p.TryStart("fn/h", time.Hour)
 		if !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		p.MarkExhausted("fn/h", claim)
-		return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
-			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: stream.ErrInvocationExhausted},
+		return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
+			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: brokerredis.ErrInvocationExhausted},
 		}}
 	})
 	testutil.WaitFor(t, 8*time.Second, "mongo update routed to DLQ", func() bool {
@@ -531,7 +531,7 @@ func TestIntegrationMongoUpdateExhaustedCarriesWireValueAndNormalizedReplay(t *t
 // dead-lettered as a non-replayable malformed message instead.
 func TestIntegrationDebeziumTombstoneAckedNeverMatched(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	schemaKey := dbzSchemaKey(t, map[string]any{"id": 7})
 	tombstones := []struct {
@@ -618,7 +618,7 @@ func TestIntegrationDebeziumTombstoneAckedNeverMatched(t *testing.T) {
 // handler the same bytes live delivery did.
 func TestIntegrationDebeziumExhaustedEntryCarriesReplayPayload(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	value := dbzSchemaValue(t, dbzChange("c", nil,
 		dbzCustomersRow(9, "replay@acme.com"), dbzPostgresSource("customers")))
@@ -643,11 +643,11 @@ func TestIntegrationDebeziumExhaustedEntryCarriesReplayPayload(t *testing.T) {
 		}
 		started, claim, _, _ := p.TryStart("fn/h", time.Hour)
 		if !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		p.MarkExhausted("fn/h", claim)
-		return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
-			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: stream.ErrInvocationExhausted},
+		return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
+			{App: "fn", Handler: "h", Attempts: claim.Attempt, Err: brokerredis.ErrInvocationExhausted},
 		}}
 	})
 	testutil.WaitFor(t, 8*time.Second, "CDC message routed to DLQ", func() bool {
@@ -689,7 +689,7 @@ func TestIntegrationDebeziumExhaustedEntryCarriesReplayPayload(t *testing.T) {
 // no normalization), and the tombstone sentinel is never skipped.
 func TestIntegrationFormatRawOverridesDebezium(t *testing.T) {
 	testutil.RequireRedis(t)
-	e := newEnv(t, stream.ConsumerConfig{})
+	e := newEnv(t, brokerredis.ConsumerConfig{})
 
 	record := map[string]any{
 		"schema":  map[string]any{"type": "struct", "name": "dbz.inventory.Envelope"},

@@ -93,44 +93,38 @@ end
 return {1, redis.call('XTRIM', KEYS[1], 'MINID', '~', ARGV[2], ARGV[4])}
 `)
 
-// XTrimMinIDApproxMode satisfies the worker retention loop's trimmer seam. It
-// returns ErrRetentionGroupAbsent (as the command error) when the stream has no
-// Relay group, and never issues a trim in that case.
-func (t *AckedTrimmer) XTrimMinIDApproxMode(
+// trimModeAcked is the only trim-reference mode Relay issues: an entry is
+// evicted only once every consumer group has acknowledged it.
+const trimModeAcked = "ACKED"
+
+// TrimAcked performs one approximate MINID trim of stream in ACKED mode,
+// returning the number of entries removed. It returns ErrRetentionGroupAbsent
+// when the stream has no Relay group, and never trims in that case.
+func (t *AckedTrimmer) TrimAcked(
 	ctx context.Context,
-	key,
-	minID string,
-	limit int64,
-	mode string,
-) *redis.IntCmd {
-	cmd := redis.NewIntCmd(ctx)
+	stream,
+	cutoffID string,
+) (int64, error) {
 	if t == nil || t.client == nil {
-		cmd.SetErr(errors.New("retention: Redis client is not configured"))
-		return cmd
+		return 0, errors.New("retention: Redis client is not configured")
 	}
 	if t.group == "" {
-		cmd.SetErr(errors.New("retention: consumer group is not configured"))
-		return cmd
+		return 0, errors.New("retention: consumer group is not configured")
 	}
-	if minID == "" {
-		cmd.SetErr(errors.New("retention: cutoff ID is not configured"))
-		return cmd
+	if cutoffID == "" {
+		return 0, errors.New("retention: cutoff ID is not configured")
 	}
-	res, err := trimAckedIfGroupScript.Run(ctx, t.client, []string{key},
-		t.group, minID, limit, mode).Slice()
+	res, err := trimAckedIfGroupScript.Run(ctx, t.client, []string{stream},
+		t.group, cutoffID, 0, trimModeAcked).Slice()
 	if err != nil {
-		cmd.SetErr(fmt.Errorf("retention trim: %w", err))
-		return cmd
+		return 0, fmt.Errorf("retention trim: %w", err)
 	}
 	if len(res) < 2 {
-		cmd.SetErr(fmt.Errorf(
-			"retention trim: unexpected script reply of length %d", len(res)))
-		return cmd
+		return 0, fmt.Errorf(
+			"retention trim: unexpected script reply of length %d", len(res))
 	}
 	if ToInt64(res[0]) == 0 {
-		cmd.SetErr(ErrRetentionGroupAbsent)
-		return cmd
+		return 0, ErrRetentionGroupAbsent
 	}
-	cmd.SetVal(ToInt64(res[1]))
-	return cmd
+	return ToInt64(res[1]), nil
 }

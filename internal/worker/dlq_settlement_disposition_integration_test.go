@@ -23,7 +23,6 @@ import (
 
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -35,7 +34,7 @@ func ackWithRelayConsumer(t *testing.T, cli *redis.Client, streamName, group, me
 	if err := cli.HSet(context.Background(), key, "__terminal", "1").Err(); err != nil {
 		t.Fatalf("seed terminal DLQ state: %v", err)
 	}
-	consumer := stream.NewConsumer(stream.ConsumerConfig{
+	consumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:          cli,
 		Stream:          streamName,
 		Group:           group,

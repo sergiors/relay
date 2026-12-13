@@ -332,8 +332,8 @@ const (
 	// window applied when REDIS_INVOCATION_RETENTION is UNSET; an explicitly
 	// empty value disables it. It is the TTL applied to a message's
 	// invocation-state hash only after the message has left the PEL. The
-	// internal/stream package cannot import config, so it keeps a mirroring
-	// default (stream.DefaultInvocationRetention), applied when a direct
+	// internal/broker/redis package cannot import config, so it keeps a mirroring
+	// default (brokerredis.DefaultInvocationRetention), applied when a direct
 	// NewConsumer/NewInvocationState caller supplies no explicit window; the
 	// worker always passes config's resolved value (see ConsumerConfig).
 	// Forty-eight hours is the historical terminal-bookkeeping window after

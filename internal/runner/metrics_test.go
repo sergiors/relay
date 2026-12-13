@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -97,7 +97,7 @@ func TestHandleClaimedExecutionFailureCountsOnce(t *testing.T) {
 	exec := &countingExecutor{fail: true, hold: 2 * time.Millisecond}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "user-events", exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
 		t.Fatal("expected handle to fail")
@@ -321,7 +321,7 @@ func TestHandleAppFailureRetryAndDLQ(t *testing.T) {
 	// DLQ decision needs a Redis-backed attempt count to know exhaustion.
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "a", &countingExecutor{fail: true})}, testutil.DiscardLogger(), m)
-	ctx := stream.WithDeliveryAttempt(context.Background(), 2)
+	ctx := brokerredis.WithDeliveryAttempt(context.Background(), 2)
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
 		t.Fatal("expected handle to fail")
 	}

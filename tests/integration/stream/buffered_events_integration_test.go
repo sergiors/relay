@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -40,7 +40,7 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 
 	t.Run("successful ack", func(t *testing.T) {
 		m := metrics.New()
-		e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+		e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 		if got := m.Gauge(metrics.MetricBufferedEvents); got != 0 {
 			t.Fatalf("initial buffered_events = %v, want 0", got)
 		}
@@ -62,7 +62,7 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 
 	t.Run("handler failure remains pending", func(t *testing.T) {
 		m := metrics.New()
-		e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+		e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 		id := e.xadd(t, `{"case":"retry"}`)
 		entered, release := make(chan struct{}), make(chan struct{})
 		e.start(func(context.Context, string, map[string]any) error {
@@ -83,23 +83,23 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 
 	t.Run("terminal DLQ", func(t *testing.T) {
 		m := metrics.New()
-		e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+		e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 		id := e.xadd(t, `{"case":"dlq"}`)
 		entered, release := make(chan struct{}), make(chan struct{})
 		e.start(func(ctx context.Context, _ string, _ map[string]any) error {
-			p, ok := stream.InvocationStateFrom(ctx)
+			p, ok := brokerredis.InvocationStateFrom(ctx)
 			if !ok {
 				return fmt.Errorf("no invocation state in context")
 			}
 			started, claim, _, err := p.TryStart("fn/h", time.Hour)
 			if err != nil || !started {
-				return stream.ErrInvocationNotEligible
+				return brokerredis.ErrInvocationNotEligible
 			}
 			p.MarkExhausted("fn/h", claim)
 			close(entered)
 			<-release
-			return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{{
-				App: "fn", Handler: "h", Attempts: claim.Attempt, Err: stream.ErrInvocationExhausted,
+			return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{{
+				App: "fn", Handler: "h", Attempts: claim.Attempt, Err: brokerredis.ErrInvocationExhausted,
 			}}}
 		})
 		waitSignal(t, entered, "exhausted handler")
@@ -116,13 +116,13 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 
 	t.Run("shutdown cancellation", func(t *testing.T) {
 		m := metrics.New()
-		e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+		e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 		id := e.xadd(t, `{"case":"cancel"}`)
 		entered := make(chan struct{})
 		e.start(func(ctx context.Context, _ string, _ map[string]any) error {
 			close(entered)
 			<-ctx.Done()
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		})
 		waitSignal(t, entered, "cancelable handler")
 		waitBufferedEvents(t, m, 1)
@@ -138,7 +138,7 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 		streamName := fmt.Sprintf("buffer-reclaim-%d", time.Now().UnixNano())
 		group := streamName + "-group"
 		mA := metrics.New()
-		eA := newEnv(t, stream.ConsumerConfig{
+		eA := newEnv(t, brokerredis.ConsumerConfig{
 			Stream: streamName, Group: group, Consumer: "buffer-A", MinPendingIdle: time.Second,
 			Metrics: mA,
 		})
@@ -149,7 +149,7 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 		eA.stop(t)
 
 		m := metrics.New()
-		eB := newEnv(t, stream.ConsumerConfig{
+		eB := newEnv(t, brokerredis.ConsumerConfig{
 			Stream: streamName, Group: group, Consumer: "buffer-B", MinPendingIdle: 10 * time.Millisecond,
 			ReclaimInterval: 20 * time.Millisecond, Metrics: m,
 		})
@@ -173,7 +173,7 @@ func TestIntegrationBufferedEventsTracksLocalOccupancy(t *testing.T) {
 	t.Run("concurrent drain", func(t *testing.T) {
 		const count = 4
 		m := metrics.New()
-		e := newEnv(t, stream.ConsumerConfig{MaxBufferedEvents: count, Count: count, Metrics: m})
+		e := newEnv(t, brokerredis.ConsumerConfig{MaxBufferedEvents: count, Count: count, Metrics: m})
 		var entered atomic.Int64
 		release := make(chan struct{})
 		e.start(func(context.Context, string, map[string]any) error {

@@ -33,8 +33,8 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -283,7 +283,7 @@ export async function slow(event, context) {
 
 	var bCalls atomic.Int64
 	bCtx, bCancel := context.WithCancel(context.Background())
-	bConsumer := stream.NewConsumer(stream.ConsumerConfig{
+	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:   env.client,
 		Stream:   streamName,
 		Group:    groupName,

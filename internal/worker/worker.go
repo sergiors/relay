@@ -66,7 +66,6 @@ import (
 	"relay/internal/runtime"
 	"relay/internal/secrets"
 	"relay/internal/state"
-	"relay/internal/stream"
 )
 
 // reconcileTimeout bounds every bounded service-reconcile daemon operation:
@@ -108,21 +107,21 @@ func effectiveMaxConcurrentBuilds(n int) int {
 }
 
 // effectiveMaxBuffered mirrors the stream consumer's MaxBufferedEvents
-// normalization (<1 → stream.DefaultMaxBufferedEvents) so the "Concurrency
+// normalization (<1 → brokerredis.DefaultMaxBufferedEvents) so the "Concurrency
 // limits" log reflects the value actually enforced.
 func effectiveMaxBuffered(n int) int {
 	if n < 1 {
-		return stream.DefaultMaxBufferedEvents
+		return brokerredis.DefaultMaxBufferedEvents
 	}
 	return n
 }
 
 // effectiveMaxEventBytes mirrors the stream consumer's MaxEventBytes
-// normalization (<1 → stream.DefaultMaxEventBytes) so the "Concurrency limits"
+// normalization (<1 → brokerredis.DefaultMaxEventBytes) so the "Concurrency limits"
 // log reflects the value actually enforced.
 func effectiveMaxEventBytes(n int) int {
 	if n < 1 {
-		return stream.DefaultMaxEventBytes
+		return brokerredis.DefaultMaxEventBytes
 	}
 	return n
 }

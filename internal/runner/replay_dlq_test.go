@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -303,7 +303,7 @@ func TestReplayDLQRecordsHandlerStats(t *testing.T) {
 	}
 }
 
-// noopInvocationState implements stream.InvocationState and records every call,
+// noopInvocationState implements brokerredis.InvocationState and records every call,
 // so a test can prove a replay never consults the broker lifecycle.
 type noopInvocationState struct {
 	mu    sync.Mutex
@@ -323,31 +323,31 @@ func (n *noopInvocationState) count() int {
 }
 
 func (n *noopInvocationState) IsComplete(string) bool { n.touch(); return false }
-func (n *noopInvocationState) MarkComplete(string, stream.InvocationClaim) bool {
+func (n *noopInvocationState) MarkComplete(string, brokerredis.InvocationClaim) bool {
 	n.touch()
 	return true
 }
-func (n *noopInvocationState) TryStart(string, time.Duration) (bool, stream.InvocationClaim, time.Duration, error) {
+func (n *noopInvocationState) TryStart(string, time.Duration) (bool, brokerredis.InvocationClaim, time.Duration, error) {
 	n.touch()
-	return true, stream.InvocationClaim{Attempt: 1, Token: "noop"}, 0, nil
+	return true, brokerredis.InvocationClaim{Attempt: 1, Token: "noop"}, 0, nil
 }
-func (n *noopInvocationState) ScheduleDescriptor() (stream.ScheduleDescriptor, bool) {
+func (n *noopInvocationState) ScheduleDescriptor() (brokerredis.ScheduleDescriptor, bool) {
 	n.touch()
-	return stream.ScheduleDescriptor{}, false
+	return brokerredis.ScheduleDescriptor{}, false
 }
-func (n *noopInvocationState) TryStartScheduled(desc stream.ScheduleDescriptor, _ time.Duration, _ stream.ScheduleRejection, _ func(stream.ScheduleDescriptor) string) (stream.ScheduleAdmission, error) {
+func (n *noopInvocationState) TryStartScheduled(desc brokerredis.ScheduleDescriptor, _ time.Duration, _ brokerredis.ScheduleRejection, _ func(brokerredis.ScheduleDescriptor) string) (brokerredis.ScheduleAdmission, error) {
 	n.touch()
-	return stream.ScheduleAdmission{Started: true, Claim: stream.InvocationClaim{Attempt: 1, Token: "noop"}, Descriptor: desc}, nil
+	return brokerredis.ScheduleAdmission{Started: true, Claim: brokerredis.InvocationClaim{Attempt: 1, Token: "noop"}, Descriptor: desc}, nil
 }
-func (n *noopInvocationState) ReserveScheduleRejection(_ stream.ScheduleRejection) (stream.ScheduleAdmission, error) {
+func (n *noopInvocationState) ReserveScheduleRejection(_ brokerredis.ScheduleRejection) (brokerredis.ScheduleAdmission, error) {
 	n.touch()
-	return stream.ScheduleAdmission{}, nil
+	return brokerredis.ScheduleAdmission{}, nil
 }
-func (n *noopInvocationState) RecordFailure(string, stream.InvocationClaim, time.Duration) bool {
+func (n *noopInvocationState) RecordFailure(string, brokerredis.InvocationClaim, time.Duration) bool {
 	n.touch()
 	return true
 }
-func (n *noopInvocationState) MarkExhausted(string, stream.InvocationClaim) bool {
+func (n *noopInvocationState) MarkExhausted(string, brokerredis.InvocationClaim) bool {
 	n.touch()
 	return true
 }
@@ -364,7 +364,7 @@ func TestReplayDLQWritesNoBrokerState(t *testing.T) {
 	r := New([]*PreparedApp{replayFn(t, "fn", exec)}, testutil.DiscardLogger())
 
 	state := &noopInvocationState{}
-	ctx := stream.WithInvocationState(context.Background(), state)
+	ctx := brokerredis.WithInvocationState(context.Background(), state)
 	if err := r.ReplayDLQ(ctx, "fn", "events.created.handler", []byte(`{}`), "", ""); err != nil {
 		t.Fatalf("ReplayDLQ: %v", err)
 	}
