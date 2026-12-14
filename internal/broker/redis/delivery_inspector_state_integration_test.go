@@ -19,7 +19,7 @@
 // group/stream (ambiguity never settles), and the communication-failure path.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379), failing rather than skipping.
+// at TEST_REDIS_URI, failing rather than skipping.
 package redis
 
 import (

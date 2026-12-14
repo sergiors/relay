@@ -1,7 +1,7 @@
 //go:build integration
 
 // End-to-end F-003 coverage: the real runner drives a worker shutdown against
-// real Redis. Requires Redis at REDIS_TEST_ADDR (default localhost:6379).
+// real Redis. Requires Redis at TEST_REDIS_URI.
 package runner_test
 
 import (

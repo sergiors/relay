@@ -5,7 +5,7 @@
 // traps SIGTERM) and real PostgreSQL (the pinned NODE_ID ownership lock). It
 // is excluded from the default suite by the integration build tag, so running it
 // (`go test -tags=integration ./internal/worker/`) REQUIRES a reachable Docker
-// daemon (client.FromEnv) and PostgreSQL at TEST_DATABASE_URL; a missing
+// daemon (client.FromEnv) and PostgreSQL at TEST_DATABASE_URI; a missing
 // dependency fails the affected test rather than skipping it.
 //
 // Redis is deliberately NOT required: this scenario never touches the event

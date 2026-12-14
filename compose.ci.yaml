@@ -49,9 +49,9 @@ services:
       DOCKER_TLS_CERTDIR: ""
       DOCKER_BUILDKIT: "1"
       GOTEST: "${GOTEST:-go test}"
-      TEST_DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
-      REDIS_TEST_ADDR: redis:6379
-      NATS_URI: nats://nats:4222
+      TEST_DATABASE_URI: postgres://relay:relay@postgres:5432/relay?sslmode=disable
+      TEST_REDIS_URI: redis://redis:6379
+      TEST_NATS_URI: nats://nats:4222
       NODE_ID: relay-ci-local
 
     working_dir: /src

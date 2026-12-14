@@ -445,7 +445,7 @@ func TestAcquireDeploymentNodeIgnoresCancellationWhileStatementInFlight(t *testi
 	ctx := context.Background()
 	nodeID := uniqueNodeID(t, "worker-deploy-inflight-cancel")
 
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}
@@ -705,7 +705,7 @@ func TestAcquireDeploymentNodeOrderedAgainstOwnershipLossWhileBlocked(t *testing
 	ctx := context.Background()
 	nodeID := uniqueNodeID(t, "worker-deploy-blocked")
 
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}

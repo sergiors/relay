@@ -81,6 +81,11 @@ run_node() {
     )
 }
 
+run_nats() {
+    ensure_go_cache_ownership
+    su-exec ci env GOCACHE=/home/ci/.cache/go-build make test-integration-nats
+}
+
 case "${1:-all}" in
     unit)
         run_unit
@@ -96,6 +101,9 @@ case "${1:-all}" in
         ;;
     node)
         run_node
+        ;;
+    nats)
+        run_nats
         ;;
     all)
         run_unit
@@ -114,7 +122,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|python|node|nats|all|full]"
         exit 2
         ;;
 esac

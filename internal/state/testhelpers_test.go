@@ -22,29 +22,31 @@ import (
 )
 
 // The state tests run against a real PostgreSQL instance (the suite is a
-// database integration suite). TEST_DATABASE_URL selects it; the default
-// matches the CI service container. The real-database tests are excluded from
-// the default suite by the integration build tag, and when that suite runs they
-// FAIL rather than skip if no database is reachable: they are meaningless
-// without PostgreSQL. TEST_DATABASE_URL never appears in diagnostics; valid
-// URL DSNs report only host:port, and keyword/value or malformed DSNs report a
-// generic non-secret label.
+// database integration suite). TEST_DATABASE_URI selects it and must be set
+// explicitly; there is no default endpoint. The real-database tests are
+// excluded from the default suite by the integration build tag, and when that
+// suite runs they FAIL rather than skip if no database is reachable: they are
+// meaningless without PostgreSQL. TEST_DATABASE_URI never appears in
+// diagnostics; valid URL DSNs report only host:port, and keyword/value or
+// malformed DSNs report a generic non-secret label.
 //
 // Every test gets its own uniquely-named schema (search_path-pinned), so tests
 // never share tables or destructively mutate one another. The schema is dropped
 // on cleanup; because cleanup runs LIFO, handles opened after newTestDSN close
 // before the schema is dropped.
 
-func testDatabaseURL() string {
-	if v := os.Getenv("TEST_DATABASE_URL"); v != "" {
-		return v
+func testDatabaseURI(t *testing.T) string {
+	t.Helper()
+	value := os.Getenv("TEST_DATABASE_URI")
+	if value == "" {
+		t.Fatalf("state integration test requires TEST_DATABASE_URI to be set explicitly")
 	}
-	return "postgres://relay:relay@localhost:5432/relay?sslmode=disable"
+	return value
 }
 
 func testDatabaseAvailable(t *testing.T) bool {
 	t.Helper()
-	db, err := sql.Open("pgx", testDatabaseURL())
+	db, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		return false
 	}
@@ -56,8 +58,9 @@ func testDatabaseAvailable(t *testing.T) bool {
 
 // testDatabaseEndpoint describes the configured server without credentials, so
 // a missing-database failure stays actionable without leaking a password.
-func testDatabaseEndpoint() string {
-	return safeDatabaseEndpoint(testDatabaseURL())
+func testDatabaseEndpoint(t *testing.T) string {
+	t.Helper()
+	return safeDatabaseEndpoint(testDatabaseURI(t))
 }
 
 // newTestDSN creates a fresh isolated schema and returns a DSN pinned to it.
@@ -68,20 +71,20 @@ func testDatabaseEndpoint() string {
 // ping. The diagnostic names only the sanitized endpoint, never the DSN.
 func newTestDSN(t *testing.T) string {
 	t.Helper()
-	base := testDatabaseURL()
+	base := testDatabaseURI(t)
 	schema := "relay_test_" + randHex(t)
 	admin, err := sql.Open("pgx", base)
 	if err != nil {
 		t.Fatalf("state integration test requires PostgreSQL at %s "+
-			"(from TEST_DATABASE_URL); check the DSN is valid", testDatabaseEndpoint())
+			"(from TEST_DATABASE_URI); check the DSN is valid", testDatabaseEndpoint(t))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+quoteSchemaIdent(schema)); err != nil {
 		_ = admin.Close()
 		t.Fatalf("state integration test requires a reachable PostgreSQL at %s "+
-			"(from TEST_DATABASE_URL) with permission to create a test schema; "+
-			"start PostgreSQL and check the DSN", testDatabaseEndpoint())
+			"(from TEST_DATABASE_URI) with permission to create a test schema; "+
+			"start PostgreSQL and check the DSN", testDatabaseEndpoint(t))
 	}
 	t.Cleanup(func() {
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)

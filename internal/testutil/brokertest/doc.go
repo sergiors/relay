@@ -169,8 +169,8 @@
 // conformance_integration_test.go and
 // publisher_conformance_integration_test.go.
 //
-//	# focused conformance against real Redis (REDIS_TEST_ADDR,
-//	# default localhost:6379; fails, never skips, when unreachable)
+//	# focused conformance against real Redis (TEST_REDIS_URI must be set
+//	# explicitly; fails, never skips, when unreachable)
 //	go test ./internal/broker/redis -tags=integration \
 //	  -run '^TestInvocationStateConformance$' -count=1
 //	go test ./internal/broker/redis -tags=integration \

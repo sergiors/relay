@@ -17,7 +17,7 @@ import (
 
 // Config holds the worker's environment-resolved settings, assembled by Load at
 // worker startup. The administrative CLI commands do not build a Config; they
-// resolve only the values they need through the narrow LoadDatabaseURL and
+// resolve only the values they need through the narrow LoadDatabaseURI and
 // LoadSecretsConfig loaders.
 // Most fields map to a single environment variable; the grouped Secrets
 // configuration maps the SECRETS_PROVIDER and INFISICAL_* variables, and the
@@ -26,7 +26,7 @@ import (
 // directly.
 //
 // The required fields name the Redis stream, group, and address the worker
-// consumes, the PostgreSQL state DSN (DATABASE_URL), and the worker's stable
+// consumes, the PostgreSQL state DSN (DATABASE_URI), and the worker's stable
 // node identity (NODE_ID, surfaced as NodeID); the address values (MetricsAddr,
 // GitWebhookAddr) are empty when disabled, so gating on non-empty keeps them
 // opt-in. Secrets selects the worker-wide secret resolver; only the selected
@@ -35,13 +35,13 @@ type Config struct {
 	RedisURI    string
 	RedisStream string
 	RedisGroup  string
-	// DatabaseURL is the PostgreSQL DSN (DATABASE_URL) of the shared state
+	// DatabaseURI is the PostgreSQL DSN (DATABASE_URI) of the shared state
 	// database. It is REQUIRED: Relay's operator state view, per-node stats
 	// snapshots, and the durable schedule-publication outbox all live in
 	// PostgreSQL, so the worker refuses to start without it. The value carries
 	// credentials and is never logged. It is consumed by internal/state as the
 	// sole connection identity.
-	DatabaseURL string
+	DatabaseURI string
 	// NodeID is the worker's REQUIRED, STABLE node identity, resolved verbatim
 	// from NODE_ID (trimmed) by ParseNodeID. It is the SAME identity used as
 	// the Redis consumer name, the relay.node_id container-ownership label, and
@@ -395,7 +395,7 @@ const (
 // returned for worker startup to propagate. The process boundary — printing the
 // error exactly once and choosing the exit code — stays in cmd/main.go.
 //
-// The required variables — the three REDIS_* values, DATABASE_URL, and NODE_ID
+// The required variables — the three REDIS_* values, DATABASE_URI, and NODE_ID
 // — must be non-empty or Load returns an error (see requiredEnv); NODE_ID is
 // additionally validated by ParseNodeID. NodeID is the worker's single
 // stable node identity (the Redis consumer name, the relay.node_id
@@ -460,11 +460,11 @@ func Load(logger *slog.Logger) (Config, error) {
 	// view, the per-node stats snapshots, and the durable schedule outbox. A
 	// missing value is a startup error naming the variable, never a silent
 	// fallback.
-	databaseURL, err := requiredEnv("DATABASE_URL")
+	databaseURI, err := requiredEnv("DATABASE_URI")
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.DatabaseURL = databaseURL
+	cfg.DatabaseURI = databaseURI
 
 	// NODE_ID is REQUIRED: it is the node's single stable identity — the
 	// Redis consumer name, the relay.node_id container-ownership label, and the
@@ -629,15 +629,15 @@ func Load(logger *slog.Logger) (Config, error) {
 	return cfg, nil
 }
 
-// LoadDatabaseURL resolves just the state-database DSN from the environment.
+// LoadDatabaseURI resolves just the state-database DSN from the environment.
 // It exists for the administrative commands (`app ls`, `app inspect`, `stats`,
 // `stats reset`) that need PostgreSQL but must work with no REDIS_URI,
 // REDIS_STREAM, REDIS_GROUP, or Docker configured: those commands read/write the
-// operator state view only. A missing DATABASE_URL returns a clear
+// operator state view only. A missing DATABASE_URI returns a clear
 // variable-naming error rather than a zero DSN, so an unconfigured CLI reports
 // the real cause instead of a connection failure.
-func LoadDatabaseURL() (string, error) {
-	return requiredEnv("DATABASE_URL")
+func LoadDatabaseURI() (string, error) {
+	return requiredEnv("DATABASE_URI")
 }
 
 // LoadServicePublication resolves the optional service host-publication settings

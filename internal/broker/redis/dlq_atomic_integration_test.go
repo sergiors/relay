@@ -8,8 +8,8 @@
 // missing exhausted marker must leave no row and no ACK), the placeholder path,
 // and a concurrent race on the same stable identity that must produce exactly
 // one row. Excluded from the default suite by the integration build tag;
-// REQUIRES Redis at REDIS_TEST_ADDR (default localhost:6379) and PostgreSQL at
-// TEST_DATABASE_URL, failing rather than skipping when either is absent.
+// REQUIRES Redis at TEST_REDIS_URI and PostgreSQL at
+// TEST_DATABASE_URI, failing rather than skipping when either is absent.
 package redis
 
 import (

@@ -16,7 +16,7 @@
 //     can never be redelivered), and only then does terminal retention apply.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379), failing rather than skipping.
+// at TEST_REDIS_URI, failing rather than skipping.
 package redis
 
 import (

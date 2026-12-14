@@ -18,7 +18,7 @@ services:
 
       NODE_ID: relay
 
-      DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
+      DATABASE_URI: postgres://relay:relay@postgres:5432/relay?sslmode=disable
 
       # Development only: HOT_RELOAD replaces each declared host's registrable
       # domain with "localhost" (api.example.com -> api.localhost).

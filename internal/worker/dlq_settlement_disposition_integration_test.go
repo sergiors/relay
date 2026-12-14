@@ -9,8 +9,8 @@
 // (the legitimate missing-body case); and the pass is idempotent.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES
-// Redis at REDIS_TEST_ADDR and PostgreSQL at TEST_DATABASE_URL (defaults are
-// local), failing rather than skipping.
+// Redis at TEST_REDIS_URI and PostgreSQL at TEST_DATABASE_URI, failing rather
+// than skipping.
 package worker
 
 import (

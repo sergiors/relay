@@ -126,7 +126,7 @@ func (c *ir004StartedChild) release() {
 // TestIntegrationDependencyLeaseCrossProcess proves the cross-process lease
 // contract end to end, on the PRODUCTION connection branch: both processes use
 // OWNERFUL State handles (unique NodeID/Instance per process, exactly like two
-// different NODE_ID instances sharing one DATABASE_URL), so dependency-image
+// different NODE_ID instances sharing one DATABASE_URI), so dependency-image
 // coordination runs on each handle's pinned node-lock connection and the two
 // identities coexist against the same database:
 //

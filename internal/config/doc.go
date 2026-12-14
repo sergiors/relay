@@ -1,7 +1,7 @@
 // Package config resolves Relay's runtime settings from the environment at the
 // executable boundary. worker.Run calls Load once at worker startup and passes
 // the resulting Config value around; the administrative CLI commands instead
-// call the narrow LoadDatabaseURL loader for just the values they need.
+// call the narrow LoadDatabaseURI loader for just the values they need.
 // Application code never reads environment variables directly.
 //
 // Most Config fields map 1:1 to environment variables; Secrets groups

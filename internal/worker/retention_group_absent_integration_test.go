@@ -11,7 +11,7 @@
 //     present, trimming resumes.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379) with XTRIM ACKED support
+// at TEST_REDIS_URI with XTRIM ACKED support
 // (Redis 8.2+), failing rather than skipping.
 package worker
 

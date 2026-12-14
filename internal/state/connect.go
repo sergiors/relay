@@ -1,10 +1,14 @@
 package state
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // databaseEndpointFallback is the non-secret description used when the DSN is
@@ -37,4 +41,21 @@ func safeDatabaseEndpoint(dsn string) string {
 		return databaseEndpointFallback
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// safeDatabaseError strips the driver detail from a pgx parse failure, which
+// quotes the connection string and only best-effort redacts passwords. A
+// malformed keyword/value DSN such as "password = secret" is not recognized by
+// that redaction, so the text cannot be surfaced. Other failures (DNS, refused,
+// authentication, TLS) are returned unchanged: their detail is what makes the
+// startup error actionable, and it does not quote the connection string.
+func safeDatabaseError(dsn string, err error) error {
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		return fmt.Errorf(
+			"invalid DATABASE_URI for %s (credentials not shown)",
+			safeDatabaseEndpoint(dsn),
+		)
+	}
+	return err
 }

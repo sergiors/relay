@@ -4,8 +4,8 @@
 // the production OpenDLQStore path (openPostgresDLQStore -> state.State).
 //
 // Excluded from the default suite by the integration build tag. These focused
-// tests require PostgreSQL at TEST_DATABASE_URL (default localhost:5432); a
-// missing dependency fails rather than skips.
+// tests require PostgreSQL at TEST_DATABASE_URI; a missing dependency fails
+// rather than skips.
 package cli_test
 
 import (
@@ -57,7 +57,7 @@ func TestIntegrationDLQCommandsAgainstPostgres(t *testing.T) {
 	if inserted, err := st.SaveDLQEntry(ctx, unsettled); err != nil || !inserted {
 		t.Fatalf("seed unsettled entry = (%v,%v)", inserted, err)
 	}
-	t.Setenv("DATABASE_URL", dsn)
+	setProductionDatabaseURI(t, dsn)
 	deps := testDeps(t)
 	deps.OpenDLQ = cli.DefaultDependencies().OpenDLQ
 

@@ -11,8 +11,7 @@
 // Provider-specific mechanics (script atomicity under concurrency, PEL
 // recovery, ACK/DLQ ordering) intentionally stay in the package's other
 // suites; this fixture proves only the neutral contract's mandatory
-// semantics. It REQUIRES Redis at REDIS_TEST_ADDR (default
-// localhost:6379), failing rather than skipping when it is absent.
+// semantics. It REQUIRES Redis at TEST_REDIS_URI, failing rather than skipping when it is absent.
 package redis
 
 import (

@@ -93,11 +93,11 @@ func TestRootHelpContainsStart(t *testing.T) {
 // rendering and argument validation never touch state: --help succeeds and
 // `start extra` reports the arity usage error, never the fixture's state-access
 // error, so a regression that routes these paths through the database fails
-// here. TEST_DATABASE_URL is set to an unreachable address only as a defensive
+// here. TEST_DATABASE_URI is set to an unreachable address only as a defensive
 // tripwire: the database-free fixture itself does not consult it, so no
 // database is required or touched.
 func TestHelpAndArgumentValidationRunWithoutReachableDatabase(t *testing.T) {
-	t.Setenv("TEST_DATABASE_URL",
+	t.Setenv("TEST_DATABASE_URI",
 		"postgres://relay:relay@127.0.0.1:1/relay?sslmode=disable")
 
 	if _, _, err := runCLI(t, "", "--help"); err != nil {
@@ -377,14 +377,14 @@ func TestStartFailureClassification(t *testing.T) {
 // TestStatelessAdminCommandsDoNotAcquireLockWithoutDatabase pins the non-start
 // lock contract for commands that never read state (git, secret): with the
 // start lock held elsewhere, both succeed and the lock file is neither
-// recreated nor modified. TEST_DATABASE_URL is set to an unreachable address
+// recreated nor modified. TEST_DATABASE_URI is set to an unreachable address
 // only as a defensive tripwire: the database-free fixture itself does not
 // consult it, and these commands never read state. The state-backed sibling
 // TestNonStartCommandsDoNotAcquireLock covers only state-reading commands in
 // the integration suite (where it fails without PostgreSQL); the default
 // database-free suite keeps a lock regression guard here.
 func TestStatelessAdminCommandsDoNotAcquireLockWithoutDatabase(t *testing.T) {
-	t.Setenv("TEST_DATABASE_URL",
+	t.Setenv("TEST_DATABASE_URI",
 		"postgres://relay:relay@127.0.0.1:1/relay?sslmode=disable")
 
 	deps := testDeps(t)

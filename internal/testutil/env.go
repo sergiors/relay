@@ -1,14 +1,19 @@
 package testutil
 
-import "os"
+import (
+	"os"
+	"testing"
+)
 
-// EnvOr returns the value of the environment variable key, or fallback when it
-// is empty or unset. It is the shared replacement for the per-package envOr
-// copies used to read TEST-controlled variables such as REDIS_TEST_ADDR
-// (config.getEnv is unexported, so packages cannot call it).
-func EnvOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+// RequireEnv returns key's value, failing the test when it is unset or empty.
+// Integration dependency URIs have no implicit defaults: a missing
+// TEST_DATABASE_URI or TEST_REDIS_URI is a configuration error, not a reason to
+// probe localhost.
+func RequireEnv(t *testing.T, key string) string {
+	t.Helper()
+	value := os.Getenv(key)
+	if value == "" {
+		t.Fatalf("%s must be set explicitly for this test", key)
 	}
-	return fallback
+	return value
 }

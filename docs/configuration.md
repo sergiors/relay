@@ -11,7 +11,7 @@ invalid startup settings cause `relay start` to fail. See
 | `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
 | `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
 | `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
-| `DATABASE_URL` | PostgreSQL state database. Required at worker startup.                                                                               |
+| `DATABASE_URI` | PostgreSQL state database. Required at worker startup.                                                                               |
 | `NODE_ID`      | Stable node identity, unique among concurrent workers and reused across restarts. Up to 128 ASCII letters, digits, `.`, `_`, or `-`. |
 
 The Redis consumer name uses `NODE_ID`; there is no generated or hostname
@@ -80,8 +80,12 @@ syntax such as `90s` or `1h30m`; retention settings do not accept a `d` suffix.
 number of seconds (for example `0.05`), not a Go duration string.
 
 Read-only admin commands need only the settings required for that command. For
-example, `relay dlq` needs `DATABASE_URL`, while `relay health` asks the running
+example, `relay dlq` needs `DATABASE_URI`, while `relay health` asks the running
 worker and does not initialize Redis or Docker clients in the CLI process.
+
+App templates may define their own environment variables and secret references,
+including a `DATABASE_URL` key. Those are application configuration passed to
+handlers; they are unrelated to Relay's own `DATABASE_URI` connection setting.
 
 ### Concurrency and backpressure
 

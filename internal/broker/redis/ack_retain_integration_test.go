@@ -11,7 +11,7 @@
 // writes NOTHING — proving a failed or refused ACK never resolves the delivery
 // and never leaves an expiring TTL on still-pending state. Excluded from the
 // default suite by the integration build tag; REQUIRES Redis at
-// REDIS_TEST_ADDR (default localhost:6379), failing rather than skipping when
+// TEST_REDIS_URI, failing rather than skipping when
 // it is absent.
 package redis
 

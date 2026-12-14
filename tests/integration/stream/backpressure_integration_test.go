@@ -3,7 +3,7 @@
 // This file exercises the consumer's bounded local buffer (MAX_BUFFERED_EVENTS)
 // backpressure end to end against a real Redis server.
 //
-// It requires Redis at REDIS_TEST_ADDR (default localhost:6379), matching the
+// It requires Redis at TEST_REDIS_URI, matching the
 // other stream integration tests; it is excluded from the default suite by the
 // integration build tag.
 package stream_test

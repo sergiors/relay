@@ -35,10 +35,9 @@ func requireAckedTrimMode(t *testing.T, cli *redis.Client) {
 // retention window are removed by retentionTick, while a recent entry remains.
 //
 // This file is excluded from the default suite by the integration build tag.
-// Running it (`go test -tags=integration ./...`) REQUIRES Redis at REDIS_TEST_ADDR
-// (default localhost:6379); a missing dependency fails the affected tests rather
-// than skipping them. Start Redis and point REDIS_TEST_ADDR at it if it is not
-// on the default address.
+// Running it (`go test -tags=integration ./...`) REQUIRES Redis at
+// TEST_REDIS_URI; a missing dependency fails the affected tests rather than
+// skipping them. Point TEST_REDIS_URI at a running server.
 func TestIntegrationRetentionTrimsOldEntries(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	requireAckedTrimMode(t, cli)

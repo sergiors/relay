@@ -14,23 +14,43 @@ import (
 	"relay/internal/config"
 )
 
-// RequireRedis fails the test when the test Redis (REDIS_TEST_ADDR, default
-// localhost:6379) is not reachable, instead of skipping: the integration suites
-// that use it are meaningless without real Redis state. REDIS_TEST_ADDR may be
-// a host:port address or a redis:// / rediss:// URL; diagnostics name only the
-// server, never URL credentials. The client is closed via t.Cleanup.
-func RequireRedis(t *testing.T) *redis.Client {
+// TestRedisURI returns the Redis URI the integration suites use, from
+// TEST_REDIS_URI. The variable must be set explicitly; there is no default
+// endpoint. The test environments use the URL form (redis://host:port).
+func TestRedisURI(t *testing.T) string {
 	t.Helper()
-	addr := EnvOr("REDIS_TEST_ADDR", "localhost:6379")
+	return RequireEnv(t, "TEST_REDIS_URI")
+}
+
+// RequireRedisOptions resolves TEST_REDIS_URI into go-redis options, failing
+// the test when it is malformed instead of handing an unparsed URI to a client.
+// Fixtures that need the options themselves (to open short-lived connections
+// beside a long-lived one) use it instead of RequireRedis, which owns a single
+// client. Diagnostics name only the server, never URL credentials.
+func RequireRedisOptions(t *testing.T) *redis.Options {
+	t.Helper()
+	addr := TestRedisURI(t)
 	opts, err := config.RedisOptions(addr)
 	if err != nil {
 		t.Fatalf(
-			"redis integration test requires a valid Redis address at %s "+
-				"(from REDIS_TEST_ADDR): %v",
+			"redis integration test requires a valid Redis URI at %s "+
+				"(from TEST_REDIS_URI): %v",
 			redisEndpoint(addr),
 			err,
 		)
 	}
+	return opts
+}
+
+// RequireRedis fails the test when the test Redis (TEST_REDIS_URI) is not
+// reachable, instead of skipping: the integration suites that use it are
+// meaningless without real Redis state. TEST_REDIS_URI must be set explicitly;
+// it accepts a host:port address or a redis:// / rediss:// URL, and the test
+// environments use the URL form. Diagnostics name only the server, never URL
+// credentials. The client is closed via t.Cleanup.
+func RequireRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	opts := RequireRedisOptions(t)
 	cli := redis.NewClient(opts)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -38,9 +58,9 @@ func RequireRedis(t *testing.T) *redis.Client {
 		_ = cli.Close()
 		t.Fatalf(
 			"redis integration test requires a reachable Redis at %s "+
-				"(from REDIS_TEST_ADDR); start Redis and point "+
-				"REDIS_TEST_ADDR at it (ping: %s)",
-			redisEndpoint(addr),
+				"(from TEST_REDIS_URI); start Redis and point "+
+				"TEST_REDIS_URI at it (ping: %s)",
+			redisEndpoint(opts.Addr),
 			redactEndpointCredentials(err.Error()),
 		)
 	}
@@ -48,8 +68,9 @@ func RequireRedis(t *testing.T) *redis.Client {
 	return cli
 }
 
-// redisEndpoint names the configured Redis server without URL credentials. The
-// documented form is a plain host:port, which is shown as-is.
+// redisEndpoint names the configured Redis server without URL credentials. A
+// plain host:port is shown as-is; redis:// and rediss:// forms report only the
+// host. The test environments use the URL form.
 func redisEndpoint(addr string) string {
 	if !strings.HasPrefix(addr, "redis://") &&
 		!strings.HasPrefix(addr, "rediss://") {

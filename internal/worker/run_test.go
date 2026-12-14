@@ -562,7 +562,7 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 	t.Setenv("REDIS_URI", "redis://%zz")
 	t.Setenv("REDIS_STREAM", "test-stream")
 	t.Setenv("REDIS_GROUP", "test-group")
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 
 	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -592,7 +592,7 @@ func TestRunPreCancelledContextReturnsGracefulNilBeforeConfig(t *testing.T) {
 	t.Setenv("REDIS_URI", "redis://%zz")
 	t.Setenv("REDIS_STREAM", "test-stream")
 	t.Setenv("REDIS_GROUP", "test-group")
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 
 	ctx, cancel := context.WithCancel(context.Background())

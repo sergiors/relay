@@ -80,7 +80,7 @@ func newWorkerScheduler(
 	// operational either way, and worker readiness deliberately excludes it.
 	wireSchedulerStorage(
 		lifecycle, sched, st,
-		schedulerStorageOpener(cfg.DatabaseURL, logger, metricsInstance),
+		schedulerStorageOpener(cfg.DatabaseURI, logger, metricsInstance),
 	)
 
 	for _, fn := range apps {
@@ -160,7 +160,7 @@ func wireSchedulerStorage(
 // outbox (the PostgreSQL state database) when a nil shared handle was supplied.
 // Current Run never supplies one because its state.Open is fatal; the opener
 // exists so the nil-shared fallback stays a complete, testable seam for an
-// embedding host or a future non-fatal open. dsn is cfg.DatabaseURL; it is a
+// embedding host or a future non-fatal open. dsn is cfg.DatabaseURI; it is a
 // parameter so the retry path is unit-testable without a real database. The
 // opened *state.State is a scheduler-OWNED handle: cron closes it after all
 // scheduler work has stopped, so the shared global handle is never touched. It

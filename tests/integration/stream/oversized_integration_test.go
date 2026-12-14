@@ -6,7 +6,7 @@
 // the payload), the original is acked only after that write, and a failed write
 // leaves the message pending across reclaim cycles. It is excluded from the
 // default suite by the integration build tag and REQUIRES Redis at
-// REDIS_TEST_ADDR (default localhost:6379) and PostgreSQL at TEST_DATABASE_URL.
+// TEST_REDIS_URI and PostgreSQL at TEST_DATABASE_URI.
 package stream_test
 
 import (

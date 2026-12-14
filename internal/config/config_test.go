@@ -12,7 +12,7 @@ import (
 )
 
 // setRequiredEnv sets the required variables (the three REDIS_* plus
-// DATABASE_URL and NODE_ID) to sentinel values. It is a helper so individual
+// DATABASE_URI and NODE_ID) to sentinel values. It is a helper so individual
 // Load tests only override the variable they are exercising (and clear it where
 // a missing-required-var case is under test).
 func setRequiredEnv(t *testing.T) {
@@ -20,7 +20,7 @@ func setRequiredEnv(t *testing.T) {
 	t.Setenv("REDIS_URI", "redis:6379")
 	t.Setenv("REDIS_STREAM", "stream")
 	t.Setenv("REDIS_GROUP", "group")
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 }
 
@@ -113,8 +113,8 @@ func TestLoadResolvesFields(t *testing.T) {
 	if cfg.RedisURI != "redis:6379" || cfg.RedisStream != "stream" || cfg.RedisGroup != "group" {
 		t.Fatalf("redis fields = %+v, want address/stream/group sentinels", cfg)
 	}
-	if cfg.DatabaseURL != "postgres://relay:relay@localhost:5432/relay?sslmode=disable" {
-		t.Fatalf("DatabaseURL = %q, want the DATABASE_URL sentinel", cfg.DatabaseURL)
+	if cfg.DatabaseURI != "postgres://relay:relay@localhost:5432/relay?sslmode=disable" {
+		t.Fatalf("DatabaseURI = %q, want the DATABASE_URI sentinel", cfg.DatabaseURI)
 	}
 	if cfg.StreamRetention != 6*time.Hour {
 		t.Fatalf("StreamRetention = %v, want 6h", cfg.StreamRetention)
@@ -437,7 +437,7 @@ func TestLoadRetentionErrorMentionsVariable(t *testing.T) {
 // failures are surfaced once through the returned error at the process boundary,
 // not duplicated as a fatal slog line.
 func TestLoadReturnsErrorOnMissingVariable(t *testing.T) {
-	for _, missEnv := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP", "DATABASE_URL", "NODE_ID"} {
+	for _, missEnv := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP", "DATABASE_URI", "NODE_ID"} {
 		t.Run(missEnv, func(t *testing.T) {
 			setRequiredEnv(t)
 			t.Setenv(missEnv, "")
@@ -1206,19 +1206,84 @@ func TestLoadInvalidHotReloadReturnsError(t *testing.T) {
 	}
 }
 
-// TestLoadDatabaseURL pins the narrow DB-only loader the administrative CLI
-// commands use: it returns DATABASE_URL's value and fails with a clear,
+// TestLoadDatabaseURI pins the narrow DB-only loader the administrative CLI
+// commands use: it returns DATABASE_URI's value and fails with a clear,
 // variable-naming error when it is missing (without requiring any REDIS_*).
-func TestLoadDatabaseURL(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
-	dsn, err := LoadDatabaseURL()
+func TestLoadDatabaseURI(t *testing.T) {
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	dsn, err := LoadDatabaseURI()
 	if err != nil || dsn != "postgres://relay:relay@localhost:5432/relay?sslmode=disable" {
-		t.Fatalf("LoadDatabaseURL = (%q, %v), want the configured DSN", dsn, err)
+		t.Fatalf("LoadDatabaseURI = (%q, %v), want the configured DSN", dsn, err)
 	}
 
-	t.Setenv("DATABASE_URL", "")
-	if _, err := LoadDatabaseURL(); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
-		t.Fatalf("LoadDatabaseURL with no DATABASE_URL = %v, want an error naming DATABASE_URL", err)
+	t.Setenv("DATABASE_URI", "")
+	if _, err := LoadDatabaseURI(); err == nil || !strings.Contains(err.Error(), "DATABASE_URI") {
+		t.Fatalf("LoadDatabaseURI with no DATABASE_URI = %v, want an error naming DATABASE_URI", err)
+	}
+}
+
+// TestLoadRejectsLegacyDatabaseURLWhenDatabaseURIUnset pins the URI migration
+// boundary: a legacy DATABASE_URL value does not satisfy Load's required
+// DATABASE_URI. With every other required variable present, DATABASE_URI empty,
+// and DATABASE_URL populated, Load must return the required-variable error
+// naming DATABASE_URI — it never resolves, parses, or echoes the legacy alias.
+func TestLoadRejectsLegacyDatabaseURLWhenDatabaseURIUnset(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("DATABASE_URI", "")
+	const legacy = "postgres://legacy:legacy@db.example.com:5432/relay?sslmode=disable"
+	t.Setenv("DATABASE_URL", legacy)
+
+	logger, buf := testLogger()
+	cfg, err := Load(logger)
+	if err == nil {
+		t.Fatal("Load with only legacy DATABASE_URL set = nil error; want an error naming DATABASE_URI")
+	}
+	if !strings.Contains(err.Error(), "DATABASE_URI") {
+		t.Fatalf("error %q does not name DATABASE_URI", err)
+	}
+	if !strings.Contains(err.Error(), "not set") {
+		t.Fatalf("error %q missing 'not set'", err)
+	}
+	if strings.Contains(err.Error(), legacy) || strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("error %q echoes the legacy DATABASE_URL; the required-variable path must name only DATABASE_URI", err)
+	}
+	if cfg.DatabaseURI != "" {
+		t.Fatalf("DatabaseURI = %q; Load must not resolve the legacy DATABASE_URL alias", cfg.DatabaseURI)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("Load logged %q for a returned config error; want no fatal log", buf.String())
+	}
+}
+
+// TestLoadPreservesDatabaseURIVerbatim pins that Load only RESOLVES the
+// required variable and never parses, normalizes, or rewrites the DSN: both
+// supported PostgreSQL forms — the postgres:// URL and the pgx keyword/value
+// DSN (quoting and inner spaces included) — reach Config.DatabaseURI
+// byte-for-byte for state.Open to hand to the pgx driver unchanged.
+func TestLoadPreservesDatabaseURIVerbatim(t *testing.T) {
+	cases := []struct {
+		name string
+		uri  string
+	}{
+		{
+			name: "postgres URL",
+			uri:  "postgres://relay:s3cret@db.example.com:5433/relay?sslmode=require&application_name=relay",
+		},
+		{
+			name: "pgx keyword value DSN",
+			uri:  "host=db.example.com port=5433 dbname=relay user=relay password='s3 cr3t/with:specials' sslmode=require",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("DATABASE_URI", tc.uri)
+
+			cfg := mustLoad(t)
+			if cfg.DatabaseURI != tc.uri {
+				t.Fatalf("DatabaseURI = %q, want verbatim %q", cfg.DatabaseURI, tc.uri)
+			}
+		})
 	}
 }
 

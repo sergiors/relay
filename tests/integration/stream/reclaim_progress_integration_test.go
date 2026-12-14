@@ -13,7 +13,7 @@
 //     consumers plus fresh arrivals are all eventually processed (no message
 //     lost, no per-message starvation beyond reclaimed head-of-line delay).
 //
-// It requires Redis at REDIS_TEST_ADDR (default localhost:6379), matching the
+// It requires Redis at TEST_REDIS_URI, matching the
 // other stream integration tests.
 package stream_test
 

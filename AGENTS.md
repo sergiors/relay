@@ -210,6 +210,10 @@ or troubleshooting.
   `integration`-tagged packages, 20m per-package timeout)
 - `make test-e2e` / `make test-e2e-race` (positive `e2e`-tagged packages,
   20m per-package timeout), `make test-all` (unit + integration + E2E)
+- `make test-integration-nats` / `make test-integration-nats-race` (opt-in
+  `integration,nats` JetStream capability suite). It requires an explicit
+  `TEST_NATS_URI` and is not part of the default integration targets; use
+  `make ci-local-nats-test` to run it against the Compose-local NATS service.
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
   `-tags=integration` or `-tags=e2e` when needed. Tagged tests in the physical
   trees focus the same way via `./tests/<integration|e2e>/<area>`.
@@ -231,12 +235,13 @@ not real-app E2E. Full integration/E2E race runs are available locally and in
 the scheduled/manual workflow, not standard PR CI.
 
 Unit tests require Go only. Integration/E2E tests fail rather than skip when
-required dependencies are unavailable: PostgreSQL (`TEST_DATABASE_URL`, default
-CI DSN), Redis (`REDIS_TEST_ADDR`, default `localhost:6379`) for integration,
-Docker (client uses `FromEnv`) for Docker-backed suites, plus Node 24, Python
-3.14, and Git where needed. The local
-`ci-local-unit`, `ci-local-python`, and `ci-local-node` targets do not start
-Docker-in-Docker or the PostgreSQL/Redis services. Use `ci-local-clean` to
+required dependencies are unavailable: PostgreSQL (`TEST_DATABASE_URI`), Redis
+(`TEST_REDIS_URI`) for integration, Docker (client uses `FromEnv`) for
+Docker-backed suites, plus Node 24, Python 3.14, and Git where needed. The
+opt-in NATS suite additionally requires `TEST_NATS_URI`. Test connection URIs
+have no default endpoints; Compose and CI set them explicitly.
+The local `ci-local-unit`, `ci-local-python`, and `ci-local-node` targets do not
+start Docker-in-Docker or the PostgreSQL/Redis services. Use `ci-local-clean` to
 remove only the local CI Compose project's named volumes and cached images.
 
 For behavior and detailed contracts, consult `README.md`, `docs/*.md`, relevant

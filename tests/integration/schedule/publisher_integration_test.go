@@ -3,7 +3,7 @@
 // This file exercises the schedule publisher (atomic publish-if-new Lua script)
 // against a real Redis server. It is excluded from the default suite by the
 // integration build tag and, like the stream integration suite, REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379); a missing dependency fails the
+// at TEST_REDIS_URI; a missing dependency fails the
 // affected tests rather than skipping them.
 //
 // The suite is black-box: every assertion observes Redis itself (stream

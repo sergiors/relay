@@ -11,7 +11,7 @@
 // the slot NEVER claims, whether it is still waiting for the slot or has been
 // rejected by it) and leaves the instant-rejection timing and the
 // cumulative-PEL-past-the-local-buffer mechanism to the package-local suite.
-// Requires Redis at REDIS_TEST_ADDR (default localhost:6379).
+// Requires Redis at TEST_REDIS_URI.
 package runner_test
 
 import (

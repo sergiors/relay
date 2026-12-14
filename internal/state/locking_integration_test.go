@@ -7,11 +7,9 @@
 // idempotent concurrent insertion.
 //
 // It is excluded from the default suite by the integration build tag and
-// REQUIRES a reachable PostgreSQL at TEST_DATABASE_URL (default localhost:5432
-// with user/password/database relay, the address the CI service container
-// exposes); point TEST_DATABASE_URL at any reachable server. A missing
-// dependency FAILS the tests rather than skipping them, matching the
-// Redis/Docker integration convention.
+// REQUIRES a reachable PostgreSQL at TEST_DATABASE_URI. A missing dependency
+// FAILS the tests rather than skipping them, matching the Redis/Docker
+// integration convention.
 package state
 
 import (
@@ -29,7 +27,7 @@ func requireTestDB(t *testing.T) {
 	t.Helper()
 	if !testDatabaseAvailable(t) {
 		t.Fatalf("state integration test requires a reachable PostgreSQL at %s "+
-			"(from TEST_DATABASE_URL)", testDatabaseEndpoint())
+			"(from TEST_DATABASE_URI)", testDatabaseEndpoint(t))
 	}
 }
 

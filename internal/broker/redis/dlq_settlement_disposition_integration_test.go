@@ -12,8 +12,8 @@
 //   - bodyless deliveries without an ACK receipt remain unknown/unsettled.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379) AND PostgreSQL at
-// TEST_DATABASE_URL, failing rather than skipping.
+// at TEST_REDIS_URI AND PostgreSQL at
+// TEST_DATABASE_URI, failing rather than skipping.
 package redis
 
 import (

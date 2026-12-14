@@ -12,8 +12,8 @@
 // entry stores.
 //
 // This file is excluded from the default suite by the integration build tag;
-// running it REQUIRES Redis at REDIS_TEST_ADDR (default localhost:6379) and
-// PostgreSQL at TEST_DATABASE_URL, failing rather than skipping when either is
+// running it REQUIRES Redis at TEST_REDIS_URI and
+// PostgreSQL at TEST_DATABASE_URI, failing rather than skipping when either is
 // absent.
 package stream_test
 

@@ -14,7 +14,7 @@
 // cleanup. Provider-specific publish-script mechanics (rollback on XADD
 // failure, dedup TTL windows, trace fields) stay in the existing provider
 // suites; this fixture proves only the neutral publish-if-new contract. It
-// REQUIRES Redis at REDIS_TEST_ADDR (default localhost:6379), failing rather
+// REQUIRES Redis at TEST_REDIS_URI, failing rather
 // than skipping when it is absent.
 package redis
 

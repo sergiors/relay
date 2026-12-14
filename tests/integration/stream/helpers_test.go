@@ -23,7 +23,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	brokerredis "relay/internal/broker/redis"
-	"relay/internal/config"
 	"relay/internal/dlq"
 	"relay/internal/observability/tracing"
 	"relay/internal/schedule"
@@ -77,8 +76,7 @@ type testEnv struct {
 func newEnv(t *testing.T, cfg brokerredis.ConsumerConfig) *testEnv {
 	t.Helper()
 
-	addr := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
-	redisOpts, _ := config.RedisOptions(addr)
+	redisOpts := testutil.RequireRedisOptions(t)
 	cli := redis.NewClient(redisOpts)
 	ctx, cancel := context.WithCancel(context.Background())
 	prefix := fmt.Sprintf("itest-%d", time.Now().UnixNano())

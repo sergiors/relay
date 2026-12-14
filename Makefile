@@ -1,9 +1,9 @@
-.PHONY: test test-unit test-integration test-integration-race \
-	test-e2e test-e2e-race test-e2e-incontainer test-all test-race \
-	fmt vet up down ci-local \
+.PHONY: test test-unit test-integration test-integration-nats \
+	test-integration-nats-race test-integration-race test-e2e \
+	test-e2e-race test-e2e-incontainer test-all test-race fmt vet up down ci-local \
 	ci-local-unit ci-local-integration ci-local-e2e ci-local-python \
-	ci-local-node ci-local-full ci-local-nats ci-local-nats-down \
-	ci-local-nats-clean ci-local-down ci-local-clean
+	ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
+	ci-local-nats-down ci-local-nats-clean ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
 GO := go
@@ -33,6 +33,27 @@ test-unit:
 
 test-integration:
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=integration ./tests/integration/... $(integration-packages)
+
+# Opt-in JetStream capability suite for an explicitly configured host. Use
+# make ci-local-nats-test to run it against the Compose-local NATS service.
+test-integration-nats:
+	@if [ -z "$${TEST_NATS_URI:-}" ]; then \
+		echo "TEST_NATS_URI must be set explicitly; use make ci-local-nats-test or:" >&2; \
+		echo "  TEST_NATS_URI=nats://host:4222 make test-integration-nats" >&2; \
+		exit 1; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 \
+		-tags=integration,nats ./tests/integration/nats
+
+# Opt-in race variant for an explicitly configured host.
+test-integration-nats-race:
+	@if [ -z "$${TEST_NATS_URI:-}" ]; then \
+		echo "TEST_NATS_URI must be set explicitly; use make ci-local-nats-test or:" >&2; \
+		echo "  TEST_NATS_URI=nats://host:4222 make test-integration-nats-race" >&2; \
+		exit 1; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 10m -count=1 \
+		-tags=integration,nats ./tests/integration/nats
 
 test-e2e:
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=e2e ./tests/e2e/...
@@ -100,6 +121,10 @@ ci-local-full:
 
 ci-local-nats:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats up -d --wait nats
+
+ci-local-nats-test:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats up -d --wait nats
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats run --build --rm --no-deps ci nats
 
 ci-local-nats-down:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats

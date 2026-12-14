@@ -293,7 +293,7 @@ func newManagerWithNetwork(
 
 // newCoordinatedRealManager constructs a real-daemon Manager with the
 // State-backed dependency-image coordinator over its own schema on the shared
-// TEST_DATABASE_URL database, plus the supplied options, mirroring production
+// TEST_DATABASE_URI database, plus the supplied options, mirroring production
 // coordination. It creates no optional application network; only a test that
 // passes WithNetworks joins one.
 func newCoordinatedRealManager(

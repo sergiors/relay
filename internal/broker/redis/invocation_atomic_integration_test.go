@@ -7,7 +7,7 @@
 // mutation carries a TTL that covers the protected deadline, and use exact
 // integer-millisecond eligibility with an opaque per-claim token. It is excluded
 // from the default suite by the integration build tag and REQUIRES Redis at
-// REDIS_TEST_ADDR (default localhost:6379), failing rather than skipping when it
+// TEST_REDIS_URI, failing rather than skipping when it
 // is absent.
 package redis
 

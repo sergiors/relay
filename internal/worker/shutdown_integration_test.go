@@ -6,9 +6,9 @@
 //
 // This file is excluded from the default suite by the integration build tag.
 // Running it (`go test -tags=integration ./...`) REQUIRES both a reachable
-// Docker daemon AND Redis at REDIS_TEST_ADDR (default localhost:6379); a missing
+// Docker daemon AND Redis at TEST_REDIS_URI; a missing
 // dependency fails the affected tests rather than skipping them. Start Docker
-// and Redis, or point DOCKER_HOST/REDIS_TEST_ADDR at running instances. The
+// and Redis, or point DOCKER_HOST/TEST_REDIS_URI at running instances. The
 // Docker daemon is located via client.FromEnv, so DOCKER_HOST, the local socket,
 // and a socket proxy are all respected.
 package worker
@@ -31,6 +31,7 @@ import (
 
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
+	"relay/internal/config"
 	"relay/internal/observability/metrics"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
@@ -127,7 +128,13 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 	// match it.
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.redisURI})
+	redisOpts, err := config.RedisOptions(cfg.redisURI)
+	if err != nil {
+		// RedisOptions redacts the DSN, so a malformed TEST_REDIS_URI cannot
+		// leak credentials into the failure.
+		t.Fatalf("worker test Redis options (from TEST_REDIS_URI): %v", err)
+	}
+	rdb := redis.NewClient(redisOpts)
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	// Remove this run's built app images. The cleanup is registered EARLY so
@@ -484,7 +491,7 @@ func TestIntegrationGracefulShutdownMidHandler(t *testing.T) {
 	testutil.RequireRedis(t)
 	dcli := testutil.RequireDocker(t)
 
-	redisURI := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
+	redisURI := testutil.TestRedisURI(t)
 	prefix := fmt.Sprintf("shutdown-itest-%d", time.Now().UnixNano())
 	streamName := prefix + "-stream"
 	groupName := prefix + "-group"

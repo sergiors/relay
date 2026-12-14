@@ -57,7 +57,7 @@ Relay uses these locations:
 - `/apps`: authoritative app configuration and source.
 - `/var/lib/relay`: persistent local secrets and Git configuration/checkout.
 - `/run/relay`: temporary runtime files; not persistent state.
-- PostgreSQL (`DATABASE_URL`): app status, node statistics, and pending
+- PostgreSQL (`DATABASE_URI`): app status, node statistics, and pending
   scheduled occurrences.
 
 PostgreSQL is required at worker startup, but `/apps` remains the source of truth

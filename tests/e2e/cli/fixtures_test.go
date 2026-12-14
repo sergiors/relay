@@ -162,6 +162,16 @@ func requireExitCode2(t *testing.T, err error, wantMessage string) {
 	}
 }
 
+// setProductionDatabaseURI maps a test database DSN into Relay's production
+// DATABASE_URI variable for E2E command paths that use the real openers. The
+// isolated DSN is derived from TEST_DATABASE_URI by testutil.NewStateDSN; the
+// two names stay distinct so the test database and the Relay process
+// configuration cannot silently share a default endpoint.
+func setProductionDatabaseURI(t *testing.T, dsn string) {
+	t.Helper()
+	t.Setenv("DATABASE_URI", dsn)
+}
+
 // stateTestDeps is the opt-in real-state fixture: testDeps plus an OpenState
 // that opens a PostgreSQL handle on a fresh per-test schema. It is
 // integration-only: testutil.NewStateDSN creates every test's own schema

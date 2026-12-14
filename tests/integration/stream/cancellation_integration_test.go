@@ -6,8 +6,8 @@
 // handler attempt, and a post-claim cancellation must leave a recoverable
 // running marker (not a retry or exhaustion) so a later delivery completes the
 // invocation. Everything is observed through the exported Consumer/Invocation
-// state API and an independent Redis view of the real server (REDIS_TEST_ADDR,
-// default localhost:6379).
+// state API and an independent Redis view of the real server (TEST_REDIS_URI,
+// which must be set explicitly).
 package stream_test
 
 import (

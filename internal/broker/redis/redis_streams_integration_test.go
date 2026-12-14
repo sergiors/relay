@@ -9,10 +9,10 @@
 // PostgreSQL+Redis integration tests.
 //
 // This file is excluded from the default suite by the integration build tag.
-// Running it (`go test -tags=integration ./...`) REQUIRES Redis at REDIS_TEST_ADDR
-// (default localhost:6379) and PostgreSQL at TEST_DATABASE_URL; a missing
-// dependency fails the affected tests rather than skipping them. Start Redis and
-// point REDIS_TEST_ADDR at it if it is not on the default address.
+// Running it (`go test -tags=integration ./...`) REQUIRES Redis at
+// TEST_REDIS_URI and PostgreSQL at TEST_DATABASE_URI; a missing dependency
+// fails the affected tests rather than skipping them. Point TEST_REDIS_URI at
+// a running server.
 //
 // One test, TestIntegrationReconnectAndResume, additionally boots its own
 // disposable Redis in a Docker container so it can simulate an outage; it
@@ -38,7 +38,6 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/redis/go-redis/v9"
 
-	"relay/internal/config"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
 	"relay/internal/schedule"
@@ -84,8 +83,7 @@ func (f *failingSaveDLQStore) SaveDLQEntry(ctx context.Context, entry dlq.Entry)
 func newEnv(t *testing.T, cfg ConsumerConfig) *testEnv {
 	t.Helper()
 
-	addr := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
-	redisOpts, _ := config.RedisOptions(addr)
+	redisOpts := testutil.RequireRedisOptions(t)
 	cli := redis.NewClient(redisOpts)
 	ctx, cancel := context.WithCancel(context.Background())
 	prefix := fmt.Sprintf("itest-%d", time.Now().UnixNano())
