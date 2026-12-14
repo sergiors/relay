@@ -1,0 +1,173 @@
+package nats
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultAckWait is the server-side redelivery window when Config.AckWait is
+	// unset. It is deliberately short enough for integration tests and remains a
+	// normal JetStream ack window.
+	DefaultAckWait = 30 * time.Second
+	// DefaultMaxAckPending bounds pending acknowledgments for the shared durable
+	// consumer across all nodes.
+	DefaultMaxAckPending = 1000
+	// DefaultFetchWait bounds one pull request when Config.FetchWait is unset.
+	DefaultFetchWait = time.Second
+	// DefaultDuplicateWindow is the schedule-publication dedup window. It matches
+	// the Redis backend's 14-day occurrence marker lifetime and must not exceed a
+	// positive Config.MaxAge.
+	DefaultDuplicateWindow = 14 * 24 * time.Hour
+)
+
+// Config identifies one NATS JetStream source. It is the explicit constructor
+// input; production environment wiring is intentionally not opened while the
+// backend remains gated (see package documentation).
+type Config struct {
+	// URI is the NATS server endpoint, including credentials when required. It
+	// is never logged or echoed in an error.
+	URI string
+	// NodeID is the node's stable identity (NODE_ID) and the NATS connection
+	// name. It is required with no fallback.
+	NodeID string
+	// Stream is the JetStream stream name. It cannot contain '.', '*', '>',
+	// '/', '\', or whitespace.
+	Stream string
+	// Subject is the concrete subject Relay publishes to and filters on. It
+	// cannot contain wildcards.
+	Subject string
+	// Consumer is the durable pull-consumer name and the Relay consumer identity.
+	// It follows JetStream consumer naming rules.
+	Consumer string
+	// AckWait is the server redelivery window. Zero selects DefaultAckWait.
+	AckWait time.Duration
+	// FetchWait bounds one pull request. Zero selects DefaultFetchWait.
+	FetchWait time.Duration
+	// DuplicateWindow is the stream's message-id deduplication window. Zero
+	// selects DefaultDuplicateWindow.
+	DuplicateWindow time.Duration
+}
+
+// withDefaults resolves the optional fields without mutating the caller's
+// value.
+func (c Config) withDefaults() Config {
+	c.URI = strings.TrimSpace(c.URI)
+	c.NodeID = strings.TrimSpace(c.NodeID)
+	if c.AckWait <= 0 {
+		c.AckWait = DefaultAckWait
+	}
+	if c.FetchWait <= 0 {
+		c.FetchWait = DefaultFetchWait
+	}
+	if c.DuplicateWindow <= 0 {
+		c.DuplicateWindow = DefaultDuplicateWindow
+	}
+	return c
+}
+
+// validate rejects configurations Relay cannot use. It runs before any network
+// connection, so an invalid configuration never constructs a client.
+func (c Config) validate() error {
+	if strings.TrimSpace(c.URI) == "" {
+		return fmt.Errorf("nats: URI is required")
+	}
+	if c.NodeID == "" {
+		return fmt.Errorf("nats: NodeID is required")
+	}
+	if err := validateName("stream", c.Stream); err != nil {
+		return err
+	}
+	if err := validateName("consumer", c.Consumer); err != nil {
+		return err
+	}
+	if err := validateSubject(c.Subject); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateName enforces the JetStream stream/consumer name grammar: printable
+// and non-empty, without '.', '*', '>', path separators, or whitespace.
+func validateName(what, name string) error {
+	if name == "" {
+		return fmt.Errorf("nats: %s name is required", what)
+	}
+	if strings.ContainsAny(name, ".*>/\\ \t\r\n") {
+		return fmt.Errorf(
+			"nats: invalid %s name %q: '.', '*', '>', '/', '\\', and whitespace are not allowed",
+			what, name,
+		)
+	}
+	return nil
+}
+
+// validateSubject requires a concrete publish subject: non-empty dot-separated
+// tokens without wildcards or whitespace.
+func validateSubject(subject string) error {
+	if subject == "" {
+		return fmt.Errorf("nats: subject is required")
+	}
+	if strings.ContainsAny(subject, "*> \t\r\n") {
+		return fmt.Errorf("nats: subject %q must be concrete (no wildcards or whitespace)", subject)
+	}
+	for _, token := range strings.Split(subject, ".") {
+		if token == "" {
+			return fmt.Errorf("nats: subject %q has an empty token", subject)
+		}
+	}
+	return nil
+}
+
+// subjectCovered reports whether one stream subject filter covers subject.
+func subjectCovered(filters []string, subject string) bool {
+	for _, filter := range filters {
+		if subjectMatches(filter, subject) {
+			return true
+		}
+	}
+	return false
+}
+
+func subjectMatches(filter, subject string) bool {
+	filterTokens := strings.Split(filter, ".")
+	subjectTokens := strings.Split(subject, ".")
+	for i, token := range filterTokens {
+		if token == ">" {
+			// '>' matches one or more remaining tokens, never zero.
+			return i < len(subjectTokens)
+		}
+		if i >= len(subjectTokens) {
+			return false
+		}
+		if token != "*" && token != subjectTokens[i] {
+			return false
+		}
+	}
+	return len(filterTokens) == len(subjectTokens)
+}
+
+var credentialUserinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s@/]*@`)
+
+// redactCredentials removes URL userinfo from diagnostic text. NATS accepts
+// credentials in the URI, so every connection error is redacted before it can
+// reach a log or returned error chain.
+func redactCredentials(text string) string {
+	return credentialUserinfo.ReplaceAllString(text, "$1")
+}
+
+// redactedError wraps err with its credential-bearing text removed. It keeps
+// the error non-nil for errors.Is checks only when there is no text to redact.
+func redactedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	redacted := redactCredentials(err.Error())
+	if redacted == err.Error() {
+		return err
+	}
+	return errors.New(redacted)
+}

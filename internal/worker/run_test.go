@@ -586,6 +586,11 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 // reported as a startup error.
 func TestRunNATSNotImplementedReturnsError(t *testing.T) {
 	t.Setenv("BROKER", "nats")
+	t.Setenv("NATS_URI", "nats://127.0.0.1:4222")
+	t.Setenv("NATS_STREAM", "")
+	t.Setenv("NATS_SUBJECT", "")
+	t.Setenv("NATS_CONSUMER", "")
+	t.Setenv("NATS_KV_BUCKET", "")
 	t.Setenv("REDIS_URI", "")
 	t.Setenv("REDIS_STREAM", "")
 	t.Setenv("REDIS_GROUP", "")

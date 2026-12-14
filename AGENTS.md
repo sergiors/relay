@@ -32,11 +32,15 @@ read persistent state.
   broker-neutral backend contract the worker composes (shared connection
   lifecycle, group bootstrap, consumer construction, retention trimming,
   settlement inspection, and schedule publication); `broker/redis` is its only
-  implementation and owns every Redis adapter: key and field grammar,
+  operational implementation and owns every Redis adapter: key and field grammar,
   consumer-group bootstrap/fencing, retention trimming, settlement inspection,
   the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
   invocation-state store with its Lua transitions, consumer readiness/metrics,
-  and cluster-wide schedule publication.
+  and cluster-wide schedule publication. `broker/nats` is an opt-in,
+  non-operational transport core (stream/durable bootstrap, dispatch,
+  readiness, event/schedule publication, and bounded message acquisition) that
+  is never constructed by the worker and does not implement invocation state,
+  DLQ routing, or settlement inspection.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
@@ -54,14 +58,20 @@ read persistent state.
   Post-start state-write failures are non-fatal. Staged Docker build contexts
   live under private temp storage, not `/apps` or state storage.
 - `BROKER` is a closed selector: unset or empty defaults to `redis`; explicit
-  `redis` is the same path; `nats` is recognized but fails startup as not
-  implemented before any broker client is constructed; any other value is
-  invalid. Redis connection and retention settings are read,
+  `redis` is the same path; `nats` is recognized, validates its NATS settings,
+  then fails startup as not implemented before any broker client or state
+  resource is constructed; any other value is invalid. Redis connection and
+  retention settings are read,
   required, and validated only for the Redis backend, while `DATABASE_URI` and
-  `NODE_ID` are required regardless of selection. The worker owns the backend
-  lifecycle through `broker.Backend` and must not import go-redis. There is no
-  NATS production implementation, NATS-specific configuration or defaults, fake
-  backend, fallback backend, or URI alias.
+  `NODE_ID` are required for every operational selection (the NATS gate runs
+  before them). The worker owns the backend lifecycle through `broker.Backend`
+  and must not import go-redis. The gated `broker/nats` package is not a
+  production implementation and is not wired to `BROKER=nats`: the approved
+  NATS settings are validated and then rejected, so no NATS client is
+  constructed. NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
+  `NATS_CONSUMER=relay`, and reserved `NATS_KV_BUCKET=relay_state`; only
+  `NATS_URI` is required. There is no fake backend, fallback backend, or URI
+  alias.
 - Delivery is at-least-once; handlers may run again and should be idempotent.
   ACK only after every matched invocation is terminal and required DLQ rows
   are committed to PostgreSQL. Claim transitions are atomic and fenced: an
@@ -226,9 +236,11 @@ or troubleshooting.
 - `make test-e2e` / `make test-e2e-race` (positive `e2e`-tagged packages,
   20m per-package timeout), `make test-all` (unit + integration + E2E)
 - The optional Compose NATS service is infrastructure only: `make ci-local-nats`
-  starts it, `ci-local-nats-down` stops it, and `ci-local-nats-clean` removes it
-  with its volume. No default test target starts it, and Relay has no production
-  NATS backend.
+  starts it, `ci-local-nats-test` runs the opt-in `broker/nats` transport suite
+  in the CI runner, `ci-local-nats-down` stops it, and `ci-local-nats-clean`
+  removes it with its volume. Host runs use `make test-integration-nats` with an
+  explicit `TEST_NATS_URI`. No default test target starts it, and Relay has no
+  operational NATS backend.
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
   `-tags=integration` or `-tags=e2e` when needed. Tagged tests in the physical
   trees focus the same way via `./tests/<integration|e2e>/<area>`.

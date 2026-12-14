@@ -1,0 +1,129 @@
+package nats
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"relay/internal/delivery"
+)
+
+func TestConfigDefaults(t *testing.T) {
+	cfg := Config{}.withDefaults()
+	if cfg.AckWait != DefaultAckWait {
+		t.Fatalf("AckWait = %s, want %s", cfg.AckWait, DefaultAckWait)
+	}
+	if cfg.FetchWait != DefaultFetchWait {
+		t.Fatalf("FetchWait = %s, want %s", cfg.FetchWait, DefaultFetchWait)
+	}
+	if cfg.DuplicateWindow != DefaultDuplicateWindow {
+		t.Fatalf("DuplicateWindow = %s, want %s", cfg.DuplicateWindow, DefaultDuplicateWindow)
+	}
+}
+
+func TestConfigValidation(t *testing.T) {
+	valid := Config{
+		URI:      "nats://localhost:4222",
+		NodeID:   "relay-node-1",
+		Stream:   "relay_events",
+		Subject:  "relay.events",
+		Consumer: "relay_workers",
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"valid", func(*Config) {}, ""},
+		{"missing uri", func(c *Config) { c.URI = " " }, "URI is required"},
+		{"missing node id", func(c *Config) { c.NodeID = "" }, "NodeID is required"},
+		{"missing stream", func(c *Config) { c.Stream = "" }, "stream name is required"},
+		{"dot in stream", func(c *Config) { c.Stream = "relay.events" }, "invalid stream name"},
+		{"missing consumer", func(c *Config) { c.Consumer = "" }, "consumer name is required"},
+		{"dot in consumer", func(c *Config) { c.Consumer = "relay.workers" }, "invalid consumer name"},
+		{"missing subject", func(c *Config) { c.Subject = "" }, "subject is required"},
+		{"wildcard subject", func(c *Config) { c.Subject = "relay.*" }, "must be concrete"},
+		{"empty subject token", func(c *Config) { c.Subject = "relay..events" }, "empty token"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid
+			tt.mutate(&cfg)
+			cfg = cfg.withDefaults()
+			err := cfg.validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validate() error = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestSubjectCovered(t *testing.T) {
+	tests := []struct {
+		filters []string
+		subject string
+		want    bool
+	}{
+		{[]string{"relay.events"}, "relay.events", true},
+		{[]string{"relay.*"}, "relay.events", true},
+		{[]string{"relay.>"}, "relay.events.created", true},
+		{[]string{"relay.>"}, "relay.events", true},
+		{[]string{"relay.>"}, "relay", false},
+		{[]string{"other.>"}, "relay.events", false},
+		{[]string{"relay.*"}, "relay.events.created", false},
+		{[]string{"relay.events.*"}, "relay.events", false},
+	}
+	for _, tt := range tests {
+		if got := subjectCovered(tt.filters, tt.subject); got != tt.want {
+			t.Errorf("subjectCovered(%v, %q) = %v, want %v",
+				tt.filters, tt.subject, got, tt.want)
+		}
+	}
+}
+
+func TestRedactCredentials(t *testing.T) {
+	got := redactCredentials(
+		"nats: connect failed for nats://relay:secret@example.test:4222 and tls://u:p@other:4222",
+	)
+	if strings.Contains(got, "secret") || strings.Contains(got, "u:p@") {
+		t.Fatalf("redacted text still contains credentials: %q", got)
+	}
+	if !strings.Contains(got, "nats://example.test:4222") {
+		t.Fatalf("redacted text lost the endpoint: %q", got)
+	}
+}
+
+func TestNativeTrimmerIsNoop(t *testing.T) {
+	trimmed, err := nativeTrimmer{}.TrimAcked(t.Context(), "stream", "0-0")
+	if err != nil {
+		t.Fatalf("TrimAcked error = %v, want nil", err)
+	}
+	if trimmed != 0 {
+		t.Fatalf("TrimAcked = %d, want 0", trimmed)
+	}
+}
+
+func TestUnsupportedInspectorFailsClosed(t *testing.T) {
+	disposition, err := unsupportedInspector{}.Inspect(
+		t.Context(), "stream", "group", "1",
+	)
+	if !errors.Is(err, ErrSettlementInspectionUnsupported) {
+		t.Fatalf("Inspect error = %v, want ErrSettlementInspectionUnsupported", err)
+	}
+	if disposition != delivery.Unknown {
+		t.Fatalf("Inspect disposition = %v, want Unknown", disposition)
+	}
+}
+
+func TestOpenRejectsInvalidConfigBeforeConnecting(t *testing.T) {
+	_, err := Open(Config{})
+	if err == nil || !strings.Contains(err.Error(), "URI is required") {
+		t.Fatalf("Open() error = %v, want URI validation", err)
+	}
+}

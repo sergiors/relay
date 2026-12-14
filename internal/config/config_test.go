@@ -25,6 +25,19 @@ func setRequiredEnv(t *testing.T) {
 	t.Setenv("NODE_ID", "test-worker")
 }
 
+// setNATSEnv sets only the required NATS endpoint and clears the optional
+// namespace settings so tests observe the approved defaults. Legacy NATS_GROUP
+// is cleared because it is not part of the contract.
+func setNATSEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("NATS_URI", "nats://nats:4222")
+	t.Setenv("NATS_STREAM", "")
+	t.Setenv("NATS_SUBJECT", "")
+	t.Setenv("NATS_CONSUMER", "")
+	t.Setenv("NATS_KV_BUCKET", "")
+	t.Setenv("NATS_GROUP", "")
+}
+
 // testLogger returns a logger writing into an in-memory buffer so tests can
 // assert on what Load/parseRetention logs without polluting stderr. The buffer
 // is returned for assertions on the logged text.

@@ -61,6 +61,13 @@ run_e2e() {
     su-exec ci make GOCACHE=/home/ci/.cache/go-build test-e2e
 }
 
+run_nats_test() {
+    ensure_go_cache_ownership
+    su-exec ci env GOCACHE=/home/ci/.cache/go-build \
+        go vet -tags='integration nats' ./internal/broker/nats ./tests/integration/nats
+    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats
+}
+
 run_python() {
     (
         cd packages/python
@@ -91,6 +98,9 @@ case "${1:-all}" in
     e2e)
         run_e2e
         ;;
+    nats-test)
+        run_nats_test
+        ;;
     python)
         run_python
         ;;
@@ -114,7 +124,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|python|node|all|full]"
         exit 2
         ;;
 esac

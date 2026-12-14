@@ -125,12 +125,14 @@ and the runner share a network without sharing state across worktrees.
 
 ## Optional NATS service
 
-Relay has no production NATS backend; NATS exists only as an optional
-Compose-managed service for manual exploration, and no default test target
-starts it.
+Relay has no operational NATS backend. `BROKER=nats` validates its `NATS_*`
+settings and then fails startup as not implemented, and the worker never
+constructs a NATS client. NATS exists as an optional Compose-managed service
+plus an opt-in transport-core test suite; no default test target starts it.
 
 ```sh
 make ci-local-nats        # start the JetStream-enabled service and wait for readiness
+make ci-local-nats-test   # start it and run the opt-in transport suite in the CI runner
 make ci-local-nats-down   # stop it, preserving its data volume
 make ci-local-nats-clean  # remove the container and its nats-data volume
 ```
@@ -139,35 +141,29 @@ make ci-local-nats-clean  # remove the container and its nats-data volume
 `ci-local-nats-clean` removes only the NATS container and its `nats-data`
 volume. `make ci-local-down` and `make ci-local-clean` include the NATS
 service alongside the other local CI containers and volumes. The service is
-not published to a host port.
+not published to a host port, so host runs must set `TEST_NATS_URI` to an
+explicit reachable endpoint:
 
-The repository keeps `github.com/nats-io/nats.go` pinned in `go.mod` for future
-backend work, but no package currently imports it. `go mod tidy` may remove the
-pin until an implementation imports it.
+```sh
+TEST_NATS_URI=nats://localhost:4222 make test-integration-nats
+TEST_NATS_URI=nats://localhost:4222 make test-integration-nats-race
+```
 
-Observations from earlier native JetStream exploration, retained as caveats
-for any future NATS work:
+The suite lives under `tests/integration/nats` behind the `integration` and
+`nats` build tags and exercises `internal/broker/nats` directly: work-queue
+stream and durable-consumer bootstrap, bounded acquisition without settlement,
+identity-preserving redelivery, confirmed event and schedule publication,
+schedule message-id deduplication, and the fail-closed settlement inspector.
 
-- A late ACK is not a delivery-attempt fence: it can suppress a redelivery
-  that another attempt still expects, so at-least-once redelivery is not
-  guaranteed by ACK timing alone.
-- Delete/recreate identities (consumers, streams, KV buckets) can permit
-  stale ACK or CAS operations against a reused name.
-- A root-level CAS claim does not fence writes under separate invocation
-  keys, and separate KV operations are not multi-key transactions.
-- The default KV bucket has no TTL. Conditional revision deletes reject stale
-  revisions, but delete markers remain in history and revisions continue.
-- Message deduplication survives disconnect/reconnect; its expiry follows the
-  stream's configured duplicate window. `MaxAge` must not be shorter than that
-  window.
-- With `DiscardOld`, stream limits evict older messages; `DiscardNew` rejects
-  new publishes. Limit violations return 503/10077.
-- Interest retention can drop work when its last consumer is deleted.
-  WorkQueue retention keeps unacked work after consumer deletion and rejects
-  overlapping durable consumers (400/10100).
-- Full settlement and invocation-state safety and liveness, clustered stream
-  and KV behavior, and comprehensive fault injection remain unverified. The
-  illustrative model also did not prove PostgreSQL DLQ persistence.
+The transport core is deliberately incomplete and is not wired into the
+worker. It does not implement invocation state or per-invocation claim
+fencing, dead-letter persistence or exhaustion routing, or settlement
+inspection. JetStream stream limits own retention, so Relay's ACK-aware
+trimming is a documented no-op rather than a destructive substitute.
+Schedule deduplication is bounded by the stream's duplicate window rather
+than a permanent marker. Clustered streams, KV-based state, and fault
+injection remain unverified. Do not treat the NATS package as production
+ready or as a replacement for the Redis backend.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

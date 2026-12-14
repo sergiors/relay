@@ -33,11 +33,11 @@ import (
 // provider's settings are populated.
 type Config struct {
 	// Broker selects the event transport (BROKER). Unset or empty defaults to
-	// BrokerRedis. Relay currently implements only the Redis Streams backend, so
-	// BROKER=nats is recognized but fails startup as not implemented (before any
-	// broker client is constructed); any other value is invalid. The Redis
-	// settings below are read, required, and validated only when Broker is
-	// BrokerRedis.
+	// BrokerRedis. Relay currently operates only the Redis Streams backend:
+	// BROKER=nats validates its NATS_* settings and then fails startup as not
+	// implemented before any broker client is constructed; any other value is
+	// invalid. The Redis settings below are read, required, and validated only
+	// when Broker is BrokerRedis.
 	Broker string
 	// RedisURI, RedisStream, and RedisGroup configure the Redis backend and are
 	// required only when Broker is BrokerRedis.
@@ -405,10 +405,14 @@ const (
 // error exactly once and choosing the exit code — stays in cmd/main.go.
 //
 // The broker is selected first: BROKER unset or empty defaults to redis; an
-// explicit redis follows the same path. NATS is recognized but returns an
-// explicit not-implemented error before any broker client is constructed, and
-// any other value is invalid. The three REDIS_* values are
-// required only for the Redis backend. DATABASE_URI and NODE_ID are required
+// explicit redis follows the same path. NATS is recognized: NATS_URI is
+// required, NATS_STREAM and NATS_SUBJECT default to events, NATS_CONSUMER
+// defaults to relay, and NATS_KV_BUCKET defaults to the reserved relay_state;
+// the settings are validated, then Load returns an explicit not-implemented
+// error before any broker client or state resource is touched. Any other BROKER
+// value is invalid. The three
+// REDIS_* values are required only for the Redis backend. DATABASE_URI and
+// NODE_ID are required
 // independently of the broker selection: PostgreSQL backs the operator state
 // view, per-node stats snapshots, and the durable schedule outbox, while NODE_ID
 // is the node's stable identity. NODE_ID is additionally validated by
@@ -452,13 +456,25 @@ const (
 func Load(logger *slog.Logger) (Config, error) {
 	var cfg Config
 
-	// Resolve the broker before any backend-specific setting. A non-Redis
-	// selection therefore fails here without reading or validating REDIS_*.
+	// Resolve the broker before any backend-specific setting, so each
+	// selection reads only its own backend's requirements.
 	selectedBroker, err := LoadBroker()
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.Broker = selectedBroker
+
+	// NATS is a recognized, approved configuration surface but not an
+	// operational backend. Validate NATS_URI and the approved defaults, then fail
+	// closed before any client, database, or Docker resource is touched. This runs
+	// before DATABASE_URI so an unimplemented selection never requires state or
+	// broker settings it cannot use.
+	if cfg.Broker == BrokerNATS {
+		if _, err := LoadNATSConfig(); err != nil {
+			return Config{}, err
+		}
+		return Config{}, errNATSNotImplemented()
+	}
 
 	// The state database DSN is required independently of the broker:
 	// PostgreSQL backs the operator state view, the per-node stats snapshots,
@@ -494,9 +510,8 @@ func Load(logger *slog.Logger) (Config, error) {
 	cfg.InstanceID = instanceID
 
 	// Redis settings are read, required, and validated only for the Redis
-	// backend. LoadBroker currently rejects every other selection, so this guard
-	// keeps the backend boundary explicit for future additions rather than
-	// letting them inherit Redis requirements.
+	// backend. The NATS gate above returns before this branch, so NATS never
+	// inherits Redis requirements.
 	if cfg.Broker == BrokerRedis {
 		uri, err := requiredEnv("REDIS_URI")
 		if err != nil {
@@ -865,7 +880,7 @@ func ParseNetworks(value string) []string {
 	}
 	seen := make(map[string]bool)
 	var out []string
-	for _, part := range strings.Split(value, ",") {
+	for part := range strings.SplitSeq(value, ",") {
 		name := strings.TrimSpace(part)
 		if name == "" || seen[name] {
 			continue

@@ -186,9 +186,9 @@ Relay is licensed under the GNU General Public License v3.0.
 See [LICENSE.md](LICENSE.md).
 
 [^1]:
-    Relay currently implements Redis Streams only (`BROKER=redis`). NATS is
-    recognized by configuration but not implemented. Support for additional
-    event brokers is planned
+    Relay currently operates Redis Streams only (`BROKER=redis`).
+    `BROKER=nats` validates its NATS settings and then fails startup as not
+    implemented. Support for additional event brokers is planned
     ([#9](https://github.com/sergiors/relay/issues/9)).
 
 [^2]:

@@ -1,7 +1,7 @@
-.PHONY: test test-unit test-integration test-integration-race test-e2e \
-	test-e2e-race test-e2e-incontainer test-all test-race fmt vet up down ci-local \
-	ci-local-unit ci-local-integration ci-local-e2e ci-local-python \
-	ci-local-node ci-local-full ci-local-nats \
+.PHONY: test test-unit test-integration test-integration-race test-integration-nats \
+	test-integration-nats-race test-e2e test-e2e-race test-e2e-incontainer test-all \
+	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
+	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-down ci-local-nats-clean ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
@@ -56,6 +56,22 @@ test-race:
 test-integration-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=integration ./tests/integration/... $(integration-packages)
 
+# Opt-in NATS transport suite. It requires an explicit TEST_NATS_URI and is not
+# part of test-integration: Relay has no operational NATS backend.
+test-integration-nats:
+	@if [ -z "$$TEST_NATS_URI" ]; then \
+		echo "TEST_NATS_URI must be set explicitly (for example nats://localhost:4222); start a server with make ci-local-nats" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 -tags='integration nats' ./tests/integration/nats
+
+test-integration-nats-race:
+	@if [ -z "$$TEST_NATS_URI" ]; then \
+		echo "TEST_NATS_URI must be set explicitly (for example nats://localhost:4222); start a server with make ci-local-nats" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 10m -count=1 -tags='integration nats' ./tests/integration/nats
+
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
 	$(MAKE) test-e2e-incontainer E2E_RACE_FLAG=-race
@@ -99,6 +115,9 @@ ci-local-full:
 
 ci-local-nats:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats up -d --wait nats
+
+ci-local-nats-test: ci-local-nats
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci nats-test
 
 ci-local-nats-down:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats

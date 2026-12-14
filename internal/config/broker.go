@@ -7,8 +7,9 @@ import (
 )
 
 // Broker selection values. BROKER is a closed set: Redis Streams is the only
-// implemented transport and NATS is recognized but not implemented. Any other
-// value is a startup error; there is no fallback.
+// operational transport and NATS is recognized, configured, and then rejected by
+// the operational gate. Any other value is a startup error; there is no
+// fallback.
 const (
 	BrokerRedis = "redis"
 	BrokerNATS  = "nats"
@@ -18,9 +19,10 @@ const (
 
 // LoadBroker resolves BROKER. Unset or whitespace-only selects DefaultBroker
 // (redis), matching every other optional selector's default. Values are matched
-// case-insensitively; the error names the raw value. Selecting NATS fails
-// startup with an explicit not-implemented error BEFORE any broker connection is
-// constructed, so no Redis settings are read for it. Any other value is invalid.
+// case-insensitively; the error names the raw value. Both redis and nats are
+// recognized selectors; Load validates the selected backend's settings and keeps
+// NATS operability gated before any broker client is constructed. Any other
+// value is invalid.
 func LoadBroker() (string, error) {
 	raw := strings.TrimSpace(os.Getenv("BROKER"))
 	if raw == "" {
@@ -30,13 +32,10 @@ func LoadBroker() (string, error) {
 	case BrokerRedis:
 		return BrokerRedis, nil
 	case BrokerNATS:
-		return "", fmt.Errorf(
-			"BROKER %q is recognized but not implemented; only %q is currently supported",
-			raw, BrokerRedis,
-		)
+		return BrokerNATS, nil
 	default:
 		return "", fmt.Errorf(
-			"invalid BROKER %q: must be %q", raw, BrokerRedis,
+			"invalid BROKER %q: must be %q or %q", raw, BrokerRedis, BrokerNATS,
 		)
 	}
 }

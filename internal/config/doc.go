@@ -7,10 +7,13 @@
 // Most Config fields map 1:1 to environment variables; Secrets groups
 // SECRETS_PROVIDER and provider-specific settings, and InstanceID is always
 // generated per process. BROKER selects the event backend: unset or empty
-// defaults to redis, NATS is recognized but not implemented, and any other
-// value is invalid. The REDIS_* connection and
-// retention settings are parsed only for the Redis backend, while DATABASE_URI
-// and NODE_ID are required independently of the broker. The required worker
+// defaults to redis, NATS is recognized and its settings are validated (only
+// NATS_URI is required; NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and
+// NATS_KV_BUCKET default to events, events, relay, and relay_state) before the
+// operational gate rejects it, and any other value is invalid. The
+// REDIS_* connection and retention settings are parsed only for the Redis
+// backend, while DATABASE_URI and NODE_ID are required independently of an
+// operational broker. The required worker
 // variables and malformed non-retention tuning knobs are RETURNED as errors from
 // Load, not fatal: the
 // caller propagates them to
