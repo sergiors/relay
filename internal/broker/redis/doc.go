@@ -11,7 +11,10 @@
 //
 // It deliberately knows nothing about event matching or handler execution: the
 // shared processing path (internal/processing) and the runner own those. The
-// worker wires the adapter and owns the Redis client's lifecycle.
+// worker composes the backend through internal/broker; this package owns the
+// Redis client's construction and lifecycle (connection, consumer-group
+// bootstrap, consumer, retention, inspection, and publication). The worker never
+// imports go-redis.
 //
 // Lua script bodies, arguments, result shapes, key formats, and
 // lifecycle/settlement/retention semantics are preserved exactly.

@@ -5,11 +5,9 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/redis/go-redis/v9"
-
 	"relay/internal/app"
 
-	brokerredis "relay/internal/broker/redis"
+	broker "relay/internal/broker"
 	"relay/internal/config"
 	"relay/internal/cron"
 	"relay/internal/observability/metrics"
@@ -39,19 +37,17 @@ func newWorkerScheduler(
 	startupCtx context.Context,
 	logger *slog.Logger,
 	cfg config.Config,
-	client *redis.Client,
+	backend broker.Backend,
 	st *state.State,
 	metricsInstance *metrics.Registry,
-	consumer *brokerredis.Consumer,
+	consumer broker.Consumer,
 	apps []app.App,
 	shutdown *shutdownRegistry,
 ) *cron.Scheduler {
-	// The schedule publisher atomically publishes one stream entry per logical
-	// occurrence cluster-wide (publish-if-new Lua script) into the same stream
-	// the consumer reads, and wires into the scheduler below.
-	publisher := brokerredis.NewPublisher(
-		client, cfg.RedisStream, logger, metricsInstance,
-	)
+	// The schedule publisher atomically publishes one source entry per logical
+	// occurrence cluster-wide (publish-if-new) into the same source the consumer
+	// reads, and wires into the scheduler below.
+	publisher := backend.NewPublisher(logger, metricsInstance)
 
 	// The cron scheduler maps each app template's schedules into jobs that
 	// publish schedule occurrences through the publisher, seeded from the loaded

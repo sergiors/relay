@@ -12,6 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	backoff "relay/internal/backoff"
+	broker "relay/internal/broker"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
 	"relay/internal/processing"
@@ -20,8 +21,9 @@ import (
 
 // Handler is the contract between the stream layer and the runner. It receives
 // the message ID and the decoded event, and returns nil only when the event
-// should be acknowledged.
-type Handler func(ctx context.Context, msgID string, event map[string]any) error
+// should be acknowledged. It aliases the broker-neutral handler so a Consumer
+// satisfies broker.Consumer without an adapter.
+type Handler = broker.Handler
 
 // Defaults for the retry/recovery settings. They are fixed application
 // constants, not env-configurable; zero-valued ConsumerConfig fields fall back

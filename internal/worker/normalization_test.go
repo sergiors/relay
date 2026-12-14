@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	brokerredis "relay/internal/broker/redis"
 	"relay/internal/bytesize"
 	"relay/internal/config"
 	"relay/internal/runner"
@@ -70,8 +69,8 @@ func TestEffectiveMaxBufferedNormalizes(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"zero falls back to default", 0, brokerredis.DefaultMaxBufferedEvents},
-		{"negative falls back to default", -1, brokerredis.DefaultMaxBufferedEvents},
+		{"zero falls back to default", 0, config.DefaultMaxBufferedEvents},
+		{"negative falls back to default", -1, config.DefaultMaxBufferedEvents},
 		{"positive passes through", 32, 32},
 	}
 	for _, tc := range cases {
@@ -92,8 +91,8 @@ func TestEffectiveMaxEventBytesNormalizes(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"zero falls back to default", 0, brokerredis.DefaultMaxEventBytes},
-		{"negative falls back to default", -1, brokerredis.DefaultMaxEventBytes},
+		{"zero falls back to default", 0, config.DefaultMaxEventBytes},
+		{"negative falls back to default", -1, config.DefaultMaxEventBytes},
 		{"positive passes through", 1024, 1024},
 	}
 	for _, tc := range cases {

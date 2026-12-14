@@ -4,16 +4,14 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/redis/go-redis/v9"
-
-	brokerredis "relay/internal/broker/redis"
+	broker "relay/internal/broker"
 	"relay/internal/config"
 	"relay/internal/state"
 )
 
 // startBackgroundLoops launches the worker-owned background loops and registers
 // the loops shutdown barrier. Every loop is tracked by a done channel so the
-// barrier can join it before the state DB, runtime manager, and Redis client
+// barrier can join it before the state DB, runtime manager, and broker backend
 // close — a loop must never touch a closed resource.
 //
 // metricsLoggerDone is the metrics snapshot logger's done channel from
@@ -27,7 +25,7 @@ func startBackgroundLoops(
 	ctx context.Context,
 	logger *slog.Logger,
 	cfg config.Config,
-	client *redis.Client,
+	backend broker.Backend,
 	st *state.State,
 	statsFlusher *statsFlusher,
 	metricsLoggerDone <-chan struct{},
@@ -48,39 +46,39 @@ func startBackgroundLoops(
 		statsLoop(ctx, statsFlusher, statsFlushInterval)
 	}()
 
-	// Optional internal stream retention (cfg.StreamRetention from
+	// Optional internal source retention (cfg.StreamRetention from
 	// REDIS_STREAM_RETENTION, default 24h; unset/empty/zero/negative behavior is
 	// resolved by config.Load): a single goroutine periodically trims the
-	// configured stream with XTRIM MINID ~ ... ACKED so entries older than the
+	// configured source with XTRIM MINID ~ ... ACKED so entries older than the
 	// window are removed only once every consumer group has acknowledged them.
 	// Completely separate from ACK/retry/DLQ semantics. The Relay group is bound
-	// into the trimmer: group existence and the trim are one atomic script, and
-	// a missing group skips the tick rather than letting retention recreate it.
-	// On a server that does not support ACKED (pre-8.2) the loop logs and
-	// disables itself rather than trimming unsafely.
+	// into the backend trimmer: group existence and the trim are one atomic
+	// script, and a missing group skips the tick rather than letting retention
+	// recreate it. On a server that does not support ACKED (pre-8.2) the loop
+	// logs and disables itself rather than trimming unsafely.
 	if cfg.StreamRetention > 0 {
 		retentionDone := make(chan struct{})
 		loopDones = append(loopDones, retentionDone)
 		go func() {
 			defer close(retentionDone)
-			// Bind the Relay group here: the trimmer verifies its presence and
-			// trims in one atomic script, so retention never trims a stream whose
-			// group was removed between a check and the trim.
+			// Bind the Relay group in the backend trimmer: it verifies the group
+			// and trims in one atomic script, so retention never trims a source
+			// whose group was removed between a check and the trim.
 			retentionLoop(ctx,
-				brokerredis.NewAckedTrimmer(client, cfg.RedisGroup),
-				cfg.RedisStream, cfg.StreamRetention, logger)
+				backend.NewTrimmer(),
+				backend.Stream(), cfg.StreamRetention, logger)
 		}()
 	}
 
 	// Bounded ACK/settlement reconciliation always runs: a crash between a
-	// successful Redis ACK and the PostgreSQL settlement update leaves otherwise
+	// successful source ACK and the PostgreSQL settlement update leaves otherwise
 	// undeletable rows behind, so this cannot be gated on DLQ_RETENTION.
-	if st != nil && client != nil {
+	if st != nil {
 		settlementDone := make(chan struct{})
 		loopDones = append(loopDones, settlementDone)
 		go func() {
 			defer close(settlementDone)
-			dlqSettlementLoop(ctx, st, brokerredis.NewDeliveryInspector(client), logger)
+			dlqSettlementLoop(ctx, st, backend.NewDeliveryInspector(), logger)
 		}()
 	}
 
@@ -99,7 +97,7 @@ func startBackgroundLoops(
 	}
 
 	// Join every worker-owned background loop before the resources they use
-	// (state DB, runtime manager, Redis client) are closed. A barrier step: once
+	// (state DB, runtime manager, broker backend) are closed. A barrier step: once
 	// its bound expires it is cancelled and then joined for real, so a loop
 	// cannot touch a closed resource even if it ignores cancellation promptly.
 	shutdown.register(loopsBarrierStep(loopDones))

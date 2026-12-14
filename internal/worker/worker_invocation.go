@@ -3,9 +3,8 @@ package worker
 import (
 	"log/slog"
 
-	"github.com/redis/go-redis/v9"
-
-	brokerredis "relay/internal/broker/redis"
+	"relay/internal/app"
+	broker "relay/internal/broker"
 	"relay/internal/config"
 	"relay/internal/observability/metrics"
 	"relay/internal/runner"
@@ -51,7 +50,7 @@ func wireWorkerRunner(
 	// Cap every rule's handler timeout at the value template validation enforces
 	// (app.MaxTimeout). Defense in depth: a misconfigured or hot-swapped
 	// template can never run a handler past the cap.
-	runWorker.SetMaxHandlerTimeout(brokerredis.MaxRuleTimeout)
+	runWorker.SetMaxHandlerTimeout(app.MaxTimeout)
 	// Bound the number of invocations executing concurrently
 	// (MAX_CONCURRENT_INVOCATIONS); a value < 1 falls back to the runner's
 	// default.
@@ -69,21 +68,19 @@ func wireWorkerRunner(
 	rtSocket.SetReplayer(runWorker)
 }
 
-// newStreamConsumer constructs the Redis stream consumer after the runner so
-// its ScheduleRunner seam can route schedule occurrences directly to the
-// runner, bypassing event matching.
+// newStreamConsumer constructs the broker consumer after the runner so its
+// ScheduleRunner seam can route schedule occurrences directly to the runner,
+// bypassing event matching. The backend owns the connection and consumer
+// construction; the worker only supplies its broker-neutral settings.
 func newStreamConsumer(
-	client *redis.Client,
+	backend broker.Backend,
 	logger *slog.Logger,
 	cfg config.Config,
 	metricsInstance *metrics.Registry,
 	st *state.State,
 	runWorker *runner.Runner,
-) *brokerredis.Consumer {
-	return brokerredis.NewConsumer(brokerredis.ConsumerConfig{
-		Client:            client,
-		Stream:            cfg.RedisStream,
-		Group:             cfg.RedisGroup,
+) broker.Consumer {
+	return backend.NewConsumer(broker.ConsumerConfig{
 		Consumer:          cfg.NodeID,
 		Log:               logger,
 		Metrics:           metricsInstance,
@@ -96,14 +93,14 @@ func newStreamConsumer(
 		// REDIS_INVOCATION_RETENTION, default 48h; unset/empty/zero/negative
 		// behavior is resolved by config.Load). Passed as an explicit pointer so
 		// an operator's disable (0) is honored verbatim and never defaulted back
-		// to 48h by the stream package. It is the TTL the consumer applies to a
+		// to 48h by the backend. It is the TTL the consumer applies to a
 		// message's invocation-state hash only AFTER it leaves the PEL; while
 		// recoverable the hash stays persistent.
 		InvocationRetention: &cfg.InvocationRetention,
 		// Schedule occurrences route directly to the runner, bypassing event
 		// matching; the runner validates the occurrence against the current
 		// template and resolves the handler timeout from it, and stamps the
-		// message's real Redis stream ID.
+		// message's real source ID.
 		ScheduleRunner: runWorker.InvokeOccurrence,
 	})
 }

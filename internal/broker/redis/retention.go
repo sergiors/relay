@@ -6,14 +6,17 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
+
+	broker "relay/internal/broker"
 )
 
 // ErrRetentionGroupAbsent reports that a retention trim was skipped because the
 // Relay consumer group is not present on the stream (or the stream itself does
 // not exist yet). It is not a trim failure: retention must never repair or
 // recreate the group. The caller logs the transition and tries again on a later
-// tick.
-var ErrRetentionGroupAbsent = errors.New("stream: relay consumer group is absent")
+// tick. It aliases the broker-neutral sentinel so the worker classifies the skip
+// without importing this adapter.
+var ErrRetentionGroupAbsent = broker.ErrRetentionGroupAbsent
 
 // AckedTrimmer is the production retention trimmer. One method call runs a
 // single Lua script that verifies the Relay consumer group exists and then

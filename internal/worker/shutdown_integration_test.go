@@ -31,7 +31,6 @@ import (
 
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
-	"relay/internal/config"
 	"relay/internal/observability/metrics"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
@@ -128,9 +127,9 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 	// match it.
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	redisOpts, err := config.RedisOptions(cfg.redisURI)
+	redisOpts, err := testutil.ParseRedisOptions(cfg.redisURI)
 	if err != nil {
-		// RedisOptions redacts the DSN, so a malformed TEST_REDIS_URI cannot
+		// ParseRedisOptions redacts the DSN, so a malformed TEST_REDIS_URI cannot
 		// leak credentials into the failure.
 		t.Fatalf("worker test Redis options (from TEST_REDIS_URI): %v", err)
 	}

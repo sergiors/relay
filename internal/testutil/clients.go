@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"regexp"
 	"strings"
@@ -10,8 +11,6 @@ import (
 
 	"github.com/moby/moby/client"
 	"github.com/redis/go-redis/v9"
-
-	"relay/internal/config"
 )
 
 // TestRedisURI returns the Redis URI the integration suites use, from
@@ -30,7 +29,7 @@ func TestRedisURI(t *testing.T) string {
 func RequireRedisOptions(t *testing.T) *redis.Options {
 	t.Helper()
 	addr := TestRedisURI(t)
-	opts, err := config.RedisOptions(addr)
+	opts, err := ParseRedisOptions(addr)
 	if err != nil {
 		t.Fatalf(
 			"redis integration test requires a valid Redis URI at %s "+
@@ -40,6 +39,20 @@ func RequireRedisOptions(t *testing.T) *redis.Options {
 		)
 	}
 	return opts
+}
+
+// ParseRedisOptions parses a test Redis URI into go-redis options. The test
+// environments use the URL form, while the plain host:port form stays accepted.
+// A malformed DSN is reported without echoing credentials.
+func ParseRedisOptions(uri string) (*redis.Options, error) {
+	if strings.HasPrefix(uri, "redis://") || strings.HasPrefix(uri, "rediss://") {
+		opts, err := redis.ParseURL(uri)
+		if err != nil {
+			return nil, errors.New("redis: invalid TEST_REDIS_URI DSN (credentials not shown)")
+		}
+		return opts, nil
+	}
+	return &redis.Options{Addr: uri}, nil
 }
 
 // RequireRedis fails the test when the test Redis (TEST_REDIS_URI) is not

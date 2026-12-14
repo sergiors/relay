@@ -6,8 +6,13 @@
 //
 // Most Config fields map 1:1 to environment variables; Secrets groups
 // SECRETS_PROVIDER and provider-specific settings, and InstanceID is always
-// generated per process. The required worker variables and malformed
-// non-retention tuning knobs are RETURNED as errors from Load, not fatal: the
+// generated per process. BROKER selects the event backend: unset or empty
+// defaults to redis, NATS is recognized but not implemented, Kafka is
+// unsupported, and any other value is invalid. The REDIS_* connection and
+// retention settings are parsed only for the Redis backend, while DATABASE_URI
+// and NODE_ID are required independently of the broker. The required worker
+// variables and malformed non-retention tuning knobs are RETURNED as errors from
+// Load, not fatal: the
 // caller propagates them to
 // cmd/main.go, the sole process boundary that prints the error and owns
 // os.Exit. The optional addresses, routing host override, and the NETWORKS
@@ -20,6 +25,5 @@
 // Universal Auth credentials, and the site URL must be https. The parse
 // helpers (ParsePositiveInt, ParsePositiveDuration,
 // ParseLogLevel, ParseMaxEventBytes, ParseNetworks) are exported and pure so
-// they are directly testable; RedisOptions maps a Redis address or DSN to
-// go-redis options without echoing credentials.
+// they are directly testable.
 package config

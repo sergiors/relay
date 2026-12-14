@@ -17,6 +17,7 @@ import (
 // a missing-required-var case is under test).
 func setRequiredEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("BROKER", "")
 	t.Setenv("REDIS_URI", "redis:6379")
 	t.Setenv("REDIS_STREAM", "stream")
 	t.Setenv("REDIS_GROUP", "group")

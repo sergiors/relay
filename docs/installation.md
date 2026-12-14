@@ -32,7 +32,9 @@ Create `.env` beside `compose.prod.yaml`. Compose requires `RELAY_IMAGE`,
 `GRAFANA_ADMIN_USER`, and `GRAFANA_ADMIN_PASSWORD`. `SERVICE_ADVERTISE_ADDR`
 is optional and defaults to `SERVICE_BIND_ADDR` when empty. The same file must
 configure Relay's external dependencies with `REDIS_URI`, `REDIS_STREAM`,
-`REDIS_GROUP`, and `DATABASE_URI`. Choose values appropriate to your
+`REDIS_GROUP`, and `DATABASE_URI`. `BROKER` defaults to `redis`; it is the only
+implemented broker, and Redis settings are required only when it is selected.
+Choose values appropriate to your
 deployment; do not use development credentials or an untested Relay image.
 
 `NODE_ID` must be unique among concurrent nodes, stable across restarts,

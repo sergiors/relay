@@ -6,9 +6,10 @@ invariants, or shared engineering practices change.
 
 Relay is an event-driven app runner (Go 1.27, module `relay`; main package
 `./cmd`).
-Producers publish to Redis Streams; Relay matches events to app handlers and
-runs them in isolated Docker containers. `relay start` owns the long-running
-worker; admin commands communicate with it or read persistent state.
+Producers publish to Redis Streams, Relay's only implemented event broker; Relay
+matches events to app handlers and runs them in isolated Docker containers.
+`relay start` owns the long-running worker; admin commands communicate with it or
+read persistent state.
 
 ## Boundaries
 
@@ -27,12 +28,15 @@ worker; admin commands communicate with it or read persistent state.
   normalized Debezium, schedule claims, tombstones) before matching or
   execution; `runner` dispatches and manages attempts; `invocation` owns the
   broker-neutral invocation lifecycle contract; `processing` and `delivery` own
-  the broker-neutral decode/dispatch/disposition path; `broker/redis` owns every
-  Redis adapter: key and field grammar, consumer-group bootstrap/fencing,
-  retention trimming, settlement inspection, the XREADGROUP consumer/recovery
-  loop, ACK/DLQ coordination, the invocation-state store with its Lua
-  transitions, consumer readiness/metrics, and cluster-wide schedule
-  publication.
+  the broker-neutral decode/dispatch/disposition path; `broker` owns the
+  broker-neutral backend contract the worker composes (shared connection
+  lifecycle, group bootstrap, consumer construction, retention trimming,
+  settlement inspection, and schedule publication); `broker/redis` is its only
+  implementation and owns every Redis adapter: key and field grammar,
+  consumer-group bootstrap/fencing, retention trimming, settlement inspection,
+  the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
+  invocation-state store with its Lua transitions, consumer readiness/metrics,
+  and cluster-wide schedule publication.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
@@ -49,6 +53,15 @@ worker; admin commands communicate with it or read persistent state.
   app state is only a view: it must not drive matching, builds, or reconciliation.
   Post-start state-write failures are non-fatal. Staged Docker build contexts
   live under private temp storage, not `/apps` or state storage.
+- `BROKER` is a closed selector: unset or empty defaults to `redis`; explicit
+  `redis` is the same path; `nats` is recognized but fails startup as not
+  implemented before any broker client is constructed; `kafka` is unsupported;
+  any other value is invalid. Redis connection and retention settings are read,
+  required, and validated only for the Redis backend, while `DATABASE_URI` and
+  `NODE_ID` are required regardless of selection. The worker owns the backend
+  lifecycle through `broker.Backend` and must not import go-redis. There is no
+  NATS production implementation, NATS-specific configuration or defaults, fake
+  backend, fallback backend, or URI alias.
 - Delivery is at-least-once; handlers may run again and should be idempotent.
   ACK only after every matched invocation is terminal and required DLQ rows
   are committed to PostgreSQL. Claim transitions are atomic and fenced: an

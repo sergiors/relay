@@ -32,6 +32,15 @@ import (
 // opt-in. Secrets selects the worker-wide secret resolver; only the selected
 // provider's settings are populated.
 type Config struct {
+	// Broker selects the event transport (BROKER). Unset or empty defaults to
+	// BrokerRedis. Relay currently implements only the Redis Streams backend, so
+	// BROKER=nats is recognized but fails startup as not implemented (before any
+	// broker client is constructed) and BROKER=kafka is unsupported; any other
+	// value is invalid. The Redis settings below are read, required, and
+	// validated only when Broker is BrokerRedis.
+	Broker string
+	// RedisURI, RedisStream, and RedisGroup configure the Redis backend and are
+	// required only when Broker is BrokerRedis.
 	RedisURI    string
 	RedisStream string
 	RedisGroup  string
@@ -60,11 +69,11 @@ type Config struct {
 	// configuration.
 	InstanceID string
 	// StreamRetention is the source-stream retention window
-	// (REDIS_STREAM_RETENTION). Unset defaults to DefaultStreamRetention
-	// (24h); an explicitly empty, zero, or negative value disables main-stream
-	// retention (0), and a malformed value logs and disables it. The worker
-	// trims the configured source stream with XTRIM ... ACKED, so entries are
-	// removed only once every consumer group has acknowledged them.
+	// (REDIS_STREAM_RETENTION, Redis backend only). Unset defaults to
+	// DefaultStreamRetention (24h); an explicitly empty, zero, or negative value
+	// disables main-stream retention (0), and a malformed value logs and disables
+	// it. The worker trims the configured source stream with XTRIM ... ACKED, so
+	// entries are removed only once every consumer group has acknowledged them.
 	StreamRetention time.Duration
 	// DLQRetention is the durable dead-letter retention window
 	// (DLQ_RETENTION). Unset defaults to DefaultDLQRetention (7 days); an
@@ -74,7 +83,7 @@ type Config struct {
 	// bounded batches. It is independent of the source-stream retention above.
 	DLQRetention time.Duration
 	// InvocationRetention is the TERMINAL invocation-state retention window
-	// (REDIS_INVOCATION_RETENTION). Unset defaults to
+	// (REDIS_INVOCATION_RETENTION, Redis backend only). Unset defaults to
 	// DefaultInvocationRetention (48h); an explicitly empty, zero, or negative
 	// value disables terminal retention (0), and a malformed value logs and
 	// disables it. Unlike StreamRetention/DLQRetention this does not trim a
@@ -395,24 +404,29 @@ const (
 // returned for worker startup to propagate. The process boundary — printing the
 // error exactly once and choosing the exit code — stays in cmd/main.go.
 //
-// The required variables — the three REDIS_* values, DATABASE_URI, and NODE_ID
-// — must be non-empty or Load returns an error (see requiredEnv); NODE_ID is
-// additionally validated by ParseNodeID. NodeID is the worker's single
-// stable node identity (the Redis consumer name, the relay.node_id
-// container-ownership label, and the stats node key); there is NO hostname or
-// generated fallback. InstanceID is always a fresh random "instance-<hex>" token
-// unique to this process. The optional variables are read with os.Getenv and
+// The broker is selected first: BROKER unset or empty defaults to redis; an
+// explicit redis follows the same path. NATS is recognized but returns an
+// explicit not-implemented error before any broker client is constructed, Kafka
+// is unsupported, and any other value is invalid. The three REDIS_* values are
+// required only for the Redis backend. DATABASE_URI and NODE_ID are required
+// independently of the broker selection: PostgreSQL backs the operator state
+// view, per-node stats snapshots, and the durable schedule outbox, while NODE_ID
+// is the node's stable identity. NODE_ID is additionally validated by
+// ParseNodeID; there is NO hostname or generated fallback. InstanceID is always
+// a fresh random "instance-<hex>" token unique to this process. The optional
+// variables are read with os.Getenv and
 // stay zero/empty when
 // unset: the metrics, git-webhook, and discovery addresses (METRICS_ADDR,
 // GIT_WEBHOOK_ADDR, DISCOVERY_ADDR) stay "" (no HTTP server), as do the
 // NETWORKS list and the routing host override, preserving their opt-in
 // semantics through the caller's non-empty guards. The retention windows are
 // the exception to
-// the "zero when unset" rule: REDIS_STREAM_RETENTION defaults to
-// DefaultStreamRetention (24h), DLQ_RETENTION to DefaultDLQRetention (7
-// days), REDIS_INVOCATION_RETENTION to DefaultInvocationRetention (48h), and
-// STATS_RETENTION to DefaultStatsRetention (7 days) when
-// UNSET, while an explicitly empty value disables the respective retention (0).
+// the "zero when unset" rule: for the Redis backend REDIS_STREAM_RETENTION
+// defaults to DefaultStreamRetention (24h) and REDIS_INVOCATION_RETENTION to
+// DefaultInvocationRetention (48h), while DLQ_RETENTION defaults to
+// DefaultDLQRetention (7 days) and STATS_RETENTION to DefaultStatsRetention (7
+// days) regardless of backend. An explicitly empty value disables the
+// respective retention (0).
 // MAX_CONCURRENT_INVOCATIONS and MAX_CONCURRENT_BUILDS default to 8 and 2, and
 // MAX_BUFFERED_EVENTS to 16 (see ParsePositiveInt); MAX_EVENT_BYTES
 // defaults to 256KiB with a hard ceiling of 1MiB and accepts a human-readable
@@ -438,28 +452,18 @@ const (
 func Load(logger *slog.Logger) (Config, error) {
 	var cfg Config
 
-	uri, err := requiredEnv("REDIS_URI")
+	// Resolve the broker before any backend-specific setting. A non-Redis
+	// selection therefore fails here without reading or validating REDIS_*.
+	selectedBroker, err := LoadBroker()
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.RedisURI = uri
+	cfg.Broker = selectedBroker
 
-	stream, err := requiredEnv("REDIS_STREAM")
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.RedisStream = stream
-
-	group, err := requiredEnv("REDIS_GROUP")
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.RedisGroup = group
-
-	// The state database DSN is required: PostgreSQL backs the operator state
-	// view, the per-node stats snapshots, and the durable schedule outbox. A
-	// missing value is a startup error naming the variable, never a silent
-	// fallback.
+	// The state database DSN is required independently of the broker:
+	// PostgreSQL backs the operator state view, the per-node stats snapshots,
+	// and the durable schedule outbox. A missing value is a startup error naming
+	// the variable, never a silent fallback.
 	databaseURI, err := requiredEnv("DATABASE_URI")
 	if err != nil {
 		return Config{}, err
@@ -489,13 +493,38 @@ func Load(logger *slog.Logger) (Config, error) {
 	}
 	cfg.InstanceID = instanceID
 
+	// Redis settings are read, required, and validated only for the Redis
+	// backend. LoadBroker currently rejects every other selection, so this guard
+	// keeps the backend boundary explicit for future additions rather than
+	// letting them inherit Redis requirements.
+	if cfg.Broker == BrokerRedis {
+		uri, err := requiredEnv("REDIS_URI")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisURI = uri
+
+		stream, err := requiredEnv("REDIS_STREAM")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisStream = stream
+
+		group, err := requiredEnv("REDIS_GROUP")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisGroup = group
+
+		cfg.StreamRetention = retentionEnv(logger, "REDIS_STREAM_RETENTION", DefaultStreamRetention)
+		cfg.InvocationRetention = retentionEnv(logger, "REDIS_INVOCATION_RETENTION", DefaultInvocationRetention)
+	}
+
 	// Retention windows degrade rather than fail startup: a bad value logs and
 	// disables the respective retention. The unset-vs-empty distinction is
 	// deliberate — UNSET applies the documented default, while an explicitly
 	// empty value keeps the historical opt-out (disabled).
-	cfg.StreamRetention = retentionEnv(logger, "REDIS_STREAM_RETENTION", DefaultStreamRetention)
 	cfg.DLQRetention = retentionEnv(logger, "DLQ_RETENTION", DefaultDLQRetention)
-	cfg.InvocationRetention = retentionEnv(logger, "REDIS_INVOCATION_RETENTION", DefaultInvocationRetention)
 	cfg.StatsRetention = retentionEnv(logger, "STATS_RETENTION", DefaultStatsRetention)
 	cfg.MetricsAddr = getEnv("METRICS_ADDR", "")
 	cfg.GitWebhookAddr = getEnv("GIT_WEBHOOK_ADDR", "")

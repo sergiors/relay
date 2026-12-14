@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	brokerredis "relay/internal/broker/redis"
+	broker "relay/internal/broker"
 )
 
 // errRetentionGroupAbsent marks a tick skipped because the Relay consumer group
@@ -27,10 +27,10 @@ var errRetentionGroupAbsent = errors.New("retention: relay consumer group is abs
 var errTrimModeUnsupported = errors.New("redis XTRIM does not support the ACKED trim mode")
 
 // streamTrimmer is the narrow seam the retention loop needs: one ACKED
-// approximate-MINID trim. brokerredis.AckedTrimmer is the production
+// approximate-MINID trim. The Redis backend's AckedTrimmer is the production
 // implementation that verifies the Relay group in the same atomic script; a
 // test stub can implement it with a canned result, so unit tests never need a
-// real Redis.
+// real backend.
 type streamTrimmer interface {
 	TrimAcked(ctx context.Context, stream, cutoffID string) (int64, error)
 }
@@ -71,10 +71,10 @@ func retentionCutoffID(now time.Time) string {
 	return strconv.FormatInt(now.UnixMilli(), 10) + "-0"
 }
 
-// trimStream issues a single approximate MINID trim against the stream in ACKED
-// mode. The production trimmer is brokerredis.AckedTrimmer, which checks the
-// Relay consumer group and trims in one atomic script; a missing group yields
-// brokerredis.ErrRetentionGroupAbsent and no trim. It returns the number of
+// trimStream issues a single approximate MINID trim against the source in ACKED
+// mode. The production trimmer is the Redis backend's AckedTrimmer, which checks
+// the Relay consumer group and trims in one atomic script; a missing group
+// yields broker.ErrRetentionGroupAbsent and no trim. It returns the number of
 // entries removed (approximate under the "~" rule).
 //
 // Boundedness: the operation is bounded by the 30s per-call context the loop
@@ -141,7 +141,7 @@ func retentionTick(
 	cutoffID := retentionCutoffID(now().Add(-retention))
 	n, err := trimStream(ctx, client, stream, cutoffID)
 	if err != nil {
-		if errors.Is(err, brokerredis.ErrRetentionGroupAbsent) {
+		if errors.Is(err, broker.ErrRetentionGroupAbsent) {
 			return errRetentionGroupAbsent
 		}
 		if isUnsupportedTrimMode(err) {

@@ -556,7 +556,7 @@ func TestShutdownRegistryPanickingStepContinues(t *testing.T) {
 // TestRunInvalidRedisDSNReturnsError proves the worker's pre-resource failure is
 // RETURNED, not os.Exit'd: config.Load succeeds once the required env vars are
 // set, the DSN parse fails, and Run returns an error naming it. Run returns
-// before any resource (Redis client, manager, servers) is created, so the test
+// before any resource (broker backend, manager, servers) is created, so the test
 // needs no Docker or Redis.
 func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 	t.Setenv("REDIS_URI", "redis://%zz")
@@ -569,11 +569,41 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Run returned nil for an invalid REDIS_URI; want an error")
 	}
-	if !strings.Contains(err.Error(), "redis config invalid") {
-		t.Fatalf("error = %q, want it to name the invalid redis config", err)
+	if !strings.Contains(err.Error(), "broker config invalid") {
+		t.Fatalf("error = %q, want it to name the invalid broker config", err)
 	}
 	// A failure before the ready-to-consume boundary must carry the startup
 	// phase, which the process boundary reads to report "Worker startup failed".
+	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
+		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
+			phase, ok, RunPhaseStartup)
+	}
+}
+
+// TestRunNATSNotImplementedReturnsError proves a recognized non-Redis broker is
+// rejected before any broker, database, or Docker resource is opened: neither
+// the Redis settings nor DATABASE_URI are required for this failure, and it is
+// reported as a startup error.
+func TestRunNATSNotImplementedReturnsError(t *testing.T) {
+	t.Setenv("BROKER", "nats")
+	t.Setenv("REDIS_URI", "")
+	t.Setenv("REDIS_STREAM", "")
+	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("NODE_ID", "")
+
+	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("Run returned nil for BROKER=nats; want a not-implemented error")
+	}
+	if !strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("error = %q, want a not-implemented error", err)
+	}
+	for _, variable := range []string{"REDIS_URI", "DATABASE_URI"} {
+		if strings.Contains(err.Error(), variable) {
+			t.Fatalf("error = %q, must fail before requiring %s", err, variable)
+		}
+	}
 	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
 		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
 			phase, ok, RunPhaseStartup)
@@ -585,7 +615,7 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 // Run begins is an already-starting shutdown, so Run reports a graceful nil
 // BEFORE loading configuration or acquiring Redis, PostgreSQL, or Docker
 // resources. The environment is seeded with the exact values
-// TestRunInvalidRedisDSNReturnsError proves make this path fail with "redis
+// TestRunInvalidRedisDSNReturnsError proves make this path fail with "broker
 // config invalid", so a nil result can only come from the pre-cancelled
 // short-circuit running first.
 func TestRunPreCancelledContextReturnsGracefulNilBeforeConfig(t *testing.T) {

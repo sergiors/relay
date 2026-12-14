@@ -1,6 +1,7 @@
 // Package worker is the long-running Relay runtime, started via `relay start`.
 // It loads apps, builds their images, reconciles them live, and consumes
-// the Redis stream, blocking until its lifecycle context is cancelled.
+// events from the configured broker (Redis Streams is the only implemented
+// backend), blocking until its lifecycle context is cancelled.
 // Configuration comes entirely from the environment.
 //
 // Startup opens the required PostgreSQL state database first (which takes an
@@ -8,7 +9,7 @@
 // explicit external-dependency preflight (see runExternalPreflight) BEFORE any
 // app is loaded or fingerprinted, and before the runtime socket, services,
 // sweeps, preparation, listener starts, background loops, scheduler, and
-// reconciler. The fixed preflight order is: Redis stream/consumer-group
+// reconciler. The fixed preflight order is: broker source/consumer-group
 // readiness, Docker runtime-manager readiness, control-network provisioning
 // and self-attachment, verification of the configured NETWORKS set, then the
 // runtime manager's own background maintenance loop is started. A failure at
@@ -51,11 +52,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/codes"
 
 	"relay/internal/app"
-	brokerredis "relay/internal/broker/redis"
 	"relay/internal/bytesize"
 	"relay/internal/config"
 	"relay/internal/deployment"
@@ -106,22 +105,22 @@ func effectiveMaxConcurrentBuilds(n int) int {
 	return n
 }
 
-// effectiveMaxBuffered mirrors the stream consumer's MaxBufferedEvents
-// normalization (<1 → brokerredis.DefaultMaxBufferedEvents) so the "Concurrency
-// limits" log reflects the value actually enforced.
+// effectiveMaxBuffered mirrors the consumer's MaxBufferedEvents normalization
+// (<1 → config.DefaultMaxBufferedEvents) so the "Concurrency limits" log reflects
+// the value actually enforced.
 func effectiveMaxBuffered(n int) int {
 	if n < 1 {
-		return brokerredis.DefaultMaxBufferedEvents
+		return config.DefaultMaxBufferedEvents
 	}
 	return n
 }
 
-// effectiveMaxEventBytes mirrors the stream consumer's MaxEventBytes
-// normalization (<1 → brokerredis.DefaultMaxEventBytes) so the "Concurrency limits"
-// log reflects the value actually enforced.
+// effectiveMaxEventBytes mirrors the consumer's MaxEventBytes normalization
+// (<1 → config.DefaultMaxEventBytes) so the "Concurrency limits" log reflects the
+// value actually enforced.
 func effectiveMaxEventBytes(n int) int {
 	if n < 1 {
-		return brokerredis.DefaultMaxEventBytes
+		return config.DefaultMaxEventBytes
 	}
 	return n
 }
@@ -263,7 +262,7 @@ func RunPhaseOf(err error) (RunPhase, bool) {
 // deliberately a plain struct of four named steps, not a generic framework:
 // the ordering is the point, and it must stay visible in one place.
 type preflightDeps struct {
-	// EnsureGroup establishes Redis stream/consumer-group readiness by
+	// EnsureGroup establishes broker source/consumer-group readiness by
 	// delegating to broker/redis EnsureGroup.
 	EnsureGroup func(ctx context.Context) error
 	// OpenManager establishes Docker readiness and returns the runtime manager
@@ -294,7 +293,7 @@ type preflightDeps struct {
 }
 
 // runExternalPreflight runs the worker's external-dependency preflight in the
-// fixed order Redis stream/group readiness -> Docker runtime-manager readiness
+// fixed order broker source/group readiness -> Docker runtime-manager readiness
 // -> control-network provisioning -> configured NETWORKS verification ->
 // manager maintenance start. It runs after the required state database is
 // opened, and BEFORE any app is loaded or fingerprinted and before the runtime
@@ -350,7 +349,7 @@ func runExternalPreflight(
 			return nil, errStartupInterrupted
 		}
 		// The runtime manager owns container execution, which the worker cannot
-		// serve without. Run's deferred cleanup closes the Redis client.
+		// serve without. Run's deferred cleanup closes the broker backend.
 		return nil, fmt.Errorf("runtime: new manager failed: %w", err)
 	}
 	managerSpan.End()
@@ -447,14 +446,13 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 		// Pre-resource failures: nothing owns cleanup yet, so return for the CLI.
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
-	redisOpts, err := config.RedisOptions(cfg.RedisURI)
+	backend, err := openBroker(cfg)
 	if parentCtx.Err() != nil {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("redis config invalid: %w", err)
+		return fmt.Errorf("broker config invalid: %w", err)
 	}
-	client := redis.NewClient(redisOpts)
 
 	// The worker lifecycle owns every bounded startup operation, Dockerfile
 	// builds, and reconciler hook. It is a child of the caller's context, so
@@ -502,11 +500,11 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	// first shutdown instruction. Bound to the lifecycle so a cancellation that
 	// precedes that clear still reports not-ready.
 	workerReady := newReadiness(ctx)
-	// Redis is acquired first and released last.
+	// The broker backend is acquired first and released last.
 	shutdown.register(shutdownStep{
 		name:    shutdownStepRedis,
 		timeout: 5 * time.Second,
-		run:     func(context.Context) error { return client.Close() },
+		run:     func(context.Context) error { return backend.Close() },
 	})
 	// Tracing stops last, after every span producer has stopped.
 	shutdown.register(shutdownStep{
@@ -580,7 +578,7 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	// graceful shutdown.
 	manager, err := runExternalPreflight(startupCtx, logger, preflightDeps{
 		EnsureGroup: func(ctx context.Context) error {
-			return brokerredis.EnsureGroup(ctx, client, cfg.RedisStream, cfg.RedisGroup)
+			return backend.EnsureGroup(ctx)
 		},
 		// Root the manager in the worker lifecycle, not the preflight span, so
 		// builds and the startup ping observe SIGTERM/SIGINT.
@@ -610,8 +608,9 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 		return startupResult(err)
 	}
 	logger.Info("Startup: external dependencies ready",
-		"redis_stream", cfg.RedisStream,
-		"redis_group", cfg.RedisGroup,
+		"broker", cfg.Broker,
+		"stream", backend.Stream(),
+		"group", backend.Group(),
 		"networks", len(cfg.Networks),
 	)
 
@@ -792,7 +791,7 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	wireWorkerRunner(runWorker, cfg, secretProvider, rtSocket)
 
 	// Runner before consumer: the consumer wires it as its ScheduleRunner seam.
-	consumer := newStreamConsumer(client, logger, cfg, metricsInstance, st, runWorker)
+	consumer := newStreamConsumer(backend, logger, cfg, metricsInstance, st, runWorker)
 	// The durable DLQ lives in PostgreSQL, so its depth gauge is sampled from
 	// the state handle on the consumer's existing periodic gauge refresher.
 	consumer.AddGaugeSource(&dlqDepthGauge{st: st, metrics: metricsInstance, log: logger})
@@ -813,11 +812,11 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	}
 
 	startBackgroundLoops(
-		ctx, logger, cfg, client, st, statsFlusher, metricsLoggerDone, shutdown,
+		ctx, logger, cfg, backend, st, statsFlusher, metricsLoggerDone, shutdown,
 	)
 
 	sched := newWorkerScheduler(
-		ctx, startupCtx, logger, cfg, client, st, metricsInstance,
+		ctx, startupCtx, logger, cfg, backend, st, metricsInstance,
 		consumer, apps, shutdown,
 	)
 	// Emitted after the scheduler's own startup lines to preserve log order.
@@ -926,8 +925,8 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	)
 
 	logger.Info("Consuming stream",
-		"stream", cfg.RedisStream,
-		"group", cfg.RedisGroup,
+		"stream", backend.Stream(),
+		"group", backend.Group(),
 		"consumer", cfg.NodeID,
 	)
 	var consumeErr error

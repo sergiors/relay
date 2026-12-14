@@ -8,14 +8,44 @@ invalid startup settings cause `relay start` to fail. See
 
 | Variable       | Purpose                                                                                                                              |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
-| `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
-| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
-| `DATABASE_URI` | PostgreSQL state database. Required at worker startup.                                                                               |
+| `DATABASE_URI` | PostgreSQL state database. Required at worker startup regardless of `BROKER`.                                                        |
 | `NODE_ID`      | Stable node identity, unique among concurrent workers and reused across restarts. Up to 128 ASCII letters, digits, `.`, `_`, or `-`. |
 
 The Redis consumer name uses `NODE_ID`; there is no generated or hostname
 fallback. See [Operations](operations.md#node-identity-loss).
+
+## Broker
+
+Relay currently implements only the Redis Streams event broker. `BROKER` selects
+the backend and defaults to `redis` when unset or empty; an explicit
+`BROKER=redis` follows the same path. `BROKER=nats` is recognized but fails
+startup with an explicit not-implemented error before any broker client is
+constructed, so the worker never becomes ready for it. `BROKER=kafka` is
+unsupported, and any other value is invalid. There is no fallback backend.
+
+| Variable | Default | Purpose and accepted values |
+| -------- | ------- | --------------------------- |
+| `BROKER` | `redis` | Event broker. `redis` is implemented; `nats` is recognized but not implemented; `kafka` is unsupported; other values are invalid. Case-insensitive. |
+
+With `BROKER=redis` (the default), these settings are required:
+
+| Variable       | Purpose                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
+| `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
+| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
+
+Redis connection and retention settings (`REDIS_URI`, `REDIS_STREAM`,
+`REDIS_GROUP`, `REDIS_STREAM_RETENTION`, and `REDIS_INVOCATION_RETENTION`) are
+read, required, and validated only for the Redis backend. `DATABASE_URI` and
+`NODE_ID` are required independently of `BROKER`.
+
+All Relay nodes in one deployment must use the same broker and compatible
+broker namespace settings. With Redis, nodes must share the same stream and
+consumer group. Relay does not validate broker configuration across nodes at
+runtime; inconsistent settings can split event processing. Changing brokers or
+namespaces does not migrate pending deliveries or persisted broker state, and
+Relay provides no cross-broker failover.
 
 ## Optional
 
