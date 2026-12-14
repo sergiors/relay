@@ -11,6 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	backoff "relay/internal/backoff"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
 	"relay/internal/processing"
@@ -163,7 +164,7 @@ type Consumer struct {
 	log             *slog.Logger
 	metrics         *metrics.Registry
 	metricsInterval time.Duration
-	backoff         *backoff
+	backoff         *backoff.Backoff
 	invStateStore   invocationStateStore
 	processor       *processing.Processor
 	healthy         atomic.Bool
@@ -184,7 +185,7 @@ type Consumer struct {
 	// recoveryStreak. Concurrent NOGROUP observers coalesce on one attempt via
 	// groupGen.
 	recoveryMu      sync.Mutex
-	recoveryBackoff *backoff
+	recoveryBackoff *backoff.Backoff
 	recoveryStreak  int
 	// buffer is the bounded local-event semaphore: it caps the number of
 	// messages read from Redis and held locally before completion, so the
@@ -281,8 +282,8 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 		log:             cfg.Log,
 		metrics:         cfg.Metrics,
 		metricsInterval: cfg.MetricsInterval,
-		backoff:         newBackoff(cfg.backoffTable, cfg.backoffJitter),
-		recoveryBackoff: newBackoff(cfg.backoffTable, cfg.backoffJitter),
+		backoff:         backoff.New(cfg.backoffTable, cfg.backoffJitter),
+		recoveryBackoff: backoff.New(cfg.backoffTable, cfg.backoffJitter),
 		capacity:        capacity,
 		buffer: newBufferSemaphore(capacity, func(occupancy int) {
 			cfg.Metrics.SetGauge(metrics.MetricBufferedEvents, float64(occupancy))
@@ -368,7 +369,7 @@ func (c *Consumer) noteOutcome(err error, delay time.Duration) {
 	if !c.healthy.Swap(true) {
 		c.log.Info("Redis connection recovered")
 	}
-	c.backoff.reset()
+	c.backoff.Reset()
 }
 
 // noteConsumeSuccess records one successful normal XREADGROUP (a read or its
@@ -387,7 +388,7 @@ func (c *Consumer) noteConsumeSuccess(gen, epoch uint64) {
 	if !c.healthy.Swap(true) {
 		c.log.Info("Redis connection recovered")
 	}
-	c.backoff.reset()
+	c.backoff.Reset()
 
 	if !c.recovering.Load() {
 		return
@@ -404,7 +405,7 @@ func (c *Consumer) noteConsumeSuccess(gen, epoch uint64) {
 	}
 	c.recovering.Store(false)
 	c.recoveryStreak = 0
-	c.recoveryBackoff.reset()
+	c.recoveryBackoff.Reset()
 	c.log.Info("Redis: consumer group recovery confirmed; consumption resumed",
 		"stream", c.stream,
 		"group", c.group)
@@ -669,7 +670,7 @@ Drain:
 				continue
 			}
 			recordRedisReadError(c.metrics, metrics.RedisOpReadGroup, tokenErr)
-			delay := c.backoff.next()
+			delay := c.backoff.Next()
 			c.noteOutcome(tokenErr, delay)
 			if !waitContext(ctx, delay) {
 				break
@@ -706,7 +707,7 @@ Drain:
 			// process; go-redis re-establishes connections. Back off with jitter so
 			// replicas do not retry in lockstep, and wait context-aware so shutdown
 			// interrupts a pending retry promptly.
-			delay := c.backoff.next()
+			delay := c.backoff.Next()
 			c.noteOutcome(err, delay)
 			if !waitContext(ctx, delay) {
 				break

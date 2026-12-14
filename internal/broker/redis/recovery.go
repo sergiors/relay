@@ -73,7 +73,7 @@ func (c *Consumer) recoverConsumerGroup(
 			[]metrics.Label{
 				{Name: "result", Value: metrics.GroupRecoveryFailed},
 			})
-		return c.recoveryBackoff.next(), err
+		return c.recoveryBackoff.Next(), err
 	}
 
 	c.groupGen.Add(1)
@@ -95,7 +95,7 @@ func (c *Consumer) recoverConsumerGroup(
 	// further recoveries with the bounded backoff so an external actor deleting
 	// the group cannot drive a hot loop of recovery commands.
 	if c.recoveryStreak > 1 {
-		return c.recoveryBackoff.next(), nil
+		return c.recoveryBackoff.Next(), nil
 	}
 	return 0, nil
 }

@@ -103,7 +103,6 @@ make ci-local-e2e
 make ci-local
 make ci-local-full
 make ci-local-nats
-make ci-local-nats-test
 make ci-local-nats-down
 make ci-local-nats-clean
 ```
@@ -119,74 +118,57 @@ services, including NATS when started, while preserving volumes. `make
 ci-local-clean` removes only this Compose project's containers and named volumes,
 including `nats-data` and its private Docker image/build cache; it does not prune
 or affect the host Docker daemon.
-NATS is available separately through `make ci-local-nats`, which starts the
-optional JetStream-enabled service and waits for readiness. Its data persists in
-the worktree-specific Compose volume; existing test targets do not start it. The
-service is not published to the host.
-`make ci-local-nats-down` stops only NATS while preserving its data;
-`make ci-local-nats-clean` removes only the NATS container and its `nats-data`
-volume, preserving PostgreSQL, Redis, and CI caches. The project name defaults to
+The project name defaults to
 `relay-ci-<directory>-<path-hash>` and can be overridden with
 `CI_LOCAL_PROJECT`. All local CI services and runners use this project, so NATS
-and the runner share a network without sharing state across worktrees. The local
-CI runner has `TEST_NATS_URI=nats://nats:4222` configured for tests that opt into
-NATS.
+and the runner share a network without sharing state across worktrees.
 
-The NATS capability suite is opt-in and separate from the regular integration
-targets. Run it in the worktree-scoped CI runner:
+## Optional NATS service
 
-```sh
-make ci-local-nats-test
-```
-
-That target starts only NATS, then runs `make test-integration-nats` through the
-CI runner's `nats` mode with `--no-deps`. The mode runs only the NATS suite as
-the `ci` user; it does not start Docker-in-Docker, PostgreSQL, or Redis, and it
-does not run a separate `go vet`. It uses the Compose service's
-`TEST_NATS_URI=nats://nats:4222`. The suite uses the `integration` and `nats` build
-tags, so `make test-integration` never requires NATS. Each run creates uniquely
-named streams, consumers, and KV buckets and deletes them on completion.
-
-The spike uses `github.com/nats-io/nats.go v1.53.1` as an experimental,
-test-only dependency; no production package imports it. That stable release
-supports the pinned NATS 2.11 server and the JetStream API used by the suite,
-while avoiding the unrelated dependency upgrades required by the latest release.
-
-To run the host targets directly, provide an explicit reachable endpoint:
+Relay has no production NATS backend; NATS exists only as an optional
+Compose-managed service for manual exploration, and no default test target
+starts it.
 
 ```sh
-TEST_NATS_URI=nats://host:4222 make test-integration-nats
-TEST_NATS_URI=nats://host:4222 make test-integration-nats-race
-TEST_NATS_URI=nats://host:4222 make test-integration-nats-restart
+make ci-local-nats        # start the JetStream-enabled service and wait for readiness
+make ci-local-nats-down   # stop it, preserving its data volume
+make ci-local-nats-clean  # remove the container and its nats-data volume
 ```
 
-All three host Make targets fail when `TEST_NATS_URI` is unset; they do not
-supply an implicit endpoint.
-The race target uses `-race -count=1` with a bounded timeout and is intentionally
-not part of the standard integration or full CI targets because NATS is opt-in.
-Use the existing `make ci-local-nats-down` and `make ci-local-nats-clean` targets
-to stop or remove the Compose-local service.
+`ci-local-nats-down` preserves PostgreSQL, Redis, and CI caches;
+`ci-local-nats-clean` removes only the NATS container and its `nats-data`
+volume. `make ci-local-down` and `make ci-local-clean` include the NATS
+service alongside the other local CI containers and volumes. The service is
+not published to a host port.
 
-`test-integration-nats-restart` runs only the restart persistence experiment.
-It also requires Docker and starts a uniquely named NATS container and volume
-from the pinned `nats:2.11.8-alpine` image. The experiment stages a file-backed
-stream, durable consumer, acked and unacked messages, KV value/revision, and a
-message-id dedup record, then stops and starts the same container without
-removing the volume and verifies all of that state. Cleanup removes only that
-unique container and volume. `TEST_NATS_URI` must still be set explicitly; the
-shared server is not restarted under the other tests.
+The repository keeps `github.com/nats-io/nats.go` pinned in `go.mod` for future
+backend work, but no package currently imports it. `go mod tidy` may remove the
+pin until an implementation imports it.
 
-The scenarios also include a test-only KV CAS settlement model (with an
-explicit evidence TOCTOU demonstration), a consumer aggregate/ack-floor evidence
-matrix, delete/recreate stale-handle experiments for consumers, streams, and KV
-buckets, and the restart persistence experiment. They test default-bucket
-no-TTL and tombstone behavior, dedup persistence across disconnect/reconnect and
-expiry within a short window, and bounded stream retention policies. The CAS
-model is illustrative, not production-quality: root claim CAS does not fence
-per-invocation writes. The suite does not cover process/network fault injection,
-clustered stream or KV behavior, destructive KV purge semantics, per-key TTL or
-limit markers, or object stores; it remains a capability check, not full
-invocation-lifecycle conformance.
+Observations from earlier native JetStream exploration, retained as caveats
+for any future NATS work:
+
+- A late ACK is not a delivery-attempt fence: it can suppress a redelivery
+  that another attempt still expects, so at-least-once redelivery is not
+  guaranteed by ACK timing alone.
+- Delete/recreate identities (consumers, streams, KV buckets) can permit
+  stale ACK or CAS operations against a reused name.
+- A root-level CAS claim does not fence writes under separate invocation
+  keys, and separate KV operations are not multi-key transactions.
+- The default KV bucket has no TTL. Conditional revision deletes reject stale
+  revisions, but delete markers remain in history and revisions continue.
+- Message deduplication survives disconnect/reconnect; its expiry follows the
+  stream's configured duplicate window. `MaxAge` must not be shorter than that
+  window.
+- With `DiscardOld`, stream limits evict older messages; `DiscardNew` rejects
+  new publishes. Limit violations return 503/10077.
+- Interest retention can drop work when its last consumer is deleted.
+  WorkQueue retention keeps unacked work after consumer deletion and rejects
+  overlapping durable consumers (400/10100).
+- Full settlement and invocation-state safety and liveness, clustered stream
+  and KV behavior, and comprehensive fault injection remain unverified. The
+  illustrative model also did not prove PostgreSQL DLQ persistence.
+
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.
 

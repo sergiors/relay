@@ -61,7 +61,7 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 		// health state (transition-log + mark unhealthy) and does not run a
 		// second backoff mechanism.
 		recordRedisReadError(c.metrics, metrics.RedisOpPending, err)
-		c.noteOutcome(err, c.backoff.peek())
+		c.noteOutcome(err, c.backoff.Peek())
 		return
 	}
 	c.noteOutcome(nil, 0)
@@ -93,7 +93,7 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 				return
 			}
 			recordRedisReadError(c.metrics, metrics.RedisOpAutoclaim, tokenErr)
-			c.noteOutcome(tokenErr, c.backoff.peek())
+			c.noteOutcome(tokenErr, c.backoff.Peek())
 			return
 		}
 		msgs, next, deletedIDs, err := c.client.XAutoClaimWithDeleted(ctx, &redis.XAutoClaimArgs{
@@ -112,7 +112,7 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 				return
 			}
 			recordRedisReadError(c.metrics, metrics.RedisOpAutoclaim, err)
-			c.noteOutcome(err, c.backoff.peek())
+			c.noteOutcome(err, c.backoff.Peek())
 			return
 		}
 		// Bind the generation captured before XAUTOCLAIM to the claimed batch: a
