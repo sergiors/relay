@@ -157,19 +157,36 @@ To run the host targets directly, provide an explicit reachable endpoint:
 ```sh
 TEST_NATS_URI=nats://host:4222 make test-integration-nats
 TEST_NATS_URI=nats://host:4222 make test-integration-nats-race
+TEST_NATS_URI=nats://host:4222 make test-integration-nats-restart
 ```
 
-Both host Make targets fail when `TEST_NATS_URI` is unset; they do not supply an
-implicit endpoint.
+All three host Make targets fail when `TEST_NATS_URI` is unset; they do not
+supply an implicit endpoint.
 The race target uses `-race -count=1` with a bounded timeout and is intentionally
 not part of the standard integration or full CI targets because NATS is opt-in.
 Use the existing `make ci-local-nats-down` and `make ci-local-nats-clean` targets
 to stop or remove the Compose-local service.
 
-The scenarios cover durable pull with explicit ack and metadata, AckWait
-redelivery with a late ack, KV revision/CAS conflicts, and publication dedup by
-message id; they are a capability check, not full invocation-lifecycle
-conformance.
+`test-integration-nats-restart` runs only the restart persistence experiment.
+It also requires Docker and starts a uniquely named NATS container and volume
+from the pinned `nats:2.11.8-alpine` image. The experiment stages a file-backed
+stream, durable consumer, acked and unacked messages, KV value/revision, and a
+message-id dedup record, then stops and starts the same container without
+removing the volume and verifies all of that state. Cleanup removes only that
+unique container and volume. `TEST_NATS_URI` must still be set explicitly; the
+shared server is not restarted under the other tests.
+
+The scenarios also include a test-only KV CAS settlement model (with an
+explicit evidence TOCTOU demonstration), a consumer aggregate/ack-floor evidence
+matrix, delete/recreate stale-handle experiments for consumers, streams, and KV
+buckets, and the restart persistence experiment. They test default-bucket
+no-TTL and tombstone behavior, dedup persistence across disconnect/reconnect and
+expiry within a short window, and bounded stream retention policies. The CAS
+model is illustrative, not production-quality: root claim CAS does not fence
+per-invocation writes. The suite does not cover process/network fault injection,
+clustered stream or KV behavior, destructive KV purge semantics, per-key TTL or
+limit markers, or object stores; it remains a capability check, not full
+invocation-lifecycle conformance.
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.
 

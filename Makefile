@@ -1,5 +1,5 @@
 .PHONY: test test-unit test-integration test-integration-nats \
-	test-integration-nats-race test-integration-race test-e2e \
+	test-integration-nats-race test-integration-nats-restart test-integration-race test-e2e \
 	test-e2e-race test-e2e-incontainer test-all test-race fmt vet up down ci-local \
 	ci-local-unit ci-local-integration ci-local-e2e ci-local-python \
 	ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
@@ -54,6 +54,24 @@ test-integration-nats-race:
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 10m -count=1 \
 		-tags=integration,nats ./tests/integration/nats
+
+# Opt-in real container restart persistence experiment. It uses Docker to
+# create a unique file-backed NATS container and volume from the pinned Compose
+# image, stops and starts that same container without removing the volume, and
+# cleans up only those resources. TEST_NATS_URI remains mandatory.
+test-integration-nats-restart:
+	@if [ -z "$${TEST_NATS_URI:-}" ]; then \
+		echo "TEST_NATS_URI must be set explicitly; use:" >&2; \
+		echo "  TEST_NATS_URI=nats://host:4222 make test-integration-nats-restart" >&2; \
+		exit 1; \
+	fi
+	@docker info >/dev/null 2>&1 || { \
+		echo "Docker must be reachable for the NATS restart experiment" >&2; \
+		exit 1; \
+	}
+	TEST_NATS_RESTART=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 \
+		-tags=integration,nats ./tests/integration/nats \
+		-run '^TestServerRestartPersistsFileBackedJetStreamState$$'
 
 test-e2e:
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -tags=e2e ./tests/e2e/...
