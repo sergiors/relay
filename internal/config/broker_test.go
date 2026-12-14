@@ -7,8 +7,8 @@ import (
 
 // TestLoadBroker pins the closed BROKER selector: unset/empty defaults to redis,
 // the value is matched case-insensitively with surrounding whitespace ignored,
-// nats is recognized but not implemented, kafka is unsupported, and an unknown
-// value is invalid. There is no fallback alias.
+// nats is recognized but not implemented, and any other value is invalid. There
+// is no fallback alias.
 func TestLoadBroker(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -22,7 +22,7 @@ func TestLoadBroker(t *testing.T) {
 		{"mixed case redis", " Redis ", BrokerRedis, ""},
 		{"nats not implemented", "nats", "", "not implemented"},
 		{"mixed case nats", "NATS", "", "not implemented"},
-		{"kafka unsupported", "kafka", "", "unsupported"},
+		{"kafka invalid", "kafka", "", "invalid BROKER"},
 		{"unknown invalid", "amqp", "", "invalid BROKER"},
 	}
 	for _, tt := range tests {
@@ -102,36 +102,25 @@ func TestLoadNATSNotImplementedBeforeRedis(t *testing.T) {
 	}
 }
 
-// TestLoadKafkaUnsupported proves KAFKA is recognized as an unsupported broker
-// rather than reported as an unknown value, and fails before backend settings
-// are read.
-func TestLoadKafkaUnsupported(t *testing.T) {
-	t.Setenv("BROKER", "kafka")
-	t.Setenv("REDIS_URI", "")
-
-	_, err := Load(discardLogger())
-	if err == nil {
-		t.Fatal("Load() with BROKER=kafka = nil error, want unsupported error")
-	}
-	if !strings.Contains(err.Error(), "unsupported") {
-		t.Fatalf("Load() error = %q, want unsupported", err)
-	}
-	if strings.Contains(err.Error(), "REDIS_URI") {
-		t.Fatalf("Load() error = %q, must not require REDIS_URI for BROKER=kafka", err)
-	}
-}
-
-// TestLoadUnknownBrokerInvalid proves an unrecognized selector is rejected as
-// invalid.
+// TestLoadUnknownBrokerInvalid proves an unrecognized selector, including kafka,
+// is rejected as invalid before backend settings are read.
 func TestLoadUnknownBrokerInvalid(t *testing.T) {
-	t.Setenv("BROKER", "rabbitmq")
+	for _, value := range []string{"rabbitmq", "kafka"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("BROKER", value)
+			t.Setenv("REDIS_URI", "")
 
-	_, err := Load(discardLogger())
-	if err == nil {
-		t.Fatal("Load() with an unknown BROKER = nil error, want invalid error")
-	}
-	if !strings.Contains(err.Error(), "invalid BROKER") {
-		t.Fatalf("Load() error = %q, want invalid BROKER", err)
+			_, err := Load(discardLogger())
+			if err == nil {
+				t.Fatalf("Load() with BROKER=%s = nil error, want invalid error", value)
+			}
+			if !strings.Contains(err.Error(), "invalid BROKER") {
+				t.Fatalf("Load() error = %q, want invalid BROKER", err)
+			}
+			if strings.Contains(err.Error(), "REDIS_URI") {
+				t.Fatalf("Load() error = %q, must not require REDIS_URI for BROKER=%s", err, value)
+			}
+		})
 	}
 }
 

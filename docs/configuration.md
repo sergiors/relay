@@ -20,12 +20,12 @@ Relay currently implements only the Redis Streams event broker. `BROKER` selects
 the backend and defaults to `redis` when unset or empty; an explicit
 `BROKER=redis` follows the same path. `BROKER=nats` is recognized but fails
 startup with an explicit not-implemented error before any broker client is
-constructed, so the worker never becomes ready for it. `BROKER=kafka` is
-unsupported, and any other value is invalid. There is no fallback backend.
+constructed, so the worker never becomes ready for it. Any other value is
+invalid. There is no fallback backend.
 
 | Variable | Default | Purpose and accepted values |
 | -------- | ------- | --------------------------- |
-| `BROKER` | `redis` | Event broker. `redis` is implemented; `nats` is recognized but not implemented; `kafka` is unsupported; other values are invalid. Case-insensitive. |
+| `BROKER` | `redis` | Event broker. `redis` is implemented; `nats` is recognized but not implemented; other values are invalid. Case-insensitive. |
 
 With `BROKER=redis` (the default), these settings are required:
 

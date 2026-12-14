@@ -677,11 +677,16 @@ export async function slow(event, context) {
 	var bCalls atomic.Int64
 	bCtx, bCancel := context.WithCancel(context.Background())
 	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
-		Client:          env.client,
-		Stream:          streamName,
-		Group:           groupName,
-		Consumer:        consumerName + "-b",
-		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Client:   env.client,
+		Stream:   streamName,
+		Group:    groupName,
+		Consumer: consumerName + "-b",
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// Match consumer A above: a short XREADGROUP BLOCK keeps the stop well
+		// inside its 5s wait. The production default is 5s and
+		// go-redis's blocking read is not interrupted by ctx cancellation, so
+		// the default block would race the stop deadline under CI load.
+		Block:           250 * time.Millisecond,
 		MinPendingIdle:  300 * time.Millisecond,
 		ReclaimInterval: 100 * time.Millisecond,
 	})

@@ -55,8 +55,8 @@ read persistent state.
   live under private temp storage, not `/apps` or state storage.
 - `BROKER` is a closed selector: unset or empty defaults to `redis`; explicit
   `redis` is the same path; `nats` is recognized but fails startup as not
-  implemented before any broker client is constructed; `kafka` is unsupported;
-  any other value is invalid. Redis connection and retention settings are read,
+  implemented before any broker client is constructed; any other value is
+  invalid. Redis connection and retention settings are read,
   required, and validated only for the Redis backend, while `DATABASE_URI` and
   `NODE_ID` are required regardless of selection. The worker owns the backend
   lifecycle through `broker.Backend` and must not import go-redis. There is no

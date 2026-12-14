@@ -2,13 +2,12 @@ package redis
 
 import (
 	"context"
-	"errors"
 	"log/slog"
-	"strings"
 
 	"github.com/redis/go-redis/v9"
 
 	broker "relay/internal/broker"
+	"relay/internal/broker/redis/redisopts"
 	"relay/internal/observability/metrics"
 )
 
@@ -38,15 +37,7 @@ func Open(address, stream, group string) (*Backend, error) {
 
 // options builds go-redis options from a plain address or Redis DSN.
 func options(address string) (*redis.Options, error) {
-	if strings.HasPrefix(address, "redis://") || strings.HasPrefix(address, "rediss://") {
-		opts, err := redis.ParseURL(address)
-		if err != nil {
-			// Do not wrap the parse error because it may contain credentials.
-			return nil, errors.New("redis: invalid REDIS_URI DSN (credentials not shown)")
-		}
-		return opts, nil
-	}
-	return &redis.Options{Addr: address}, nil
+	return redisopts.Parse(address, "REDIS_URI")
 }
 
 func (b *Backend) Close() error { return b.client.Close() }

@@ -35,9 +35,9 @@ type Config struct {
 	// Broker selects the event transport (BROKER). Unset or empty defaults to
 	// BrokerRedis. Relay currently implements only the Redis Streams backend, so
 	// BROKER=nats is recognized but fails startup as not implemented (before any
-	// broker client is constructed) and BROKER=kafka is unsupported; any other
-	// value is invalid. The Redis settings below are read, required, and
-	// validated only when Broker is BrokerRedis.
+	// broker client is constructed); any other value is invalid. The Redis
+	// settings below are read, required, and validated only when Broker is
+	// BrokerRedis.
 	Broker string
 	// RedisURI, RedisStream, and RedisGroup configure the Redis backend and are
 	// required only when Broker is BrokerRedis.
@@ -406,8 +406,8 @@ const (
 //
 // The broker is selected first: BROKER unset or empty defaults to redis; an
 // explicit redis follows the same path. NATS is recognized but returns an
-// explicit not-implemented error before any broker client is constructed, Kafka
-// is unsupported, and any other value is invalid. The three REDIS_* values are
+// explicit not-implemented error before any broker client is constructed, and
+// any other value is invalid. The three REDIS_* values are
 // required only for the Redis backend. DATABASE_URI and NODE_ID are required
 // independently of the broker selection: PostgreSQL backs the operator state
 // view, per-node stats snapshots, and the durable schedule outbox, while NODE_ID
