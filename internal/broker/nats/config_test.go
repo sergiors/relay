@@ -1,11 +1,9 @@
 package nats
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
-	"relay/internal/delivery"
 	"relay/internal/testutil"
 )
 
@@ -111,18 +109,6 @@ func TestNativeTrimmerIsNoop(t *testing.T) {
 	}
 	if trimmed != 0 {
 		t.Fatalf("TrimAcked = %d, want 0", trimmed)
-	}
-}
-
-func TestUnsupportedInspectorFailsClosed(t *testing.T) {
-	disposition, err := unsupportedInspector{}.Inspect(
-		t.Context(), "stream", "group", "1",
-	)
-	if !errors.Is(err, ErrSettlementInspectionUnsupported) {
-		t.Fatalf("Inspect error = %v, want ErrSettlementInspectionUnsupported", err)
-	}
-	if disposition != delivery.Unknown {
-		t.Fatalf("Inspect disposition = %v, want Unknown", disposition)
 	}
 }
 

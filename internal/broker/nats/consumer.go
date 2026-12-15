@@ -26,11 +26,20 @@ type ConsumerConfig struct {
 	MaxBuffered int
 }
 
+// ackHandle is the private part of an acquired message that settlement may use.
+// It is deliberately narrower than jetstream.Msg: the handle can verify its own
+// identity and confirm an acknowledgment, and it never leaves this package.
+type ackHandle interface {
+	Metadata() (*jetstream.MsgMetadata, error)
+	DoubleAck(ctx context.Context) error
+}
+
 // TransportMessage is one message acquired from the configured subject. It
-// exposes only transport facts: there is no acknowledgment handle, because this
-// core has no dispatch or settlement lifecycle with which to fence one. An
-// acquired message therefore stays pending on the server and is redelivered
-// after the consumer's ack window.
+// exposes only transport facts. The JetStream handle stays private: settlement
+// is the only operation allowed to use it, and a message reconstructed from its
+// identity alone cannot be acknowledged. An acquired message that is never
+// settled stays pending on the server and is redelivered after the consumer's
+// ack window.
 type TransportMessage struct {
 	// Identity scopes the sequence to the configured stream and durable consumer.
 	// It is not safe across stream/consumer recreation and is not a generation fence.
@@ -45,6 +54,8 @@ type TransportMessage struct {
 	Payload []byte
 	// Headers is a copy of every message header, including trace context.
 	Headers map[string][]string
+
+	ack ackHandle
 }
 
 // MessageIdentity is a transport-scoped message identity, not a recreation-safe
@@ -268,6 +279,7 @@ func transportMessage(msg jetstream.Msg) (TransportMessage, error) {
 		DeliveryAttempt: meta.NumDelivered,
 		Payload:         append([]byte(nil), msg.Data()...),
 		Headers:         copyHeaders(msg.Headers()),
+		ack:             msg,
 	}, nil
 }
 

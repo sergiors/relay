@@ -47,9 +47,86 @@ type stateRecord struct {
 	Invocations map[string]stateInvocation   `json:"invocations,omitempty"`
 	Traces      map[string]string            `json:"traces,omitempty"`
 	// SettlementAuthorized is the durable, monotonic authorization to settle
-	// this delivery. It is never broker settlement proof: the source ACK is a
-	// separate operation, so the settlement inspector remains unsupported.
+	// this delivery. It permits, but never proves, the source ACK.
 	SettlementAuthorized bool `json:"settlement_authorized,omitempty"`
+	// AckIntent records the exact delivery attempt Relay is about to
+	// acknowledge. It is written before the ACK is sent, so a lost
+	// acknowledgment reply can later be resolved against the consumer's
+	// acknowledgment floor instead of being inferred.
+	AckIntent *stateAckIntent `json:"ack_intent,omitempty"`
+	// AckEvidence records confirmed broker settlement. It is written only after
+	// JetStream confirms the ACK or its acknowledgment floor proves it.
+	AckEvidence *stateAckEvidence `json:"ack_evidence,omitempty"`
+}
+
+// stateAckIntent binds an acknowledgment attempt to the exact transport
+// identity observed on the acquired handle. ConsumerSequence is the earliest
+// attempt observed for the delivery: it is lowered, never raised, before an
+// older handle acknowledges. The floor proof is therefore tied to a real
+// attempted delivery, while any confirmed attempt at or above it can establish
+// evidence without depending on a later attempt that may never be sent.
+type stateAckIntent struct {
+	Stream           string `json:"stream"`
+	Consumer         string `json:"consumer"`
+	StreamSequence   uint64 `json:"stream_sequence"`
+	ConsumerSequence uint64 `json:"consumer_sequence"`
+}
+
+// stateAckEvidence is the durable proof that one delivery is settled. proof
+// records how it was established, never an inferred outcome. ConsumerSequence
+// never precedes the intent's recorded attempt, so durable evidence cannot
+// contradict the intent it belongs to.
+type stateAckEvidence struct {
+	Stream           string          `json:"stream"`
+	Consumer         string          `json:"consumer"`
+	StreamSequence   uint64          `json:"stream_sequence"`
+	ConsumerSequence uint64          `json:"consumer_sequence"`
+	Proof            SettlementProof `json:"proof"`
+	AckedAtMillis    int64           `json:"acked_at_ms"`
+}
+
+// matchesDelivery reports whether the intent describes identity. The consumer
+// sequence is deliberately not compared: a stale handle and a later
+// redelivery target the same logical delivery.
+func (intent stateAckIntent) matchesDelivery(identity MessageIdentity) bool {
+	return intent.Stream == identity.Stream &&
+		intent.Consumer == identity.Consumer &&
+		intent.StreamSequence == identity.Sequence
+}
+
+// validateScope rejects an intent or evidence document that cannot identify a
+// delivery attempt.
+func (intent stateAckIntent) validateScope() error {
+	if intent.Stream == "" || intent.Consumer == "" {
+		return fmt.Errorf("nats: acknowledgment intent has an incomplete stream or consumer")
+	}
+	if intent.StreamSequence == 0 || intent.ConsumerSequence == 0 {
+		return fmt.Errorf("nats: acknowledgment intent has a zero sequence")
+	}
+	return nil
+}
+
+func (evidence stateAckEvidence) validateScope() error {
+	if evidence.Stream == "" || evidence.Consumer == "" {
+		return fmt.Errorf("nats: acknowledgment evidence has an incomplete stream or consumer")
+	}
+	if evidence.StreamSequence == 0 || evidence.ConsumerSequence == 0 {
+		return fmt.Errorf("nats: acknowledgment evidence has a zero sequence")
+	}
+	if !evidence.Proof.validForEvidence() {
+		return fmt.Errorf("nats: acknowledgment evidence has unknown proof %q", evidence.Proof)
+	}
+	if evidence.AckedAtMillis < 0 {
+		return fmt.Errorf("nats: acknowledgment evidence has a negative time")
+	}
+	return nil
+}
+
+// matchesDelivery reports whether the evidence belongs to identity.
+func (evidence stateAckEvidence) matchesDelivery(identity MessageIdentity) bool {
+	return evidence.Stream == identity.Stream &&
+		evidence.Consumer == identity.Consumer &&
+		evidence.StreamSequence == identity.Sequence
 }
 
 type stateInvocation struct {
@@ -194,6 +271,36 @@ func (record stateRecord) validate() error {
 					"nats: settlement-authorized invocation state %q still has an active marker",
 					name)
 			}
+		}
+	}
+	if record.AckIntent != nil {
+		if !record.SettlementAuthorized {
+			return fmt.Errorf(
+				"nats: invocation state has an acknowledgment intent without settlement authorization")
+		}
+		if err := record.AckIntent.validateScope(); err != nil {
+			return err
+		}
+	}
+	if record.AckEvidence != nil {
+		if err := record.AckEvidence.validateScope(); err != nil {
+			return err
+		}
+		if record.AckIntent == nil {
+			return fmt.Errorf(
+				"nats: invocation state has acknowledgment evidence without an intent")
+		}
+		if !record.AckEvidence.matchesDelivery(MessageIdentity{
+			Stream:   record.AckIntent.Stream,
+			Consumer: record.AckIntent.Consumer,
+			Sequence: record.AckIntent.StreamSequence,
+		}) {
+			return fmt.Errorf(
+				"nats: invocation state acknowledgment evidence does not belong to its intent")
+		}
+		if record.AckEvidence.ConsumerSequence < record.AckIntent.ConsumerSequence {
+			return fmt.Errorf(
+				"nats: invocation state acknowledgment evidence precedes its intent")
 		}
 	}
 	return nil

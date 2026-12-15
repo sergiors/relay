@@ -37,10 +37,12 @@ read persistent state.
   the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
   invocation-state store with its Lua transitions, consumer readiness/metrics,
   and cluster-wide schedule publication. `broker/nats` is an opt-in,
-  non-operational transport core (stream/durable bootstrap, dispatch,
-  readiness, event/schedule publication, bounded message acquisition, and a
-  KV-backed `invocation.State`) that is never constructed by the worker and
-  does not implement DLQ routing or settlement inspection.
+  non-operational transport core (stream/durable bootstrap, readiness,
+  event/schedule publication, bounded message acquisition, a KV-backed
+  `invocation.State`, server-confirmed component acknowledgment with durable
+  intent/evidence, and evidence-based settlement inspection) that is never
+  constructed by the worker and does not dispatch handlers or route dead
+  letters automatically.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service

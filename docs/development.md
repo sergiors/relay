@@ -152,21 +152,34 @@ TEST_NATS_URI=nats://localhost:4222 make test-integration-nats-race
 The suite lives under `tests/integration/nats` behind the `integration` and
 `nats` build tags and exercises `internal/broker/nats` directly: binding to
 externally provisioned work-queue streams and durable consumers, bounded
-acquisition without settlement,
-identity-preserving redelivery, confirmed event and schedule publication,
+acquisition that never settles workload by itself, identity-preserving
+redelivery, confirmed event and schedule publication,
 schedule message-id deduplication, durable invocation-state claims and schedule
-admission against a real key-value bucket, and the fail-closed settlement
-inspector.
+admission against a real key-value bucket, and server-confirmed settlement
+acknowledgement with durable evidence and evidence-based inspection.
 
 The transport core is deliberately incomplete and is not wired into the
 worker. It keeps durable invocation state in the configured key-value bucket
 and enforces per-invocation claim fencing. It records durable, monotonic
 settlement authorization after terminal invocation state and required
-caller-supplied dead-letter rows have been persisted, but it does not implement
-workload dispatch, automatic dead-letter routing, source acknowledgement, or
-settlement inspection; authorization is not broker settlement. Operators provision the stream, durable consumer, and key-value
-bucket; Relay only looks them up and validates required capabilities. The stream
-uses WorkQueue retention and file storage, with no age, message, or byte limits
+caller-supplied dead-letter rows have been persisted, then acknowledges an
+authorized delivery with a server-confirmed DoubleAck, stores durable evidence,
+and only then marks its dead-letter rows settled. If the evidence write cannot be
+confirmed and the consumer's acknowledgment floor does not yet cover the recorded
+attempt, the rows stay unsettled and the attempt reports the confirmed ACK
+without durable evidence. It does not implement workload dispatch or automatic
+dead-letter routing.
+
+An acquired delivery that is never acknowledged stays pending. When an
+acknowledgment reply is lost, the delivery is proven settled only when the
+consumer's contiguous acknowledgment floor reaches the recorded stream sequence
+and the earliest consumer attempt recorded before an ACK; an earlier
+unacknowledged delivery blocks that floor, so a gap keeps the outcome unknown
+instead of being inferred as settled.
+
+Operators provision the stream, durable consumer, and key-value bucket; Relay
+only looks them up and validates required capabilities. The stream uses
+WorkQueue retention and file storage, with no age, message, or byte limits
 that can evict pending events. Its duplicate window must be at least Relay's
 configured publication window. The durable consumer requires explicit ACKs,
 unlimited delivery, a matching filter, deliver-all policy, an ACK wait no

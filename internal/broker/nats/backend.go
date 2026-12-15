@@ -13,16 +13,16 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	broker "relay/internal/broker"
-	"relay/internal/delivery"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
 )
 
 // Backend is the NATS JetStream transport core. It owns the single NATS
-// connection shared by acquisition, native retention, fail-closed settlement
+// connection shared by acquisition, native retention, evidence-based settlement
 // inspection, publication, and durable invocation state. It is not wired to the
 // worker and deliberately does not satisfy broker.Backend: acquisition returns
-// transport messages without running handlers or settling workload.
+// transport messages without running handlers, and acknowledgment is an
+// explicitly invoked component operation rather than a dispatch path.
 type Backend struct {
 	conn   *natsio.Conn
 	js     jetstream.JetStream
@@ -210,6 +210,54 @@ func (b *Backend) InvocationState(
 	return NewInvocationState(ctx, kv, message.Identity, logger), nil
 }
 
+// stateStore binds the invocation-state bucket and returns the compare-and-set
+// adapter used by settlement and inspection. The bucket is looked up lazily and
+// cached by ensureKV; it is never created.
+func (b *Backend) stateStore(ctx context.Context) (stateStore, error) {
+	kv, err := b.ensureKV(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return jetStreamStateStore{kv: kv}, nil
+}
+
+// ackFloor reads the configured durable consumer's contiguous acknowledgment
+// floor. It verifies that the reported stream and consumer are the requested
+// ones, so a floor from another scope can never prove settlement here.
+func (b *Backend) ackFloor(
+	ctx context.Context, streamName, consumerName string,
+) (jetstream.SequencePair, error) {
+	if streamName != b.config.Stream || consumerName != b.config.Consumer {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor for %q/%q does not belong to stream %q consumer %q",
+			streamName, consumerName, b.config.Stream, b.config.Consumer)
+	}
+	stream, err := b.js.Stream(ctx, streamName)
+	if err != nil {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor stream %q: %w", streamName, redactedError(err))
+	}
+	consumer, err := stream.Consumer(ctx, consumerName)
+	if err != nil {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor consumer %q: %w", consumerName, redactedError(err))
+	}
+	info, err := consumer.Info(ctx)
+	if err != nil {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor consumer %q info: %w", consumerName, redactedError(err))
+	}
+	if info.Stream != streamName || info.Name != consumerName {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor consumer %q reported stream %q consumer %q",
+			consumerName, info.Stream, info.Name)
+	}
+	return jetstream.SequencePair{
+		Stream:   info.AckFloor.Stream,
+		Consumer: info.AckFloor.Consumer,
+	}, nil
+}
+
 func (b *Backend) ensureKV(ctx context.Context) (jetstream.KeyValue, error) {
 	b.kvMu.Lock()
 	defer b.kvMu.Unlock()
@@ -283,11 +331,12 @@ func (b *Backend) NewTrimmer() broker.Trimmer {
 	return nativeTrimmer{}
 }
 
-// NewDeliveryInspector returns the fail-closed inspector: this backend has no
-// ACK/dispatch lifecycle and cannot prove the settlement of an arbitrary source
-// delivery, so it never reports one settled.
+// NewDeliveryInspector returns the durable-evidence inspector. It proves a
+// delivery settled only from recorded acknowledgment evidence or from the
+// consumer's contiguous acknowledgment floor covering the recorded attempt; any
+// other state, a read failure, or a missing record is Unknown.
 func (b *Backend) NewDeliveryInspector() broker.Inspector {
-	return unsupportedInspector{}
+	return newDeliveryInspector(b.config, b.log, b, b)
 }
 
 func (b *Backend) NewPublisher(
@@ -346,21 +395,8 @@ func (nativeTrimmer) TrimAcked(context.Context, string, string) (int64, error) {
 	return 0, nil
 }
 
-// ErrSettlementInspectionUnsupported reports that the NATS backend cannot
-// answer whether a delivery has been settled. Returning an error keeps durable
-// DLQ rows unsettled instead of guessing that they are safe to delete.
-var ErrSettlementInspectionUnsupported = errors.New(
-	"nats: delivery settlement inspection is not implemented",
-)
-
-type unsupportedInspector struct{}
-
-func (unsupportedInspector) Inspect(context.Context, string, string, string) (delivery.Disposition, error) {
-	return delivery.Unknown, ErrSettlementInspectionUnsupported
-}
-
 var (
 	_ broker.Trimmer           = nativeTrimmer{}
-	_ broker.Inspector         = unsupportedInspector{}
+	_ broker.Inspector         = (*DeliveryInspector)(nil)
 	_ broker.SchedulePublisher = (*SchedulePublisher)(nil)
 )

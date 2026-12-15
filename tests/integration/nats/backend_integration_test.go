@@ -260,16 +260,6 @@ func TestBackendEnsureGroupRefusesMissingConsumer(t *testing.T) {
 	}
 }
 
-func TestBackendInspectorFailsClosed(t *testing.T) {
-	h := newHarness(t, nil)
-	_, err := h.backend.NewDeliveryInspector().Inspect(
-		t.Context(), h.stream, h.group, "1",
-	)
-	if !errors.Is(err, brokernats.ErrSettlementInspectionUnsupported) {
-		t.Fatalf("Inspect error = %v, want ErrSettlementInspectionUnsupported", err)
-	}
-}
-
 func TestBackendReadinessAfterAcquisition(t *testing.T) {
 	h := newHarness(t, nil)
 	h.ensureGroup()

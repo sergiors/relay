@@ -7,8 +7,9 @@
 //
 // These tests prove the transport core: binding externally provisioned
 // stream/durable resources, at-least-once acquisition, readiness, schedule
-// publication deduplication, native retention, the fail-closed settlement
-// inspector, and durable invocation state in a real key-value bucket. State
+// publication deduplication, native retention, server-confirmed settlement
+// acknowledgement with durable evidence, evidence-based settlement inspection,
+// and durable invocation state in a real key-value bucket. State
 // resilience pins convergent concurrent mutations, durability across a client
 // restart, and conservative behavior under caller cancellation, unreadable or
 // lost records, and bound-bucket loss. Settlement authorization pins the
@@ -30,9 +31,33 @@
 // reconnects indefinitely with a 2s wait plus default jitter; there is no
 // application retry loop. Connection readiness is distinct from resource
 // readiness. Test fixtures own resource provisioning and cleanup; production
-// Relay never administers them. The suite does not exercise settlement
-// reconciliation or clustered NATS; dead-letter persistence appears only
-// where settlement authorization requires it, never as automatic routing.
-// BROKER=nats remains gated and
-// the worker does not construct this backend.
+// Relay never administers them. Settlement coverage acknowledges an authorized
+// delivery with a server-confirmed DoubleAck, proves it through recorded evidence
+// and the delivery inspector, retries the idempotent dead-letter settlement
+// mark, refuses an unauthorized delivery, and keeps a stale handle from
+// acknowledging again. An acknowledgment-floor scenario seeds the intent the
+// component persists before an ACK (a lost reply cannot be produced
+// deterministically through the public API), acknowledges a later delivery while
+// an earlier one stays pending, and pins that the gap keeps the delivery
+// unknown until the floor covers both recorded sequences. The ambiguous
+// DoubleAck fallback itself needs a controllable connection or persistence fault
+// and remains unit-tested. The settlement-evidence scenarios pair real
+// JetStream with real schema-isolated PostgreSQL rows: a confirmed
+// acknowledgment settles the row only after durable evidence exists (a store
+// probe observes the record at every mark), a failed row mark leaves the row
+// unsettled and is retried through the inspector's Settled answer the worker's
+// reconciliation uses, bound invocation-state loss fails closed with every row
+// preserved, and durable evidence survives a client restart. A lost
+// acknowledgment confirmation is simulated only at the application level — a
+// fire-and-forget Ack whose reply is never read, never a network fault — and
+// stays Unknown until the contiguous floor covers the recorded intent, even
+// though the WorkQueue body is already gone. Attempt-ordering coverage pins
+// that a later attempt's intent yields to the earliest observed attempt so a
+// confirmed earlier-handle ACK cannot strand, and that concurrent handles for
+// one delivery (the first delivery and its redelivery, which carry different
+// consumer sequences) never regress recorded evidence and never mark rows
+// without proof. The suite does not exercise clustered NATS;
+// dead-letter persistence appears only where settlement authorization requires
+// it, never as automatic routing. BROKER=nats remains gated and the worker does
+// not construct this backend.
 package nats
