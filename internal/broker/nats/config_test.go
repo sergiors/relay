@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"relay/internal/delivery"
+	"relay/internal/testutil"
 )
 
 func TestConfigDefaults(t *testing.T) {
@@ -18,6 +19,9 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.DuplicateWindow != DefaultDuplicateWindow {
 		t.Fatalf("DuplicateWindow = %s, want %s", cfg.DuplicateWindow, DefaultDuplicateWindow)
+	}
+	if cfg.KVBucket != DefaultKVBucket {
+		t.Fatalf("KVBucket = %q, want %q", cfg.KVBucket, DefaultKVBucket)
 	}
 }
 
@@ -41,6 +45,7 @@ func TestConfigValidation(t *testing.T) {
 		{"dot in stream", func(c *Config) { c.Stream = "relay.events" }, "invalid stream name"},
 		{"missing consumer", func(c *Config) { c.Consumer = "" }, "consumer name is required"},
 		{"dot in consumer", func(c *Config) { c.Consumer = "relay.workers" }, "invalid consumer name"},
+		{"dot in kv bucket", func(c *Config) { c.KVBucket = "relay.state" }, "invalid key-value bucket name"},
 		{"missing subject", func(c *Config) { c.Subject = "" }, "subject is required"},
 		{"wildcard subject", func(c *Config) { c.Subject = "relay.*" }, "must be concrete"},
 		{"empty subject token", func(c *Config) { c.Subject = "relay..events" }, "empty token"},
@@ -122,8 +127,21 @@ func TestUnsupportedInspectorFailsClosed(t *testing.T) {
 }
 
 func TestOpenRejectsInvalidConfigBeforeConnecting(t *testing.T) {
-	_, err := Open(Config{})
+	_, err := Open(Config{}, testutil.DiscardLogger())
 	if err == nil || !strings.Contains(err.Error(), "URI is required") {
 		t.Fatalf("Open() error = %v, want URI validation", err)
+	}
+}
+
+func TestOpenRejectsNilLoggerBeforeConnecting(t *testing.T) {
+	_, err := Open(Config{
+		URI:      "nats://localhost:4222",
+		NodeID:   "relay-node-1",
+		Stream:   "relay_events",
+		Subject:  "relay.events",
+		Consumer: "relay_workers",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "logger is required") {
+		t.Fatalf("Open() error = %v, want logger validation", err)
 	}
 }

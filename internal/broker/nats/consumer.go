@@ -28,9 +28,9 @@ type ConsumerConfig struct {
 
 // TransportMessage is one message acquired from the configured subject. It
 // exposes only transport facts: there is no acknowledgment handle, because this
-// core has no durable invocation state or settlement proof with which to fence
-// one. An acquired message therefore stays pending on the server and is
-// redelivered after the consumer's ack window.
+// core has no dispatch or settlement lifecycle with which to fence one. An
+// acquired message therefore stays pending on the server and is redelivered
+// after the consumer's ack window.
 type TransportMessage struct {
 	// Identity scopes the sequence to the configured stream and durable consumer.
 	// It is not safe across stream/consumer recreation and is not a generation fence.
@@ -95,8 +95,8 @@ func headerValue(headers map[string][]string, key string) (string, bool) {
 
 // Consumer is the NATS transport acquisition core. Acquire pulls raw messages
 // from the durable consumer and returns them without decoding, executing
-// handlers, acknowledging, or negatively acknowledging: there is no invocation
-// state to fence a settlement, so this core never settles workload.
+// handlers, acknowledging, or negatively acknowledging: this core has no
+// dispatch/settlement lifecycle, so it never settles workload.
 type Consumer struct {
 	backend     *Backend
 	log         *slog.Logger

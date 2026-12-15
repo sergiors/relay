@@ -10,7 +10,9 @@
 // defaults to redis, NATS is recognized and its settings are validated (only
 // NATS_URI is required; NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and
 // NATS_KV_BUCKET default to events, events, relay, and relay_state) before the
-// operational gate rejects it, and any other value is invalid. The
+// operational gate rejects it, and any other value is invalid. The NATS
+// key-value bucket is externally provisioned and only bound by the
+// non-operational transport core. The
 // REDIS_* connection and retention settings are parsed only for the Redis
 // backend, while DATABASE_URI and NODE_ID are required independently of an
 // operational broker. The required worker

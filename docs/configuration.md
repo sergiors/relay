@@ -45,7 +45,7 @@ rejects the selection before opening any broker client:
 | `NATS_STREAM`     | `events`      | JetStream stream name. |
 | `NATS_SUBJECT`    | `events`      | Concrete event publication and consumer-filter subject. |
 | `NATS_CONSUMER`   | `relay`       | Shared durable pull-consumer identity. |
-| `NATS_KV_BUCKET`  | `relay_state` | Reserved for future invocation-state persistence; unused while NATS is gated. |
+| `NATS_KV_BUCKET`  | `relay_state` | Externally provisioned JetStream key-value bucket for durable invocation state. The transport core only looks it up; it never creates it. File storage, no TTL, and unlimited bucket/backing-stream message and byte limits are required. |
 
 Redis connection and retention settings (`REDIS_URI`, `REDIS_STREAM`,
 `REDIS_GROUP`, `REDIS_STREAM_RETENTION`, and `REDIS_INVOCATION_RETENTION`) are

@@ -150,20 +150,41 @@ TEST_NATS_URI=nats://localhost:4222 make test-integration-nats-race
 ```
 
 The suite lives under `tests/integration/nats` behind the `integration` and
-`nats` build tags and exercises `internal/broker/nats` directly: work-queue
-stream and durable-consumer bootstrap, bounded acquisition without settlement,
+`nats` build tags and exercises `internal/broker/nats` directly: binding to
+externally provisioned work-queue streams and durable consumers, bounded
+acquisition without settlement,
 identity-preserving redelivery, confirmed event and schedule publication,
-schedule message-id deduplication, and the fail-closed settlement inspector.
+schedule message-id deduplication, durable invocation-state claims and schedule
+admission against a real key-value bucket, and the fail-closed settlement
+inspector.
 
 The transport core is deliberately incomplete and is not wired into the
-worker. It does not implement invocation state or per-invocation claim
-fencing, dead-letter persistence or exhaustion routing, or settlement
-inspection. JetStream stream limits own retention, so Relay's ACK-aware
-trimming is a documented no-op rather than a destructive substitute.
-Schedule deduplication is bounded by the stream's duplicate window rather
-than a permanent marker. Clustered streams, KV-based state, and fault
-injection remain unverified. Do not treat the NATS package as production
-ready or as a replacement for the Redis backend.
+worker. It keeps durable invocation state in the configured key-value bucket
+and enforces per-invocation claim fencing, but it does not implement workload
+dispatch, dead-letter persistence or exhaustion routing, or settlement
+inspection. Operators provision the stream, durable consumer, and key-value
+bucket; Relay only looks them up and validates required capabilities. The stream
+uses WorkQueue retention and file storage, with no age, message, or byte limits
+that can evict pending events. Its duplicate window must be at least Relay's
+configured publication window. The durable consumer requires explicit ACKs,
+unlimited delivery, a matching filter, deliver-all policy, an ACK wait no
+shorter than Relay's configured minimum, and at least 1000 pending ACKs. The
+bucket requires file storage, no TTL, and no bucket/backing-stream global
+message or byte limits. Its per-key history must match the configured KV
+history; a history of one retains the current record and is compatible. Relay
+never deletes state keys and performs no cleanup, so bucket retention is an
+operational responsibility.
+State keys are scoped by stream, consumer, and sequence; recreating the source
+stream or consumer while the bucket persists can make an old key collide with
+a new delivery, so recreate the bucket with its source. JetStream stream limits
+own retention, so Relay's ACK-aware trimming is a documented no-op rather than
+a destructive substitute. Schedule deduplication is bounded by the stream's
+duplicate window rather than a permanent marker. NATS clustering and actual
+network fault injection remain unverified. A missing
+individual state record is indistinguishable from an untouched delivery, so it
+starts again at attempt one; this is the at-least-once recovery boundary and
+handlers must be idempotent. Do not treat the NATS package as production ready
+or as a replacement for the Redis backend.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

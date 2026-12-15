@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	natsio "github.com/nats-io/nats.go"
@@ -13,37 +14,37 @@ import (
 
 	broker "relay/internal/broker"
 	"relay/internal/delivery"
+	"relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
 )
 
 // Backend is the NATS JetStream transport core. It owns the single NATS
 // connection shared by acquisition, native retention, fail-closed settlement
-// inspection, and publication. It is not wired to the worker and deliberately
-// does not satisfy broker.Backend: acquisition returns transport messages
-// without running handlers or settling workload.
+// inspection, publication, and durable invocation state. It is not wired to the
+// worker and deliberately does not satisfy broker.Backend: acquisition returns
+// transport messages without running handlers or settling workload.
 type Backend struct {
 	conn   *natsio.Conn
 	js     jetstream.JetStream
 	config Config
 	log    *slog.Logger
+
+	kvMu sync.Mutex
+	kv   jetstream.KeyValue
 }
 
-// Open validates cfg, connects to the NATS server, and returns the backend that
-// owns the connection. Connection errors are redacted so URI credentials never
-// reach logs. It performs the first network round trip.
-func Open(cfg Config) (*Backend, error) {
-	return OpenWithLogger(cfg, slog.Default())
-}
-
-// OpenWithLogger opens a backend and reports connection lifecycle diagnostics.
-func OpenWithLogger(cfg Config, logger *slog.Logger) (*Backend, error) {
+// Open validates cfg, connects to the NATS server, reports lifecycle
+// diagnostics to logger, and returns the backend that owns the connection.
+// Connection errors are redacted so URI credentials never reach logs. It
+// performs the first network round trip.
+func Open(cfg Config, logger *slog.Logger) (*Backend, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	if logger == nil {
-		logger = slog.Default()
+		return nil, fmt.Errorf("nats: logger is required")
 	}
 	conn, err := natsio.Connect(cfg.URI,
 		natsio.Name(cfg.NodeID),
@@ -89,10 +90,9 @@ func (b *Backend) Stream() string { return b.config.Stream }
 
 func (b *Backend) Group() string { return b.config.Consumer }
 
-// EnsureGroup creates the configured stream and durable consumer when absent
-// and validates an existing stream covers the configured subject. It never
-// rewrites an existing operator-owned stream or consumer configuration, so a
-// mismatched source fails instead of silently changing retention or filters.
+// EnsureGroup binds the configured stream and durable consumer when present
+// and validates that their configuration is compatible. It never administers
+// operator-owned resources.
 func (b *Backend) EnsureGroup(ctx context.Context) error {
 	stream, err := b.ensureStream(ctx)
 	if err != nil {
@@ -125,39 +125,20 @@ func (b *Backend) ensureStream(ctx context.Context) (jetstream.Stream, error) {
 		cfg := info.Config
 		if cfg.Retention != jetstream.WorkQueuePolicy ||
 			cfg.Storage != jetstream.FileStorage ||
-			cfg.Duplicates != b.config.DuplicateWindow ||
+			cfg.Duplicates < b.config.DuplicateWindow ||
 			cfg.MaxAge != 0 ||
-			cfg.MaxMsgs != -1 || cfg.MaxBytes != -1 || cfg.MaxMsgSize != -1 ||
+			cfg.MaxMsgs != -1 ||
+			cfg.MaxBytes != -1 ||
 			cfg.MaxMsgsPerSubject != -1 ||
 			cfg.Discard != jetstream.DiscardNew {
-			return nil, fmt.Errorf("nats: stream %q has incompatible retention, storage, duplicate window, or limits", b.config.Stream)
+			return nil, fmt.Errorf("nats: stream %q has incompatible retention, storage, duplicate window, eviction limits, or discard policy", b.config.Stream)
 		}
 		return stream, nil
 	}
 	if !errors.Is(err, jetstream.ErrStreamNotFound) {
 		return nil, fmt.Errorf("nats: stream %q: %w", b.config.Stream, redactedError(err))
 	}
-
-	created, err := b.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name:       b.config.Stream,
-		Subjects:   []string{b.config.Subject},
-		Retention:  jetstream.WorkQueuePolicy,
-		Storage:    jetstream.FileStorage,
-		MaxMsgs:    -1,
-		MaxBytes:   -1,
-		MaxAge:     0,
-		Discard:    jetstream.DiscardNew,
-		Duplicates: b.config.DuplicateWindow,
-	})
-	if err == nil {
-		return created, nil
-	}
-	// Another node may have created the stream between the lookup and create.
-	// Re-read it rather than treating the benign race as a startup failure.
-	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
-		return b.ensureStream(ctx)
-	}
-	return nil, fmt.Errorf("nats: create stream %q: %w", b.config.Stream, redactedError(err))
+	return nil, fmt.Errorf("nats: required stream %q does not exist: %w", b.config.Stream, redactedError(err))
 }
 
 func (b *Backend) ensureConsumer(
@@ -173,12 +154,11 @@ func (b *Backend) ensureConsumer(
 		}
 		cfg := info.Config
 		if cfg.AckPolicy != jetstream.AckExplicitPolicy ||
-			cfg.AckWait != b.config.AckWait ||
+			cfg.AckWait < b.config.AckWait ||
 			cfg.MaxDeliver != -1 ||
-			cfg.MaxAckPending != DefaultMaxAckPending ||
+			cfg.MaxAckPending < DefaultMaxAckPending ||
 			cfg.FilterSubject != b.config.Subject ||
-			cfg.DeliverPolicy != jetstream.DeliverAllPolicy ||
-			cfg.ReplayPolicy != jetstream.ReplayInstantPolicy {
+			cfg.DeliverPolicy != jetstream.DeliverAllPolicy {
 			return nil, fmt.Errorf(
 				"nats: consumer %q has incompatible acknowledgment, delivery, or filter configuration",
 				b.config.Consumer,
@@ -187,32 +167,111 @@ func (b *Backend) ensureConsumer(
 		return consumer, nil
 	}
 	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		return nil, fmt.Errorf("nats: consumer %q: %w", b.config.Consumer, redactedError(err))
-	}
-
-	consumer, err = stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable:       b.config.Consumer,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		AckWait:       b.config.AckWait,
-		MaxDeliver:    -1,
-		MaxAckPending: DefaultMaxAckPending,
-		FilterSubject: b.config.Subject,
-		ReplayPolicy:  jetstream.ReplayInstantPolicy,
-	})
-	if err == nil {
-		return consumer, nil
-	}
-	if errors.Is(err, jetstream.ErrConsumerNameAlreadyInUse) {
-		return b.ensureConsumer(ctx, stream)
+		return nil, fmt.Errorf(
+			"nats: consumer %q: %w",
+			b.config.Consumer, redactedError(err),
+		)
 	}
 	return nil, fmt.Errorf(
-		"nats: create consumer %q: %w", b.config.Consumer, redactedError(err),
+		"nats: required consumer %q does not exist: %w",
+		b.config.Consumer, redactedError(err),
 	)
+}
+
+// BindInvocationState looks up and validates the externally provisioned
+// key-value bucket configured by KVBucket. It never creates or reconfigures the
+// bucket: the stream/consumer bootstrap path is separate, and a missing or
+// incompatible bucket fails closed. The bucket must use file storage, keep no
+// TTL or stream-level message/byte limit, and report its configured name. The first successful
+// bind is cached for the lifetime of the shared connection.
+func (b *Backend) BindInvocationState(ctx context.Context) error {
+	_, err := b.ensureKV(ctx)
+	return err
+}
+
+// InvocationState returns the durable invocation state of one acquired message.
+// The state is scoped by the message's NATS stream, consumer, and sequence, so
+// distinct deliveries never share a record. The configured bucket is bound
+// lazily (lookup only) and shared by every delivery on this backend.
+func (b *Backend) InvocationState(
+	ctx context.Context, message TransportMessage, logger *slog.Logger,
+) (invocation.State, error) {
+	if message.Identity.Stream != b.config.Stream ||
+		message.Identity.Consumer != b.config.Consumer ||
+		message.Identity.Sequence == 0 {
+		return nil, fmt.Errorf(
+			"nats: invocation state identity %q does not belong to stream %q consumer %q",
+			message.Identity.String(), b.config.Stream, b.config.Consumer,
+		)
+	}
+	kv, err := b.ensureKV(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return NewInvocationState(ctx, kv, message.Identity, logger), nil
+}
+
+func (b *Backend) ensureKV(ctx context.Context) (jetstream.KeyValue, error) {
+	b.kvMu.Lock()
+	defer b.kvMu.Unlock()
+	if b.kv != nil {
+		return b.kv, nil
+	}
+	kv, err := b.js.KeyValue(ctx, b.config.KVBucket)
+	if err != nil {
+		b.log.Error("NATS invocation-state bucket unavailable",
+			"bucket", b.config.KVBucket, "reason", redactedError(err))
+		return nil, fmt.Errorf(
+			"nats: bind key-value bucket %q: %w", b.config.KVBucket, redactedError(err))
+	}
+	status, err := kv.Status(ctx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q status: %w", b.config.KVBucket, redactedError(err))
+	}
+	cfg := status.Config()
+	streamStatus, ok := status.(interface{ StreamInfo() *jetstream.StreamInfo })
+	if !ok || streamStatus.StreamInfo() == nil {
+		return nil, fmt.Errorf("nats: key-value bucket %q has no backing stream information", b.config.KVBucket)
+	}
+	streamCfg := streamStatus.StreamInfo().Config
+	switch {
+	case status.Bucket() != b.config.KVBucket:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q reported name %q", b.config.KVBucket, status.Bucket())
+	case status.TTL() != 0:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q has a TTL of %s; invocation state must not expire",
+			b.config.KVBucket, status.TTL())
+	case cfg.MaxBytes != -1:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q has a byte limit of %d; invocation state must not be evicted",
+			b.config.KVBucket, cfg.MaxBytes)
+	case streamCfg.MaxMsgs != -1:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q has a stream message limit of %d; invocation state must not be evicted",
+			b.config.KVBucket, streamCfg.MaxMsgs)
+	case streamCfg.MaxBytes != -1 || streamCfg.MaxAge != 0:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q has backing stream eviction or expiry limits; invocation state must not be evicted",
+			b.config.KVBucket)
+	case status.History() < 1 || streamCfg.MaxMsgsPerSubject != status.History():
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q has per-key history %d with backing stream limit %d; invocation state must retain exactly its configured history",
+			b.config.KVBucket, status.History(), streamCfg.MaxMsgsPerSubject)
+	case cfg.Storage != jetstream.FileStorage:
+		return nil, fmt.Errorf(
+			"nats: key-value bucket %q uses non-file storage; invocation state must survive restarts",
+			b.config.KVBucket)
+	}
+	b.kv = kv
+	b.log.Info("NATS invocation-state bucket bound", "bucket", b.config.KVBucket)
+	return kv, nil
 }
 
 // NewConsumer constructs one transport acquisition consumer over the shared
 // connection. It deliberately returns *Consumer instead of broker.Consumer:
-// this core has no handler dispatch, invocation state, or settlement.
+// this core has no handler dispatch or settlement wiring.
 func (b *Backend) NewConsumer(cfg ConsumerConfig) *Consumer {
 	return newConsumer(b, cfg)
 }
@@ -225,9 +284,9 @@ func (b *Backend) NewTrimmer() broker.Trimmer {
 	return nativeTrimmer{}
 }
 
-// NewDeliveryInspector returns the fail-closed inspector: this backend cannot
-// prove the settlement of an arbitrary source delivery without per-invocation
-// state, so it never reports one settled.
+// NewDeliveryInspector returns the fail-closed inspector: this backend has no
+// ACK/dispatch lifecycle and cannot prove the settlement of an arbitrary source
+// delivery, so it never reports one settled.
 func (b *Backend) NewDeliveryInspector() broker.Inspector {
 	return unsupportedInspector{}
 }
@@ -258,7 +317,9 @@ func (b *Backend) PublishEvent(ctx context.Context, payload []byte, headers map[
 			}
 		}
 	}
-	ack, err := b.js.PublishMsg(ctx, msg)
+	ack, err := b.js.PublishMsg(ctx, msg,
+		jetstream.WithExpectStream(b.config.Stream),
+	)
 	if err != nil {
 		b.log.Error("NATS event publication failed", "reason", redactedError(err))
 		return fmt.Errorf("nats: publish event: %w", redactedError(err))

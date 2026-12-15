@@ -149,7 +149,7 @@ func TestBackendEnsureGroupValidatesSubject(t *testing.T) {
 		Stream:   h.stream,
 		Subject:  uniqueName(t, "other.subject"),
 		Consumer: uniqueName(t, "other_workers"),
-	})
+	}, testutil.DiscardLogger())
 	if err != nil {
 		t.Fatalf("open second backend: %v", err)
 	}
@@ -165,16 +165,19 @@ func TestBackendEnsureGroupRejectsIncompatibleStream(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
+	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+		t.Fatalf("delete provisioned stream: %v", err)
+	}
 	if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: h.stream, Subjects: []string{h.subject}, Retention: jetstream.LimitsPolicy,
+		Name: h.stream, Subjects: []string{h.subject}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Duplicates: h.config.DuplicateWindow,
-		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: -1,
+		MaxMsgs: 100, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: -1,
 		Discard: jetstream.DiscardNew,
 	}); err != nil {
 		t.Fatalf("create incompatible stream: %v", err)
 	}
 	if err := h.backend.EnsureGroup(ctx); err == nil {
-		t.Fatal("EnsureGroup accepted incompatible stream retention")
+		t.Fatal("EnsureGroup accepted stream with finite message limit")
 	}
 }
 
@@ -182,6 +185,9 @@ func TestBackendEnsureGroupRejectsIncompatibleConsumer(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
+	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+		t.Fatalf("delete provisioned stream: %v", err)
+	}
 	stream, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name: h.stream, Subjects: []string{h.subject}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Duplicates: h.config.DuplicateWindow,
@@ -200,6 +206,57 @@ func TestBackendEnsureGroupRejectsIncompatibleConsumer(t *testing.T) {
 	}
 	if err := h.backend.EnsureGroup(ctx); err == nil {
 		t.Fatal("EnsureGroup accepted consumer with incompatible ack wait")
+	}
+}
+
+// TestBackendEnsureGroupRefusesMissingStream proves the stream is externally
+// provisioned: with no stream present, EnsureGroup fails instead of creating
+// one, and the failed call leaves no stream or consumer behind.
+func TestBackendEnsureGroupRefusesMissingStream(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	// Removing the provisioned stream also removes its durable consumer.
+	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+		t.Fatalf("delete provisioned stream: %v", err)
+	}
+	err := h.backend.EnsureGroup(ctx)
+	if !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("EnsureGroup error = %v, want ErrStreamNotFound", err)
+	}
+	if _, err := h.admin.js.Stream(ctx, h.stream); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatalf(
+			"stream lookup after the failed EnsureGroup = %v, want "+
+				"ErrStreamNotFound: nothing may be created", err)
+	}
+}
+
+// TestBackendEnsureGroupRefusesMissingConsumer proves the durable consumer is
+// externally provisioned too: with the stream present but the consumer absent,
+// EnsureGroup fails instead of creating it, the stream stays untouched, and
+// the failed call creates nothing.
+func TestBackendEnsureGroupRefusesMissingConsumer(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	stream, err := h.admin.js.Stream(ctx, h.stream)
+	if err != nil {
+		t.Fatalf("stream lookup: %v", err)
+	}
+	if err := stream.DeleteConsumer(ctx, h.group); err != nil {
+		t.Fatalf("delete provisioned consumer: %v", err)
+	}
+	err = h.backend.EnsureGroup(ctx)
+	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		t.Fatalf("EnsureGroup error = %v, want ErrConsumerNotFound", err)
+	}
+	if _, err := stream.Consumer(ctx, h.group); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		t.Fatalf(
+			"consumer lookup after the failed EnsureGroup = %v, want "+
+				"ErrConsumerNotFound: nothing may be created", err)
+	}
+	if _, err := h.admin.js.Stream(ctx, h.stream); err != nil {
+		t.Fatalf("stream must remain after the failed EnsureGroup: %v", err)
 	}
 }
 

@@ -22,6 +22,9 @@ const (
 	// the Redis backend's 14-day occurrence marker lifetime and must not exceed a
 	// positive Config.MaxAge.
 	DefaultDuplicateWindow = 14 * 24 * time.Hour
+	// DefaultKVBucket is the externally provisioned JetStream key-value bucket
+	// holding durable invocation state. Relay only binds it.
+	DefaultKVBucket = "relay_state"
 )
 
 // Config identifies one NATS JetStream source. It is the explicit constructor
@@ -43,6 +46,10 @@ type Config struct {
 	// Consumer is the durable pull-consumer name and the Relay consumer identity.
 	// It follows JetStream consumer naming rules.
 	Consumer string
+	// KVBucket is the externally provisioned JetStream key-value bucket used for
+	// durable invocation state. Zero selects DefaultKVBucket. Relay only looks up
+	// and binds the bucket; it never creates or reconfigures it.
+	KVBucket string
 	// AckWait is the server redelivery window. Zero selects DefaultAckWait.
 	AckWait time.Duration
 	// FetchWait bounds one pull request. Zero selects DefaultFetchWait.
@@ -57,6 +64,9 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	c.URI = strings.TrimSpace(c.URI)
 	c.NodeID = strings.TrimSpace(c.NodeID)
+	if c.KVBucket == "" {
+		c.KVBucket = DefaultKVBucket
+	}
 	if c.AckWait <= 0 {
 		c.AckWait = DefaultAckWait
 	}
@@ -84,8 +94,30 @@ func (c Config) validate() error {
 	if err := validateName("consumer", c.Consumer); err != nil {
 		return err
 	}
+	if err := validateKVBucket(c.KVBucket); err != nil {
+		return err
+	}
 	if err := validateSubject(c.Subject); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateKVBucket enforces the JetStream key-value bucket grammar: non-empty
+// alphanumerics, dashes, and underscores. Unlike stream names, bucket names
+// cannot contain dots.
+func validateKVBucket(name string) error {
+	if name == "" {
+		return fmt.Errorf("nats: key-value bucket name is required")
+	}
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') &&
+			(r < '0' || r > '9') && r != '_' && r != '-' {
+			return fmt.Errorf(
+				"nats: invalid key-value bucket name %q: only alphanumerics, '_', and '-' are allowed",
+				name,
+			)
+		}
 	}
 	return nil
 }

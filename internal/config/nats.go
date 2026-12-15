@@ -34,9 +34,9 @@ type NATSConfig struct {
 	// Consumer is the durable pull-consumer identity (NATS_CONSUMER); it
 	// defaults to "relay".
 	Consumer string
-	// KVBucket is the reserved key-value bucket name (NATS_KV_BUCKET), defaulting
-	// to "relay_state". It is accepted and validated by the configuration surface
-	// but unused until durable invocation state exists.
+	// KVBucket is the externally provisioned key-value bucket name
+	// (NATS_KV_BUCKET), defaulting to "relay_state". The transport core binds it
+	// for durable invocation state; it never creates or reconfigures it.
 	KVBucket string
 }
 

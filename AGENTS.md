@@ -38,9 +38,9 @@ read persistent state.
   invocation-state store with its Lua transitions, consumer readiness/metrics,
   and cluster-wide schedule publication. `broker/nats` is an opt-in,
   non-operational transport core (stream/durable bootstrap, dispatch,
-  readiness, event/schedule publication, and bounded message acquisition) that
-  is never constructed by the worker and does not implement invocation state,
-  DLQ routing, or settlement inspection.
+  readiness, event/schedule publication, bounded message acquisition, and a
+  KV-backed `invocation.State`) that is never constructed by the worker and
+  does not implement DLQ routing or settlement inspection.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
@@ -69,7 +69,8 @@ read persistent state.
   production implementation and is not wired to `BROKER=nats`: the approved
   NATS settings are validated and then rejected, so no NATS client is
   constructed. NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
-  `NATS_CONSUMER=relay`, and reserved `NATS_KV_BUCKET=relay_state`; only
+  `NATS_CONSUMER=relay`, and `NATS_KV_BUCKET=relay_state` (the externally
+  provisioned invocation-state bucket, bound but never created); only
   `NATS_URI` is required. There is no fake backend, fallback backend, or URI
   alias.
 - Delivery is at-least-once; handlers may run again and should be idempotent.

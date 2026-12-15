@@ -85,7 +85,26 @@ func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
 	if tweak != nil {
 		tweak(&cfg)
 	}
-	backend, err := brokernats.Open(cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	streamResource, err := adm.js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: cfg.Stream, Subjects: []string{cfg.Subject},
+		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
+		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, Discard: jetstream.DiscardNew,
+		Duplicates: cfg.DuplicateWindow,
+	})
+	if err != nil {
+		t.Fatalf("provision stream: %v", err)
+	}
+	if _, err := streamResource.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: cfg.Consumer, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: cfg.AckWait, MaxDeliver: -1,
+		MaxAckPending: brokernats.DefaultMaxAckPending,
+		FilterSubject: cfg.Subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	}); err != nil {
+		t.Fatalf("provision consumer: %v", err)
+	}
+	backend, err := brokernats.Open(cfg, testutil.DiscardLogger())
 	if err != nil {
 		t.Fatalf("open backend: %v", err)
 	}

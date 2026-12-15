@@ -58,6 +58,14 @@ func NewPublisher(
 	}
 }
 
+func (p *SchedulePublisher) publishOptions(id string) []jetstream.PublishOpt {
+	opts := make([]jetstream.PublishOpt, 0, 2)
+	if p.stream != "" {
+		opts = append(opts, jetstream.WithExpectStream(p.stream))
+	}
+	return append(opts, jetstream.WithMsgID(id))
+}
+
 // PublishOccurrence publishes one occurrence if the configured duplicate window
 // no longer holds its message ID. It reports a server-reported duplicate as
 // (false, nil), matching the broker-neutral publish-if-new contract.
@@ -110,7 +118,8 @@ func (p *SchedulePublisher) PublishOccurrence(
 		}
 	}
 
-	ack, err := p.js.PublishMsg(ctx, msg, jetstream.WithMsgID(id))
+	opts := p.publishOptions(id)
+	ack, err := p.js.PublishMsg(ctx, msg, opts...)
 	if err != nil {
 		p.metrics.Inc(metrics.MetricSchedulePublishFailures)
 		p.log.Warn("Schedule: publish failed",
