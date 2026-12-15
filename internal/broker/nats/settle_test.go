@@ -19,12 +19,15 @@ var settlementTestNow = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 // acknowledgment requests reached the server boundary and lets a test observe
 // the durable record before the request is sent.
 type fakeAckHandle struct {
-	mu           sync.Mutex
-	meta         *jetstream.MsgMetadata
-	metaErr      error
-	doubleAckErr error
-	ackCalls     int
-	onDoubleAck  func()
+	mu              sync.Mutex
+	meta            *jetstream.MsgMetadata
+	metaErr         error
+	doubleAckErr    error
+	inProgressErr   error
+	ackCalls        int
+	inProgressCalls int
+	onDoubleAck     func()
+	onInProgress    func()
 }
 
 func (h *fakeAckHandle) Metadata() (*jetstream.MsgMetadata, error) {
@@ -35,6 +38,24 @@ func (h *fakeAckHandle) Metadata() (*jetstream.MsgMetadata, error) {
 	}
 	meta := *h.meta
 	return &meta, nil
+}
+
+func (h *fakeAckHandle) InProgress() error {
+	h.mu.Lock()
+	h.inProgressCalls++
+	err := h.inProgressErr
+	hook := h.onInProgress
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
+}
+
+func (h *fakeAckHandle) inProgressCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.inProgressCalls
 }
 
 func (h *fakeAckHandle) DoubleAck(ctx context.Context) error {

@@ -3,10 +3,12 @@
 // This is the transport core. A Backend owns one NATS connection, the source
 // stream, one durable pull consumer, and a binding to the externally
 // provisioned invocation-state key-value bucket. It binds existing resources,
-// acquires raw envelopes without dispatching handlers, reports live readiness,
-// publishes events and schedule occurrences, serves durable per-delivery
-// invocation state, and acknowledges explicitly authorized deliveries. It never
-// creates or mutates JetStream resources.
+// acquires raw envelopes, can run the shared broker-neutral delivery lifecycle
+// over them when explicitly driven by an embedding component, reports live
+// readiness, publishes events and schedule occurrences, serves durable
+// per-delivery invocation state, and acknowledges explicitly authorized
+// deliveries. It never creates or mutates JetStream resources, and the worker
+// never constructs it.
 //
 // The stream uses WorkQueue retention with file storage, unlimited message
 // count, byte, and age limits, and DiscardNew. When the stream is full, publish
@@ -26,6 +28,50 @@
 // application retry loop. Connection-ready and stream/consumer resource-ready
 // are separate conditions.
 //
+// # Delivery lifecycle
+//
+// Consume is a component entry point, not worker wiring: it runs the shared
+// processing.Processor over acquired messages, so decode, dispatch ordering, and
+// disposition are the broker-neutral path and this package supplies only NATS
+// transport facts and durable state transitions. A successful or otherwise
+// terminal delivery is acknowledged only after settlement authorization is
+// durable; exhaustion and invalid schedule occurrences persist their required
+// dead-letter rows first. A confirmed tombstone or an unmatched event claims its
+// one-time classification at acknowledgement, so an otherwise empty record has
+// the evidence authorization requires. A pre-handler decode failure (a malformed
+// or oversized envelope) claims the same classification and persists one
+// placeholder row before settlement, so it is dead-lettered rather than retried
+// forever; the claim and the stable row ID make a retry after a failed write
+// idempotent. A redelivery whose record is already settlement-authorized skips
+// the handler without claiming a new attempt and retries settlement, so an
+// unproven ACK is recovered instead of staying pending forever. A record that is
+// merely terminal but not yet authorized still reaches the runner's normal skip
+// path.
+//
+// Retries use JetStream native redelivery. A retryable failure or a protected
+// claim leaves the delivery pending, and the server redelivers it after the ack
+// window; there is no application retry loop and no negative acknowledgement.
+// Relay deliberately does not call Nak or NakWithDelay: retry pacing belongs to
+// the durable invocation markers and native redelivery, and a negative
+// acknowledgement would add a competing timer that could shorten or override the
+// persisted backoff.
+//
+// While a handler dispatch runs, InProgress extends the server ack window,
+// scoped to that dispatch and bounded by its context, so a handler that outlives
+// the window is not duplicated. The interval is derived from the bound
+// consumer's own effective window — its AckWait, lowered by any shorter BackOff
+// interval, because BackOff overrides AckWait after a failed acknowledgement —
+// not from the configured minimum alone. Extension stops when InProgress fails
+// (a stale handle whose delivery moved) and at DispatchTimeout even if the
+// handler has not returned, so a stuck worker cannot hold the delivery forever;
+// an earlier context cancellation wins. Consume is not worker-wired, so the
+// dispatch context is not assumed to carry the runner's per-invocation deadline;
+// the default bound is the supported 15-minute handler cap, and an embedding
+// caller may raise it to its own execution horizon.
+// A confirmed ACK records durable evidence before the delivery's dead-letter rows
+// are marked settled; an unproven acknowledgment leaves them unsettled for
+// reconciliation.
+//
 // # Invocation state
 //
 // Durable invocation state is stored in the configured NATS_KV_BUCKET. The
@@ -33,7 +79,9 @@
 // creating or reconfiguring it. Binding requires file-backed storage, a zero
 // TTL, and unlimited bucket and backing-stream message and byte limits, because
 // state must survive restarts and must not expire or be evicted while a delivery
-// is recoverable. Relay performs no state cleanup or deletion.
+// is recoverable. Relay performs no automatic expiry or scheduled cleanup;
+// terminal records are compacted to a durable settlement receipt only by an
+// explicit, bounded cleanup pass, and their keys are never deleted.
 //
 // One JSON record per delivery holds every invocation marker, the one-time
 // classification claim, the pinned schedule descriptor, any reserved schedule
@@ -48,7 +96,20 @@
 // recreated while the bucket persists, a reused sequence can observe an older
 // record, including its settlement authorization, acknowledgment intent, and
 // evidence; recreate the bucket together with its source. Relay has no automatic
-// expiry or garbage collection for these keys.
+// expiry or garbage collection for these keys: a terminal record is compacted to
+// a durable settlement receipt only by an explicit cleanup pass, and only once
+// confirmed settlement evidence is older than the configured retention window.
+// Cleanup never removes a record and never rewrites an unresolved, unsettled,
+// unauthorized, intent-only, malformed, or foreign one, so native JetStream
+// redelivery and dead-letter reconciliation keep their authoritative state. A
+// receipt preserves authorization and evidence, so a stale handle for an already
+// settled delivery cannot claim a new attempt. The bucket therefore needs
+// capacity for terminal records until compaction runs, and running it is an
+// operational responsibility; a compacted receipt stays until the bucket is
+// recreated with its source.
+// Each pass examines at most 1000 KV keys and stores no cursor; a later pass can
+// revisit the same prefix, so compaction does not guarantee progress through a
+// bucket larger than one pass.
 // If an individual record is missing, it cannot be distinguished from an
 // untouched delivery: the next claim starts at attempt one. This is the
 // at-least-once recovery boundary, so handler side effects must remain
@@ -118,13 +179,9 @@
 // # Deliberately not implemented
 //
 // The worker does not construct this backend (BROKER=nats remains a fail-fast
-// configuration error), and this core does not dispatch handlers or route dead
-// letters:
+// configuration error):
 //
-//   - no handler dispatch or automatic ACK/DLQ routing;
-//   - no automatic dead-letter classification for exhaustion or malformed
-//     envelopes (only explicit settlement authorization persists caller-supplied
-//     rows);
+//   - no worker wiring or operational activation;
 //   - application-level retention trimming remains a native no-op, because
 //     JetStream stream limits own retention.
 //
@@ -133,7 +190,7 @@
 // field map, so an optional "format" header carries the envelope format marker
 // and the trace headers carry W3C trace context directly.
 //
-// The consumer performs acquisition only: it returns transport messages and
-// never dispatches handlers. An acquired message that is never settled remains
-// pending and is redelivered by JetStream after the ack window.
+// An acquired message that is never settled remains pending and is redelivered
+// by JetStream after the ack window. Consume drives that lifecycle only when an
+// embedding component calls it; it is not wired into the worker.
 package nats

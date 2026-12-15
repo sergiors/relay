@@ -39,10 +39,11 @@ read persistent state.
   and cluster-wide schedule publication. `broker/nats` is an opt-in,
   non-operational transport core (stream/durable bootstrap, readiness,
   event/schedule publication, bounded message acquisition, a KV-backed
-  `invocation.State`, server-confirmed component acknowledgment with durable
-  intent/evidence, and evidence-based settlement inspection) that is never
-  constructed by the worker and does not dispatch handlers or route dead
-  letters automatically.
+  `invocation.State`, an explicit component `Consume` that runs the shared
+  processing path with native-redelivery and ack-timing bounds,
+  server-confirmed component acknowledgment with durable intent/evidence, and
+  evidence-based settlement inspection) that is never constructed by the
+  worker; its component dispatch is not operational worker wiring.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service

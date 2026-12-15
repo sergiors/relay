@@ -8,30 +8,56 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	natsio "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"relay/internal/delivery"
+	"relay/internal/dlq"
+	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
+	"relay/internal/processing"
 )
 
 const defaultMaxBufferedMessages = 16
 
-// ConsumerConfig configures one transport acquisition consumer.
+// ConsumerConfig configures one transport acquisition consumer. Acquisition
+// uses Log and MaxBuffered; the delivery lifecycle Consume starts also needs the
+// broker-neutral processing settings the worker normally supplies.
 type ConsumerConfig struct {
 	// Log receives transport diagnostics. A nil logger selects slog.Default.
 	Log *slog.Logger
-	// MaxBuffered bounds every acquisition. Zero selects a small default.
+	// MaxBuffered bounds every acquisition and the number of deliveries Consume
+	// may hold in flight at once. Zero selects a small default.
 	MaxBuffered int
+	// Metrics receives shared processing telemetry. A nil registry selects a new
+	// one, so Consume never panics on an unset option.
+	Metrics *metrics.Registry
+	// MaxEventBytes caps a delivery's raw payload before decode. Consume
+	// requires a positive value.
+	MaxEventBytes int
+	// DLQStore is the durable dead-letter store. Consume requires it: settlement
+	// acknowledges and marks dead-letter rows through the same durable path.
+	DLQStore dlq.Store
+	// ScheduleRunner executes a validated schedule occurrence directly.
+	ScheduleRunner processing.ScheduleHandler
+	// DispatchTimeout bounds how long one dispatch may extend the server ack
+	// window with InProgress. It must cover the longest handler execution plus
+	// Relay's infrastructure margin; zero selects DefaultDispatchTimeout. When it
+	// elapses the keepalive stops, so a stuck worker cannot hold the delivery
+	// forever.
+	DispatchTimeout time.Duration
 }
 
-// ackHandle is the private part of an acquired message that settlement may use.
-// It is deliberately narrower than jetstream.Msg: the handle can verify its own
-// identity and confirm an acknowledgment, and it never leaves this package.
+// ackHandle is the private part of an acquired message that settlement and
+// delivery timing may use. It is deliberately narrower than jetstream.Msg: the
+// handle can verify its own identity, confirm an acknowledgment, and extend the
+// server-side ack window, and it never leaves this package.
 type ackHandle interface {
 	Metadata() (*jetstream.MsgMetadata, error)
 	DoubleAck(ctx context.Context) error
+	InProgress() error
 }
 
 // TransportMessage is one message acquired from the configured subject. It
@@ -113,8 +139,19 @@ type Consumer struct {
 	log         *slog.Logger
 	maxBuffered int
 
+	metrics         *metrics.Registry
+	maxEventBytes   int
+	dlqStore        dlq.Store
+	scheduleRunner  processing.ScheduleHandler
+	dispatchTimeout time.Duration
+
 	mu       sync.Mutex
 	consumer jetstream.Consumer
+	// ackWindow is the effective minimum redelivery window discovered from the
+	// bound consumer's own configuration. It is the AckWait, lowered by any
+	// shorter BackOff interval, because BackOff overrides AckWait after a failed
+	// acknowledgement. Zero until the consumer is bound.
+	ackWindow time.Duration
 
 	ready         atomic.Bool
 	healthy       atomic.Bool
@@ -131,10 +168,16 @@ func newConsumer(backend *Backend, cfg ConsumerConfig) *Consumer {
 	if log == nil {
 		log = slog.Default()
 	}
+	dispatchTimeout := resolveDispatchTimeout(cfg.DispatchTimeout)
 	return &Consumer{
-		backend:     backend,
-		log:         log,
-		maxBuffered: maxBuffered,
+		backend:         backend,
+		log:             log,
+		maxBuffered:     maxBuffered,
+		metrics:         cfg.Metrics,
+		maxEventBytes:   cfg.MaxEventBytes,
+		dlqStore:        cfg.DLQStore,
+		scheduleRunner:  cfg.ScheduleRunner,
+		dispatchTimeout: dispatchTimeout,
 	}
 }
 
@@ -227,12 +270,28 @@ func (c *Consumer) ensureConsumer(ctx context.Context) (jetstream.Consumer, erro
 	if err != nil {
 		return nil, err
 	}
-	consumer, err := c.backend.ensureConsumer(ctx, stream)
+	consumer, cfg, err := c.backend.ensureConsumer(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
 	c.consumer = consumer
+	c.ackWindow = effectiveRedeliveryWindow(cfg, c.backend.config.AckWait)
 	return consumer, nil
+}
+
+// effectiveAckWindow returns the bound consumer's effective redelivery window,
+// falling back to the configured minimum before the first bind. The read is
+// synchronized because binding stores it and dispatches read it concurrently.
+func (c *Consumer) effectiveAckWindow() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ackWindow > 0 {
+		return c.ackWindow
+	}
+	if c.backend == nil {
+		return 0
+	}
+	return c.backend.config.AckWait
 }
 
 func (c *Consumer) noteSuccess() {

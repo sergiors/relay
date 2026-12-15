@@ -99,7 +99,7 @@ func (b *Backend) EnsureGroup(ctx context.Context) error {
 		return err
 	}
 	b.log.Info("NATS stream initialized")
-	_, err = b.ensureConsumer(ctx, stream)
+	_, _, err = b.ensureConsumer(ctx, stream)
 	if err != nil {
 		b.log.Error("NATS consumer initialization failed", "reason", redactedError(err))
 	} else {
@@ -142,12 +142,12 @@ func (b *Backend) ensureStream(ctx context.Context) (jetstream.Stream, error) {
 
 func (b *Backend) ensureConsumer(
 	ctx context.Context, stream jetstream.Stream,
-) (jetstream.Consumer, error) {
+) (jetstream.Consumer, jetstream.ConsumerConfig, error) {
 	consumer, err := stream.Consumer(ctx, b.config.Consumer)
 	if err == nil {
 		info, infoErr := consumer.Info(ctx)
 		if infoErr != nil {
-			return nil, fmt.Errorf(
+			return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
 				"nats: consumer %q info: %w", b.config.Consumer, redactedError(infoErr),
 			)
 		}
@@ -158,20 +158,20 @@ func (b *Backend) ensureConsumer(
 			cfg.MaxAckPending < DefaultMaxAckPending ||
 			cfg.FilterSubject != b.config.Subject ||
 			cfg.DeliverPolicy != jetstream.DeliverAllPolicy {
-			return nil, fmt.Errorf(
+			return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
 				"nats: consumer %q has incompatible acknowledgment, delivery, or filter configuration",
 				b.config.Consumer,
 			)
 		}
-		return consumer, nil
+		return consumer, cfg, nil
 	}
 	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		return nil, fmt.Errorf(
+		return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
 			"nats: consumer %q: %w",
 			b.config.Consumer, redactedError(err),
 		)
 	}
-	return nil, fmt.Errorf(
+	return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
 		"nats: required consumer %q does not exist: %w",
 		b.config.Consumer, redactedError(err),
 	)

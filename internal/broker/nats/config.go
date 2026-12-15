@@ -25,6 +25,27 @@ const (
 	// DefaultKVBucket is the externally provisioned JetStream key-value bucket
 	// holding durable invocation state. Relay only binds it.
 	DefaultKVBucket = "relay_state"
+	// DefaultInvocationRetention is the terminal invocation-state window used
+	// when Config.InvocationRetention is nil. It mirrors the Redis backend's
+	// default, so both brokers keep settled records long enough to be inspected
+	// after their source delivery is gone.
+	DefaultInvocationRetention = 48 * time.Hour
+	// DefaultDispatchTimeout is the component-level upper bound on how long one
+	// dispatch may keep extending the server ack window with InProgress. It is the
+	// supported maximum handler timeout: Consume is not worker-wired, so the
+	// dispatch context is not guaranteed to carry the runner's per-invocation
+	// deadline. An earlier context cancellation always wins, and an InProgress
+	// failure stops extension sooner when the delivery has moved. After the bound
+	// the keepalive stops, so a stuck worker eventually lets AckWait expire and
+	// the delivery be redelivered instead of holding it indefinitely.
+	DefaultDispatchTimeout = 15 * time.Minute
+	// MaxDispatchTimeout is the hard ceiling on ConsumerConfig.DispatchTimeout.
+	// Relay's maximum invocation wall horizon is the 15-minute handler cap plus
+	// its bounded infrastructure preparation and teardown allowance (about
+	// 17m10s), so a larger extension could only keep a stuck delivery alive past
+	// any legitimate execution. The ceiling leaves bounded headroom and makes an
+	// otherwise indefinite extension impossible.
+	MaxDispatchTimeout = 20 * time.Minute
 )
 
 // Config identifies one NATS JetStream source. It is the explicit constructor
@@ -57,6 +78,33 @@ type Config struct {
 	// DuplicateWindow is the stream's message-id deduplication window. Zero
 	// selects DefaultDuplicateWindow.
 	DuplicateWindow time.Duration
+	// InvocationRetention is how long a settled delivery's durable record is
+	// retained before explicit cleanup may compact it. It is a pointer so an
+	// explicit disable (0) is distinguishable from unconfigured. A nil value
+	// selects DefaultInvocationRetention; zero or negative disables compaction.
+	InvocationRetention *time.Duration
+}
+
+// invocationRetention resolves the terminal invocation-state window. Zero or
+// negative disables cleanup; nil falls back to the default.
+func (c Config) invocationRetention() time.Duration {
+	if c.InvocationRetention == nil {
+		return DefaultInvocationRetention
+	}
+	return *c.InvocationRetention
+}
+
+// resolveDispatchTimeout bounds one dispatch's ack keepalive. Zero selects the
+// default, and a configured value above the hard ceiling is clamped so a caller
+// can never make extension indefinite.
+func resolveDispatchTimeout(configured time.Duration) time.Duration {
+	if configured <= 0 {
+		return DefaultDispatchTimeout
+	}
+	if configured > MaxDispatchTimeout {
+		return MaxDispatchTimeout
+	}
+	return configured
 }
 
 // withDefaults resolves the optional fields without mutating the caller's

@@ -158,17 +158,32 @@ schedule message-id deduplication, durable invocation-state claims and schedule
 admission against a real key-value bucket, and server-confirmed settlement
 acknowledgement with durable evidence and evidence-based inspection.
 
-The transport core is deliberately incomplete and is not wired into the
-worker. It keeps durable invocation state in the configured key-value bucket
-and enforces per-invocation claim fencing. It records durable, monotonic
-settlement authorization after terminal invocation state and required
-caller-supplied dead-letter rows have been persisted, then acknowledges an
-authorized delivery with a server-confirmed DoubleAck, stores durable evidence,
-and only then marks its dead-letter rows settled. If the evidence write cannot be
-confirmed and the consumer's acknowledgment floor does not yet cover the recorded
-attempt, the rows stay unsettled and the attempt reports the confirmed ACK
-without durable evidence. It does not implement workload dispatch or automatic
-dead-letter routing.
+The transport core is not operational and is not wired into the worker. It keeps
+durable invocation state in the configured key-value bucket and enforces
+per-invocation claim fencing. It records durable, monotonic settlement
+authorization after terminal invocation state and required dead-letter rows have
+been persisted, then acknowledges an authorized delivery with a
+server-confirmed DoubleAck, stores durable evidence, and only then marks its
+dead-letter rows settled. If the evidence write cannot be confirmed and the
+consumer's acknowledgment floor does not yet cover the recorded attempt, the rows
+stay unsettled and the attempt reports the confirmed ACK without durable evidence.
+
+An embedding component can drive the shared processing path through `Consume`,
+which uses the broker-neutral processor for decode, dispatch ordering, and
+disposition. Retries use JetStream native redelivery: a retryable failure or a
+protected claim leaves the delivery pending, and no `Nak`/`NakWithDelay` is sent.
+While a handler dispatch runs, `InProgress` extends the server ack window using
+the bound consumer's effective `AckWait` (or a shorter `BackOff`), stopped by
+ownership loss, context cancellation, or the dispatch bound (the supported
+15-minute handler cap by default). A confirmed tombstone or unmatched event
+claims its classification at acknowledgement so an otherwise empty record is
+authorizable. A malformed or oversized envelope fails before a handler runs,
+claims the same classification, and persists one placeholder dead-letter row
+before settlement; the claim and stable row ID make a retry after a failed write
+idempotent. A redelivery whose record is already settlement-authorized skips the
+handler without claiming a new attempt and retries settlement, so an unproven ACK
+is recovered rather than stuck pending; terminal-but-unauthorized state still
+reaches the runner's normal skip path.
 
 An acquired delivery that is never acknowledged stays pending. When an
 acknowledgment reply is lost, the delivery is proven settled only when the
@@ -187,8 +202,26 @@ shorter than Relay's configured minimum, and at least 1000 pending ACKs. The
 bucket requires file storage, no TTL, and no bucket/backing-stream global
 message or byte limits. Its per-key history must match the configured KV
 history; a history of one retains the current record and is compatible. Relay
-never deletes state keys and performs no cleanup, so bucket retention is an
-operational responsibility.
+never deletes state keys automatically and performs no scheduled cleanup. An
+explicit terminal-state compaction pass can reduce a settled record to a durable
+settlement receipt only after confirmed settlement evidence is older than the
+configured retention window; unresolved, unsettled, or unreadable records are
+always preserved, and receipt keys are never deleted because a stale handle could
+otherwise resurrect a settled delivery. Bucket capacity for terminal receipts is
+an operational responsibility. The default compaction age is 48 hours, matching
+Redis terminal-state retention. Each explicit pass examines at most 1000 KV keys
+and stores no cursor; repeated passes may revisit the same prefix, so cleanup
+does not guarantee progress through a larger bucket. A representative
+one-invocation JSON record shrinks from 579 to 468 bytes; actual size varies with
+invocation names, descriptors, rejection details, and trace context. Compaction
+removes trace lineages and completed-claim retry detail, but keeps terminal
+markers, schedule metadata, settlement authorization, ACK intent, and confirmed
+evidence. It replaces the latest value without reducing the number of keys: one
+receipt remains for every settled delivery, so storage grows with settled
+delivery volume until the bucket is recreated with its source. KV history
+greater than one also retains prior revisions until JetStream evicts them;
+compaction reduces stored payload only as those revisions age out. A history of
+one retains only the current compacted value.
 State keys are scoped by stream, consumer, and sequence; recreating the source
 stream or consumer while the bucket persists can make an old key collide with
 a new delivery, so recreate the bucket with its source. JetStream stream limits

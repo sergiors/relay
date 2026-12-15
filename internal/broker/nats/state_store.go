@@ -76,3 +76,30 @@ func (s jetStreamStateStore) update(
 	}
 	return next, nil
 }
+
+// list opens a bounded key iterator over only Relay-owned records. The filter
+// is evaluated by the server, so a bucket with many operator keys never streams
+// them here and cannot consume the pass budget. Keys are streamed instead of
+// materialized, and the caller still stops the lister at its own budget.
+func (s jetStreamStateStore) list(
+	ctx context.Context, filter string,
+) (cleanupKeyLister, error) {
+	lister, err := s.kv.ListKeysFiltered(ctx, filter)
+	if errors.Is(err, jetstream.ErrNoKeysFound) {
+		return emptyKeyLister{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("nats: invocation state keys: %w", redactedError(err))
+	}
+	return lister, nil
+}
+
+type emptyKeyLister struct{}
+
+func (emptyKeyLister) Keys() <-chan string {
+	closed := make(chan string)
+	close(closed)
+	return closed
+}
+
+func (emptyKeyLister) Stop() error { return nil }

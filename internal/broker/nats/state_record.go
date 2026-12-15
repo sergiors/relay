@@ -57,6 +57,13 @@ type stateRecord struct {
 	// AckEvidence records confirmed broker settlement. It is written only after
 	// JetStream confirms the ACK or its acknowledgment floor proves it.
 	AckEvidence *stateAckEvidence `json:"ack_evidence,omitempty"`
+	// SettledReceipt marks a compacted terminal record. It keeps every field a
+	// later decision needs — settlement authorization, acknowledgment intent and
+	// evidence, the pinned schedule descriptor, any rejection, and terminal
+	// invocation markers — while dropping retry-only detail. The marker makes
+	// compaction idempotent and lets readers distinguish a receipt from an
+	// untouched delivery.
+	SettledReceipt bool `json:"settled_receipt,omitempty"`
 }
 
 // stateAckIntent binds an acknowledgment attempt to the exact transport
@@ -168,6 +175,65 @@ func encodeStateKeyPart(value string) string {
 		return "-"
 	}
 	return hex.EncodeToString([]byte(value))
+}
+
+// parseInvocationStateKey decodes a Relay delivery key back into its identity.
+// It accepts only keys this package wrote: the prefix, two encoded components,
+// and a non-zero decimal sequence, re-encoded exactly. A foreign, malformed, or
+// non-canonical key fails closed, so cleanup cannot compact data it cannot bind
+// to one delivery.
+func parseInvocationStateKey(key string) (MessageIdentity, error) {
+	rest, ok := strings.CutPrefix(key, stateKeyPrefix+".")
+	if !ok {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q has no delivery prefix", key)
+	}
+	streamPart, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q is incomplete", key)
+	}
+	consumerPart, sequencePart, ok := strings.Cut(rest, ".")
+	if !ok || strings.Contains(sequencePart, ".") {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q is incomplete", key)
+	}
+	stream, err := decodeStateKeyPart(streamPart)
+	if err != nil {
+		return MessageIdentity{}, err
+	}
+	consumer, err := decodeStateKeyPart(consumerPart)
+	if err != nil {
+		return MessageIdentity{}, err
+	}
+	sequence, err := strconv.ParseUint(sequencePart, 10, 64)
+	if err != nil || sequence == 0 {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q has an invalid sequence", key)
+	}
+	identity := MessageIdentity{
+		Stream: stream, Consumer: consumer, Sequence: sequence,
+	}
+	if identity.Stream == "" || identity.Consumer == "" {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q has an empty stream or consumer", key)
+	}
+	if invocationStateKey(identity) != key {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q is not canonical", key)
+	}
+	return identity, nil
+}
+
+func decodeStateKeyPart(value string) (string, error) {
+	if value == "-" {
+		return "", nil
+	}
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		return "", fmt.Errorf("nats: invocation state key component %q: %w", value, err)
+	}
+	return string(decoded), nil
 }
 
 func encodeStateRecord(record stateRecord) ([]byte, error) {
@@ -301,6 +367,16 @@ func (record stateRecord) validate() error {
 		if record.AckEvidence.ConsumerSequence < record.AckIntent.ConsumerSequence {
 			return fmt.Errorf(
 				"nats: invocation state acknowledgment evidence precedes its intent")
+		}
+	}
+	if record.SettledReceipt {
+		if !record.SettlementAuthorized || record.AckEvidence == nil {
+			return fmt.Errorf(
+				"nats: invocation state receipt is missing settlement authorization or evidence")
+		}
+		if len(record.Traces) > 0 {
+			return fmt.Errorf(
+				"nats: invocation state receipt still carries trace lineages")
 		}
 	}
 	return nil
