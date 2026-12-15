@@ -44,6 +44,13 @@ type Config struct {
 	RedisURI    string
 	RedisStream string
 	RedisGroup  string
+	// NATS is the validated NATS transport surface (NATS_URI plus the approved
+	// namespace defaults, see LoadNATSConfig). The worker maps it onto the
+	// transport core when Broker is BrokerNATS; the Redis selection leaves it
+	// zero. Load resolves it even though the operational gate then rejects the
+	// selection, so this surface is defined and testable without making NATS
+	// operational. Callers must still treat any Load error as fatal.
+	NATS NATSConfig
 	// DatabaseURI is the PostgreSQL DSN (DATABASE_URI) of the shared state
 	// database. It is REQUIRED: Relay's operator state view, per-node stats
 	// snapshots, and the durable schedule-publication outbox all live in
@@ -408,9 +415,9 @@ const (
 // explicit redis follows the same path. NATS is recognized: NATS_URI is
 // required, NATS_STREAM and NATS_SUBJECT default to events, NATS_CONSUMER
 // defaults to relay, and NATS_KV_BUCKET defaults to the reserved relay_state;
-// the settings are validated, then Load returns an explicit not-implemented
-// error before any broker client or state resource is touched. Any other BROKER
-// value is invalid. The three
+// the settings are validated and recorded on Config.NATS, then Load returns an
+// explicit not-implemented error before any broker client or state resource is
+// touched. Any other BROKER value is invalid. The three
 // REDIS_* values are required only for the Redis backend. DATABASE_URI and
 // NODE_ID are required
 // independently of the broker selection: PostgreSQL backs the operator state
@@ -465,15 +472,19 @@ func Load(logger *slog.Logger) (Config, error) {
 	cfg.Broker = selectedBroker
 
 	// NATS is a recognized, approved configuration surface but not an
-	// operational backend. Validate NATS_URI and the approved defaults, then fail
-	// closed before any client, database, or Docker resource is touched. This runs
-	// before DATABASE_URI so an unimplemented selection never requires state or
-	// broker settings it cannot use.
+	// operational backend. Validate NATS_URI and the approved defaults, record
+	// the resolved surface on the Config, then fail closed before any client,
+	// database, or Docker resource is touched. This runs before DATABASE_URI so
+	// an unimplemented selection never requires state or broker settings it
+	// cannot use.
 	if cfg.Broker == BrokerNATS {
-		if _, err := LoadNATSConfig(); err != nil {
+		natsConfig, err := LoadNATSConfig()
+		if err != nil {
 			return Config{}, err
 		}
-		return Config{}, errNATSNotImplemented()
+		cfg.NATS = natsConfig
+		cfg.InvocationRetention = natsConfig.InvocationRetention
+		return cfg, errNATSNotImplemented()
 	}
 
 	// The state database DSN is required independently of the broker:

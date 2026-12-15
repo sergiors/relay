@@ -41,9 +41,10 @@ func WithClock(next func() time.Time) Option {
 }
 
 // NewInvocationState returns the durable per-delivery state for one acquired
-// NATS message. The key is derived from identity (stream, consumer, sequence);
-// repeated calls for the same identity observe the same record, and distinct
-// deliveries are isolated. The bucket must be externally provisioned; this
+// NATS message. The key is derived from identity (stream, consumer, resource
+// generation, sequence); repeated calls for the same identity observe the same
+// record, and distinct deliveries — including a sequence reused by a recreated
+// resource — are isolated. The bucket must be externally provisioned; this
 // constructor never creates it.
 func NewInvocationState(
 	ctx context.Context,

@@ -41,9 +41,12 @@ read persistent state.
   event/schedule publication, bounded message acquisition, a KV-backed
   `invocation.State`, an explicit component `Consume` that runs the shared
   processing path with native-redelivery and ack-timing bounds,
-  server-confirmed component acknowledgment with durable intent/evidence, and
-  evidence-based settlement inspection) that is never constructed by the
-  worker; its component dispatch is not operational worker wiring.
+  server-confirmed component acknowledgment with durable intent/evidence,
+  evidence-based settlement inspection, and resource-generation-scoped delivery
+  identity) that is never constructed by an operational
+  worker: `WorkerBackend`/`OpenWorker` adapt it to the broker-neutral contract
+  behind the configuration gate, and its component dispatch is not operational
+  worker wiring.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
@@ -71,11 +74,18 @@ read persistent state.
   and must not import go-redis. The gated `broker/nats` package is not a
   production implementation and is not wired to `BROKER=nats`: the approved
   NATS settings are validated and then rejected, so no NATS client is
-  constructed. NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
-  `NATS_CONSUMER=relay`, and `NATS_KV_BUCKET=relay_state` (the externally
+  constructed. The worker maps a NATS selection onto `broker/nats` through
+  `OpenWorker`, whose `EnsureGroup` also binds the invocation-state bucket, but
+  that path is unreachable while the configuration gate rejects the selection.
+  NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
+  `NATS_CONSUMER=relay`, `NATS_KV_BUCKET=relay_state` (the externally
   provisioned invocation-state bucket, bound but never created); only
-  `NATS_URI` is required. There is no fake backend, fallback backend, or URI
-  alias.
+  `NATS_URI` is required. Invocation-state cleanup uses the shared 48h default
+  without reading Redis retention settings. There is no fake backend, fallback backend, or URI
+  alias. Delivery identity is scoped by the stream and durable-consumer creation
+  generation: a reused sequence after a replacement is a new delivery, a bound
+  process fails closed when it observes the replacement, and durable state is
+  never migrated across generations.
 - Delivery is at-least-once; handlers may run again and should be idempotent.
   ACK only after every matched invocation is terminal and required DLQ rows
   are committed to PostgreSQL. Claim transitions are atomic and fenced: an

@@ -26,7 +26,7 @@ const (
 	// holding durable invocation state. Relay only binds it.
 	DefaultKVBucket = "relay_state"
 	// DefaultInvocationRetention is the terminal invocation-state window used
-	// when Config.InvocationRetention is nil. It mirrors the Redis backend's
+	// when Config.InvocationRetention is nil. It mirrors the shared
 	// default, so both brokers keep settled records long enough to be inspected
 	// after their source delivery is gone.
 	DefaultInvocationRetention = 48 * time.Hour

@@ -18,10 +18,14 @@ import (
 const (
 	// stateSchemaVersion versions the JSON document stored under each delivery
 	// key. A record with any other version is rejected rather than interpreted.
-	stateSchemaVersion = 1
-	// stateKeyPrefix namespaces Relay-owned delivery records. Bucket names are
-	// operator-owned; keys are Relay-owned.
-	stateKeyPrefix = "inv.v1"
+	// Version 2 binds every acknowledgment intent and evidence document to the
+	// resource generation of the delivery.
+	stateSchemaVersion = 2
+	// stateKeyPrefix namespaces Relay-owned delivery records and versions their
+	// key grammar. Bucket names are operator-owned; keys are Relay-owned. Grammar
+	// version 2 embeds the stream and consumer generation, so a sequence reused
+	// by a recreated resource is a different record rather than an older one.
+	stateKeyPrefix = "inv.v2"
 )
 
 // statePhase is the persisted lifecycle phase of one invocation. Deadlines are
@@ -67,16 +71,19 @@ type stateRecord struct {
 }
 
 // stateAckIntent binds an acknowledgment attempt to the exact transport
-// identity observed on the acquired handle. ConsumerSequence is the earliest
-// attempt observed for the delivery: it is lowered, never raised, before an
-// older handle acknowledges. The floor proof is therefore tied to a real
-// attempted delivery, while any confirmed attempt at or above it can establish
-// evidence without depending on a later attempt that may never be sent.
+// identity observed on the acquired handle, including the resource generation.
+// ConsumerSequence is the earliest attempt observed for the delivery: it is
+// lowered, never raised, before an older handle acknowledges. The floor proof is
+// therefore tied to a real attempted delivery, while any confirmed attempt at or
+// above it can establish evidence without depending on a later attempt that may
+// never be sent.
 type stateAckIntent struct {
-	Stream           string `json:"stream"`
-	Consumer         string `json:"consumer"`
-	StreamSequence   uint64 `json:"stream_sequence"`
-	ConsumerSequence uint64 `json:"consumer_sequence"`
+	Stream               string `json:"stream"`
+	Consumer             string `json:"consumer"`
+	StreamCreatedNanos   int64  `json:"stream_created_nanos"`
+	ConsumerCreatedNanos int64  `json:"consumer_created_nanos"`
+	StreamSequence       uint64 `json:"stream_sequence"`
+	ConsumerSequence     uint64 `json:"consumer_sequence"`
 }
 
 // stateAckEvidence is the durable proof that one delivery is settled. proof
@@ -84,12 +91,14 @@ type stateAckIntent struct {
 // never precedes the intent's recorded attempt, so durable evidence cannot
 // contradict the intent it belongs to.
 type stateAckEvidence struct {
-	Stream           string          `json:"stream"`
-	Consumer         string          `json:"consumer"`
-	StreamSequence   uint64          `json:"stream_sequence"`
-	ConsumerSequence uint64          `json:"consumer_sequence"`
-	Proof            SettlementProof `json:"proof"`
-	AckedAtMillis    int64           `json:"acked_at_ms"`
+	Stream               string          `json:"stream"`
+	Consumer             string          `json:"consumer"`
+	StreamCreatedNanos   int64           `json:"stream_created_nanos"`
+	ConsumerCreatedNanos int64           `json:"consumer_created_nanos"`
+	StreamSequence       uint64          `json:"stream_sequence"`
+	ConsumerSequence     uint64          `json:"consumer_sequence"`
+	Proof                SettlementProof `json:"proof"`
+	AckedAtMillis        int64           `json:"acked_at_ms"`
 }
 
 // matchesDelivery reports whether the intent describes identity. The consumer
@@ -98,14 +107,19 @@ type stateAckEvidence struct {
 func (intent stateAckIntent) matchesDelivery(identity MessageIdentity) bool {
 	return intent.Stream == identity.Stream &&
 		intent.Consumer == identity.Consumer &&
+		intent.StreamCreatedNanos == identity.Generation.StreamCreatedNanos &&
+		intent.ConsumerCreatedNanos == identity.Generation.ConsumerCreatedNanos &&
 		intent.StreamSequence == identity.Sequence
 }
 
 // validateScope rejects an intent or evidence document that cannot identify a
-// delivery attempt.
+// delivery attempt in one resource generation.
 func (intent stateAckIntent) validateScope() error {
 	if intent.Stream == "" || intent.Consumer == "" {
 		return fmt.Errorf("nats: acknowledgment intent has an incomplete stream or consumer")
+	}
+	if intent.StreamCreatedNanos <= 0 || intent.ConsumerCreatedNanos <= 0 {
+		return fmt.Errorf("nats: acknowledgment intent has no resource generation")
 	}
 	if intent.StreamSequence == 0 || intent.ConsumerSequence == 0 {
 		return fmt.Errorf("nats: acknowledgment intent has a zero sequence")
@@ -116,6 +130,9 @@ func (intent stateAckIntent) validateScope() error {
 func (evidence stateAckEvidence) validateScope() error {
 	if evidence.Stream == "" || evidence.Consumer == "" {
 		return fmt.Errorf("nats: acknowledgment evidence has an incomplete stream or consumer")
+	}
+	if evidence.StreamCreatedNanos <= 0 || evidence.ConsumerCreatedNanos <= 0 {
+		return fmt.Errorf("nats: acknowledgment evidence has no resource generation")
 	}
 	if evidence.StreamSequence == 0 || evidence.ConsumerSequence == 0 {
 		return fmt.Errorf("nats: acknowledgment evidence has a zero sequence")
@@ -133,6 +150,8 @@ func (evidence stateAckEvidence) validateScope() error {
 func (evidence stateAckEvidence) matchesDelivery(identity MessageIdentity) bool {
 	return evidence.Stream == identity.Stream &&
 		evidence.Consumer == identity.Consumer &&
+		evidence.StreamCreatedNanos == identity.Generation.StreamCreatedNanos &&
+		evidence.ConsumerCreatedNanos == identity.Generation.ConsumerCreatedNanos &&
 		evidence.StreamSequence == identity.Sequence
 }
 
@@ -161,12 +180,15 @@ func emptyStateRecord() stateRecord {
 // invocationStateKey is the deterministic, injective key of one delivery's
 // durable record. Stream and consumer names are hex-encoded so separators and
 // arbitrary name characters cannot alias two scopes; an empty component becomes
-// "-" (hex output never contains a dash). The stream sequence is the decimal
-// JetStream sequence.
+// "-" (hex output never contains a dash). Both resource creation timestamps are
+// encoded so a sequence reused by a recreated stream or consumer addresses a new
+// record, and the stream sequence is the decimal JetStream sequence.
 func invocationStateKey(identity MessageIdentity) string {
 	return stateKeyPrefix + "." +
 		encodeStateKeyPart(identity.Stream) + "." +
 		encodeStateKeyPart(identity.Consumer) + "." +
+		encodeStateKeyNanos(identity.Generation.StreamCreatedNanos) + "." +
+		encodeStateKeyNanos(identity.Generation.ConsumerCreatedNanos) + "." +
 		strconv.FormatUint(identity.Sequence, 10)
 }
 
@@ -177,11 +199,22 @@ func encodeStateKeyPart(value string) string {
 	return hex.EncodeToString([]byte(value))
 }
 
+// encodeStateKeyNanos encodes one creation timestamp as lowercase hex. An
+// unknown generation is encoded as "0", which parsing rejects: without the real
+// creation timestamps a key cannot be bound to a resource generation.
+func encodeStateKeyNanos(nanos int64) string {
+	if nanos <= 0 {
+		return "0"
+	}
+	return strconv.FormatInt(nanos, 16)
+}
+
 // parseInvocationStateKey decodes a Relay delivery key back into its identity.
-// It accepts only keys this package wrote: the prefix, two encoded components,
-// and a non-zero decimal sequence, re-encoded exactly. A foreign, malformed, or
-// non-canonical key fails closed, so cleanup cannot compact data it cannot bind
-// to one delivery.
+// It accepts only keys this package wrote: the prefix, two encoded names, two
+// known creation timestamps, and a non-zero decimal sequence, re-encoded exactly.
+// A foreign, malformed, legacy, generation-less, or non-canonical key fails
+// closed, so cleanup cannot compact data it cannot bind to one delivery of one
+// resource generation.
 func parseInvocationStateKey(key string) (MessageIdentity, error) {
 	rest, ok := strings.CutPrefix(key, stateKeyPrefix+".")
 	if !ok {
@@ -193,7 +226,17 @@ func parseInvocationStateKey(key string) (MessageIdentity, error) {
 		return MessageIdentity{}, fmt.Errorf(
 			"nats: invocation state key %q is incomplete", key)
 	}
-	consumerPart, sequencePart, ok := strings.Cut(rest, ".")
+	consumerPart, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q is incomplete", key)
+	}
+	streamCreatedPart, rest, ok := strings.Cut(rest, ".")
+	if !ok {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q is incomplete", key)
+	}
+	consumerCreatedPart, sequencePart, ok := strings.Cut(rest, ".")
 	if !ok || strings.Contains(sequencePart, ".") {
 		return MessageIdentity{}, fmt.Errorf(
 			"nats: invocation state key %q is incomplete", key)
@@ -206,17 +249,36 @@ func parseInvocationStateKey(key string) (MessageIdentity, error) {
 	if err != nil {
 		return MessageIdentity{}, err
 	}
+	streamCreated, err := parseStateKeyNanos(streamCreatedPart)
+	if err != nil {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q has an invalid stream generation: %w",
+			key, err)
+	}
+	consumerCreated, err := parseStateKeyNanos(consumerCreatedPart)
+	if err != nil {
+		return MessageIdentity{}, fmt.Errorf(
+			"nats: invocation state key %q has an invalid consumer generation: %w",
+			key, err)
+	}
 	sequence, err := strconv.ParseUint(sequencePart, 10, 64)
 	if err != nil || sequence == 0 {
 		return MessageIdentity{}, fmt.Errorf(
 			"nats: invocation state key %q has an invalid sequence", key)
 	}
 	identity := MessageIdentity{
-		Stream: stream, Consumer: consumer, Sequence: sequence,
+		Stream:   stream,
+		Consumer: consumer,
+		Sequence: sequence,
+		Generation: ResourceGeneration{
+			StreamCreatedNanos:   streamCreated,
+			ConsumerCreatedNanos: consumerCreated,
+		},
 	}
-	if identity.Stream == "" || identity.Consumer == "" {
+	if !identity.valid() {
 		return MessageIdentity{}, fmt.Errorf(
-			"nats: invocation state key %q has an empty stream or consumer", key)
+			"nats: invocation state key %q is missing its stream, consumer, sequence, or resource generation",
+			key)
 	}
 	if invocationStateKey(identity) != key {
 		return MessageIdentity{}, fmt.Errorf(
@@ -234,6 +296,14 @@ func decodeStateKeyPart(value string) (string, error) {
 		return "", fmt.Errorf("nats: invocation state key component %q: %w", value, err)
 	}
 	return string(decoded), nil
+}
+
+func parseStateKeyNanos(value string) (int64, error) {
+	nanos, err := strconv.ParseInt(value, 16, 64)
+	if err != nil || nanos <= 0 {
+		return 0, errors.New("generation component is not a positive hex timestamp")
+	}
+	return nanos, nil
 }
 
 func encodeStateRecord(record stateRecord) ([]byte, error) {
@@ -360,6 +430,10 @@ func (record stateRecord) validate() error {
 			Stream:   record.AckIntent.Stream,
 			Consumer: record.AckIntent.Consumer,
 			Sequence: record.AckIntent.StreamSequence,
+			Generation: ResourceGeneration{
+				StreamCreatedNanos:   record.AckIntent.StreamCreatedNanos,
+				ConsumerCreatedNanos: record.AckIntent.ConsumerCreatedNanos,
+			},
 		}) {
 			return fmt.Errorf(
 				"nats: invocation state acknowledgment evidence does not belong to its intent")

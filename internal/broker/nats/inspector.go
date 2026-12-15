@@ -21,11 +21,13 @@ type invocationStore interface {
 	stateStore(ctx context.Context) (stateStore, error)
 }
 
-// ackFloorSource reports a durable consumer's contiguous acknowledgment floor.
-// The floor is a sequence pair: the last stream sequence Relay's consumer has
-// acknowledged contiguously and the corresponding consumer sequence.
+// ackFloorSource reports a durable consumer's contiguous acknowledgment floor
+// for one delivery. The floor is a sequence pair: the last stream sequence
+// Relay's consumer has acknowledged contiguously and the corresponding consumer
+// sequence. The source must refuse a delivery whose resource generation is no
+// longer the observed one.
 type ackFloorSource interface {
-	ackFloor(ctx context.Context, stream, consumer string) (jetstream.SequencePair, error)
+	ackFloor(ctx context.Context, identity MessageIdentity) (jetstream.SequencePair, error)
 }
 
 var (
@@ -120,7 +122,7 @@ func (i *DeliveryInspector) Inspect(
 			identity)
 	}
 	intent := *record.AckIntent
-	floor, err := i.floors.ackFloor(ctx, identity.Stream, identity.Consumer)
+	floor, err := i.floors.ackFloor(ctx, identity)
 	if err != nil {
 		return delivery.Unknown, fmt.Errorf(
 			"delivery inspector: acknowledgment floor of %s: %w", identity, err)
@@ -159,8 +161,8 @@ func (i *DeliveryInspector) deliveryIdentity(
 
 // parseMessageIdentity decodes the opaque message ID stored in dead-letter
 // provenance back into the scoped transport identity that produced it. It
-// validates the round trip, so a malformed, non-canonical, or foreign ID fails
-// closed instead of aliasing another delivery.
+// validates the round trip, so a malformed, non-canonical, generation-less,
+// legacy, or foreign ID fails closed instead of aliasing another delivery.
 func parseMessageIdentity(
 	source, group, messageID string,
 ) (MessageIdentity, error) {
@@ -186,14 +188,37 @@ func parseMessageIdentity(
 			"delivery inspector: message ID %q is not a scoped transport identity",
 			messageID)
 	}
-	sequence, err := strconv.ParseUint(rest, 10, 64)
+	parts := strings.Split(rest, ":")
+	if len(parts) != 3 {
+		return MessageIdentity{}, fmt.Errorf(
+			"delivery inspector: message ID %q has no resource generation", messageID)
+	}
+	streamCreated, err := parseIdentityNanos(parts[0])
+	if err != nil {
+		return MessageIdentity{}, fmt.Errorf(
+			"delivery inspector: message ID %q has an invalid stream generation: %w",
+			messageID, err)
+	}
+	consumerCreated, err := parseIdentityNanos(parts[1])
+	if err != nil {
+		return MessageIdentity{}, fmt.Errorf(
+			"delivery inspector: message ID %q has an invalid consumer generation: %w",
+			messageID, err)
+	}
+	sequence, err := strconv.ParseUint(parts[2], 10, 64)
 	if err != nil || sequence == 0 {
 		return MessageIdentity{}, fmt.Errorf(
 			"delivery inspector: message ID %q has an invalid stream sequence",
 			messageID)
 	}
 	identity := MessageIdentity{
-		Stream: stream, Consumer: consumer, Sequence: sequence,
+		Stream:   stream,
+		Consumer: consumer,
+		Sequence: sequence,
+		Generation: ResourceGeneration{
+			StreamCreatedNanos:   streamCreated,
+			ConsumerCreatedNanos: consumerCreated,
+		},
 	}
 	if identity.Stream != source || identity.Consumer != group {
 		return MessageIdentity{}, fmt.Errorf(
@@ -205,6 +230,16 @@ func parseMessageIdentity(
 			"delivery inspector: message ID %q is not canonical", messageID)
 	}
 	return identity, nil
+}
+
+// parseIdentityNanos decodes one positive creation timestamp written by
+// MessageIdentity.String.
+func parseIdentityNanos(value string) (int64, error) {
+	nanos, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || nanos <= 0 {
+		return 0, errors.New("not a positive timestamp")
+	}
+	return nanos, nil
 }
 
 // scanQuotedComponent reads one Go-quoted string prefix, matching the encoding

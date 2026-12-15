@@ -7,8 +7,9 @@
 // over them when explicitly driven by an embedding component, reports live
 // readiness, publishes events and schedule occurrences, serves durable
 // per-delivery invocation state, and acknowledges explicitly authorized
-// deliveries. It never creates or mutates JetStream resources, and the worker
-// never constructs it.
+// deliveries. It never creates or mutates JetStream resources. WorkerBackend
+// exposes it through broker.Backend for the worker, but the operational gate
+// still rejects BROKER=nats, so no production worker constructs it.
 //
 // The stream uses WorkQueue retention with file storage, unlimited message
 // count, byte, and age limits, and DiscardNew. When the stream is full, publish
@@ -87,18 +88,49 @@
 // classification claim, the pinned schedule descriptor, any reserved schedule
 // rejection, trace lineages, and the acknowledgment intent and evidence. The
 // record key is derived deterministically and injectively from the acquired
-// message's stream, consumer, and sequence, so distinct deliveries never share
-// state. Every transition is a revision compare-and-set with a bounded,
-// cancellation-aware retry loop; a conflict is re-evaluated, and an ambiguous
-// failure is reported rather than failed open.
+// message's stream, consumer, resource generation, and sequence, so distinct
+// deliveries never share state. Every transition is a revision compare-and-set
+// with a bounded, cancellation-aware retry loop; a conflict is re-evaluated, and
+// an ambiguous failure is reported rather than failed open.
 //
-// The identity is not a generation fence. If the source stream or consumer is
-// recreated while the bucket persists, a reused sequence can observe an older
-// record, including its settlement authorization, acknowledgment intent, and
-// evidence; recreate the bucket together with its source. Relay has no automatic
-// expiry or garbage collection for these keys: a terminal record is compacted to
-// a durable settlement receipt only by an explicit cleanup pass, and only once
-// confirmed settlement evidence is older than the configured retention window.
+// # Resource generation
+//
+// A delivery identity includes the resource generation Relay bound: the creation
+// timestamps the JetStream server reports for the source stream and its durable
+// consumer. Deleting and recreating either resource under the same name restarts
+// sequences, so a reused (stream, consumer, sequence) is a different delivery,
+// with a different key, acknowledgment intent, evidence, dead-letter delivery ID,
+// and inspection answer. The previous generation's records stay authoritative for
+// the deliveries they describe, and no record is deleted or read as another
+// generation: no evidence for one generation can ever be produced from another.
+// A stale handle held across the boundary can still write an inert acknowledgment
+// intent on its own generation's record before the generation check refuses its
+// ACK. That write belongs to the retired generation, never yields evidence, and
+// never authorizes a claim on the replacement.
+//
+// The generation is client-visible resource metadata, not a fencing token. Relay
+// compares it at lifecycle boundaries it can observe — resource binding,
+// acquisition, state binding once resources are bound, settlement authorization,
+// acknowledgment-floor proof, inspection, and compaction — and fails closed when
+// the observed generation no longer matches. It cannot make an acknowledgment
+// atomic with the resource's lifetime, cannot detect a replacement committed
+// between two observations, and cannot distinguish two resources created in the
+// same nanosecond. A replacement is therefore a destructive administrative event:
+// stop every Relay process using these resources, let in-flight work quiesce,
+// retire the durable state, and bind the replacement generation before restarting.
+// A bound process refuses to continue and must be restarted.
+//
+// The bucket has no cross-generation cleanup. Because Relay never removes a key,
+// recreating the source without recreating the bucket leaves the previous
+// generation's records and receipts behind; they are inert, and reclaiming them is
+// an operator bucket-lifecycle decision, not a per-record deletion. A bucket
+// recreated without its source is treated as lost state: a missing record cannot
+// be distinguished from an untouched delivery, so the next claim starts at
+// attempt one. Relay has no automatic expiry or garbage collection for these keys:
+// a terminal record is compacted to a durable settlement receipt only by an
+// explicit cleanup pass, and only once confirmed settlement evidence is older than
+// the configured retention window. Records written under the previous key grammar
+// are preserved untouched because they cannot be bound to a resource generation.
 // Cleanup never removes a record and never rewrites an unresolved, unsettled,
 // unauthorized, intent-only, malformed, or foreign one, so native JetStream
 // redelivery and dead-letter reconciliation keep their authoritative state. A
@@ -131,11 +163,16 @@
 //
 // Before the acknowledgment request is sent, an acknowledgment intent is
 // persisted on the delivery's single record. It carries the exact stream,
-// consumer, and stream sequence observed on the acquired handle, and the
-// consumer sequence of the earliest attempt observed for the delivery. The
-// intent is lowered, never raised, before an older handle acknowledges, so any
-// confirmed attempt from the same stream, consumer, and stream sequence is at or
-// above the recorded earliest attempt and can establish evidence. The delivery
+// consumer, resource generation, and stream sequence observed on the acquired
+// handle, and the consumer sequence of the earliest attempt observed for the
+// delivery. The intent is lowered, never raised, before an older handle
+// acknowledges, so any confirmed attempt from the same stream, consumer,
+// generation, and stream sequence is at or above the recorded earliest attempt
+// and can establish evidence. Immediately before the request, Relay also confirms
+// that the bound consumer still reports the delivery's generation; a replacement
+// it can observe stops the ACK instead of letting it reach the replacement's
+// delivery at the same sequence. That comparison is made before the request and
+// is not a fence. The delivery
 // is then acknowledged with DoubleAck, so a successful request is the server's
 // confirmation. Confirmed settlement is recorded as durable evidence and read
 // back before the delivery's dead-letter rows are marked settled. If that record
@@ -159,7 +196,11 @@
 // The floor proof assumes the operator-provisioned WorkQueue stream removes
 // messages only when they are acknowledged and that Relay's durable consumer is
 // not reset or recreated behind it. Relay never administers either resource;
-// manual stream or consumer intervention invalidates the high-water mark.
+// manual stream or consumer intervention invalidates the high-water mark. The
+// floor is read only when the current stream and consumer creation metadata still
+// reports the delivery's own resource generation, so a replacement cannot prove
+// an older delivery. That comparison is a client-side metadata check made before
+// the floor is read, not a fence around the acknowledgment.
 //
 // Repeated and concurrent settlement calls are idempotent. Recorded evidence
 // short-circuits a second acknowledgment, a concurrent attempt's evidence is
@@ -173,15 +214,24 @@
 // whose earliest attempt is covered by the consumer's contiguous acknowledgment
 // floor. A missing record, an
 // unauthorized delivery, an attempted acknowledgment without proof, a gap below
-// the delivery, or an unreadable floor is Unknown (with an error when state or
-// the floor cannot be read), so dead-letter rows are preserved.
+// the delivery, a floor reported by a different resource generation, or an
+// unreadable floor is Unknown (with an error when state or the floor cannot be
+// read), so dead-letter rows are preserved. A recorded evidence document still
+// answers Settled for the generation it names, even after that resource was
+// replaced, because the rows it protects describe that generation's delivery.
 //
 // # Deliberately not implemented
 //
 // The worker does not construct this backend (BROKER=nats remains a fail-fast
-// configuration error):
+// configuration error). The worker's broker-neutral adapter is prepared and
+// tested, but it is unreachable from an operational selection until the
+// configuration gate is removed:
 //
-//   - no worker wiring or operational activation;
+//   - no operational activation: configuration rejects BROKER=nats before a
+//     client is constructed;
+//   - worker-scheduled terminal compaction is prepared and starts with the
+//     worker, using the configured invocation retention; the worker's initial
+//     pass and periodic retries remain unreachable until operational activation;
 //   - application-level retention trimming remains a native no-op, because
 //     JetStream stream limits own retention.
 //
@@ -192,5 +242,6 @@
 //
 // An acquired message that is never settled remains pending and is redelivered
 // by JetStream after the ack window. Consume drives that lifecycle only when an
-// embedding component calls it; it is not wired into the worker.
+// embedding component calls it; the worker adapter does so only after the
+// operational gate is removed.
 package nats

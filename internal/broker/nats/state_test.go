@@ -157,12 +157,12 @@ func TestInvocationStateRejectsCorruptRecords(t *testing.T) {
 		data string
 	}{
 		{"invalid json", `not json`},
-		{"unknown schema", `{"schema":2}`},
+		{"unknown schema", `{"schema":3}`},
 		{"negative schema", `{"schema":-1}`},
-		{"unknown field", `{"schema":1,"future":true}`},
-		{"trailing data", `{"schema":1}{}`},
-		{"unknown phase", `{"schema":1,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"mystery"}}}`},
-		{"zero attempt active", `{"schema":1,"invocations":{"a/b":{"attempt":0,"token":"t","phase":"running"}}}`},
+		{"unknown field", `{"schema":2,"future":true}`},
+		{"trailing data", `{"schema":2}{}`},
+		{"unknown phase", `{"schema":2,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"mystery"}}}`},
+		{"zero attempt active", `{"schema":2,"invocations":{"a/b":{"attempt":0,"token":"t","phase":"running"}}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

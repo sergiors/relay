@@ -75,11 +75,7 @@ func (s *consumeScope) publishEvent(t *testing.T, payload string) brokernats.Mes
 	if err != nil {
 		t.Fatalf("publish event: %v", err)
 	}
-	return brokernats.MessageIdentity{
-		Stream:   s.harness.stream,
-		Consumer: s.harness.group,
-		Sequence: ack.Sequence,
-	}
+	return s.harness.identity(ack.Sequence)
 }
 
 // acquireDelivery pulls the single pending delivery so settlement scenarios

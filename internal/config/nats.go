@@ -3,16 +3,18 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Approved NATS namespace defaults. Only the server endpoint is required; the
 // stream, subject, durable consumer, and the reserved key-value bucket follow
 // the approved contract and may be overridden explicitly.
 const (
-	DefaultNATSStream   = "events"
-	DefaultNATSSubject  = "events"
-	DefaultNATSConsumer = "relay"
-	DefaultNATSKVBucket = "relay_state"
+	DefaultNATSStream              = "events"
+	DefaultNATSSubject             = "events"
+	DefaultNATSConsumer            = "relay"
+	DefaultNATSKVBucket            = "relay_state"
+	DefaultNATSInvocationRetention = DefaultInvocationRetention
 )
 
 // NATSConfig is the validated connection and source identity for the NATS
@@ -21,7 +23,9 @@ const (
 // The backend is not operational: BROKER=nats passes this validation and then
 // fails startup as not implemented before any client is constructed. The
 // settings exist so the approved configuration surface is defined and
-// fail-closed while the operational backend remains gated.
+// fail-closed while the operational backend remains gated. Config.NATS records
+// this surface during Load so the worker's transport-core composition is defined
+// and testable even though startup still rejects the selection.
 type NATSConfig struct {
 	// URI is the NATS server endpoint (NATS_URI), including credentials when
 	// required. It is never logged. There is no default endpoint.
@@ -38,6 +42,9 @@ type NATSConfig struct {
 	// (NATS_KV_BUCKET), defaulting to "relay_state". The transport core binds it
 	// for durable invocation state; it never creates or reconfigures it.
 	KVBucket string
+	// InvocationRetention is the terminal invocation-state retention window.
+	// NATS uses the shared 48h default without reading Redis-specific settings.
+	InvocationRetention time.Duration
 }
 
 // LoadNATSConfig resolves the approved NATS settings. Only NATS_URI is
@@ -49,11 +56,12 @@ func LoadNATSConfig() (NATSConfig, error) {
 		return NATSConfig{}, err
 	}
 	cfg := NATSConfig{
-		URI:      uri,
-		Stream:   getEnv("NATS_STREAM", DefaultNATSStream),
-		Subject:  getEnv("NATS_SUBJECT", DefaultNATSSubject),
-		Consumer: getEnv("NATS_CONSUMER", DefaultNATSConsumer),
-		KVBucket: getEnv("NATS_KV_BUCKET", DefaultNATSKVBucket),
+		URI:                 uri,
+		Stream:              getEnv("NATS_STREAM", DefaultNATSStream),
+		Subject:             getEnv("NATS_SUBJECT", DefaultNATSSubject),
+		Consumer:            getEnv("NATS_CONSUMER", DefaultNATSConsumer),
+		KVBucket:            getEnv("NATS_KV_BUCKET", DefaultNATSKVBucket),
+		InvocationRetention: DefaultNATSInvocationRetention,
 	}
 	for _, field := range []struct {
 		name  string

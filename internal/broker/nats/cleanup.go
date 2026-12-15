@@ -61,7 +61,11 @@ const stateKeyFilter = stateKeyPrefix + ".>"
 // A record is compacted only when its key belongs to this package's delivery
 // prefix and round-trips to the identity carried by its evidence, it decodes as
 // a valid record, settlement is authorized, and confirmed acknowledgment
-// evidence is older than the retention window. Compaction drops trace lineages
+// evidence is older than the retention window. The key and the evidence must
+// name the same resource generation, so compaction never rewards state that
+// crosses a replacement boundary, and a key without a known generation — such as
+// one written by an earlier version of this key grammar — is preserved untouched.
+// Compaction drops trace lineages
 // and terminal claim tokens/deadlines and marks a SettledReceipt, while keeping
 // settlement authorization, acknowledgment intent and evidence, the pinned
 // schedule descriptor, and terminal invocation markers. Every other record is

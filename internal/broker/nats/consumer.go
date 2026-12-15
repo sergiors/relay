@@ -67,8 +67,10 @@ type ackHandle interface {
 // settled stays pending on the server and is redelivered after the consumer's
 // ack window.
 type TransportMessage struct {
-	// Identity scopes the sequence to the configured stream and durable consumer.
-	// It is not safe across stream/consumer recreation and is not a generation fence.
+	// Identity scopes the sequence to the configured stream, durable consumer,
+	// and the resource generation observed when the delivery was acquired. It is
+	// not a fencing token: Relay compares the observed generation at lifecycle
+	// boundaries and fails closed when it changed.
 	Identity MessageIdentity
 	// Sequence is retained as a convenience; Identity.Sequence is authoritative.
 	Sequence uint64
@@ -84,12 +86,26 @@ type TransportMessage struct {
 	ack ackHandle
 }
 
-// MessageIdentity is a transport-scoped message identity, not a recreation-safe
-// identifier or a claim that the underlying stream generation is unchanged.
+// MessageIdentity is the transport identity of one acquired NATS delivery. The
+// stream/consumer names and sequence identify it within one resource generation;
+// Generation names the stream and consumer generation Relay bound, so a sequence
+// reused by a recreated resource is a different delivery and never shares durable
+// state. It is not a fencing token.
 type MessageIdentity struct {
 	Stream   string
 	Consumer string
 	Sequence uint64
+	// Generation is derived from the JetStream server's creation metadata for the
+	// stream and durable consumer. A zero value means the generation is unknown
+	// and no durable state may be bound to it.
+	Generation ResourceGeneration
+}
+
+// valid reports whether the identity fully scopes one delivery to one resource
+// generation.
+func (i MessageIdentity) valid() bool {
+	return i.Stream != "" && i.Consumer != "" && i.Sequence != 0 &&
+		i.Generation.known()
 }
 
 // DeliveryMessage converts payload and supported headers to the broker-neutral
@@ -116,9 +132,14 @@ func (m TransportMessage) DeliveryMessage() delivery.Message {
 	return result
 }
 
-// String returns an unambiguous encoding of the scoped transport identity.
+// String returns an unambiguous encoding of the scoped transport identity. The
+// generation precedes the sequence so a delivery from a replaced resource can
+// never be encoded as an earlier one.
 func (i MessageIdentity) String() string {
-	return fmt.Sprintf("%q:%q:%d", i.Stream, i.Consumer, i.Sequence)
+	return fmt.Sprintf("%q:%q:%d:%d:%d",
+		i.Stream, i.Consumer,
+		i.Generation.StreamCreatedNanos, i.Generation.ConsumerCreatedNanos,
+		i.Sequence)
 }
 
 func headerValue(headers map[string][]string, key string) (string, bool) {
@@ -186,10 +207,21 @@ func newConsumer(backend *Backend, cfg ConsumerConfig) *Consumer {
 // non-positive limit uses that bound.
 // Acquired messages remain pending until the ack window expires; cancellation
 // or a fetch failure leaves them recoverable.
+//
+// Every acquisition first confirms the bound consumer's resource generation, so a
+// consumer recreated under the same name is detected before any delivery is
+// stamped with the generation Relay still believes it owns. That check costs one
+// server round trip per pull and is not a fence: a replacement committed between
+// the check and the following read is caught by the next boundary (the next
+// acquisition, settlement, or inspection).
 func (c *Consumer) Acquire(ctx context.Context, limit int) ([]TransportMessage, error) {
-	consumer, err := c.ensureConsumer(ctx)
+	consumer, generation, err := c.boundConsumer(ctx)
 	if err != nil {
-		c.noteFailure("nats: consumer initialization failed", redactedError(err))
+		reason := "nats: consumer initialization failed"
+		if errors.Is(err, ErrResourceReplaced) {
+			reason = "nats: consumer resource was replaced"
+		}
+		c.noteFailure(reason, redactedError(err))
 		return nil, err
 	}
 	limit = boundedFetchLimit(limit, c.maxBuffered)
@@ -206,7 +238,7 @@ func (c *Consumer) Acquire(ctx context.Context, limit int) ([]TransportMessage, 
 	messages := make([]TransportMessage, 0, limit)
 	var metadataErr error
 	for msg := range batch.Messages() {
-		acquired, err := transportMessage(msg)
+		acquired, err := transportMessage(msg, generation)
 		if err != nil {
 			// Keep draining the batch so the pull request completes; the
 			// unacknowledged message remains recoverable on the server.
@@ -270,13 +302,51 @@ func (c *Consumer) ensureConsumer(ctx context.Context) (jetstream.Consumer, erro
 	if err != nil {
 		return nil, err
 	}
-	consumer, cfg, err := c.backend.ensureConsumer(ctx, stream)
+	consumer, info, err := c.backend.ensureConsumer(ctx, stream)
 	if err != nil {
 		return nil, err
 	}
 	c.consumer = consumer
-	c.ackWindow = effectiveRedeliveryWindow(cfg, c.backend.config.AckWait)
+	c.ackWindow = effectiveRedeliveryWindow(info.Config, c.backend.config.AckWait)
 	return consumer, nil
+}
+
+// boundConsumer returns the bound consumer together with the resource generation
+// to stamp on newly acquired deliveries. It confirms that the consumer is the one
+// Relay observed at bind time: a consumer recreated under the same name restarts
+// its own sequence, so acquisition stops instead of stamping deliveries from
+// another generation. The generation is read from the server on every call, which
+// is not a fence but a lifecycle boundary.
+func (c *Consumer) boundConsumer(
+	ctx context.Context,
+) (jetstream.Consumer, ResourceGeneration, error) {
+	consumer, err := c.ensureConsumer(ctx)
+	if err != nil {
+		return nil, ResourceGeneration{}, err
+	}
+	info, err := consumer.Info(ctx)
+	if err != nil {
+		return nil, ResourceGeneration{}, fmt.Errorf(
+			"nats: consumer %q info: %w",
+			c.backend.config.Consumer, redactedError(err),
+		)
+	}
+	if info.Stream != c.backend.config.Stream ||
+		info.Name != c.backend.config.Consumer {
+		return nil, ResourceGeneration{}, fmt.Errorf(
+			"nats: consumer %q reported stream %q consumer %q",
+			c.backend.config.Consumer, info.Stream, info.Name,
+		)
+	}
+	generation, err := c.backend.boundGeneration()
+	if err != nil {
+		return nil, ResourceGeneration{}, err
+	}
+	if creationNanos(info.Created) != generation.ConsumerCreatedNanos {
+		return nil, ResourceGeneration{}, fmt.Errorf(
+			"%w: consumer %q", ErrResourceReplaced, c.backend.config.Consumer)
+	}
+	return consumer, generation, nil
 }
 
 // effectiveAckWindow returns the bound consumer's effective redelivery window,
@@ -322,7 +392,7 @@ func (c *Consumer) currentReason() string {
 	return ""
 }
 
-func transportMessage(msg jetstream.Msg) (TransportMessage, error) {
+func transportMessage(msg jetstream.Msg, generation ResourceGeneration) (TransportMessage, error) {
 	meta, err := msg.Metadata()
 	if err != nil {
 		return TransportMessage{}, fmt.Errorf(
@@ -331,7 +401,10 @@ func transportMessage(msg jetstream.Msg) (TransportMessage, error) {
 	}
 	return TransportMessage{
 		Identity: MessageIdentity{
-			Stream: meta.Stream, Consumer: meta.Consumer, Sequence: meta.Sequence.Stream,
+			Stream:     meta.Stream,
+			Consumer:   meta.Consumer,
+			Sequence:   meta.Sequence.Stream,
+			Generation: generation,
 		},
 		Sequence:        meta.Sequence.Stream,
 		Subject:         msg.Subject(),

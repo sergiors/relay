@@ -720,19 +720,22 @@ func TestBackendAuthorizeSettlementEnforcesDeliveryOwnership(t *testing.T) {
 
 	foreign := []brokernats.MessageIdentity{
 		{
-			Stream:   "foreign_stream",
-			Consumer: s.identity.Consumer,
-			Sequence: s.identity.Sequence,
+			Stream:     "foreign_stream",
+			Consumer:   s.identity.Consumer,
+			Sequence:   s.identity.Sequence,
+			Generation: s.identity.Generation,
 		},
 		{
-			Stream:   s.identity.Stream,
-			Consumer: "foreign_group",
-			Sequence: s.identity.Sequence,
+			Stream:     s.identity.Stream,
+			Consumer:   "foreign_group",
+			Sequence:   s.identity.Sequence,
+			Generation: s.identity.Generation,
 		},
 		{
-			Stream:   s.identity.Stream,
-			Consumer: s.identity.Consumer,
-			Sequence: 0,
+			Stream:     s.identity.Stream,
+			Consumer:   s.identity.Consumer,
+			Sequence:   0,
+			Generation: s.identity.Generation,
 		},
 	}
 	for _, identity := range foreign {
@@ -745,10 +748,21 @@ func TestBackendAuthorizeSettlementEnforcesDeliveryOwnership(t *testing.T) {
 		}
 	}
 
+	// The same names and sequence from another resource generation belong to a
+	// different delivery, so they can never authorize or settle this one.
+	replaced := s.identity
+	replaced.Generation.StreamCreatedNanos++
+	_, err := backend.AuthorizeSettlement(
+		ctx, brokernats.TransportMessage{Identity: replaced}, s.log, s.store, nil)
+	if !errors.Is(err, brokernats.ErrResourceReplaced) {
+		t.Fatalf("AuthorizeSettlement(%s) error = %v, want ErrResourceReplaced",
+			replaced, err)
+	}
+
 	unscoped := brokernats.NewInvocationState(
 		ctx, s.kv, brokernats.MessageIdentity{}, s.log)
 	if _, err := unscoped.AuthorizeSettlement(s.store, nil); err == nil ||
-		!strings.Contains(err.Error(), "scoped message identity") {
+		!strings.Contains(err.Error(), "scoped delivery identity") {
 		t.Fatalf("unscoped AuthorizeSettlement error = %v, want an identity "+
 			"refusal", err)
 	}

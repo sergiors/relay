@@ -132,9 +132,9 @@ type deadLetterIdentity struct {
 }
 
 func deadLetterIdentityFor(identity MessageIdentity) (deadLetterIdentity, error) {
-	if identity.Stream == "" || identity.Consumer == "" || identity.Sequence == 0 {
+	if !identity.valid() {
 		return deadLetterIdentity{}, fmt.Errorf(
-			"nats: settlement authorization requires a scoped message identity, got %s",
+			"nats: settlement authorization requires a scoped delivery identity with a resource generation, got %s",
 			identity.String(),
 		)
 	}
@@ -292,7 +292,9 @@ func deadLetterInvocation(entry dlq.Entry) (string, bool, error) {
 }
 
 // AuthorizeSettlement binds the message identity to its durable record and
-// authorizes settlement, persisting any required dead-letter rows first.
+// authorizes settlement, persisting any required dead-letter rows first. The
+// identity must belong to the resource generation this backend bound, so a stale
+// handle from a replaced resource cannot authorize anything.
 func (b *Backend) AuthorizeSettlement(
 	ctx context.Context,
 	message TransportMessage,
@@ -300,13 +302,8 @@ func (b *Backend) AuthorizeSettlement(
 	store dlq.Store,
 	entries []dlq.Entry,
 ) (bool, error) {
-	if message.Identity.Stream != b.config.Stream ||
-		message.Identity.Consumer != b.config.Consumer ||
-		message.Identity.Sequence == 0 {
-		return false, fmt.Errorf(
-			"nats: invocation state identity %q does not belong to stream %q consumer %q",
-			message.Identity.String(), b.config.Stream, b.config.Consumer,
-		)
+	if err := b.validateDeliveryIdentity(message.Identity); err != nil {
+		return false, err
 	}
 	kv, err := b.ensureKV(ctx)
 	if err != nil {

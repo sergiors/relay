@@ -64,11 +64,19 @@ func TestDeliveryInspectorRejectsForeignOrMalformedIdentity(t *testing.T) {
 		"foreign source":   {"other", "relay", identity.String()},
 		"foreign group":    {"events", "other", identity.String()},
 		"unscoped id":      {"events", "relay", "42"},
-		"zero sequence":    {"events", "relay", `"events":"relay":0`},
-		"trailing data":    {"events", "relay", `"events":"relay":42x`},
-		"wrong id source":  {"events", "relay", `"other":"relay":42`},
-		"wrong id group":   {"events", "relay", `"events":"other":42`},
-		"non canonical":    {"events", "relay", `"\x65vents":"relay":42`},
+		"zero sequence":    {"events", "relay", `"events":"relay":1:2:0`},
+		"trailing data":    {"events", "relay", `"events":"relay":1:2:42x`},
+		"wrong id source":  {"events", "relay", `"other":"relay":1:2:42`},
+		"wrong id group":   {"events", "relay", `"events":"other":1:2:42`},
+		"non canonical":    {"events", "relay", `"\u0065vents":"relay":1:2:42`},
+		"no generation":    {"events", "relay", `"events":"relay":42`},
+		"zero generation":  {"events", "relay", `"events":"relay":0:2:42`},
+		"negative generation": {
+			"events", "relay", `"events":"relay":-1:2:42`,
+		},
+		"extra component": {
+			"events", "relay", `"events":"relay":1:2:42:7`,
+		},
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -147,7 +155,9 @@ func TestDeliveryInspectorReportsUnknownWithoutAcknowledgmentEvidence(t *testing
 			SettlementAuthorized: true,
 			AckIntent: &stateAckIntent{
 				Stream: identity.Stream, Consumer: identity.Consumer,
-				StreamSequence: identity.Sequence, ConsumerSequence: 5,
+				StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+				ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+				StreamSequence:       identity.Sequence, ConsumerSequence: 5,
 			},
 		}); err != nil {
 			t.Fatalf("seed record: %v", err)
@@ -173,12 +183,17 @@ func TestDeliveryInspectorSettledFromRecordedEvidence(t *testing.T) {
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 3,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 3,
 	}
 	evidence := stateAckEvidence{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 3,
-		Proof: SettlementProofDoubleAck, AckedAtMillis: settlementTestNow.UnixMilli(),
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 3,
+		Proof:         SettlementProofDoubleAck,
+		AckedAtMillis: settlementTestNow.UnixMilli(),
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -211,7 +226,9 @@ func TestDeliveryInspectorSettledFromAckFloorAndRecordsEvidence(t *testing.T) {
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 6,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 6,
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -291,7 +308,9 @@ func TestDeliveryInspectorFailuresPreserveRows(t *testing.T) {
 		store := newFakeStateStore()
 		intent := stateAckIntent{
 			Stream: identity.Stream, Consumer: identity.Consumer,
-			StreamSequence: identity.Sequence, ConsumerSequence: 1,
+			StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+			ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+			StreamSequence:       identity.Sequence, ConsumerSequence: 1,
 		}
 		if err := store.createRecord(identity, stateRecord{
 			Classified:           true,
@@ -317,9 +336,17 @@ func TestDeliveryInspectorFailuresPreserveRows(t *testing.T) {
 
 func TestParseMessageIdentity(t *testing.T) {
 	valid := []MessageIdentity{
-		{Stream: "events", Consumer: "relay", Sequence: 42},
-		{Stream: `weird"stream`, Consumer: `back\slash`, Sequence: 1},
-		{Stream: "unicode-é", Consumer: "tab\tname", Sequence: 18446744073709551615},
+		{Stream: "events", Consumer: "relay", Sequence: 42, Generation: testGeneration},
+		{
+			Stream: `weird"stream`, Consumer: `back\slash`, Sequence: 1,
+			Generation: testGeneration,
+		},
+		{
+			Stream: "unicode-é", Consumer: "tab\tname", Sequence: 18446744073709551615,
+			Generation: ResourceGeneration{
+				StreamCreatedNanos: 1700000000000000003, ConsumerCreatedNanos: 4,
+			},
+		},
 	}
 	for _, identity := range valid {
 		messageID := identity.String()
@@ -334,7 +361,10 @@ func TestParseMessageIdentity(t *testing.T) {
 		}
 	}
 
-	base := MessageIdentity{Stream: "events", Consumer: "relay", Sequence: 42}
+	base := MessageIdentity{
+		Stream: "events", Consumer: "relay", Sequence: 42,
+		Generation: testGeneration,
+	}
 	invalid := []struct {
 		name      string
 		source    string
@@ -342,15 +372,20 @@ func TestParseMessageIdentity(t *testing.T) {
 		messageID string
 	}{
 		{"unscoped", "events", "relay", "42"},
-		{"zero sequence", "events", "relay", `"events":"relay":0`},
-		{"leading zero", "events", "relay", `"events":"relay":042`},
-		{"negative sequence", "events", "relay", `"events":"relay":-1`},
-		{"overflow", "events", "relay", `"events":"relay":18446744073709551616`},
-		{"unterminated", "events", "relay", `"events:"relay":42`},
-		{"trailing data", "events", "relay", `"events":"relay":42 extra`},
+		{"legacy grammar", "events", "relay", `"events":"relay":42`},
+		{"no generation", "events", "relay", `"events":"relay":42:1`},
+		{"zero stream generation", "events", "relay", `"events":"relay":0:1:42`},
+		{"zero consumer generation", "events", "relay", `"events":"relay":1:0:42`},
+		{"zero sequence", "events", "relay",
+			`"events":"relay":1700000000000000001:1700000000000000002:0`},
+		{"negative generation", "events", "relay", `"events":"relay":-1:2:42`},
+		{"unterminated", "events", "relay", `"events:"relay":1:2:42`},
+		{"trailing data", "events", "relay",
+			`"events":"relay":1700000000000000001:1700000000000000002:42 extra`},
 		{"foreign source", "other", "relay", base.String()},
 		{"foreign group", "events", "other", base.String()},
-		{"non canonical escape", "events", "relay", `"\x65vents":"relay":42`},
+		{"non canonical escape", "events", "relay",
+			`"\u0065vents":"relay":1700000000000000001:1700000000000000002:42`},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {

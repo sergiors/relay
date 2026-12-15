@@ -3,11 +3,57 @@ package worker
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	broker "relay/internal/broker"
+	brokernats "relay/internal/broker/nats"
 	"relay/internal/config"
 	"relay/internal/state"
 )
+
+type invocationStateCleaner interface {
+	CleanupInvocationState(context.Context) (brokernats.StateCleanup, error)
+}
+
+func invocationStateCleanupLoop(
+	ctx context.Context,
+	cleaner invocationStateCleaner,
+	retention time.Duration,
+	logger *slog.Logger,
+) {
+	interval := retentionTickInterval(retention)
+	logger.Info("Invocation state cleanup: starting", "window", retention, "tick", interval)
+	tick := func() {
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		result, err := cleaner.CleanupInvocationState(cleanupCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				logger.Debug("Invocation state cleanup: interrupted by shutdown", "error", err)
+				return
+			}
+			logger.Warn("Invocation state cleanup: pass failed; will retry next tick", "error", err)
+			return
+		}
+		logger.Debug("Invocation state cleanup: pass complete",
+			"scanned", result.Scanned,
+			"compacted", result.Compacted,
+			"retained", result.Retained,
+			"preserved", result.Preserved,
+		)
+	}
+	tick()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tick()
+		}
+	}
+}
 
 // startBackgroundLoops launches the worker-owned background loops and registers
 // the loops shutdown barrier. Every loop is tracked by a done channel so the
@@ -68,6 +114,17 @@ func startBackgroundLoops(
 				backend.NewTrimmer(),
 				backend.Stream(), cfg.StreamRetention, logger)
 		}()
+	}
+
+	if cfg.InvocationRetention > 0 {
+		if cleaner, ok := backend.(invocationStateCleaner); ok {
+			cleanupDone := make(chan struct{})
+			loopDones = append(loopDones, cleanupDone)
+			go func() {
+				defer close(cleanupDone)
+				invocationStateCleanupLoop(ctx, cleaner, cfg.InvocationRetention, logger)
+			}()
+		}
 	}
 
 	// Bounded ACK/settlement reconciliation always runs: a crash between a

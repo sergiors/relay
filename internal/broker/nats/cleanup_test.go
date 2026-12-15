@@ -125,6 +125,7 @@ func cleanupNow() time.Time {
 func cleanupIdentity(sequence uint64) MessageIdentity {
 	return MessageIdentity{
 		Stream: "events", Consumer: "relay", Sequence: sequence,
+		Generation: testGeneration,
 	}
 }
 
@@ -149,18 +150,22 @@ func settledRecord(
 	}
 	record.SettlementAuthorized = true
 	record.AckIntent = &stateAckIntent{
-		Stream:           identity.Stream,
-		Consumer:         identity.Consumer,
-		StreamSequence:   identity.Sequence,
-		ConsumerSequence: 7,
+		Stream:               identity.Stream,
+		Consumer:             identity.Consumer,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence,
+		ConsumerSequence:     7,
 	}
 	record.AckEvidence = &stateAckEvidence{
-		Stream:           identity.Stream,
-		Consumer:         identity.Consumer,
-		StreamSequence:   identity.Sequence,
-		ConsumerSequence: 7,
-		Proof:            SettlementProofDoubleAck,
-		AckedAtMillis:    cleanupNow().Add(-ackedAgo).UnixMilli(),
+		Stream:               identity.Stream,
+		Consumer:             identity.Consumer,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence,
+		ConsumerSequence:     7,
+		Proof:                SettlementProofDoubleAck,
+		AckedAtMillis:        cleanupNow().Add(-ackedAgo).UnixMilli(),
 	}
 	return encodeRecord(t, record)
 }
@@ -171,10 +176,12 @@ func authorizedIntentRecord(t *testing.T, identity MessageIdentity) []byte {
 	record.Invocations["payments/run"] = stateInvocation{Phase: phaseComplete}
 	record.SettlementAuthorized = true
 	record.AckIntent = &stateAckIntent{
-		Stream:           identity.Stream,
-		Consumer:         identity.Consumer,
-		StreamSequence:   identity.Sequence,
-		ConsumerSequence: 7,
+		Stream:               identity.Stream,
+		Consumer:             identity.Consumer,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence,
+		ConsumerSequence:     7,
 	}
 	return encodeRecord(t, record)
 }
@@ -255,7 +262,7 @@ func TestCleanupInvocationStateCompactsExpiredSettledRecords(t *testing.T) {
 	store.put(t, youngKey, youngBytes)
 	store.put(t, invocationStateKey(intentOnly), authorizedIntentRecord(t, intentOnly))
 	store.put(t, invocationStateKey(running), runningRecord(t, running))
-	store.put(t, invocationStateKey(corrupt), []byte(`{"schema":1,"unexpected":true}`))
+	store.put(t, invocationStateKey(corrupt), []byte(`{"schema":2,"unexpected":true}`))
 	store.put(t, "operator.foreign", []byte("not relay state"))
 
 	// The representative one-invocation receipt must shrink: capture the exact
@@ -451,6 +458,33 @@ func TestCleanupInvocationStatePreservesMismatchedKeyBinding(t *testing.T) {
 	}
 }
 
+// TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration pins that a
+// record whose evidence belongs to a different resource generation is not
+// compacted under this generation's key: compaction never rewards state that
+// crosses a replacement boundary.
+func TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration(t *testing.T) {
+	store := newFakeCleanupStore()
+	identity := cleanupIdentity(63)
+	earlier := identity
+	earlier.Generation.ConsumerCreatedNanos--
+	store.put(t, invocationStateKey(identity),
+		settledRecord(t, earlier, cleanupRetention+time.Hour))
+
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
+		t.Fatalf("cleanup = %v", err)
+	}
+	if result.Compacted != 0 || result.Preserved != 1 {
+		t.Fatalf("cleanup = %+v, want the foreign-generation record preserved",
+			result)
+	}
+	record, err := decodeStateRecord(store.bytes(t, invocationStateKey(identity)))
+	if err != nil || record.SettledReceipt {
+		t.Fatalf("foreign-generation record = (%+v, %v), want it untouched",
+			record, err)
+	}
+}
+
 func TestCleanupInvocationStateListingFailureIsReported(t *testing.T) {
 	store := newFakeCleanupStore()
 	store.listErr = errors.New("simulated listing failure")
@@ -543,11 +577,15 @@ func TestStateRecordValidationOfSettledReceipt(t *testing.T) {
 	valid.SettlementAuthorized = true
 	valid.AckIntent = &stateAckIntent{
 		Stream: "events", Consumer: "relay",
-		StreamSequence: 1, ConsumerSequence: 2,
+		StreamCreatedNanos:   testGeneration.StreamCreatedNanos,
+		ConsumerCreatedNanos: testGeneration.ConsumerCreatedNanos,
+		StreamSequence:       1, ConsumerSequence: 2,
 	}
 	valid.AckEvidence = &stateAckEvidence{
 		Stream: "events", Consumer: "relay",
-		StreamSequence: 1, ConsumerSequence: 2,
+		StreamCreatedNanos:   testGeneration.StreamCreatedNanos,
+		ConsumerCreatedNanos: testGeneration.ConsumerCreatedNanos,
+		StreamSequence:       1, ConsumerSequence: 2,
 		Proof: SettlementProofDoubleAck, AckedAtMillis: 1,
 	}
 	valid.SettledReceipt = true
@@ -572,8 +610,16 @@ func TestStateRecordValidationOfSettledReceipt(t *testing.T) {
 func TestParseInvocationStateKey(t *testing.T) {
 	cases := []MessageIdentity{
 		cleanupIdentity(1),
-		{Stream: "events.v2", Consumer: "relay-work", Sequence: 42},
-		{Stream: "événement", Consumer: "wörker", Sequence: 9},
+		{
+			Stream: "events.v2", Consumer: "relay-work", Sequence: 42,
+			Generation: testGeneration,
+		},
+		{
+			Stream: "événement", Consumer: "wörker", Sequence: 9,
+			Generation: ResourceGeneration{
+				StreamCreatedNanos: 1700000000000000003, ConsumerCreatedNanos: 4,
+			},
+		},
 	}
 	for _, identity := range cases {
 		key := invocationStateKey(identity)
@@ -590,16 +636,71 @@ func TestParseInvocationStateKey(t *testing.T) {
 		stateKeyPrefix,
 		stateKeyPrefix + ".",
 		stateKeyPrefix + ".65.65",
-		stateKeyPrefix + ".65.65.0",
-		stateKeyPrefix + ".65.65.1.extra",
-		stateKeyPrefix + ".-.65.1",
-		stateKeyPrefix + ".-.-.1",
-		stateKeyPrefix + ".zz.65.1",
-		stateKeyPrefix + ".7A7A.65.1",
-		stateKeyPrefix + ".65.65.01",
+		stateKeyPrefix + ".65.65.1",
+		stateKeyPrefix + ".65.65.1.1",
+		stateKeyPrefix + ".65.65.0.1.1",
+		stateKeyPrefix + ".65.65.1.0.1",
+		stateKeyPrefix + ".65.65.1.1.0",
+		stateKeyPrefix + ".65.65.1.1.1.extra",
+		stateKeyPrefix + ".-.65.1.1.1",
+		stateKeyPrefix + ".-.-.1.1.1",
+		stateKeyPrefix + ".zz.65.1.1.1",
+		stateKeyPrefix + ".7A7A.65.1.1.1",
+		stateKeyPrefix + ".65.65.01.1.1",
+		stateKeyPrefix + ".65.65.1.1.01",
+		"inv.v1.65.65.1",
 	} {
 		if _, err := parseInvocationStateKey(key); err == nil {
 			t.Fatalf("parse %q succeeded, want a failure", key)
 		}
+	}
+}
+
+func TestInvocationStateKeySeparatesResourceGenerations(t *testing.T) {
+	first := settlementTestIdentity(7)
+	second := first
+	second.Generation.ConsumerCreatedNanos++
+	if invocationStateKey(first) == invocationStateKey(second) {
+		t.Fatal("a recreated consumer's sequence addresses the same state record")
+	}
+	third := first
+	third.Generation.StreamCreatedNanos++
+	if invocationStateKey(first) == invocationStateKey(third) {
+		t.Fatal("a recreated stream's sequence addresses the same state record")
+	}
+}
+
+// TestCleanupPreservesPreviousGrammarAndGenerationlessKeys pins that compaction
+// only ever binds a record to one delivery of one known resource generation: keys
+// written under the previous key grammar, and keys without a generation, are
+// never read as eligible records.
+func TestCleanupPreservesPreviousGrammarAndGenerationlessKeys(t *testing.T) {
+	store := newFakeCleanupStore()
+	legacy := "inv.v1." + "6576656e7473" + "." + "72656c6179" + ".1"
+	legacyRecord := settledRecord(t, cleanupIdentity(1), cleanupRetention+time.Hour)
+	store.put(t, legacy, legacyRecord)
+
+	generationless := stateKeyPrefix + "." +
+		encodeStateKeyPart("events") + "." +
+		encodeStateKeyPart("relay") + ".0.0.1"
+	store.put(t, generationless, settledRecord(
+		t, cleanupIdentity(2), cleanupRetention+time.Hour))
+
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
+		t.Fatalf("cleanup = %v", err)
+	}
+	if result.Scanned != 1 || result.Compacted != 0 || result.Preserved != 1 {
+		t.Fatalf("cleanup = %+v, want only the generationless key listed and preserved",
+			result)
+	}
+	if !store.has(legacy) {
+		t.Fatal("the previous key grammar was removed")
+	}
+	if got := store.bytes(t, legacy); string(got) != string(legacyRecord) {
+		t.Fatal("the previous key grammar was rewritten")
+	}
+	if !store.has(generationless) {
+		t.Fatal("a generationless record was removed")
 	}
 }

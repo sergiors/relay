@@ -446,7 +446,7 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 		// Pre-resource failures: nothing owns cleanup yet, so return for the CLI.
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
-	backend, err := openBroker(cfg)
+	backend, err := openBroker(cfg, logger)
 	if parentCtx.Err() != nil {
 		return nil
 	}

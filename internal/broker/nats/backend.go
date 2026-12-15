@@ -19,15 +19,23 @@ import (
 
 // Backend is the NATS JetStream transport core. It owns the single NATS
 // connection shared by acquisition, native retention, evidence-based settlement
-// inspection, publication, and durable invocation state. It is not wired to the
-// worker and deliberately does not satisfy broker.Backend: acquisition returns
+// inspection, publication, and durable invocation state. The transport core
+// itself deliberately does not satisfy broker.Backend: acquisition returns
 // transport messages without running handlers, and acknowledgment is an
 // explicitly invoked component operation rather than a dispatch path.
+// WorkerBackend adapts it to the worker's broker-neutral contract behind the
+// operational configuration gate.
 type Backend struct {
 	conn   *natsio.Conn
 	js     jetstream.JetStream
 	config Config
 	log    *slog.Logger
+
+	// generation is the resource generation observed when the stream and
+	// consumer were bound. Every delivery identity, state record, and
+	// acknowledgment proof is scoped to it.
+	generationMu sync.Mutex
+	generation   ResourceGeneration
 
 	kvMu sync.Mutex
 	kv   jetstream.KeyValue
@@ -91,7 +99,8 @@ func (b *Backend) Group() string { return b.config.Consumer }
 
 // EnsureGroup binds the configured stream and durable consumer when present
 // and validates that their configuration is compatible. It never administers
-// operator-owned resources.
+// operator-owned resources. Binding also records the resource generation and
+// fails closed when a resource was replaced under the same name.
 func (b *Backend) EnsureGroup(ctx context.Context) error {
 	stream, err := b.ensureStream(ctx)
 	if err != nil {
@@ -132,6 +141,9 @@ func (b *Backend) ensureStream(ctx context.Context) (jetstream.Stream, error) {
 			cfg.Discard != jetstream.DiscardNew {
 			return nil, fmt.Errorf("nats: stream %q has incompatible retention, storage, duplicate window, eviction limits, or discard policy", b.config.Stream)
 		}
+		if err := b.observeStreamCreation(info.Created); err != nil {
+			return nil, err
+		}
 		return stream, nil
 	}
 	if !errors.Is(err, jetstream.ErrStreamNotFound) {
@@ -142,12 +154,12 @@ func (b *Backend) ensureStream(ctx context.Context) (jetstream.Stream, error) {
 
 func (b *Backend) ensureConsumer(
 	ctx context.Context, stream jetstream.Stream,
-) (jetstream.Consumer, jetstream.ConsumerConfig, error) {
+) (jetstream.Consumer, jetstream.ConsumerInfo, error) {
 	consumer, err := stream.Consumer(ctx, b.config.Consumer)
 	if err == nil {
 		info, infoErr := consumer.Info(ctx)
 		if infoErr != nil {
-			return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
+			return nil, jetstream.ConsumerInfo{}, fmt.Errorf(
 				"nats: consumer %q info: %w", b.config.Consumer, redactedError(infoErr),
 			)
 		}
@@ -158,20 +170,23 @@ func (b *Backend) ensureConsumer(
 			cfg.MaxAckPending < DefaultMaxAckPending ||
 			cfg.FilterSubject != b.config.Subject ||
 			cfg.DeliverPolicy != jetstream.DeliverAllPolicy {
-			return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
+			return nil, jetstream.ConsumerInfo{}, fmt.Errorf(
 				"nats: consumer %q has incompatible acknowledgment, delivery, or filter configuration",
 				b.config.Consumer,
 			)
 		}
-		return consumer, cfg, nil
+		if err := b.observeConsumerCreation(info.Created); err != nil {
+			return nil, jetstream.ConsumerInfo{}, err
+		}
+		return consumer, *info, nil
 	}
 	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
+		return nil, jetstream.ConsumerInfo{}, fmt.Errorf(
 			"nats: consumer %q: %w",
 			b.config.Consumer, redactedError(err),
 		)
 	}
-	return nil, jetstream.ConsumerConfig{}, fmt.Errorf(
+	return nil, jetstream.ConsumerInfo{}, fmt.Errorf(
 		"nats: required consumer %q does not exist: %w",
 		b.config.Consumer, redactedError(err),
 	)
@@ -189,19 +204,16 @@ func (b *Backend) BindInvocationState(ctx context.Context) error {
 }
 
 // InvocationState returns the durable invocation state of one acquired message.
-// The state is scoped by the message's NATS stream, consumer, and sequence, so
-// distinct deliveries never share a record. The configured bucket is bound
-// lazily (lookup only) and shared by every delivery on this backend.
+// The state is scoped by the message's NATS stream, consumer, sequence, and
+// resource generation, so distinct deliveries never share a record and a sequence
+// reused by a recreated resource cannot observe an older record. The configured
+// bucket is bound lazily (lookup only) and shared by every delivery on this
+// backend.
 func (b *Backend) InvocationState(
 	ctx context.Context, message TransportMessage, logger *slog.Logger,
 ) (State, error) {
-	if message.Identity.Stream != b.config.Stream ||
-		message.Identity.Consumer != b.config.Consumer ||
-		message.Identity.Sequence == 0 {
-		return nil, fmt.Errorf(
-			"nats: invocation state identity %q does not belong to stream %q consumer %q",
-			message.Identity.String(), b.config.Stream, b.config.Consumer,
-		)
+	if err := b.validateDeliveryIdentity(message.Identity); err != nil {
+		return nil, err
 	}
 	kv, err := b.ensureKV(ctx)
 	if err != nil {
@@ -222,35 +234,60 @@ func (b *Backend) stateStore(ctx context.Context) (stateStore, error) {
 }
 
 // ackFloor reads the configured durable consumer's contiguous acknowledgment
-// floor. It verifies that the reported stream and consumer are the requested
-// ones, so a floor from another scope can never prove settlement here.
+// floor for one delivery. It verifies that the reported stream and consumer are
+// the requested ones and that their current resource generation is the one the
+// delivery was acquired from, so a floor from another scope or from a replaced
+// resource can never prove settlement here. The generation comparison is a
+// client-side metadata check, not a fence: it cannot make an acknowledgment
+// atomic with the resource's lifetime.
 func (b *Backend) ackFloor(
-	ctx context.Context, streamName, consumerName string,
+	ctx context.Context, identity MessageIdentity,
 ) (jetstream.SequencePair, error) {
-	if streamName != b.config.Stream || consumerName != b.config.Consumer {
+	if !identity.valid() {
 		return jetstream.SequencePair{}, fmt.Errorf(
-			"nats: acknowledgment floor for %q/%q does not belong to stream %q consumer %q",
-			streamName, consumerName, b.config.Stream, b.config.Consumer)
+			"nats: acknowledgment floor requires a complete delivery identity, got %s",
+			identity)
 	}
-	stream, err := b.js.Stream(ctx, streamName)
+	if identity.Stream != b.config.Stream ||
+		identity.Consumer != b.config.Consumer {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor for %s does not belong to stream %q consumer %q",
+			identity, b.config.Stream, b.config.Consumer)
+	}
+	stream, err := b.js.Stream(ctx, identity.Stream)
 	if err != nil {
 		return jetstream.SequencePair{}, fmt.Errorf(
-			"nats: acknowledgment floor stream %q: %w", streamName, redactedError(err))
+			"nats: acknowledgment floor stream %q: %w",
+			identity.Stream, redactedError(err))
 	}
-	consumer, err := stream.Consumer(ctx, consumerName)
+	streamInfo, err := stream.Info(ctx)
 	if err != nil {
 		return jetstream.SequencePair{}, fmt.Errorf(
-			"nats: acknowledgment floor consumer %q: %w", consumerName, redactedError(err))
+			"nats: acknowledgment floor stream %q info: %w",
+			identity.Stream, redactedError(err))
+	}
+	consumer, err := stream.Consumer(ctx, identity.Consumer)
+	if err != nil {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor consumer %q: %w",
+			identity.Consumer, redactedError(err))
 	}
 	info, err := consumer.Info(ctx)
 	if err != nil {
 		return jetstream.SequencePair{}, fmt.Errorf(
-			"nats: acknowledgment floor consumer %q info: %w", consumerName, redactedError(err))
+			"nats: acknowledgment floor consumer %q info: %w",
+			identity.Consumer, redactedError(err))
 	}
-	if info.Stream != streamName || info.Name != consumerName {
+	if info.Stream != identity.Stream || info.Name != identity.Consumer {
 		return jetstream.SequencePair{}, fmt.Errorf(
 			"nats: acknowledgment floor consumer %q reported stream %q consumer %q",
-			consumerName, info.Stream, info.Name)
+			identity.Consumer, info.Stream, info.Name)
+	}
+	observed := NewResourceGeneration(streamInfo.Created, info.Created)
+	if observed != identity.Generation {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"%w: acknowledgment floor of %s belongs to generation %s",
+			ErrResourceReplaced, identity, observed)
 	}
 	return jetstream.SequencePair{
 		Stream:   info.AckFloor.Stream,

@@ -62,9 +62,18 @@ func (s *testDLQStore) savedEntry(id string) (dlq.Entry, bool) {
 	return entry, ok
 }
 
+// testGeneration is the fixed resource generation the unit fixtures bind, so
+// every durable record those fixtures build is generation-scoped like a real
+// delivery.
+var testGeneration = ResourceGeneration{
+	StreamCreatedNanos:   1700000000000000001,
+	ConsumerCreatedNanos: 1700000000000000002,
+}
+
 func settlementTestIdentity(sequence uint64) MessageIdentity {
 	return MessageIdentity{
 		Stream: "events", Consumer: "relay", Sequence: sequence,
+		Generation: testGeneration,
 	}
 }
 
@@ -827,10 +836,10 @@ func TestAuthorizedScheduleAdmissionFailsClosed(t *testing.T) {
 
 func TestStateRecordValidationOfSettlementAuthorization(t *testing.T) {
 	invalid := map[string]string{
-		"unclassified empty": `{"schema":1,"settlement_authorized":true}`,
-		"descriptor without invocation": `{"schema":1,"settlement_authorized":true,` +
+		"unclassified empty": `{"schema":2,"settlement_authorized":true}`,
+		"descriptor without invocation": `{"schema":2,"settlement_authorized":true,` +
 			`"descriptor":{"schedule":"nightly","handler":"index.run"}}`,
-		"active marker": `{"schema":1,"settlement_authorized":true,` +
+		"active marker": `{"schema":2,"settlement_authorized":true,` +
 			`"classified":true,"invocations":{"fn/index.run":{` +
 			`"attempt":1,"token":"token","phase":"running","deadline_ms":1}}}`,
 	}
@@ -843,8 +852,8 @@ func TestStateRecordValidationOfSettlementAuthorization(t *testing.T) {
 	}
 
 	valid := []string{
-		`{"schema":1,"settlement_authorized":true,"classified":true}`,
-		`{"schema":1,"settlement_authorized":true,` +
+		`{"schema":2,"settlement_authorized":true,"classified":true}`,
+		`{"schema":2,"settlement_authorized":true,` +
 			`"classified":true,"invocations":{"fn/index.run":{` +
 			`"attempt":0,"phase":"complete"}}}`,
 	}

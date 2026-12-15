@@ -102,7 +102,7 @@ type fakeAckFloor struct {
 }
 
 func (f *fakeAckFloor) ackFloor(
-	context.Context, string, string,
+	context.Context, MessageIdentity,
 ) (jetstream.SequencePair, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -220,6 +220,26 @@ func readSettlementRecord(
 	return record, true
 }
 
+// fakeGeneration answers the pre-ACK resource generation check.
+type fakeGeneration struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *fakeGeneration) verifyConsumerGeneration(
+	context.Context, MessageIdentity,
+) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
+func (f *fakeGeneration) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 func newTestSettlement(
 	store stateStore,
 	identity MessageIdentity,
@@ -232,12 +252,13 @@ func newTestSettlement(
 		WithClock(func() time.Time { return settlementTestNow }),
 	)
 	return &settlement{
-		identity: identity,
-		handle:   handle,
-		state:    state,
-		floor:    floor,
-		store:    storeDLQ,
-		log:      discardLogger(),
+		identity:   identity,
+		handle:     handle,
+		state:      state,
+		floor:      floor,
+		generation: &fakeGeneration{},
+		store:      storeDLQ,
+		log:        discardLogger(),
 	}
 }
 
@@ -397,10 +418,12 @@ func TestSettleDeliveryPersistsIntentBeforeConfirmedAck(t *testing.T) {
 		t.Fatal("no acknowledgment intent existed before the ACK request")
 	}
 	want := stateAckIntent{
-		Stream:           identity.Stream,
-		Consumer:         identity.Consumer,
-		StreamSequence:   identity.Sequence,
-		ConsumerSequence: 7,
+		Stream:               identity.Stream,
+		Consumer:             identity.Consumer,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence,
+		ConsumerSequence:     7,
 	}
 	if *intentAtAck != want {
 		t.Fatalf("intent before ACK = %+v, want %+v", *intentAtAck, want)
@@ -433,16 +456,53 @@ func TestSettleDeliveryPersistsIntentBeforeConfirmedAck(t *testing.T) {
 	}
 }
 
+// TestSettleDeliveryRefusesAckWhenResourceReplaced pins the pre-ACK generation
+// boundary: once Relay observes that the consumer was recreated, it does not send
+// the acknowledgment at all, so a stale handle cannot settle the replacement's
+// delivery at the same sequence.
+func TestSettleDeliveryRefusesAckWhenResourceReplaced(t *testing.T) {
+	identity := settlementTestIdentity(29)
+	store := newFakeStateStore()
+	seedAuthorizedRecord(t, store, identity)
+	handle := newTestAckHandle(identity, 3)
+	marks := &markDLQStore{}
+	settler := newTestSettlement(store, identity, handle, &fakeAckFloor{}, marks)
+	settler.generation.(*fakeGeneration).setErr(ErrResourceReplaced)
+
+	result, err := settler.settle(t.Context())
+	if !errors.Is(err, ErrResourceReplaced) {
+		t.Fatalf("settle error = %v, want ErrResourceReplaced", err)
+	}
+	if result.Acknowledged {
+		t.Fatal("a replaced resource was reported acknowledged")
+	}
+	if handle.calls() != 0 {
+		t.Fatalf("acknowledgment requests = %d, want none after a replacement",
+			handle.calls())
+	}
+	if marks.markCalls() != 0 {
+		t.Fatal("dead-letter rows were marked settled after a replacement")
+	}
+	record, ok := readSettlementRecord(t, store, identity)
+	if !ok || record.AckEvidence != nil {
+		t.Fatal("settlement evidence was recorded after a replacement")
+	}
+}
+
 func TestSettleDeliveryRepeatedCallUsesRecordedEvidence(t *testing.T) {
 	identity := settlementTestIdentity(6)
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 7,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 7,
 	}
 	evidence := stateAckEvidence{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 7,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 7,
 		Proof: SettlementProofAckFloor, AckedAtMillis: settlementTestNow.Add(-time.Minute).UnixMilli(),
 	}
 	if err := store.createRecord(identity, stateRecord{
@@ -670,7 +730,9 @@ func TestEnsureIntentConcurrentAttemptsConvergeOnEarliest(t *testing.T) {
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 12,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 12,
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -729,7 +791,9 @@ func TestSettleDeliveryLaterAttemptWithEarlierIntentRecordsEvidence(t *testing.T
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 5,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 5,
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -772,7 +836,9 @@ func TestSettleDeliveryLowerAttemptLowersIntentBeforeAck(t *testing.T) {
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 7,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 7,
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -934,7 +1000,9 @@ func TestRecordAckEvidenceRefusesOlderAttemptThanIntent(t *testing.T) {
 	store := newFakeStateStore()
 	intent := stateAckIntent{
 		Stream: identity.Stream, Consumer: identity.Consumer,
-		StreamSequence: identity.Sequence, ConsumerSequence: 9,
+		StreamCreatedNanos:   identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       identity.Sequence, ConsumerSequence: 9,
 	}
 	if err := store.createRecord(identity, stateRecord{
 		Classified:           true,
@@ -974,10 +1042,14 @@ func TestRecordAckEvidenceRefusesOlderAttemptThanIntent(t *testing.T) {
 }
 
 func TestStateRecordValidationOfAcknowledgmentState(t *testing.T) {
-	valid := `{"schema":1,"classified":true,"settlement_authorized":true,` +
+	valid := `{"schema":2,"classified":true,"settlement_authorized":true,` +
 		`"ack_intent":{"stream":"events","consumer":"relay",` +
+		`"stream_created_nanos":1700000000000000001,` +
+		`"consumer_created_nanos":1700000000000000002,` +
 		`"stream_sequence":4,"consumer_sequence":2},` +
 		`"ack_evidence":{"stream":"events","consumer":"relay",` +
+		`"stream_created_nanos":1700000000000000001,` +
+		`"consumer_created_nanos":1700000000000000002,` +
 		`"stream_sequence":4,"consumer_sequence":2,` +
 		`"proof":"double_ack","acked_at_ms":10}}`
 	record, err := decodeStateRecord([]byte(valid))
@@ -1001,48 +1073,76 @@ func TestStateRecordValidationOfAcknowledgmentState(t *testing.T) {
 	}
 
 	invalid := map[string]string{
-		"intent without authorization": `{"schema":1,"classified":true,` +
+		"intent without resource generation": `{"schema":2,"classified":true,` +
+			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
 			`"stream_sequence":4,"consumer_sequence":2}}`,
-		"zero stream sequence": `{"schema":1,"classified":true,` +
+		"intent without authorization": `{"schema":2,"classified":true,` +
+			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
+			`"stream_sequence":4,"consumer_sequence":2}}`,
+		"zero stream sequence": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":0,"consumer_sequence":2}}`,
-		"zero consumer sequence": `{"schema":1,"classified":true,` +
+		"zero consumer sequence": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":0}}`,
-		"evidence without intent": `{"schema":1,"classified":true,` +
+		"evidence without intent": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_evidence":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2,` +
 			`"proof":"double_ack","acked_at_ms":10}}`,
-		"evidence proof guessed": `{"schema":1,"classified":true,` +
+		"evidence proof guessed": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2},` +
 			`"ack_evidence":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2,` +
 			`"proof":"guessed","acked_at_ms":10}}`,
-		"evidence for another delivery": `{"schema":1,"classified":true,` +
+		"evidence for another delivery": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2},` +
 			`"ack_evidence":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":5,"consumer_sequence":2,` +
 			`"proof":"ack_floor","acked_at_ms":10}}`,
-		"negative evidence time": `{"schema":1,"classified":true,` +
+		"negative evidence time": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2},` +
 			`"ack_evidence":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":2,` +
 			`"proof":"ack_floor","acked_at_ms":-1}}`,
-		"evidence precedes intent": `{"schema":1,"classified":true,` +
+		"evidence precedes intent": `{"schema":2,"classified":true,` +
 			`"settlement_authorized":true,` +
 			`"ack_intent":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":4},` +
 			`"ack_evidence":{"stream":"events","consumer":"relay",` +
+			`"stream_created_nanos":1700000000000000001,` +
+			`"consumer_created_nanos":1700000000000000002,` +
 			`"stream_sequence":4,"consumer_sequence":3,` +
 			`"proof":"double_ack","acked_at_ms":10}}`,
 	}
@@ -1060,15 +1160,13 @@ func TestAckFloorRejectsForeignScope(t *testing.T) {
 		config: Config{Stream: "events", Consumer: "relay"},
 		log:    discardLogger(),
 	}
-	for _, scope := range [][2]string{
-		{"other", "relay"},
-		{"events", "other"},
+	for _, scope := range []MessageIdentity{
+		{Stream: "other", Consumer: "relay", Sequence: 1, Generation: testGeneration},
+		{Stream: "events", Consumer: "other", Sequence: 1, Generation: testGeneration},
+		{Stream: "events", Consumer: "relay", Sequence: 1},
 	} {
-		if _, err := backend.ackFloor(
-			t.Context(), scope[0], scope[1],
-		); err == nil {
-			t.Fatalf("ackFloor(%q, %q) succeeded, want a scope refusal",
-				scope[0], scope[1])
+		if _, err := backend.ackFloor(t.Context(), scope); err == nil {
+			t.Fatalf("ackFloor(%s) succeeded, want a scope refusal", scope)
 		}
 	}
 }

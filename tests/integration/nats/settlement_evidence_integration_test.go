@@ -236,14 +236,12 @@ func newGapScope(t *testing.T) *settlementScope {
 	}
 	return &settlementScope{
 		stateScope: &stateScope{
-			harness: h,
-			adm:     adm,
-			bucket:  bucket,
-			kv:      kv,
-			identity: brokernats.MessageIdentity{
-				Stream: h.stream, Consumer: h.group, Sequence: first.Sequence,
-			},
-			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			harness:  h,
+			adm:      adm,
+			bucket:   bucket,
+			kv:       kv,
+			identity: h.identity(first.Sequence),
+			log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 		store: testutil.OpenState(t, testutil.NewStateDSN(t)),
 	}
@@ -608,14 +606,8 @@ func TestSimulatedLostAckConfirmationStaysUnknownUntilFloorCoversIntent(
 		t.Fatalf("delivery order = %d then %d, want ascending sequences",
 			firstMeta.Sequence.Stream, secondMeta.Sequence.Stream)
 	}
-	firstIdentity := brokernats.MessageIdentity{
-		Stream: firstMeta.Stream, Consumer: firstMeta.Consumer,
-		Sequence: firstMeta.Sequence.Stream,
-	}
-	secondIdentity := brokernats.MessageIdentity{
-		Stream: secondMeta.Stream, Consumer: secondMeta.Consumer,
-		Sequence: secondMeta.Sequence.Stream,
-	}
+	firstIdentity := s.harness.identity(firstMeta.Sequence.Stream)
+	secondIdentity := s.harness.identity(secondMeta.Sequence.Stream)
 
 	secondState, err := s.harness.backend.InvocationState(
 		ctx, brokernats.TransportMessage{Identity: secondIdentity}, s.log)

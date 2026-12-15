@@ -48,14 +48,12 @@ func newStateScope(t *testing.T) *stateScope {
 		t.Fatalf("publish state message: %v", err)
 	}
 	return &stateScope{
-		harness: h,
-		adm:     adm,
-		bucket:  bucket,
-		kv:      kv,
-		identity: brokernats.MessageIdentity{
-			Stream: h.stream, Consumer: h.group, Sequence: ack.Sequence,
-		},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		harness:  h,
+		adm:      adm,
+		bucket:   bucket,
+		kv:       kv,
+		identity: h.identity(ack.Sequence),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
 

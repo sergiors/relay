@@ -285,7 +285,7 @@ func TestSettlementAuthorizationScheduleRejectionEvidence(t *testing.T) {
 			if len(keys) != 1 {
 				t.Fatalf("record keys = %v, want exactly one", keys)
 			}
-			const planted = `{"schema":1,"descriptor":{` +
+			const planted = `{"schema":2,"descriptor":{` +
 				`"schedule":"nightly.report","handler":"jobs.generate",` +
 				`"timeout_ms":5000,"retries":2}}`
 			if _, err := s.kv.Put(ctx, keys[0], []byte(planted)); err != nil {
@@ -375,14 +375,14 @@ func TestSettlementAuthorizationFailsClosedOnCorruptRecord(t *testing.T) {
 	}{
 		{
 			name: "active marker under authorized flag",
-			planted: `{"schema":1,"settlement_authorized":true,` +
+			planted: `{"schema":2,"settlement_authorized":true,` +
 				`"invocations":{"orders/run":{"attempt":1,` +
 				`"token":"tok","phase":"running",` +
 				`"deadline_ms":9999999999999}}}`,
 		},
 		{
 			name: "descriptor without terminal invocation",
-			planted: `{"schema":1,"settlement_authorized":true,` +
+			planted: `{"schema":2,"settlement_authorized":true,` +
 				`"descriptor":{"schedule":"s","handler":"h",` +
 				`"timeout_ms":1000,"retries":0}}`,
 		},
@@ -392,7 +392,7 @@ func TestSettlementAuthorizationFailsClosedOnCorruptRecord(t *testing.T) {
 		},
 		{
 			name:    "unknown field",
-			planted: `{"schema":1,"settlement_authorized":true,"surprise":1}`,
+			planted: `{"schema":2,"settlement_authorized":true,"surprise":1}`,
 		},
 	}
 	for _, tc := range cases {

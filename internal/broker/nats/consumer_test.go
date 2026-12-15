@@ -39,16 +39,22 @@ func TestNoteFailureLogsInitialFailureOnceWithRedactedError(t *testing.T) {
 }
 
 func TestTransportMessageDeliveryMessage(t *testing.T) {
+	generation := ResourceGeneration{
+		StreamCreatedNanos: 1700000000000000001, ConsumerCreatedNanos: 2,
+	}
 	m := TransportMessage{
-		Identity: MessageIdentity{Stream: "events", Consumer: "workers", Sequence: 5},
-		Payload:  []byte(`{"ok":true}`),
+		Identity: MessageIdentity{
+			Stream: "events", Consumer: "workers", Sequence: 5,
+			Generation: generation,
+		},
+		Payload: []byte(`{"ok":true}`),
 		Headers: map[string][]string{
 			"Format": {"raw"}, "Traceparent": {"trace"}, "Tracestate": {"state"}, "Baggage": {"bag"},
 		},
 	}
 	got := m.DeliveryMessage()
 	want := delivery.Message{
-		ID:     `"events":"workers":5`,
+		ID:     `"events":"workers":1700000000000000001:2:5`,
 		Body:   delivery.BodyPresent,
 		Value:  delivery.Field{State: delivery.FieldString, Text: `{"ok":true}`},
 		Format: delivery.Field{State: delivery.FieldString, Text: "raw"},

@@ -43,7 +43,9 @@ var _ deliveryBackend = (*Backend)(nil)
 // pull, so at most MaxBuffered deliveries are in flight. Nothing is acknowledged
 // unless settlement authorization and confirmed durable evidence both hold.
 // Cancellation leaves in-flight deliveries pending and returns after joining
-// them.
+// them. Consume returns ErrResourceReplaced instead of continuing when the
+// consumer was recreated under it: the generation this process bound no longer
+// exists, so the embedding component must stop and restart it.
 func (c *Consumer) Consume(ctx context.Context, handler processing.Handler) error {
 	if handler == nil {
 		return errors.New("nats: consume requires a handler")
@@ -65,6 +67,17 @@ func (c *Consumer) Consume(ctx context.Context, handler processing.Handler) erro
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
+			}
+			if errors.Is(err, ErrResourceReplaced) {
+				// The generation this process bound is gone. Continuing would
+				// serve a replacement with the wrong identity, so the consumer
+				// stops instead and the embedding component must restart it.
+				c.log.Error("NATS consume stopped: transport resource was replaced",
+					"stream", c.backend.config.Stream,
+					"consumer", c.backend.config.Consumer,
+					"reason", redactedError(err),
+				)
+				return fmt.Errorf("nats: consume: %w", err)
 			}
 			// Acquire already marked the consumer unhealthy. Pace the retry so a
 			// persistent fetch failure cannot spin; nats.go keeps reconnecting in
@@ -363,8 +376,10 @@ func (d deliveryCoordinator) Acknowledge(
 // classification or schedule-rejection evidence. The claim is atomic and
 // idempotent, so a failed row write leaves the delivery pending and a redelivery
 // retries the same stable-ID rows without double-counting the event. A row that
-// cannot be written leaves the source pending. Terminal handler state is never
-// rewritten here.
+// cannot be written leaves the source pending. The row identity and the
+// delivery ID both include the delivery's resource generation, so a sequence
+// reused by a recreated resource can never mark an earlier delivery's rows
+// settled. Terminal handler state is never rewritten here.
 func (d deliveryCoordinator) DeadLetter(
 	ctx context.Context,
 	msg delivery.Message,

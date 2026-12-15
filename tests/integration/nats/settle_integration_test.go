@@ -324,10 +324,12 @@ func injectAckIntent(
 		t.Fatalf("decode state record: %v", err)
 	}
 	intent, err := json.Marshal(map[string]any{
-		"stream":            identity.Stream,
-		"consumer":          identity.Consumer,
-		"stream_sequence":   identity.Sequence,
-		"consumer_sequence": consumerSequence,
+		"stream":                 identity.Stream,
+		"consumer":               identity.Consumer,
+		"stream_created_nanos":   identity.Generation.StreamCreatedNanos,
+		"consumer_created_nanos": identity.Generation.ConsumerCreatedNanos,
+		"stream_sequence":        identity.Sequence,
+		"consumer_sequence":      consumerSequence,
 	})
 	if err != nil {
 		t.Fatalf("encode acknowledgment intent: %v", err)
@@ -381,11 +383,7 @@ func TestDeliveryInspectorAckFloorRequiresContiguousAcknowledgments(t *testing.T
 		t.Fatalf("delivery order = %d then %d, want ascending stream sequences",
 			firstMeta.Sequence.Stream, secondMeta.Sequence.Stream)
 	}
-	identity := brokernats.MessageIdentity{
-		Stream:   secondMeta.Stream,
-		Consumer: secondMeta.Consumer,
-		Sequence: secondMeta.Sequence.Stream,
-	}
+	identity := s.harness.identity(secondMeta.Sequence.Stream)
 
 	if err := second.DoubleAck(ctx); err != nil {
 		t.Fatalf("acknowledge later delivery: %v", err)

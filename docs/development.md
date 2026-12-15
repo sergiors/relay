@@ -155,10 +155,24 @@ externally provisioned work-queue streams and durable consumers, bounded
 acquisition that never settles workload by itself, identity-preserving
 redelivery, confirmed event and schedule publication,
 schedule message-id deduplication, durable invocation-state claims and schedule
-admission against a real key-value bucket, and server-confirmed settlement
-acknowledgement with durable evidence and evidence-based inspection.
+admission against a real key-value bucket, server-confirmed settlement
+acknowledgement with durable evidence and evidence-based inspection, and the
+resource-generation identity of a delivery: a redelivery and a second node keep
+one identity and one record, a recreated stream or consumer is detected and
+refused, a reused sequence addresses a fresh record, a replacement's
+acknowledgment floor cannot prove an older intent, and state, evidence, and
+terminal compaction stay isolated per generation.
 
-The transport core is not operational and is not wired into the worker. It keeps
+The suite also drives the worker's broker-neutral adapter
+(`OpenWorker`/`WorkerBackend`/`WorkerConsumer`) against real JetStream and
+PostgreSQL: startup binding covers the invocation-state bucket, readiness tracks
+live acquisition, a delivery is handled and settled through the worker's
+contract, the settlement inspector reports it settled, the trimmer stays a
+native no-op, and cancellation joins the consume loop.
+
+The transport core is not operational. The worker composes it behind the same
+configuration gate, which still rejects `BROKER=nats` before any NATS client is
+constructed, so no operational worker consumes from NATS yet. It keeps
 durable invocation state in the configured key-value bucket and enforces
 per-invocation claim fencing. It records durable, monotonic settlement
 authorization after terminal invocation state and required dead-letter rows have
@@ -201,9 +215,10 @@ unlimited delivery, a matching filter, deliver-all policy, an ACK wait no
 shorter than Relay's configured minimum, and at least 1000 pending ACKs. The
 bucket requires file storage, no TTL, and no bucket/backing-stream global
 message or byte limits. Its per-key history must match the configured KV
-history; a history of one retains the current record and is compatible. Relay
-never deletes state keys automatically and performs no scheduled cleanup. An
-explicit terminal-state compaction pass can reduce a settled record to a durable
+history; a history of one retains the current record and is compatible. When
+NATS is operationally enabled, the worker runs an initial terminal-state
+compaction pass and retries it periodically using the configured invocation
+retention window. The explicit cleanup operation can reduce a settled record to a durable
 settlement receipt only after confirmed settlement evidence is older than the
 configured retention window; unresolved, unsettled, or unreadable records are
 always preserved, and receipt keys are never deleted because a stale handle could
@@ -211,28 +226,93 @@ otherwise resurrect a settled delivery. Bucket capacity for terminal receipts is
 an operational responsibility. The default compaction age is 48 hours, matching
 Redis terminal-state retention. Each explicit pass examines at most 1000 KV keys
 and stores no cursor; repeated passes may revisit the same prefix, so cleanup
-does not guarantee progress through a larger bucket. A representative
-one-invocation JSON record shrinks from 579 to 468 bytes; actual size varies with
-invocation names, descriptors, rejection details, and trace context. Compaction
-removes trace lineages and completed-claim retry detail, but keeps terminal
-markers, schedule metadata, settlement authorization, ACK intent, and confirmed
-evidence. It replaces the latest value without reducing the number of keys: one
+does not guarantee progress through a larger bucket. Compaction removes trace
+lineages and completed-claim retry detail, so a receipt stores less than the live
+record; actual size varies with invocation names, descriptors, rejection details,
+and trace context. Compaction keeps terminal markers, schedule metadata,
+settlement authorization, ACK intent, and confirmed evidence. It replaces the latest value without reducing the number of keys: one
 receipt remains for every settled delivery, so storage grows with settled
 delivery volume until the bucket is recreated with its source. KV history
 greater than one also retains prior revisions until JetStream evicts them;
 compaction reduces stored payload only as those revisions age out. A history of
 one retains only the current compacted value.
-State keys are scoped by stream, consumer, and sequence; recreating the source
-stream or consumer while the bucket persists can make an old key collide with
-a new delivery, so recreate the bucket with its source. JetStream stream limits
-own retention, so Relay's ACK-aware trimming is a documented no-op rather than
-a destructive substitute. Schedule deduplication is bounded by the stream's
-duplicate window rather than a permanent marker. NATS clustering and actual
-network fault injection remain unverified. A missing
-individual state record is indistinguishable from an untouched delivery, so it
-starts again at attempt one; this is the at-least-once recovery boundary and
-handlers must be idempotent. Do not treat the NATS package as production ready
-or as a replacement for the Redis backend.
+
+State keys are scoped by the stream, the durable consumer, and the creation
+generation of both resources, so a sequence reused after a resource is recreated
+addresses a new record instead of an older one. The same generation scopes
+acknowledgment intents and evidence, dead-letter delivery identities, inspection
+answers, and terminal compaction. Relay compares it when it binds resources, when
+it acquires a delivery, before it sends a settlement acknowledgment, before it
+proves settlement from the acknowledgment floor, during inspection, and during
+compaction; a process that has bound resources also compares it when it binds or
+authorizes durable state. Whenever the comparison finds that a resource was
+replaced, Relay stops and fails closed; it does not continue against the
+replacement.
+
+The generation is derived from the creation timestamps the NATS server reports for
+the stream and consumer. It is client-visible metadata, not a fence: it cannot
+make an acknowledgment atomic with a resource's lifetime, cannot detect a
+replacement committed between two observations, and cannot distinguish two
+resources created in the same nanosecond. A replacement is therefore a
+destructive, operator-controlled event.
+
+### Replacing NATS resources
+
+State written by an earlier version of this transport core (the previous key
+grammar) is not read by this version. It is preserved untouched, never rewritten
+or deleted. Dead-letter provenance written by that earlier version carries the
+previous message-identity grammar; it is not parsed, so inspection reports those
+deliveries as unknown and their rows are preserved. Because this backend is not
+operational, there is no supported live migration between grammars: adopt the
+current format with fresh resources.
+
+To replace the source stream, its durable consumer, or the state bucket:
+
+1. Stop every Relay process that uses the resources. A running process keeps the
+   generation it bound and will refuse to continue anyway, but stopping first
+   prevents a stale process or cached connection from submitting work at all.
+2. Let in-flight operations quiesce. Deliveries that were never acknowledged stay
+   pending on the server, and a dead-letter settlement mark may still be running;
+   wait until no Relay process is active before changing resources.
+3. Retire or preserve the previous durable state. The bucket holds invocation
+   markers, settlement authorization, acknowledgment intents and evidence for the
+   deliveries of the generation being replaced, and the dead-letter rows in
+   PostgreSQL name those deliveries. Keep both until dead-letter reconciliation
+   for that generation has finished. Retaining the bucket is safe: the old records
+   are inert once the source is replaced. Reclaiming them is a bucket-lifecycle
+   decision, never a per-record deletion.
+4. Use distinct namespaces when the old and new resources must coexist. A
+   resource generation is fixed when Relay binds, so an operator who needs two
+   live sources at once must use different stream, consumer, and bucket names.
+5. Recreate the stream and durable consumer and, when retiring state, the bucket;
+   verify the required capabilities described above; then restart Relay so it
+   binds the replacement generation.
+
+Deleting the state bucket or its backing stream destroys the records it holds.
+That administrative data loss is irrecoverable: a delivery whose record is gone
+cannot be distinguished from an untouched delivery and starts again at attempt
+one, and a dead-letter row whose delivery has no durable evidence can only be
+reconciled as unknown, so it is preserved rather than settled. A bucket restored
+from a snapshot can prove only the deliveries of the generation it names; records
+that predate a source replacement stay inert.
+
+Settlement receipts are retained deliberately. A receipt preserves settlement
+authorization and confirmed evidence, so a stale handle for an already settled
+delivery cannot claim a new attempt or resurrect settled work. Deleting a receipt
+would silently reset that delivery even though its dead-letter rows describe it as
+settled. Reclaiming receipt keys therefore belongs to the bucket lifecycle
+(step 3 above), not to cleanup.
+
+JetStream stream limits own retention, so Relay's ACK-aware trimming is a
+documented no-op rather than a destructive substitute. Schedule deduplication is
+bounded by the stream's duplicate window rather than a permanent marker, and a
+recreated stream starts with an empty window. NATS clustering and actual network
+fault injection remain unverified, and the test suite does not control the
+server: controlled server-restart coverage is not
+provided here. A missing individual state record is indistinguishable from an
+untouched delivery, so it starts again at attempt one; this is the at-least-once
+recovery boundary and handlers must be idempotent. Do not treat the NATS package
+as production ready or as a replacement for the Redis backend.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

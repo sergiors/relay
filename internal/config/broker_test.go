@@ -104,7 +104,8 @@ func TestLoadNATSRequiresURI(t *testing.T) {
 
 // TestLoadNATSValidatedSettingsStillGated proves the operational gate runs after
 // the approved NATS settings validate and before DATABASE_URI, NODE_ID, or any
-// broker client is required.
+// broker client is required; the returned Config still carries the resolved NATS
+// surface for the worker composition.
 func TestLoadNATSValidatedSettingsStillGated(t *testing.T) {
 	t.Setenv("BROKER", "nats")
 	setNATSEnv(t)
@@ -114,7 +115,7 @@ func TestLoadNATSValidatedSettingsStillGated(t *testing.T) {
 	t.Setenv("REDIS_STREAM", "")
 	t.Setenv("REDIS_GROUP", "")
 
-	_, err := Load(discardLogger())
+	cfg, err := Load(discardLogger())
 	if err == nil {
 		t.Fatal("Load() with BROKER=nats = nil error, want not-implemented error")
 	}
@@ -125,6 +126,17 @@ func TestLoadNATSValidatedSettingsStillGated(t *testing.T) {
 		if strings.Contains(err.Error(), variable) {
 			t.Fatalf("Load() error = %q, must fail before requiring %s", err, variable)
 		}
+	}
+	wantNATS := NATSConfig{
+		URI:                 "nats://nats:4222",
+		Stream:              DefaultNATSStream,
+		Subject:             DefaultNATSSubject,
+		Consumer:            DefaultNATSConsumer,
+		KVBucket:            DefaultNATSKVBucket,
+		InvocationRetention: DefaultInvocationRetention,
+	}
+	if cfg.NATS != wantNATS {
+		t.Fatalf("Config.NATS = %+v, want the resolved surface %+v", cfg.NATS, wantNATS)
 	}
 }
 
@@ -137,11 +149,12 @@ func TestLoadNATSConfigDefaults(t *testing.T) {
 		t.Fatalf("LoadNATSConfig: %v", err)
 	}
 	want := NATSConfig{
-		URI:      "nats://nats:4222",
-		Stream:   DefaultNATSStream,
-		Subject:  DefaultNATSSubject,
-		Consumer: DefaultNATSConsumer,
-		KVBucket: DefaultNATSKVBucket,
+		URI:                 "nats://nats:4222",
+		Stream:              DefaultNATSStream,
+		Subject:             DefaultNATSSubject,
+		Consumer:            DefaultNATSConsumer,
+		KVBucket:            DefaultNATSKVBucket,
+		InvocationRetention: DefaultInvocationRetention,
 	}
 	if cfg != want {
 		t.Fatalf("LoadNATSConfig = %+v, want %+v", cfg, want)

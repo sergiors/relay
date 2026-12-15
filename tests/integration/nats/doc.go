@@ -12,7 +12,16 @@
 // and durable invocation state in a real key-value bucket. State
 // resilience pins convergent concurrent mutations, durability across a client
 // restart, and conservative behavior under caller cancellation, unreadable or
-// lost records, and bound-bucket loss. Settlement authorization pins the
+// lost records, and bound-bucket loss. Generation coverage pins the
+// resource-generation identity of a delivery: an ordinary redelivery and a
+// second node keep one identity and one record, a recreated stream or consumer
+// under the same names is detected and refused by the bound process, a reused
+// sequence addresses a fresh record with fresh evidence, the acknowledgment floor
+// of a replacement cannot prove an older intent, and terminal compaction stays
+// per generation while records from the previous key grammar are preserved.
+// The suite controls no server, so it proves client-observed metadata and client
+// restarts, never a controlled server restart; that coverage is deferred.
+// Settlement authorization pins the
 // terminal-state and delivery-bound dead-letter-row requirements, the
 // monotonic flag that blocks new claims, schedule-rejection evidence, and
 // fail-closed behavior on corrupt authorized records; those dead-letter rows
@@ -58,6 +67,11 @@
 // consumer sequences) never regress recorded evidence and never mark rows
 // without proof. The suite does not exercise clustered NATS;
 // dead-letter persistence appears only where settlement authorization requires
-// it, never as automatic routing. BROKER=nats remains gated and the worker does
-// not construct this backend.
+// it, never as automatic routing. Worker-adapter coverage drives the same
+// broker-neutral surface the worker composes (OpenWorker/WorkerBackend/
+// WorkerConsumer): startup binding covers the invocation-state bucket,
+// readiness follows live acquisition, a delivery is handled and settled,
+// inspection answers Settled, the trimmer stays a native no-op, and
+// cancellation joins the consume loop. BROKER=nats remains gated, so no
+// operational worker constructs this backend.
 package nats

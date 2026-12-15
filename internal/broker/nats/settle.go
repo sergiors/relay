@@ -77,6 +77,15 @@ var (
 		"nats: acknowledged settlement has no durable evidence")
 )
 
+// resourceGenerationSource reports whether the configured consumer still belongs
+// to the resource generation of one delivery. Settlement asks it immediately
+// before sending the acknowledgment, so a replacement observed at that boundary
+// stops the ACK instead of letting it apply to the replacement's delivery at the
+// same sequence.
+type resourceGenerationSource interface {
+	verifyConsumerGeneration(ctx context.Context, identity MessageIdentity) error
+}
+
 // Settlement reports the independent stages of one settlement attempt: the
 // broker acknowledgment, its durable evidence, and the PostgreSQL dead-letter
 // reconciliation.
@@ -105,8 +114,11 @@ type Settlement struct {
 //
 // The delivery is acknowledged with DoubleAck so the server confirms the ACK.
 // Before that request is sent, an acknowledgment intent is persisted on the
-// delivery's single state record. It binds the exact stream, consumer, and
-// stream sequence reported by the acquired handle, and records the earliest
+// delivery's single state record and the bound consumer's resource generation is
+// confirmed, so a replacement Relay can observe stops the ACK instead of letting
+// it reach the replacement's delivery at the same sequence. It binds the exact
+// stream, consumer, resource generation, and stream sequence reported by the
+// acquired handle, and records the earliest
 // consumer sequence observed for the delivery; an older handle lowers that
 // sequence before its ACK. A later handle never raises it, and its evidence is
 // accepted because its attempt is at or above the earliest recorded one. This
@@ -121,6 +133,10 @@ type Settlement struct {
 // gap. It is also Unknown when the source message is absent but the floor does
 // not reach it, when the stream or consumer no longer exists, or when the floor
 // cannot be read. A gap below the delivery is never interpreted as settlement.
+// When the bound consumer no longer reports the delivery's resource generation,
+// no acknowledgment request is sent at all and ErrResourceReplaced is returned:
+// the delivery stays pending for the replacement to redeliver, and dead-letter
+// rows are preserved.
 //
 // Repeated calls are idempotent: recorded evidence short-circuits a second ACK,
 // a concurrent attempt's evidence is honored, and the dead-letter settlement
@@ -149,13 +165,8 @@ func (b *Backend) SettleDelivery(
 	store dlq.Store,
 ) (Settlement, error) {
 	identity := message.Identity
-	if identity.Stream != b.config.Stream ||
-		identity.Consumer != b.config.Consumer ||
-		identity.Sequence == 0 {
-		return Settlement{}, fmt.Errorf(
-			"nats: settlement identity %q does not belong to stream %q consumer %q",
-			identity.String(), b.config.Stream, b.config.Consumer,
-		)
+	if err := b.validateDeliveryIdentity(identity); err != nil {
+		return Settlement{}, err
 	}
 	if store == nil {
 		return Settlement{}, fmt.Errorf(
@@ -170,24 +181,26 @@ func (b *Backend) SettleDelivery(
 		return Settlement{}, fmt.Errorf("nats: settle delivery %s: %w", identity, err)
 	}
 	settler := settlement{
-		identity: identity,
-		handle:   message.ack,
-		state:    newInvocationStateForIdentity(ctx, stateStore, identity, b.log),
-		floor:    b,
-		store:    store,
-		log:      b.log,
+		identity:   identity,
+		handle:     message.ack,
+		state:      newInvocationStateForIdentity(ctx, stateStore, identity, b.log),
+		floor:      b,
+		generation: b,
+		store:      store,
+		log:        b.log,
 	}
 	return settler.settle(ctx)
 }
 
 // settlement performs one delivery's acknowledgment against its durable record.
 type settlement struct {
-	identity MessageIdentity
-	handle   ackHandle
-	state    *invocationState
-	floor    ackFloorSource
-	store    dlq.Store
-	log      *slog.Logger
+	identity   MessageIdentity
+	handle     ackHandle
+	state      *invocationState
+	floor      ackFloorSource
+	generation resourceGenerationSource
+	store      dlq.Store
+	log        *slog.Logger
 }
 
 func (s *settlement) settle(ctx context.Context) (Settlement, error) {
@@ -204,9 +217,18 @@ func (s *settlement) settle(ctx context.Context) (Settlement, error) {
 		result.Evidence = SettlementEvidenceRecord
 		return s.markSettled(ctx, result)
 	}
+	if s.generation == nil {
+		return Settlement{}, errors.New(
+			"nats: settlement requires a resource generation source")
+	}
 
-	// The intent is durable now; send the acknowledgment and then decide from
-	// the record and the consumer floor what is durably proven.
+	// The intent is durable now; confirm the resource was not replaced before
+	// the acknowledgment is sent, then decide from the record and the consumer
+	// floor what is durably proven.
+	if err := s.generation.verifyConsumerGeneration(ctx, s.identity); err != nil {
+		return Settlement{}, fmt.Errorf(
+			"nats: settle delivery %s: %w", s.identity, err)
+	}
 	ackErr := s.handle.DoubleAck(ctx)
 	var evidenceErr error
 	if ackErr == nil {
@@ -288,10 +310,12 @@ func (s *settlement) scopeIntent() (stateAckIntent, error) {
 		)
 	}
 	intent := stateAckIntent{
-		Stream:           meta.Stream,
-		Consumer:         meta.Consumer,
-		StreamSequence:   meta.Sequence.Stream,
-		ConsumerSequence: meta.Sequence.Consumer,
+		Stream:               meta.Stream,
+		Consumer:             meta.Consumer,
+		StreamCreatedNanos:   s.identity.Generation.StreamCreatedNanos,
+		ConsumerCreatedNanos: s.identity.Generation.ConsumerCreatedNanos,
+		StreamSequence:       meta.Sequence.Stream,
+		ConsumerSequence:     meta.Sequence.Consumer,
 	}
 	if err := intent.validateScope(); err != nil {
 		return stateAckIntent{}, err
@@ -348,11 +372,13 @@ func (s *settlement) ensureIntent(
 }
 
 // floorCovers reports whether the consumer's contiguous acknowledgment floor
-// proves the earliest attempt recorded in intent.
+// proves the earliest attempt recorded in intent. The floor is only read for the
+// delivery's own resource generation, so a recreated resource cannot prove an
+// older delivery.
 func (s *settlement) floorCovers(
 	ctx context.Context, intent stateAckIntent,
 ) (bool, error) {
-	floor, err := s.floor.ackFloor(ctx, s.identity.Stream, s.identity.Consumer)
+	floor, err := s.floor.ackFloor(ctx, s.identity)
 	if err != nil {
 		return false, err
 	}
@@ -415,12 +441,14 @@ func recordAckEvidence(
 	ackedAtMillis int64,
 ) error {
 	evidence := stateAckEvidence{
-		Stream:           intent.Stream,
-		Consumer:         intent.Consumer,
-		StreamSequence:   intent.StreamSequence,
-		ConsumerSequence: intent.ConsumerSequence,
-		Proof:            proof,
-		AckedAtMillis:    ackedAtMillis,
+		Stream:               intent.Stream,
+		Consumer:             intent.Consumer,
+		StreamCreatedNanos:   intent.StreamCreatedNanos,
+		ConsumerCreatedNanos: intent.ConsumerCreatedNanos,
+		StreamSequence:       intent.StreamSequence,
+		ConsumerSequence:     intent.ConsumerSequence,
+		Proof:                proof,
+		AckedAtMillis:        ackedAtMillis,
 	}
 	return state.mutate(ctx, func(record *stateRecord) (bool, error) {
 		if record.AckEvidence != nil {

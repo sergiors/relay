@@ -59,9 +59,7 @@ func TestInvocationStateConformance(t *testing.T) {
 		if err != nil {
 			tb.Fatalf("publish conformance message %q: %v", msgID, err)
 		}
-		identity := brokernats.MessageIdentity{
-			Stream: h.stream, Consumer: h.group, Sequence: ack.Sequence,
-		}
+		identity := h.identity(ack.Sequence)
 		identities[msgID] = identity
 		return identity
 	}

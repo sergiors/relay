@@ -136,6 +136,70 @@ func (h *harness) ensureGroup() {
 	}
 }
 
+// recreateStream deletes the source stream, which also removes its durable
+// consumer, and re-provisions both under the same names. It stands in for the
+// operator's destructive replacement of the configured resources.
+func (h *harness) recreateStream() {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(h.t.Context(), operationTimeout)
+	defer cancel()
+	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+		h.t.Fatalf("delete stream %s: %v", h.stream, err)
+	}
+	streamResource, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: h.stream, Subjects: []string{h.subject},
+		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
+		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, Discard: jetstream.DiscardNew,
+		Duplicates: h.config.DuplicateWindow,
+	})
+	if err != nil {
+		h.t.Fatalf("recreate stream %s: %v", h.stream, err)
+	}
+	if _, err := streamResource.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: h.group, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: h.config.AckWait, MaxDeliver: -1,
+		MaxAckPending: brokernats.DefaultMaxAckPending,
+		FilterSubject: h.subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	}); err != nil {
+		h.t.Fatalf("recreate consumer %s: %v", h.group, err)
+	}
+}
+
+// recreateConsumer deletes and re-creates only the durable consumer under the
+// same name, leaving the stream and its stored messages in place.
+func (h *harness) recreateConsumer() {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(h.t.Context(), operationTimeout)
+	defer cancel()
+	stream, err := h.admin.js.Stream(ctx, h.stream)
+	if err != nil {
+		h.t.Fatalf("stream %s: %v", h.stream, err)
+	}
+	if err := stream.DeleteConsumer(ctx, h.group); err != nil {
+		h.t.Fatalf("delete consumer %s: %v", h.group, err)
+	}
+	if _, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: h.group, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: h.config.AckWait, MaxDeliver: -1,
+		MaxAckPending: brokernats.DefaultMaxAckPending,
+		FilterSubject: h.subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	}); err != nil {
+		h.t.Fatalf("recreate consumer %s: %v", h.group, err)
+	}
+}
+
+// restart opens a second backend over the same configuration, standing in for a
+// restarted process that binds the resources again.
+func (h *harness) restart() *brokernats.Backend {
+	h.t.Helper()
+	backend, err := brokernats.Open(h.config, h.log)
+	if err != nil {
+		h.t.Fatalf("open restarted backend: %v", err)
+	}
+	h.t.Cleanup(func() { _ = backend.Close() })
+	return backend
+}
+
 func (h *harness) streamInfo() *jetstream.StreamInfo {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(h.t.Context(), operationTimeout)
@@ -168,6 +232,47 @@ func (h *harness) consumerInfo() *jetstream.ConsumerInfo {
 		h.t.Fatalf("consumer info %s: %v", h.group, err)
 	}
 	return info
+}
+
+// generation returns the resource generation the provisioned stream and durable
+// consumer belong to, derived from the same server creation metadata the backend
+// binds.
+func (h *harness) generation() brokernats.ResourceGeneration {
+	h.t.Helper()
+	return brokernats.NewResourceGeneration(
+		h.streamInfo().Created, h.consumerInfo().Created)
+}
+
+// identity scopes one stream sequence to the harness's provisioned resources and
+// their current generation.
+func (h *harness) identity(sequence uint64) brokernats.MessageIdentity {
+	h.t.Helper()
+	return brokernats.MessageIdentity{
+		Stream:     h.stream,
+		Consumer:   h.group,
+		Sequence:   sequence,
+		Generation: h.generation(),
+	}
+}
+
+// recordBytes lists every entry of a key-value bucket keyed by its key.
+func recordBytes(t *testing.T, kv jetstream.KeyValue) map[string][]byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
+	keys, err := kv.Keys(ctx)
+	if err != nil {
+		t.Fatalf("list bucket keys: %v", err)
+	}
+	records := make(map[string][]byte, len(keys))
+	for _, key := range keys {
+		entry, err := kv.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("read bucket key %s: %v", key, err)
+		}
+		records[key] = append([]byte(nil), entry.Value()...)
+	}
+	return records
 }
 
 func (h *harness) publish(data string) {
