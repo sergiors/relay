@@ -240,7 +240,8 @@ or troubleshooting.
   starts it, `ci-local-nats-test` runs the opt-in `broker/nats` transport suite
   in the CI runner, `ci-local-nats-down` stops it, and `ci-local-nats-clean`
   removes it with its volume. Host runs use `make test-integration-nats` with an
-  explicit `TEST_NATS_URI`. No default test target starts it, and Relay has no
+  explicit `TEST_NATS_URI` and `TEST_DATABASE_URI` (the settlement scenarios
+  persist dead-letter rows). No default test target starts it, and Relay has no
   operational NATS backend.
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
   `-tags=integration` or `-tags=e2e` when needed. Tagged tests in the physical

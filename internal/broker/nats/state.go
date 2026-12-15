@@ -51,9 +51,22 @@ func NewInvocationState(
 	identity MessageIdentity,
 	logger *slog.Logger,
 	opts ...Option,
-) invocation.State {
-	return newInvocationState(
-		ctx, jetStreamStateStore{kv: kv}, invocationStateKey(identity), logger, opts...)
+) State {
+	return newInvocationStateForIdentity(
+		ctx, jetStreamStateStore{kv: kv}, identity, logger, opts...)
+}
+
+func newInvocationStateForIdentity(
+	ctx context.Context,
+	store stateStore,
+	identity MessageIdentity,
+	logger *slog.Logger,
+	opts ...Option,
+) *invocationState {
+	state := newInvocationState(
+		ctx, store, invocationStateKey(identity), logger, opts...)
+	state.identity = identity
+	return state
 }
 
 func newInvocationState(
@@ -87,11 +100,12 @@ func newInvocationState(
 // revision; the bounded CAS loop makes racing replicas observe exactly one
 // winner.
 type invocationState struct {
-	ctx   context.Context
-	store stateStore
-	key   string
-	log   *slog.Logger
-	now   func() time.Time
+	ctx      context.Context
+	store    stateStore
+	key      string
+	identity MessageIdentity
+	log      *slog.Logger
+	now      func() time.Time
 }
 
 func (s *invocationState) IsComplete(invocationID string) bool {
@@ -136,6 +150,13 @@ func (s *invocationState) TryStart(
 		started = false
 		claim = invocation.Claim{}
 		wait = 0
+		if record.SettlementAuthorized {
+			if entry, exists := record.Invocations[invocationID]; exists &&
+				entry.Phase == phaseExhausted {
+				claim = invocation.Claim{Attempt: entry.Attempt}
+			}
+			return false, nil
+		}
 		entry, exists := record.Invocations[invocationID]
 		if exists {
 			switch markerOf(entry, nowMillis) {
@@ -294,7 +315,7 @@ func (s *invocationState) ClaimClassification() (bool, error) {
 	claimed := false
 	err := s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
 		claimed = false
-		if record.Classified {
+		if record.Classified || record.SettlementAuthorized {
 			return false, nil
 		}
 		record.Classified = true
@@ -327,7 +348,7 @@ func (s *invocationState) RecordTrace(invocationID, lineage string) {
 		return
 	}
 	err := s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
-		if record.Traces[invocationID] == lineage {
+		if record.SettlementAuthorized || record.Traces[invocationID] == lineage {
 			return false, nil
 		}
 		record.Traces[invocationID] = lineage
@@ -378,6 +399,14 @@ func (s *invocationState) TryStartScheduled(
 
 	err = s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
 		admission = invocation.ScheduleAdmission{}
+		if record.SettlementAuthorized {
+			candidate, err := authorizedScheduleAdmission(*record, invocationFor)
+			if err != nil {
+				return false, err
+			}
+			admission = candidate
+			return false, nil
+		}
 		if rejection != invocation.ScheduleRejectionNone {
 			if record.Rejection != invocation.ScheduleRejectionNone {
 				admission = rejectedAdmission(record.Rejection)
@@ -485,6 +514,9 @@ func (s *invocationState) ReserveScheduleRejection(
 		}
 		if candidate, ok := markerAdmission(record); ok {
 			admission = candidate
+			return false, nil
+		}
+		if record.SettlementAuthorized {
 			return false, nil
 		}
 		record.Rejection = kind
@@ -623,6 +655,59 @@ func markerAdmission(record *stateRecord) (invocation.ScheduleAdmission, bool) {
 
 func rejectedAdmission(kind invocation.ScheduleRejection) invocation.ScheduleAdmission {
 	return invocation.ScheduleAdmission{Rejected: true, Rejection: kind}
+}
+
+// authorizedScheduleAdmission reports the terminal outcome of an already
+// settlement-authorized schedule record without pinning, reserving, or
+// claiming anything. Non-terminal phases and a descriptor whose mapped
+// invocation is missing fail closed instead of looking like an ordinary
+// terminal admission.
+func authorizedScheduleAdmission(
+	record stateRecord,
+	invocationFor func(invocation.ScheduleDescriptor) string,
+) (invocation.ScheduleAdmission, error) {
+	for name, entry := range record.Invocations {
+		if entry.Phase != phaseComplete && entry.Phase != phaseExhausted {
+			return invocation.ScheduleAdmission{}, fmt.Errorf(
+				"nats: settlement-authorized invocation %q has non-terminal phase %q",
+				name, entry.Phase)
+		}
+	}
+	if record.Rejection != invocation.ScheduleRejectionNone {
+		return rejectedAdmission(record.Rejection), nil
+	}
+	if record.Descriptor == nil {
+		if candidate, ok := markerAdmission(&record); ok {
+			return candidate, nil
+		}
+		return invocation.ScheduleAdmission{}, errors.New(
+			"nats: settlement-authorized schedule state has no descriptor or invocation marker")
+	}
+	proposed := descriptorFromState(record.Descriptor)
+	invocationID := invocationFor(proposed)
+	if invocationID == "" {
+		return invocation.ScheduleAdmission{},
+			errors.New("nats: schedule admission produced an empty invocation")
+	}
+	entry, exists := record.Invocations[invocationID]
+	if !exists {
+		return invocation.ScheduleAdmission{}, fmt.Errorf(
+			"nats: settlement-authorized descriptor is missing invocation %q",
+			invocationID)
+	}
+	switch entry.Phase {
+	case phaseComplete:
+		return invocation.ScheduleAdmission{Descriptor: proposed}, nil
+	case phaseExhausted:
+		return invocation.ScheduleAdmission{
+			Claim:      invocation.Claim{Attempt: entry.Attempt},
+			Descriptor: proposed,
+		}, nil
+	default:
+		return invocation.ScheduleAdmission{}, fmt.Errorf(
+			"nats: settlement-authorized invocation %q has non-terminal phase %q",
+			invocationID, entry.Phase)
+	}
 }
 
 func waitMillis(deadlineMillis, nowMillis int64) time.Duration {

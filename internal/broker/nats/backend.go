@@ -14,7 +14,6 @@ import (
 
 	broker "relay/internal/broker"
 	"relay/internal/delivery"
-	"relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
 )
@@ -195,7 +194,7 @@ func (b *Backend) BindInvocationState(ctx context.Context) error {
 // lazily (lookup only) and shared by every delivery on this backend.
 func (b *Backend) InvocationState(
 	ctx context.Context, message TransportMessage, logger *slog.Logger,
-) (invocation.State, error) {
+) (State, error) {
 	if message.Identity.Stream != b.config.Stream ||
 		message.Identity.Consumer != b.config.Consumer ||
 		message.Identity.Sequence == 0 {

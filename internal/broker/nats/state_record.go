@@ -46,6 +46,10 @@ type stateRecord struct {
 	Rejection   invocation.ScheduleRejection `json:"rejection,omitempty"`
 	Invocations map[string]stateInvocation   `json:"invocations,omitempty"`
 	Traces      map[string]string            `json:"traces,omitempty"`
+	// SettlementAuthorized is the durable, monotonic authorization to settle
+	// this delivery. It is never broker settlement proof: the source ACK is a
+	// separate operation, so the settlement inspector remains unsupported.
+	SettlementAuthorized bool `json:"settlement_authorized,omitempty"`
 }
 
 type stateInvocation struct {
@@ -172,6 +176,24 @@ func (record stateRecord) validate() error {
 	for name, lineage := range record.Traces {
 		if name == "" || lineage == "" {
 			return fmt.Errorf("nats: invocation state has an empty trace reference")
+		}
+	}
+	if record.SettlementAuthorized {
+		if record.Descriptor != nil && len(record.Invocations) == 0 {
+			return fmt.Errorf(
+				"nats: settlement-authorized invocation state has a descriptor without a terminal invocation")
+		}
+		if len(record.Invocations) == 0 && !record.Classified &&
+			record.Rejection == invocation.ScheduleRejectionNone {
+			return fmt.Errorf(
+				"nats: settlement-authorized invocation state has no classification or schedule rejection evidence")
+		}
+		for name, entry := range record.Invocations {
+			if entry.Phase == phaseRunning || entry.Phase == phaseFailed {
+				return fmt.Errorf(
+					"nats: settlement-authorized invocation state %q still has an active marker",
+					name)
+			}
 		}
 	}
 	return nil

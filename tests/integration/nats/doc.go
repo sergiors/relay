@@ -11,8 +11,13 @@
 // inspector, and durable invocation state in a real key-value bucket. State
 // resilience pins convergent concurrent mutations, durability across a client
 // restart, and conservative behavior under caller cancellation, unreadable or
-// lost records, and bound-bucket loss. The suite does not control the server
-// and does not claim server-restart coverage.
+// lost records, and bound-bucket loss. Settlement authorization pins the
+// terminal-state and delivery-bound dead-letter-row requirements, the
+// monotonic flag that blocks new claims, schedule-rejection evidence, and
+// fail-closed behavior on corrupt authorized records; those dead-letter rows
+// persist in schema-isolated PostgreSQL, so TEST_DATABASE_URI must be set
+// explicitly for this suite too. The suite does not control the server and
+// does not claim server-restart coverage.
 //
 // The source stream requires WorkQueue+File retention, unlimited message/byte/
 // age limits, DiscardNew, and a duplicate window at least as large as Relay's
@@ -25,7 +30,9 @@
 // reconnects indefinitely with a 2s wait plus default jitter; there is no
 // application retry loop. Connection readiness is distinct from resource
 // readiness. Test fixtures own resource provisioning and cleanup; production
-// Relay never administers them. The suite does not exercise DLQ persistence,
-// settlement reconciliation, or clustered NATS. BROKER=nats remains gated and
+// Relay never administers them. The suite does not exercise settlement
+// reconciliation or clustered NATS; dead-letter persistence appears only
+// where settlement authorization requires it, never as automatic routing.
+// BROKER=nats remains gated and
 // the worker does not construct this backend.
 package nats

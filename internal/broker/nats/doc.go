@@ -51,6 +51,15 @@
 // at-least-once recovery boundary, so handler side effects must remain
 // idempotent.
 //
+// Settlement authorization is a separate durable transition on that record. It
+// is recorded only after every recorded invocation is terminal, no recoverable
+// state remains, and every required dead-letter row has been persisted through
+// the caller-supplied dead-letter store. Authorization is monotonic and blocks
+// any new claim; a failure before authorization leaves terminal handler state
+// intact so the same stable-ID rows can be retried idempotently. Authorization
+// is not broker settlement: this core still never acknowledges the source
+// delivery, so settlement inspection remains fail-closed.
+//
 // # Deliberately not implemented
 //
 // The worker does not construct this backend (BROKER=nats remains a fail-fast
@@ -58,7 +67,9 @@
 // workload:
 //
 //   - no handler dispatch or ACK/DLQ routing;
-//   - no dead-letter persistence for exhaustion or malformed envelopes;
+//   - no automatic dead-letter classification for exhaustion or malformed
+//     envelopes (only explicit settlement authorization persists caller-supplied
+//     rows);
 //   - settlement inspection remains fail-closed (NewDeliveryInspector reports
 //     ErrSettlementInspectionUnsupported instead of guessing);
 //   - application-level retention trimming remains a native no-op, because

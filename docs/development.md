@@ -160,9 +160,11 @@ inspector.
 
 The transport core is deliberately incomplete and is not wired into the
 worker. It keeps durable invocation state in the configured key-value bucket
-and enforces per-invocation claim fencing, but it does not implement workload
-dispatch, dead-letter persistence or exhaustion routing, or settlement
-inspection. Operators provision the stream, durable consumer, and key-value
+and enforces per-invocation claim fencing. It records durable, monotonic
+settlement authorization after terminal invocation state and required
+caller-supplied dead-letter rows have been persisted, but it does not implement
+workload dispatch, automatic dead-letter routing, source acknowledgement, or
+settlement inspection; authorization is not broker settlement. Operators provision the stream, durable consumer, and key-value
 bucket; Relay only looks them up and validates required capabilities. The stream
 uses WorkQueue retention and file storage, with no age, message, or byte limits
 that can evict pending events. Its duplicate window must be at least Relay's
