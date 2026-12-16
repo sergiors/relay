@@ -4,7 +4,7 @@ package nats_test
 
 import (
 	"context"
-	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/observability/tracing"
 	"relay/internal/testutil"
@@ -23,7 +24,9 @@ func TestBackendAcquiresWithoutSettlingWorkload(t *testing.T) {
 	payload := `{"hello":"world"}`
 	h.publish(payload)
 
-	consumer := h.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 	messages, err := consumer.Acquire(ctx, 1)
@@ -51,7 +54,9 @@ func TestBackendRedeliveryPreservesIdentityAndIncrementsAttempt(t *testing.T) {
 	h := newHarness(t, nil)
 	h.ensureGroup()
 	h.publish(`{"redeliver":true}`)
-	consumer := h.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 	first, err := consumer.Acquire(ctx, 1)
@@ -90,7 +95,9 @@ func TestBackendEventPublisher(t *testing.T) {
 		t.Fatalf("PublishEvent: %v", err)
 	}
 
-	consumer := h.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
 	messages, err := consumer.Acquire(ctx, 1)
 	if err != nil {
 		t.Fatalf("Acquire published event: %v", err)
@@ -126,7 +133,10 @@ func TestBackendEventPublisherPropagatesTraceContextWithoutOverwritingHeaders(t 
 	if err := h.backend.PublishEvent(ctx, []byte(`{"traced":true}`), headers); err != nil {
 		t.Fatalf("PublishEvent: %v", err)
 	}
-	messages, err := h.backend.NewConsumer(brokernats.ConsumerConfig{}).Acquire(ctx, 1)
+	messages, err := newTransportConsumer(
+		t, h.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		}).Acquire(ctx, 1)
 	if err != nil || len(messages) != 1 {
 		t.Fatalf("Acquire = %d messages, %v", len(messages), err)
 	}
@@ -161,6 +171,9 @@ func TestBackendEnsureGroupValidatesSubject(t *testing.T) {
 	}
 }
 
+// TestBackendEnsureGroupRejectsIncompatibleStream proves an existing stream
+// whose retention, limits, or discard policy could evict unresolved work is
+// rejected and left untouched: only a stream Relay can safely bound passes.
 func TestBackendEnsureGroupRejectsIncompatibleStream(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
@@ -169,73 +182,77 @@ func TestBackendEnsureGroupRejectsIncompatibleStream(t *testing.T) {
 		t.Fatalf("delete provisioned stream: %v", err)
 	}
 	if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: h.stream, Subjects: []string{h.subject}, Retention: jetstream.WorkQueuePolicy,
-		Storage: jetstream.FileStorage, Duplicates: h.config.DuplicateWindow,
+		Name: h.stream, Subjects: []string{h.subject},
+		Retention: jetstream.LimitsPolicy, Storage: jetstream.FileStorage,
 		MaxMsgs: 100, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: -1,
-		Discard: jetstream.DiscardNew,
+		Discard: jetstream.DiscardOld,
 	}); err != nil {
 		t.Fatalf("create incompatible stream: %v", err)
 	}
 	if err := h.backend.EnsureGroup(ctx); err == nil {
-		t.Fatal("EnsureGroup accepted stream with finite message limit")
+		t.Fatal("EnsureGroup accepted an incompatible stream")
+	} else if !strings.Contains(err.Error(), "incompatible") {
+		t.Fatalf("EnsureGroup error = %v, want an incompatible-stream rejection", err)
+	}
+	info := h.streamInfo()
+	if info.Config.Retention != jetstream.LimitsPolicy ||
+		info.Config.MaxMsgs != 100 ||
+		info.Config.Discard != jetstream.DiscardOld {
+		t.Fatalf("failed EnsureGroup modified the existing stream: %+v", info.Config)
 	}
 }
 
-func TestBackendEnsureGroupRejectsIncompatibleConsumer(t *testing.T) {
+// TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits proves an
+// operator-provisioned WorkQueue/File stream with finite message, byte, and
+// per-subject limits is accepted untouched: under DiscardNew a full stream
+// refuses new publications instead of evicting unresolved work, so capacity
+// limits alone give EnsureGroup no reason to reject the stream.
+func TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
 		t.Fatalf("delete provisioned stream: %v", err)
 	}
-	stream, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: h.stream, Subjects: []string{h.subject}, Retention: jetstream.WorkQueuePolicy,
-		Storage: jetstream.FileStorage, Duplicates: h.config.DuplicateWindow,
-		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: -1,
-		Discard: jetstream.DiscardNew,
-	})
-	if err != nil {
-		t.Fatalf("create stream: %v", err)
-	}
-	if _, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
-		Durable: h.group, AckPolicy: jetstream.AckExplicitPolicy, AckWait: 2 * h.config.AckWait,
-		MaxDeliver: -1, MaxAckPending: brokernats.DefaultMaxAckPending - 1,
-		FilterSubject: h.subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	const (
+		maxMsgs           = 1000
+		maxBytes          = 8 << 20
+		maxMsgsPerSubject = 100
+	)
+	if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: h.stream, Subjects: []string{h.subject},
+		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
+		MaxMsgs: maxMsgs, MaxBytes: maxBytes, MaxAge: 0,
+		MaxMsgsPerSubject: maxMsgsPerSubject,
+		Discard:           jetstream.DiscardNew,
+		Duplicates:        h.config.DuplicateWindow,
 	}); err != nil {
-		t.Fatalf("create consumer with incompatible ack wait: %v", err)
+		t.Fatalf("create stream with finite limits: %v", err)
 	}
-	if err := h.backend.EnsureGroup(ctx); err == nil {
-		t.Fatal("EnsureGroup accepted consumer with incompatible ack wait")
-	}
-}
-
-// TestBackendEnsureGroupRefusesMissingStream proves the stream is externally
-// provisioned: with no stream present, EnsureGroup fails instead of creating
-// one, and the failed call leaves no stream or consumer behind.
-func TestBackendEnsureGroupRefusesMissingStream(t *testing.T) {
-	h := newHarness(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
-	defer cancel()
-	// Removing the provisioned stream also removes its durable consumer.
-	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
-		t.Fatalf("delete provisioned stream: %v", err)
-	}
-	err := h.backend.EnsureGroup(ctx)
-	if !errors.Is(err, jetstream.ErrStreamNotFound) {
-		t.Fatalf("EnsureGroup error = %v, want ErrStreamNotFound", err)
-	}
-	if _, err := h.admin.js.Stream(ctx, h.stream); !errors.Is(err, jetstream.ErrStreamNotFound) {
+	created := h.streamInfo().Created
+	if err := h.backend.EnsureGroup(ctx); err != nil {
 		t.Fatalf(
-			"stream lookup after the failed EnsureGroup = %v, want "+
-				"ErrStreamNotFound: nothing may be created", err)
+			"EnsureGroup rejected existing stream with finite "+
+				"DiscardNew limits: %v", err)
+	}
+	info := h.streamInfo()
+	cfg := info.Config
+	if cfg.Retention != jetstream.WorkQueuePolicy ||
+		cfg.Storage != jetstream.FileStorage ||
+		cfg.MaxMsgs != maxMsgs ||
+		cfg.MaxBytes != maxBytes ||
+		cfg.MaxAge != 0 ||
+		cfg.MaxMsgsPerSubject != maxMsgsPerSubject ||
+		cfg.Discard != jetstream.DiscardNew {
+		t.Fatalf("EnsureGroup modified the existing stream: %+v", cfg)
+	}
+	if !info.Created.Equal(created) {
+		t.Fatalf("EnsureGroup recreated the existing stream: created %v, want %v",
+			info.Created, created)
 	}
 }
 
-// TestBackendEnsureGroupRefusesMissingConsumer proves the durable consumer is
-// externally provisioned too: with the stream present but the consumer absent,
-// EnsureGroup fails instead of creating it, the stream stays untouched, and
-// the failed call creates nothing.
-func TestBackendEnsureGroupRefusesMissingConsumer(t *testing.T) {
+func TestBackendEnsureGroupPreservesExistingConsumer(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
@@ -246,17 +263,71 @@ func TestBackendEnsureGroupRefusesMissingConsumer(t *testing.T) {
 	if err := stream.DeleteConsumer(ctx, h.group); err != nil {
 		t.Fatalf("delete provisioned consumer: %v", err)
 	}
-	err = h.backend.EnsureGroup(ctx)
-	if !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		t.Fatalf("EnsureGroup error = %v, want ErrConsumerNotFound", err)
+	if _, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: h.group, AckPolicy: jetstream.AckExplicitPolicy, AckWait: h.config.AckWait,
+		MaxDeliver: -1, MaxAckPending: brokernats.DefaultMaxAckPending - 1,
+		FilterSubject: h.subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	}); err != nil {
+		t.Fatalf("create operator-defined consumer: %v", err)
 	}
-	if _, err := stream.Consumer(ctx, h.group); !errors.Is(err, jetstream.ErrConsumerNotFound) {
-		t.Fatalf(
-			"consumer lookup after the failed EnsureGroup = %v, want "+
-				"ErrConsumerNotFound: nothing may be created", err)
+	if err := h.backend.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup rejected operator-defined consumer: %v", err)
 	}
-	if _, err := h.admin.js.Stream(ctx, h.stream); err != nil {
-		t.Fatalf("stream must remain after the failed EnsureGroup: %v", err)
+	if got := h.consumerInfo().Config.MaxAckPending; got != brokernats.DefaultMaxAckPending-1 {
+		t.Fatalf("EnsureGroup modified MaxAckPending to %d", got)
+	}
+}
+
+// TestBackendEnsureGroupCreatesMissingStream proves a missing stream and durable
+// consumer are created with safe defaults.
+func TestBackendEnsureGroupCreatesMissingStream(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+		t.Fatalf("delete provisioned stream: %v", err)
+	}
+	if err := h.backend.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+	info := h.streamInfo()
+	if info.Config.Retention != jetstream.WorkQueuePolicy ||
+		info.Config.Storage != jetstream.FileStorage ||
+		info.Config.MaxMsgs != -1 ||
+		info.Config.Discard != jetstream.DiscardNew {
+		t.Fatalf("created stream config = %+v, want safe defaults", info.Config)
+	}
+	consumer := h.consumerInfo().Config
+	if consumer.AckPolicy != jetstream.AckExplicitPolicy ||
+		consumer.MaxDeliver != -1 ||
+		consumer.MaxAckPending != brokernats.DefaultMaxAckPending ||
+		consumer.FilterSubject != h.subject {
+		t.Fatalf("created consumer config = %+v, want safe defaults", consumer)
+	}
+}
+
+// TestBackendEnsureGroupCreatesMissingConsumer proves a missing consumer is
+// created on an existing stream without modifying the stream.
+func TestBackendEnsureGroupCreatesMissingConsumer(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	stream, err := h.admin.js.Stream(ctx, h.stream)
+	if err != nil {
+		t.Fatalf("stream lookup: %v", err)
+	}
+	before := h.streamInfo().Config
+	if err := stream.DeleteConsumer(ctx, h.group); err != nil {
+		t.Fatalf("delete provisioned consumer: %v", err)
+	}
+	if err := h.backend.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+	if _, err := stream.Consumer(ctx, h.group); err != nil {
+		t.Fatalf("consumer was not created: %v", err)
+	}
+	if after := h.streamInfo().Config; after.MaxMsgs != before.MaxMsgs || after.Retention != before.Retention {
+		t.Fatalf("EnsureGroup modified the existing stream: %+v -> %+v", before, after)
 	}
 }
 
@@ -264,7 +335,9 @@ func TestBackendReadinessAfterAcquisition(t *testing.T) {
 	h := newHarness(t, nil)
 	h.ensureGroup()
 	h.publish(`{}`)
-	consumer := h.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 	if _, err := consumer.Acquire(ctx, 1); err != nil {

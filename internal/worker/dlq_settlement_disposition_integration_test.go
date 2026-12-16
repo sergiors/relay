@@ -39,6 +39,7 @@ func ackWithRelayConsumer(t *testing.T, cli *redis.Client, streamName, group, me
 		Stream:          streamName,
 		Group:           group,
 		Consumer:        "settler-ack-itest",
+		Log:             testutil.DiscardLogger(),
 		Block:           10 * time.Millisecond,
 		ReclaimInterval: time.Hour,
 		MinPendingIdle:  time.Hour,

@@ -6,27 +6,23 @@ import (
 	"strings"
 )
 
-// Broker selection values. BROKER is a closed set: Redis Streams is the only
-// operational transport and NATS is recognized, configured, and then rejected by
-// the operational gate. Any other value is a startup error; there is no
-// fallback.
+// Broker selection values. BROKER is a required, closed set over the
+// operational transports: Redis Streams and NATS JetStream. A missing or empty
+// value and any other value are startup errors; there is no fallback.
 const (
 	BrokerRedis = "redis"
 	BrokerNATS  = "nats"
-
-	DefaultBroker = BrokerRedis
 )
 
-// LoadBroker resolves BROKER. Unset or whitespace-only selects DefaultBroker
-// (redis), matching every other optional selector's default. Values are matched
+// LoadBroker resolves the required BROKER selection. Missing or whitespace-only
+// values fail before any backend-specific setting is read. Values are matched
 // case-insensitively; the error names the raw value. Both redis and nats are
-// recognized selectors; Load validates the selected backend's settings and keeps
-// NATS operability gated before any broker client is constructed. Any other
-// value is invalid.
+// operational selectors; Load validates the selected backend's settings. Any
+// other value is invalid.
 func LoadBroker() (string, error) {
 	raw := strings.TrimSpace(os.Getenv("BROKER"))
 	if raw == "" {
-		return DefaultBroker, nil
+		return "", fmt.Errorf("required environment variable BROKER is not set")
 	}
 	switch strings.ToLower(raw) {
 	case BrokerRedis:

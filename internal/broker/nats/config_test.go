@@ -3,6 +3,9 @@ package nats
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	"relay/internal/testutil"
 )
@@ -20,6 +23,57 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.KVBucket != DefaultKVBucket {
 		t.Fatalf("KVBucket = %q, want %q", cfg.KVBucket, DefaultKVBucket)
+	}
+}
+
+func TestProvisioningConfigsUseSafeDefaults(t *testing.T) {
+	cfg := Config{
+		Stream:          "relay_events",
+		Subject:         "relay.events",
+		Consumer:        "relay_workers",
+		KVBucket:        "relay_state",
+		AckWait:         5 * time.Second,
+		DuplicateWindow: time.Hour,
+	}.withDefaults()
+
+	stream := cfg.streamConfig()
+	if stream.Name != cfg.Stream || len(stream.Subjects) != 1 || stream.Subjects[0] != cfg.Subject {
+		t.Fatalf("stream identity = %q/%v, want %q/[%s]", stream.Name, stream.Subjects, cfg.Stream, cfg.Subject)
+	}
+	if stream.Retention != jetstream.WorkQueuePolicy ||
+		stream.Storage != jetstream.FileStorage ||
+		stream.Duplicates != cfg.DuplicateWindow ||
+		stream.MaxMsgs != -1 ||
+		stream.MaxBytes != -1 ||
+		stream.MaxAge != 0 ||
+		stream.MaxMsgsPerSubject != -1 ||
+		stream.Discard != jetstream.DiscardNew {
+		t.Fatalf("stream provisioning config is not the safe create-only default: %+v", stream)
+	}
+
+	consumer := cfg.consumerConfig()
+	if consumer.Durable != cfg.Consumer ||
+		consumer.AckPolicy != jetstream.AckExplicitPolicy ||
+		consumer.AckWait != cfg.AckWait ||
+		consumer.MaxDeliver != -1 ||
+		consumer.MaxAckPending != DefaultMaxAckPending ||
+		consumer.FilterSubject != cfg.Subject ||
+		consumer.DeliverPolicy != jetstream.DeliverAllPolicy ||
+		consumer.ReplayPolicy != jetstream.ReplayInstantPolicy {
+		t.Fatalf("consumer provisioning config is not the safe create-only default: %+v", consumer)
+	}
+
+	kv := cfg.keyValueStreamConfig()
+	if kv.Name != "KV_relay_state" ||
+		len(kv.Subjects) != 1 ||
+		kv.Subjects[0] != "$KV.relay_state.>" ||
+		kv.Storage != jetstream.FileStorage ||
+		kv.MaxMsgsPerSubject != int64(DefaultKVHistory) ||
+		kv.MaxMsgs != -1 ||
+		kv.MaxBytes != -1 ||
+		kv.MaxAge != 0 ||
+		kv.Discard != jetstream.DiscardNew {
+		t.Fatalf("key-value provisioning config is not the safe create-only default: %+v", kv)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"relay/internal/dlq"
+	"relay/internal/testutil"
 )
 
 var settlementTestNow = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
@@ -248,7 +249,7 @@ func newTestSettlement(
 	storeDLQ dlq.Store,
 ) *settlement {
 	state := newInvocationStateForIdentity(
-		context.Background(), store, identity, discardLogger(),
+		context.Background(), store, identity, testutil.DiscardLogger(),
 		WithClock(func() time.Time { return settlementTestNow }),
 	)
 	return &settlement{
@@ -258,14 +259,14 @@ func newTestSettlement(
 		floor:      floor,
 		generation: &fakeGeneration{},
 		store:      storeDLQ,
-		log:        discardLogger(),
+		log:        testutil.DiscardLogger(),
 	}
 }
 
 func TestSettleDeliveryRequiresScopedIdentityStoreAndHandle(t *testing.T) {
 	backend := &Backend{
 		config: Config{Stream: "events", Consumer: "relay"},
-		log:    discardLogger(),
+		log:    testutil.DiscardLogger(),
 	}
 	valid := TransportMessage{
 		Identity: settlementTestIdentity(1),
@@ -1012,7 +1013,7 @@ func TestRecordAckEvidenceRefusesOlderAttemptThanIntent(t *testing.T) {
 		t.Fatalf("seed record: %v", err)
 	}
 	state := newInvocationStateForIdentity(
-		context.Background(), store, identity, discardLogger())
+		context.Background(), store, identity, testutil.DiscardLogger())
 
 	older := intent
 	older.ConsumerSequence = 8
@@ -1158,7 +1159,7 @@ func TestStateRecordValidationOfAcknowledgmentState(t *testing.T) {
 func TestAckFloorRejectsForeignScope(t *testing.T) {
 	backend := &Backend{
 		config: Config{Stream: "events", Consumer: "relay"},
-		log:    discardLogger(),
+		log:    testutil.DiscardLogger(),
 	}
 	for _, scope := range []MessageIdentity{
 		{Stream: "other", Consumer: "relay", Sequence: 1, Generation: testGeneration},

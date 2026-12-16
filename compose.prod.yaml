@@ -19,6 +19,8 @@ services:
       - .env
 
     environment:
+      BROKER: ${BROKER:?Set BROKER}
+
       NODE_ID: ${NODE_ID:?Set NODE_ID}
 
       SERVICE_BIND_ADDR: ${SERVICE_BIND_ADDR:?Set SERVICE_BIND_ADDR}

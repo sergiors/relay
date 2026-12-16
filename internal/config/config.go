@@ -32,12 +32,12 @@ import (
 // opt-in. Secrets selects the worker-wide secret resolver; only the selected
 // provider's settings are populated.
 type Config struct {
-	// Broker selects the event transport (BROKER). Unset or empty defaults to
-	// BrokerRedis. Relay currently operates only the Redis Streams backend:
-	// BROKER=nats validates its NATS_* settings and then fails startup as not
-	// implemented before any broker client is constructed; any other value is
-	// invalid. The Redis settings below are read, required, and validated only
-	// when Broker is BrokerRedis.
+	// Broker selects the event transport (BROKER). It is required: missing or
+	// empty is an error, with no fallback. Both Redis Streams and NATS JetStream
+	// are operational: BROKER=nats validates its NATS_* settings and never
+	// requires Redis settings, while any other value is invalid. The Redis
+	// settings below are read, required, and validated only when Broker is
+	// BrokerRedis.
 	Broker string
 	// RedisURI, RedisStream, and RedisGroup configure the Redis backend and are
 	// required only when Broker is BrokerRedis.
@@ -47,9 +47,7 @@ type Config struct {
 	// NATS is the validated NATS transport surface (NATS_URI plus the approved
 	// namespace defaults, see LoadNATSConfig). The worker maps it onto the
 	// transport core when Broker is BrokerNATS; the Redis selection leaves it
-	// zero. Load resolves it even though the operational gate then rejects the
-	// selection, so this surface is defined and testable without making NATS
-	// operational. Callers must still treat any Load error as fatal.
+	// zero.
 	NATS NATSConfig
 	// DatabaseURI is the PostgreSQL DSN (DATABASE_URI) of the shared state
 	// database. It is REQUIRED: Relay's operator state view, per-node stats
@@ -89,19 +87,20 @@ type Config struct {
 	// persistence: the worker deletes DLQ rows older than this window in
 	// bounded batches. It is independent of the source-stream retention above.
 	DLQRetention time.Duration
-	// InvocationRetention is the TERMINAL invocation-state retention window
-	// (REDIS_INVOCATION_RETENTION, Redis backend only). Unset defaults to
+	// InvocationRetention is the TERMINAL invocation-state retention window.
+	// Redis reads it from REDIS_INVOCATION_RETENTION; NATS uses the shared 48h
+	// default without reading Redis-specific settings. Unset defaults to
 	// DefaultInvocationRetention (48h); an explicitly empty, zero, or negative
 	// value disables terminal retention (0), and a malformed value logs and
 	// disables it. Unlike StreamRetention/DLQRetention this does not trim a
-	// stream: it is the TTL the stream layer applies to a message's
+	// stream: it is the TTL the Redis stream layer applies to a message's
 	// invocation-state hash ONLY after the message has left the PEL (a
 	// successful XACK on the success/obsolete/DLQ path, or a cleared
-	// missing-payload PEL reference). While the message is recoverable the hash
-	// stays PERSISTENT regardless of this value. When disabled (0) the terminal
-	// marker is still written atomically, so the hash stays persistent and
-	// terminal/stale-transition guards are unchanged — only the expiry is
-	// omitted.
+	// missing-payload PEL reference), and the NATS cleanup window for settled
+	// records. While the message is recoverable its state stays PERSISTENT
+	// regardless of this value. When disabled (0) the terminal marker is still
+	// written atomically, so the state stays persistent and terminal/stale-
+	// transition guards are unchanged — only the expiry is omitted.
 	InvocationRetention time.Duration
 	// StatsRetention is the STALE-OWNER retention window for the per-node
 	// statistics rows (STATS_RETENTION). Unset defaults to
@@ -411,13 +410,12 @@ const (
 // returned for worker startup to propagate. The process boundary — printing the
 // error exactly once and choosing the exit code — stays in cmd/main.go.
 //
-// The broker is selected first: BROKER unset or empty defaults to redis; an
-// explicit redis follows the same path. NATS is recognized: NATS_URI is
-// required, NATS_STREAM and NATS_SUBJECT default to events, NATS_CONSUMER
-// defaults to relay, and NATS_KV_BUCKET defaults to the reserved relay_state;
-// the settings are validated and recorded on Config.NATS, then Load returns an
-// explicit not-implemented error before any broker client or state resource is
-// touched. Any other BROKER value is invalid. The three
+// The broker is selected first: BROKER is required, so a missing or empty
+// value fails before any backend-specific setting is read. NATS is operational:
+// NATS_URI is required, NATS_STREAM and NATS_SUBJECT default to events,
+// NATS_CONSUMER defaults to relay, and NATS_KV_BUCKET defaults to the reserved
+// relay_state; the settings are validated and recorded on Config.NATS. Any
+// other BROKER value is invalid. The three
 // REDIS_* values are required only for the Redis backend. DATABASE_URI and
 // NODE_ID are required
 // independently of the broker selection: PostgreSQL backs the operator state
@@ -436,7 +434,9 @@ const (
 // defaults to DefaultStreamRetention (24h) and REDIS_INVOCATION_RETENTION to
 // DefaultInvocationRetention (48h), while DLQ_RETENTION defaults to
 // DefaultDLQRetention (7 days) and STATS_RETENTION to DefaultStatsRetention (7
-// days) regardless of backend. An explicitly empty value disables the
+// days) regardless of backend. The NATS selection keeps the shared 48h
+// invocation default without reading REDIS_INVOCATION_RETENTION and leaves the
+// native JetStream stream window at zero. An explicitly empty value disables the
 // respective retention (0).
 // MAX_CONCURRENT_INVOCATIONS and MAX_CONCURRENT_BUILDS default to 8 and 2, and
 // MAX_BUFFERED_EVENTS to 16 (see ParsePositiveInt); MAX_EVENT_BYTES
@@ -471,12 +471,11 @@ func Load(logger *slog.Logger) (Config, error) {
 	}
 	cfg.Broker = selectedBroker
 
-	// NATS is a recognized, approved configuration surface but not an
-	// operational backend. Validate NATS_URI and the approved defaults, record
-	// the resolved surface on the Config, then fail closed before any client,
-	// database, or Docker resource is touched. This runs before DATABASE_URI so
-	// an unimplemented selection never requires state or broker settings it
-	// cannot use.
+	// NATS settings are validated and recorded here, before the shared
+	// settings, so the NATS selection never reads Redis requirements. Unlike
+	// the Redis source-stream window, NATS source retention is native to
+	// JetStream, so StreamRetention stays zero for this selection and the
+	// worker's Redis trimming loop does not run.
 	if cfg.Broker == BrokerNATS {
 		natsConfig, err := LoadNATSConfig()
 		if err != nil {
@@ -484,7 +483,6 @@ func Load(logger *slog.Logger) (Config, error) {
 		}
 		cfg.NATS = natsConfig
 		cfg.InvocationRetention = natsConfig.InvocationRetention
-		return cfg, errNATSNotImplemented()
 	}
 
 	// The state database DSN is required independently of the broker:
@@ -521,8 +519,7 @@ func Load(logger *slog.Logger) (Config, error) {
 	cfg.InstanceID = instanceID
 
 	// Redis settings are read, required, and validated only for the Redis
-	// backend. The NATS gate above returns before this branch, so NATS never
-	// inherits Redis requirements.
+	// backend. NATS never inherits Redis requirements.
 	if cfg.Broker == BrokerRedis {
 		uri, err := requiredEnv("REDIS_URI")
 		if err != nil {

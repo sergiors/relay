@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
@@ -78,7 +79,10 @@ func (s *settleScope) acquire(
 	t *testing.T, ctx context.Context,
 ) brokernats.TransportMessage {
 	t.Helper()
-	consumer := s.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(
+		t, s.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		})
 	messages, err := consumer.Acquire(ctx, 1)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -223,7 +227,10 @@ func TestSettleDeliveryStaleHandleUsesRecordedEvidence(t *testing.T) {
 	first := s.acquire(t, ctx)
 	s.authorize(t, ctx, first)
 
-	consumer := s.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(
+		t, s.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		})
 	var second brokernats.TransportMessage
 	for second.Identity.Sequence == 0 && ctx.Err() == nil {
 		messages, err := consumer.Acquire(ctx, 1)

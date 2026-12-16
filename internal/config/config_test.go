@@ -17,7 +17,7 @@ import (
 // a missing-required-var case is under test).
 func setRequiredEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("BROKER", "")
+	t.Setenv("BROKER", "redis")
 	t.Setenv("REDIS_URI", "redis:6379")
 	t.Setenv("REDIS_STREAM", "stream")
 	t.Setenv("REDIS_GROUP", "group")
@@ -451,7 +451,7 @@ func TestLoadRetentionErrorMentionsVariable(t *testing.T) {
 // failures are surfaced once through the returned error at the process boundary,
 // not duplicated as a fatal slog line.
 func TestLoadReturnsErrorOnMissingVariable(t *testing.T) {
-	for _, missEnv := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP", "DATABASE_URI", "NODE_ID"} {
+	for _, missEnv := range []string{"BROKER", "REDIS_URI", "REDIS_STREAM", "REDIS_GROUP", "DATABASE_URI", "NODE_ID"} {
 		t.Run(missEnv, func(t *testing.T) {
 			setRequiredEnv(t)
 			t.Setenv(missEnv, "")

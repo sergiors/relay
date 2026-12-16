@@ -1,8 +1,8 @@
 .PHONY: test test-unit test-integration test-integration-race test-integration-nats \
-	test-integration-nats-race test-e2e test-e2e-race test-e2e-incontainer test-all \
+	test-integration-nats-race test-e2e test-e2e-nats test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
-	ci-local-nats-down ci-local-nats-clean ci-local-down ci-local-clean
+	ci-local-nats-e2e ci-local-nats-down ci-local-nats-clean ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
 GO := go
@@ -56,21 +56,32 @@ test-race:
 test-integration-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=integration ./tests/integration/... $(integration-packages)
 
-# Opt-in NATS transport suite. It requires an explicit TEST_NATS_URI and is not
-# part of test-integration: Relay has no operational NATS backend.
+# Opt-in NATS transport suite. It requires explicit TEST_NATS_URI and
+# TEST_DATABASE_URI values and is not part of test-integration.
 test-integration-nats:
-	@if [ -z "$$TEST_NATS_URI" ]; then \
-		echo "TEST_NATS_URI must be set explicitly (for example nats://localhost:4222); start a server with make ci-local-nats" >&2; \
+	@if [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_NATS_URI and TEST_DATABASE_URI must be set explicitly (start a server with make ci-local-nats)" >&2; \
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 -tags='integration nats' ./tests/integration/nats
 
 test-integration-nats-race:
-	@if [ -z "$$TEST_NATS_URI" ]; then \
-		echo "TEST_NATS_URI must be set explicitly (for example nats://localhost:4222); start a server with make ci-local-nats" >&2; \
+	@if [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_NATS_URI and TEST_DATABASE_URI must be set explicitly (start a server with make ci-local-nats)" >&2; \
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 10m -count=1 -tags='integration nats' ./tests/integration/nats
+
+# Opt-in real-worker NATS E2E. It invokes the production worker entry point
+# (BROKER=nats) against explicit NATS and PostgreSQL endpoints plus the Docker
+# runtime. Because the worker uses Relay's fixed /apps and /run/relay paths, this
+# suite runs as root inside the scoped CI container; use ci-local-nats-e2e.
+test-e2e-nats:
+	@if [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_NATS_URI and TEST_DATABASE_URI must be set explicitly; use make ci-local-nats-e2e" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' ./tests/e2e/nats
 
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
@@ -117,7 +128,12 @@ ci-local-nats:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats up -d --wait nats
 
 ci-local-nats-test: ci-local-nats
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci nats-test
+
+ci-local-nats-e2e: ci-local-nats
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-nats
 
 ci-local-nats-down:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"relay/internal/invocation"
+	"relay/internal/testutil"
 )
 
 // fakeCleanupStore is the state surface plus a streamed key lister for terminal
@@ -210,7 +211,7 @@ func runCleanup(store cleanupStore, retention time.Duration) (StateCleanup, erro
 		store:     store,
 		retention: retention,
 		now:       cleanupNow,
-		log:       discardLogger(),
+		log:       testutil.DiscardLogger(),
 	}
 	return cleanup.run(context.Background())
 }
@@ -342,7 +343,7 @@ func TestCleanupInvocationStateStaleHandleCannotResurrect(t *testing.T) {
 	receipt := store.bytes(t, key)
 
 	ctx := context.Background()
-	state := newInvocationStateForIdentity(ctx, store, identity, discardLogger(),
+	state := newInvocationStateForIdentity(ctx, store, identity, testutil.DiscardLogger(),
 		WithClock(cleanupNow))
 
 	for _, invocationID := range []string{"payments/run", "other/unrecorded"} {
@@ -502,7 +503,7 @@ func TestCleanupInvocationStateCancellationStops(t *testing.T) {
 	cancel()
 	cleanup := stateCleanup{
 		store: store, retention: cleanupRetention, now: cleanupNow,
-		log: discardLogger(),
+		log: testutil.DiscardLogger(),
 	}
 	if _, err := cleanup.run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cleanup error = %v, want cancellation", err)

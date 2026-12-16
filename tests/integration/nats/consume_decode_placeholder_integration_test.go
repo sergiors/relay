@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
@@ -28,12 +29,16 @@ import (
 
 // useConsumer replaces the scope's Consume consumer so a scenario can enforce
 // its own raw-payload cap or dead-letter store seam.
-func (s *consumeScope) useConsumer(maxEventBytes int, store dlq.Store) {
-	s.consumer = s.harness.backend.NewConsumer(brokernats.ConsumerConfig{
-		Log:           s.harness.log,
-		MaxEventBytes: maxEventBytes,
-		DLQStore:      store,
-	})
+func (s *consumeScope) useConsumer(
+	t *testing.T, maxEventBytes int, store dlq.Store,
+) {
+	t.Helper()
+	s.consumer = newTransportConsumer(
+		t, s.harness.backend, broker.ConsumerConfig{
+			Log:           s.harness.log,
+			MaxEventBytes: maxEventBytes,
+			DLQStore:      store,
+		})
 }
 
 // placeholderRecord is the durable record of a delivery that never reached a
@@ -203,7 +208,7 @@ func TestConsumePreHandlerRejectionsDeadLetterThroughPlaceholder(t *testing.T) {
 	t.Run("oversized event", func(t *testing.T) {
 		const maxEventBytes = 64
 		scope := newConsumeScope(t, nil)
-		scope.useConsumer(maxEventBytes, scope.store)
+		scope.useConsumer(t, maxEventBytes, scope.store)
 		payload := `{"event_name":"INSERT","padding":"` +
 			strings.Repeat("a", 80) + `"}`
 		if len(payload) <= maxEventBytes {
@@ -228,7 +233,7 @@ func TestConsumePreHandlerRejectionsDeadLetterThroughPlaceholder(t *testing.T) {
 				cfg.AckWait = 400 * time.Millisecond
 			})
 			flaky := &flakySaveStore{Store: scope.store, failRemaining: 1}
-			scope.useConsumer(1<<20, flaky)
+			scope.useConsumer(t, 1<<20, flaky)
 			payload := `{"truncated":`
 			identity := scope.publishEvent(t, payload)
 			script := &handlerScript{}

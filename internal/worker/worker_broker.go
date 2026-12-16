@@ -18,11 +18,21 @@ import (
 func openBroker(cfg config.Config, logger *slog.Logger) (broker.Backend, error) {
 	switch cfg.Broker {
 	case config.BrokerRedis:
-		return brokerredis.Open(cfg.RedisURI, cfg.RedisStream, cfg.RedisGroup)
+		return brokerredis.Open(redisBrokerConfig(cfg), logger)
 	case config.BrokerNATS:
-		return brokernats.OpenWorker(natsBrokerConfig(cfg), logger)
+		return brokernats.Open(natsBrokerConfig(cfg), logger)
 	default:
-		return nil, fmt.Errorf("broker %q is not implemented", cfg.Broker)
+		return nil, fmt.Errorf("invalid broker %q", cfg.Broker)
+	}
+}
+
+// redisBrokerConfig maps the resolved worker configuration onto the Redis
+// backend's settings.
+func redisBrokerConfig(cfg config.Config) brokerredis.Config {
+	return brokerredis.Config{
+		Address: cfg.RedisURI,
+		Stream:  cfg.RedisStream,
+		Group:   cfg.RedisGroup,
 	}
 }
 

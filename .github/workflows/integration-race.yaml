@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DOCKER_BUILDKIT: 1
+      BROKER: redis
       TEST_DATABASE_URI: postgres://relay:relay@localhost:5432/relay?sslmode=disable
       TEST_REDIS_URI: redis://localhost:6379
       NODE_ID: relay-ci

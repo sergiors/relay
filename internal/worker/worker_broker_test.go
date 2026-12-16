@@ -8,9 +8,24 @@ import (
 	"time"
 
 	brokernats "relay/internal/broker/nats"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/config"
 	"relay/internal/testutil"
 )
+
+// TestOpenBrokerRejectsMissingLogger proves the backend constructors require an
+// explicit logger through the worker composition seam.
+func TestOpenBrokerRejectsMissingLogger(t *testing.T) {
+	_, err := openBroker(config.Config{
+		Broker:      config.BrokerRedis,
+		RedisURI:    "localhost:6379",
+		RedisStream: "events",
+		RedisGroup:  "relay",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "logger is required") {
+		t.Fatalf("openBroker(redis, nil logger) error = %v, want logger validation", err)
+	}
+}
 
 // TestOpenBrokerNATSRequiresResolvedSettings proves the NATS composition seam
 // validates the resolved transport settings before any client exists, and never
@@ -36,10 +51,11 @@ func TestOpenBrokerNATSRequiresResolvedSettings(t *testing.T) {
 func TestOpenBrokerRejectsUnrecognizedSelection(t *testing.T) {
 	_, err := openBroker(config.Config{Broker: "amqp"}, testutil.DiscardLogger())
 	if err == nil {
-		t.Fatal("openBroker(unrecognized selection) = nil error, want a not-implemented error")
+		t.Fatal("openBroker(unrecognized) = nil error, want invalid broker")
 	}
-	if !strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("openBroker(unrecognized selection) error = %q, want a not-implemented error", err)
+	want := `invalid broker "amqp"`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("openBroker(unrecognized) error = %q, want %s", err, want)
 	}
 }
 
@@ -57,6 +73,25 @@ func TestOpenBrokerRejectsInvalidRedisURI(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "s3cr3t-pw") {
 		t.Fatalf("error leaks credentials: %q", err.Error())
+	}
+}
+
+// TestRedisBrokerConfigMapsResolvedSettings pins the mapping from the worker
+// configuration onto the Redis backend's typed configuration.
+func TestRedisBrokerConfigMapsResolvedSettings(t *testing.T) {
+	cfg := config.Config{
+		Broker:      config.BrokerRedis,
+		RedisURI:    "redis://localhost:6379",
+		RedisStream: "relay_stream",
+		RedisGroup:  "relay_group",
+	}
+	want := brokerredis.Config{
+		Address: "redis://localhost:6379",
+		Stream:  "relay_stream",
+		Group:   "relay_group",
+	}
+	if got := redisBrokerConfig(cfg); got != want {
+		t.Fatalf("redisBrokerConfig = %+v, want %+v", got, want)
 	}
 }
 

@@ -68,6 +68,19 @@ run_nats_test() {
     su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats
 }
 
+# The real-worker NATS E2E uses Relay's fixed /apps and /run/relay paths, so it
+# runs as root inside this disposable CI container. The worker itself still uses
+# the DinD daemon through DOCKER_HOST, exactly like the normal E2E suites.
+run_e2e_nats() {
+    start_docker
+    ensure_go_cache_ownership
+    export HOME=/root
+    export GOCACHE=/tmp/relay-e2e-gocache
+    go vet -tags='e2e nats' ./tests/e2e/nats
+    mkdir -p /apps /run/relay
+    go test -timeout 20m -count=1 -tags='e2e nats' ./tests/e2e/nats
+}
+
 run_python() {
     (
         cd packages/python
@@ -101,6 +114,9 @@ case "${1:-all}" in
     nats-test)
         run_nats_test
         ;;
+    e2e-nats)
+        run_e2e_nats
+        ;;
     python)
         run_python
         ;;
@@ -124,7 +140,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|nats-test|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|e2e-nats|python|node|all|full]"
         exit 2
         ;;
 esac

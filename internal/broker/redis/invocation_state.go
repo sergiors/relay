@@ -77,6 +77,9 @@ func NewInvocationState(
 	log *slog.Logger,
 	opts ...Option,
 ) InvocationState {
+	if log == nil {
+		panic("redis: invocation state logger is required")
+	}
 	state := &invocationState{
 		ctx:    ctx,
 		store:  store,

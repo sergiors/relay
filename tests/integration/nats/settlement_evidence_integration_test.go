@@ -7,12 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"sync"
 	"testing"
 	"time"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
@@ -44,8 +43,10 @@ func acquireOne(
 	t *testing.T, ctx context.Context, s *settlementScope,
 ) brokernats.TransportMessage {
 	t.Helper()
-	messages, err := s.harness.backend.NewConsumer(
-		brokernats.ConsumerConfig{}).Acquire(ctx, 1)
+	messages, err := newTransportConsumer(
+		t, s.harness.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		}).Acquire(ctx, 1)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -241,7 +242,7 @@ func newGapScope(t *testing.T) *settlementScope {
 			bucket:   bucket,
 			kv:       kv,
 			identity: h.identity(first.Sequence),
-			log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			log:      testutil.DiscardLogger(),
 		},
 		store: testutil.OpenState(t, testutil.NewStateDSN(t)),
 	}

@@ -10,6 +10,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"relay/internal/delivery"
+	"relay/internal/testutil"
 )
 
 // fakeInvocationStore resolves the fixture state store for inspection.
@@ -44,7 +45,7 @@ func newTestInspector(
 	provider := &fakeInvocationStore{store: store}
 	inspector := newDeliveryInspector(
 		Config{Stream: "events", Consumer: "relay"},
-		discardLogger(), provider, floor,
+		testutil.DiscardLogger(), provider, floor,
 	)
 	inspector.now = func() time.Time { return settlementTestNow }
 	return inspector, provider
@@ -55,7 +56,7 @@ func TestDeliveryInspectorRejectsForeignOrMalformedIdentity(t *testing.T) {
 	provider := &fakeInvocationStore{store: newFakeStateStore()}
 	inspector := newDeliveryInspector(
 		Config{Stream: "events", Consumer: "relay"},
-		discardLogger(), provider, &fakeAckFloor{},
+		testutil.DiscardLogger(), provider, &fakeAckFloor{},
 	)
 	tests := map[string][3]string{
 		"empty source":     {"", "relay", identity.String()},
@@ -280,7 +281,7 @@ func TestDeliveryInspectorFailuresPreserveRows(t *testing.T) {
 		provider := &fakeInvocationStore{err: errors.New("bucket unavailable")}
 		inspector := newDeliveryInspector(
 			Config{Stream: "events", Consumer: "relay"},
-			discardLogger(), provider, &fakeAckFloor{},
+			testutil.DiscardLogger(), provider, &fakeAckFloor{},
 		)
 		disposition, err := inspector.Inspect(
 			t.Context(), identity.Stream, identity.Consumer, identity.String())

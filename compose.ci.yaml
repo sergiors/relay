@@ -43,8 +43,12 @@ services:
 
     privileged: true
     hostname: relay-ci-local
+    tmpfs:
+      - /apps:mode=1777
+      - /run/relay:mode=1777
 
     environment:
+      BROKER: redis
       DOCKER_HOST: unix:///var/run/docker.sock
       DOCKER_TLS_CERTDIR: ""
       DOCKER_BUILDKIT: "1"

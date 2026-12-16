@@ -4,9 +4,13 @@ package nats_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 
 	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
@@ -15,14 +19,14 @@ import (
 	"relay/internal/testutil"
 )
 
-// TestWorkerBackendComposesBrokerContract drives the exact adapter the worker
-// uses (OpenWorker + broker.Backend + broker.Consumer) against real JetStream
-// and PostgreSQL. It proves startup binding covers the invocation-state bucket,
+// TestBackendComposesBrokerContract drives the exact backend the worker
+// uses (Open + broker.Backend + broker.Consumer) against real
+// JetStream and PostgreSQL. It proves startup binding covers the invocation-state bucket,
 // readiness reflects live acquisition, the worker's gauge registration is
 // accepted, a delivery is handled and settled, the inspector the worker's
 // reconciliation loop uses reports Settled, the trimmer stays a native no-op,
 // and cancellation joins the consume loop.
-func TestWorkerBackendComposesBrokerContract(t *testing.T) {
+func TestBackendComposesBrokerContract(t *testing.T) {
 	adm := requireAdmin(t)
 	bucket, _ := newStateBucket(t, adm)
 	h := newHarness(t, func(cfg *brokernats.Config) {
@@ -30,11 +34,12 @@ func TestWorkerBackendComposesBrokerContract(t *testing.T) {
 	})
 	store := testutil.OpenState(t, testutil.NewStateDSN(t))
 
-	backend, err := brokernats.OpenWorker(h.config, h.log)
+	core, err := brokernats.Open(h.config, h.log)
 	if err != nil {
-		t.Fatalf("OpenWorker: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { _ = backend.Close() })
+	t.Cleanup(func() { _ = core.Close() })
+	backend := core
 
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
@@ -119,23 +124,44 @@ func TestWorkerBackendComposesBrokerContract(t *testing.T) {
 	}
 }
 
-// TestWorkerBackendEnsureGroupRequiresInvocationStateBucket proves the worker's
-// startup binding fails closed when the operator-provisioned state bucket is
-// missing, instead of deferring the failure to the first delivery.
-func TestWorkerBackendEnsureGroupRequiresInvocationStateBucket(t *testing.T) {
+// TestBackendEnsureGroupRequiresExistingBucketDuringWorkerStartup proves
+// the worker's startup binding fails closed when the source stream already
+// exists but the invocation-state bucket is missing: creating a fresh
+// bucket there could mask lost durable state, so only a stream Relay
+// created in the same EnsureGroup justifies creating the bucket (the
+// fresh-deployment path covered by the provisioning tests).
+func TestBackendEnsureGroupRequiresExistingBucketDuringWorkerStartup(t *testing.T) {
 	h := newHarness(t, func(cfg *brokernats.Config) {
 		cfg.KVBucket = uniqueName(t, "missing_state")
 	})
-	backend, err := brokernats.OpenWorker(h.config, h.log)
+	core, err := brokernats.Open(h.config, h.log)
 	if err != nil {
-		t.Fatalf("OpenWorker: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { _ = backend.Close() })
+	t.Cleanup(func() { _ = core.Close() })
+	backend := core
 
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
-	if err := backend.EnsureGroup(ctx); err == nil {
+	// Given: the harness stream and consumer exist, the bucket does not.
+	// When: the worker adapter binds its startup resources.
+	// Then: binding fails closed and creates no bucket.
+	err = backend.EnsureGroup(ctx)
+	if err == nil {
 		t.Fatal("EnsureGroup = nil error, want a missing-bucket failure")
+	}
+	for _, want := range []string{
+		h.config.KVBucket, "missing for an existing stream",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want it to contain %q", err, want)
+		}
+	}
+	if _, err := h.admin.js.KeyValue(ctx, h.config.KVBucket); !errors.Is(
+		err, jetstream.ErrBucketNotFound) {
+		t.Fatalf(
+			"bucket lookup after the failed EnsureGroup = %v, want "+
+				"ErrBucketNotFound: nothing may be created", err)
 	}
 }
 

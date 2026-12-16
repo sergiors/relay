@@ -1,14 +1,15 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
 
-// TestLoadBroker pins the closed BROKER selector: unset/empty defaults to redis,
-// the value is matched case-insensitively with surrounding whitespace ignored,
-// nats is a recognized selector whose operational support is gated by Load, and
-// any other value is invalid. There is no fallback alias.
+// TestLoadBroker pins the required, closed BROKER selector: missing/empty is an
+// error, the value is matched case-insensitively with surrounding whitespace
+// ignored, nats is a recognized operational selector, and any other value is
+// invalid. There is no fallback alias.
 func TestLoadBroker(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -16,8 +17,8 @@ func TestLoadBroker(t *testing.T) {
 		want    string
 		wantErr string
 	}{
-		{"unset", "", BrokerRedis, ""},
-		{"empty", "   ", BrokerRedis, ""},
+		{"empty", "", "", "BROKER"},
+		{"whitespace only", "   ", "", "BROKER"},
 		{"explicit redis", "redis", BrokerRedis, ""},
 		{"mixed case redis", " Redis ", BrokerRedis, ""},
 		{"nats recognized", "nats", BrokerNATS, ""},
@@ -48,10 +49,80 @@ func TestLoadBroker(t *testing.T) {
 	}
 }
 
-// TestLoadDefaultsToRedisBroker proves the unset default flows through Load and
-// keeps the existing Redis path intact: the REDIS_* values are required and
-// resolved exactly as before.
-func TestLoadDefaultsToRedisBroker(t *testing.T) {
+// TestLoadRequiresBrokerBeforeBackendSettings proves BROKER is mandatory: a
+// missing or empty selection fails Load before any backend-specific settings
+// are required or read, even when both Redis and NATS values are configured.
+func TestLoadRequiresBrokerBeforeBackendSettings(t *testing.T) {
+	for _, value := range []string{"", "   "} {
+		t.Run("BROKER="+value, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("BROKER", value)
+			setNATSEnv(t)
+			t.Setenv("REDIS_URI", "")
+			t.Setenv("REDIS_STREAM", "")
+			t.Setenv("REDIS_GROUP", "")
+			t.Setenv("NATS_URI", "")
+
+			_, err := Load(discardLogger())
+			if err == nil {
+				t.Fatal("Load() without BROKER = nil error, want a required BROKER error")
+			}
+			if !strings.Contains(err.Error(), "BROKER") {
+				t.Fatalf("Load() error = %q, want it to name BROKER", err)
+			}
+			for _, variable := range []string{"REDIS_URI", "NATS_URI"} {
+				if strings.Contains(err.Error(), variable) {
+					t.Fatalf("Load() error = %q, must not require %s before selecting a broker", err, variable)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadBrokerTrulyUnsetFailsBeforeBackendSettings proves a BROKER variable
+// that is absent (not merely set to an empty or whitespace value) fails Load
+// before any backend-specific or shared infrastructure setting is required:
+// with every such setting empty or invalid, the error still names only BROKER.
+func TestLoadBrokerTrulyUnsetFailsBeforeBackendSettings(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("BROKER", "")
+	if err := os.Unsetenv("BROKER"); err != nil {
+		t.Fatalf("unset BROKER: %v", err)
+	}
+	if value, ok := os.LookupEnv("BROKER"); ok {
+		t.Fatalf("BROKER = %q, want truly unset", value)
+	}
+
+	setNATSEnv(t)
+	t.Setenv("REDIS_URI", "")
+	t.Setenv("REDIS_STREAM", "")
+	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("REDIS_STREAM_RETENTION", "not-a-duration")
+	t.Setenv("REDIS_INVOCATION_RETENTION", "not-a-duration")
+	t.Setenv("NATS_URI", "")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("NODE_ID", "")
+
+	_, err := Load(discardLogger())
+	if err == nil {
+		t.Fatal("Load() with BROKER unset = nil error, want a required BROKER error")
+	}
+	if !strings.Contains(err.Error(), "BROKER") {
+		t.Fatalf("Load() error = %q, want it to name BROKER", err)
+	}
+	for _, variable := range []string{
+		"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP",
+		"REDIS_STREAM_RETENTION", "REDIS_INVOCATION_RETENTION",
+		"NATS_URI", "DATABASE_URI", "NODE_ID",
+	} {
+		if strings.Contains(err.Error(), variable) {
+			t.Fatalf("Load() error = %q, must not require %s before BROKER", err, variable)
+		}
+	}
+}
+
+// TestLoadExplicitRedisBroker proves BROKER=redis resolves the Redis settings.
+func TestLoadExplicitRedisBroker(t *testing.T) {
 	setRequiredEnv(t)
 	cfg := mustLoad(t)
 	if cfg.Broker != BrokerRedis {
@@ -62,21 +133,6 @@ func TestLoadDefaultsToRedisBroker(t *testing.T) {
 	}
 }
 
-// TestLoadExplicitRedisBroker proves an explicit BROKER=redis follows the same
-// configuration path as the default.
-func TestLoadExplicitRedisBroker(t *testing.T) {
-	setRequiredEnv(t)
-	t.Setenv("BROKER", "redis")
-	cfg := mustLoad(t)
-	if cfg.Broker != BrokerRedis {
-		t.Fatalf("Broker = %q, want %q", cfg.Broker, BrokerRedis)
-	}
-	if cfg.RedisStream != "stream" || cfg.RedisGroup != "group" {
-		t.Fatalf("redis settings = %+v, want the sentinel values", cfg)
-	}
-}
-
-// TestLoadNATSRequiresApprovedSettings proves the approved NATS configuration
 // TestLoadNATSRequiresURI proves the approved NATS surface fails closed on a
 // missing endpoint, while no Redis setting is read for the NATS selection.
 func TestLoadNATSRequiresURI(t *testing.T) {
@@ -102,30 +158,55 @@ func TestLoadNATSRequiresURI(t *testing.T) {
 	}
 }
 
-// TestLoadNATSValidatedSettingsStillGated proves the operational gate runs after
-// the approved NATS settings validate and before DATABASE_URI, NODE_ID, or any
-// broker client is required; the returned Config still carries the resolved NATS
-// surface for the worker composition.
-func TestLoadNATSValidatedSettingsStillGated(t *testing.T) {
+// TestLoadNATSRequiresSharedStateAndIdentity proves the operational NATS
+// selection keeps the backend-independent requirements: DATABASE_URI and
+// NODE_ID must be present before the worker can start, while no Redis setting is
+// read.
+func TestLoadNATSRequiresSharedStateAndIdentity(t *testing.T) {
 	t.Setenv("BROKER", "nats")
 	setNATSEnv(t)
-	t.Setenv("DATABASE_URI", "")
-	t.Setenv("NODE_ID", "")
 	t.Setenv("REDIS_URI", "")
 	t.Setenv("REDIS_STREAM", "")
 	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("REDIS_STREAM_RETENTION", "not-a-duration")
+	t.Setenv("REDIS_INVOCATION_RETENTION", "not-a-duration")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("NODE_ID", "")
 
-	cfg, err := Load(discardLogger())
+	_, err := Load(discardLogger())
 	if err == nil {
-		t.Fatal("Load() with BROKER=nats = nil error, want not-implemented error")
+		t.Fatal("Load() with BROKER=nats = nil error, want DATABASE_URI error")
 	}
-	if !strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("Load() error = %q, want not implemented", err)
+	if !strings.Contains(err.Error(), "DATABASE_URI") {
+		t.Fatalf("Load() error = %q, want it to name DATABASE_URI", err)
 	}
-	for _, variable := range []string{"DATABASE_URI", "NODE_ID", "REDIS_URI"} {
+	for _, variable := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP"} {
 		if strings.Contains(err.Error(), variable) {
-			t.Fatalf("Load() error = %q, must fail before requiring %s", err, variable)
+			t.Fatalf("Load() error = %q, must not require %s for BROKER=nats", err, variable)
 		}
+	}
+}
+
+// TestLoadNATSResolvesOperationalConfig proves a complete NATS selection loads
+// through the normal config path: the approved surface is recorded, the shared
+// state/identity requirements are honored (and NODE_ID validated), the shared
+// 48h invocation retention is selected without reading Redis retention, and the
+// Redis-only source-stream window stays zero so the worker does not run the
+// Redis trimming loop for JetStream's native retention.
+func TestLoadNATSResolvesOperationalConfig(t *testing.T) {
+	t.Setenv("BROKER", "nats")
+	setNATSEnv(t)
+	t.Setenv("REDIS_URI", "")
+	t.Setenv("REDIS_STREAM", "")
+	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("REDIS_STREAM_RETENTION", "not-a-duration")
+	t.Setenv("REDIS_INVOCATION_RETENTION", "not-a-duration")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("NODE_ID", "nats-worker")
+
+	cfg := mustLoad(t)
+	if cfg.Broker != BrokerNATS {
+		t.Fatalf("Broker = %q, want %q", cfg.Broker, BrokerNATS)
 	}
 	wantNATS := NATSConfig{
 		URI:                 "nats://nats:4222",
@@ -137,6 +218,25 @@ func TestLoadNATSValidatedSettingsStillGated(t *testing.T) {
 	}
 	if cfg.NATS != wantNATS {
 		t.Fatalf("Config.NATS = %+v, want the resolved surface %+v", cfg.NATS, wantNATS)
+	}
+	if cfg.DatabaseURI != "postgres://relay:relay@localhost:5432/relay?sslmode=disable" {
+		t.Fatalf("DatabaseURI = %q, want the configured DSN", cfg.DatabaseURI)
+	}
+	if cfg.NodeID != "nats-worker" {
+		t.Fatalf("NodeID = %q, want %q", cfg.NodeID, "nats-worker")
+	}
+	if cfg.StreamRetention != 0 {
+		t.Fatalf("StreamRetention = %v, want 0 for native JetStream retention", cfg.StreamRetention)
+	}
+	if cfg.InvocationRetention != DefaultInvocationRetention {
+		t.Fatalf("InvocationRetention = %v, want %v", cfg.InvocationRetention, DefaultInvocationRetention)
+	}
+	if cfg.DLQRetention != DefaultDLQRetention {
+		t.Fatalf("DLQRetention = %v, want %v", cfg.DLQRetention, DefaultDLQRetention)
+	}
+	if cfg.RedisURI != "" || cfg.RedisStream != "" || cfg.RedisGroup != "" {
+		t.Fatalf("redis settings = %q/%q/%q, want empty for BROKER=nats",
+			cfg.RedisURI, cfg.RedisStream, cfg.RedisGroup)
 	}
 }
 
@@ -238,6 +338,7 @@ func TestLoadNATSConfigRejectsInvalidNamespaceValues(t *testing.T) {
 func TestLoadUnknownBrokerInvalid(t *testing.T) {
 	for _, value := range []string{"rabbitmq", "kafka"} {
 		t.Run(value, func(t *testing.T) {
+			setRequiredEnv(t)
 			t.Setenv("BROKER", value)
 			t.Setenv("REDIS_URI", "")
 
@@ -276,7 +377,6 @@ func TestLoadDatabaseURIIndependentOfBrokerSettings(t *testing.T) {
 // the front of configuration.
 func TestLoadRedisBrokerRequiresRedisSettings(t *testing.T) {
 	setRequiredEnv(t)
-	t.Setenv("BROKER", "redis")
 	t.Setenv("REDIS_STREAM", "")
 
 	_, err := Load(discardLogger())

@@ -6,16 +6,17 @@
 //
 // Most Config fields map 1:1 to environment variables; Secrets groups
 // SECRETS_PROVIDER and provider-specific settings, and InstanceID is always
-// generated per process. BROKER selects the event backend: unset or empty
-// defaults to redis, NATS is recognized and its settings are validated (only
-// NATS_URI is required; NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and
-// NATS_KV_BUCKET default to events, events, relay, and relay_state) before the
-// operational gate rejects it, and any other value is invalid. The NATS
-// key-value bucket is externally provisioned and only bound by the
-// non-operational transport core. The
+// generated per process. BROKER is required and selects the event backend:
+// missing or empty is an error before backend-specific settings are read; NATS
+// validates its settings (only NATS_URI is required;
+// NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and NATS_KV_BUCKET default to
+// events, events, relay, and relay_state) and never reads Redis settings, and
+// any other value is invalid. The NATS key-value bucket is created only when
+// the same startup creates the source stream; otherwise it must already exist.
+// The
 // REDIS_* connection and retention settings are parsed only for the Redis
-// backend, while DATABASE_URI and NODE_ID are required independently of an
-// operational broker. The required worker
+// backend, while DATABASE_URI and NODE_ID are required independently of the
+// selected operational broker. The required worker
 // variables and malformed non-retention tuning knobs are RETURNED as errors from
 // Load, not fatal: the
 // caller propagates them to
@@ -23,7 +24,8 @@
 // os.Exit. The optional addresses, routing host override, and the NETWORKS
 // list stay zero/empty when unset. The retention windows default when unset
 // (REDIS_STREAM_RETENTION 24h, DLQ_RETENTION 7d,
-// REDIS_INVOCATION_RETENTION 48h, STATS_RETENTION 7d); an explicitly empty,
+// REDIS_INVOCATION_RETENTION 48h, STATS_RETENTION 7d; NATS selects the shared
+// 48h invocation default without reading Redis settings); an explicitly empty,
 // zero, or negative value disables them, and a malformed value logs and
 // disables instead of failing. SECRETS_PROVIDER defaults to the local file
 // provider; selecting Infisical requires its project, environment, and

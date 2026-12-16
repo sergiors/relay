@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"testing"
 	"time"
@@ -53,7 +52,7 @@ func newStateScope(t *testing.T) *stateScope {
 		bucket:   bucket,
 		kv:       kv,
 		identity: h.identity(ack.Sequence),
-		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log:      testutil.DiscardLogger(),
 	}
 }
 
@@ -368,10 +367,14 @@ func TestInvocationStateReclaimsAfterRecordLoss(t *testing.T) {
 	}
 }
 
-// TestInvocationStateBucketLossFailsClosed deletes the operator-owned bucket
-// after the backend bound it. Later transitions must report unknown outcomes
-// instead of confirming claims or resolving deliveries, and the backend must
-// never recreate the bucket it is only allowed to bind.
+// TestInvocationStateBucketLossFailsClosed deletes the bucket after the
+// backend bound it. Later transitions must report unknown outcomes instead
+// of confirming claims or resolving deliveries: a bound backend serves from
+// its cached handle and fails closed rather than recreating the bucket under
+// a live process. A fresh backend beside the still-existing stream likewise
+// fails closed on the missing bucket; Relay creates a bucket only when it
+// also created the stream in the same EnsureGroup (fresh deployment,
+// covered by the provisioning tests).
 func TestInvocationStateBucketLossFailsClosed(t *testing.T) {
 	s := newStateScope(t)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
@@ -415,6 +418,6 @@ func TestInvocationStateBucketLossFailsClosed(t *testing.T) {
 		t.Error("reads resolved the invocation after the bucket disappeared")
 	}
 	if _, err := s.adm.js.KeyValue(ctx, s.bucket); err == nil {
-		t.Fatal("the backend recreated the operator-owned bucket instead of failing closed")
+		t.Fatal("the bound backend recreated the bucket instead of failing closed")
 	}
 }

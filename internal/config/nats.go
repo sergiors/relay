@@ -20,12 +20,9 @@ const (
 // NATSConfig is the validated connection and source identity for the NATS
 // transport core (internal/broker/nats).
 //
-// The backend is not operational: BROKER=nats passes this validation and then
-// fails startup as not implemented before any client is constructed. The
-// settings exist so the approved configuration surface is defined and
-// fail-closed while the operational backend remains gated. Config.NATS records
-// this surface during Load so the worker's transport-core composition is defined
-// and testable even though startup still rejects the selection.
+// The settings exist so the approved configuration surface is defined and
+// validated at startup. Config.NATS records this surface during Load so the
+// worker's transport-core composition is wired from resolved values.
 type NATSConfig struct {
 	// URI is the NATS server endpoint (NATS_URI), including credentials when
 	// required. It is never logged. There is no default endpoint.
@@ -38,9 +35,10 @@ type NATSConfig struct {
 	// Consumer is the durable pull-consumer identity (NATS_CONSUMER); it
 	// defaults to "relay".
 	Consumer string
-	// KVBucket is the externally provisioned key-value bucket name
-	// (NATS_KV_BUCKET), defaulting to "relay_state". The transport core binds it
-	// for durable invocation state; it never creates or reconfigures it.
+	// KVBucket is the key-value bucket name (NATS_KV_BUCKET), defaulting to
+	// "relay_state". The transport core creates it only alongside a source
+	// stream it creates during the same startup; otherwise the bucket must
+	// already exist.
 	KVBucket string
 	// InvocationRetention is the terminal invocation-state retention window.
 	// NATS uses the shared 48h default without reading Redis-specific settings.
@@ -72,11 +70,15 @@ func LoadNATSConfig() (NATSConfig, error) {
 		{"NATS_KV_BUCKET", cfg.KVBucket},
 	} {
 		if !validNATSName(field.value) {
-			return NATSConfig{}, fmt.Errorf("%s must contain only ASCII letters, digits, underscores, or hyphens", field.name)
+			return NATSConfig{}, fmt.Errorf(
+				"%s must contain only ASCII letters, digits, underscores, or hyphens",
+				field.name)
 		}
 	}
 	if !validNATSSubject(cfg.Subject) {
-		return NATSConfig{}, fmt.Errorf("NATS_SUBJECT must be a concrete NATS subject without wildcards or empty tokens")
+		return NATSConfig{}, fmt.Errorf(
+			"NATS_SUBJECT must be a concrete NATS subject without wildcards or empty tokens",
+		)
 	}
 	return cfg, nil
 }
@@ -98,7 +100,7 @@ func validNATSSubject(subject string) bool {
 	if subject == "" || strings.HasPrefix(subject, ".") || strings.HasSuffix(subject, ".") {
 		return false
 	}
-	for _, token := range strings.Split(subject, ".") {
+	for token := range strings.SplitSeq(subject, ".") {
 		if token == "" {
 			return false
 		}
@@ -109,14 +111,4 @@ func validNATSSubject(subject string) bool {
 		}
 	}
 	return true
-}
-
-// errNATSNotImplemented is the operational gate. It is returned after the
-// approved NATS settings validate and before any broker client, database, or
-// Docker resource is touched.
-func errNATSNotImplemented() error {
-	return fmt.Errorf(
-		"BROKER %q is recognized but not implemented; only %q is currently supported",
-		BrokerNATS, BrokerRedis,
-	)
 }

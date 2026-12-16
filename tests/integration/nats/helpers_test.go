@@ -4,7 +4,6 @@ package nats_test
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -13,11 +12,39 @@ import (
 	natsio "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/testutil"
 )
 
 const operationTimeout = 10 * time.Second
+
+// transportConsumer is the broker-neutral consumer plus the transport
+// acquisition surface the worker consumer embeds. Raw-pull scenarios in
+// this package assert this narrow contract instead of depending on the
+// concrete worker adapter type.
+type transportConsumer interface {
+	broker.Consumer
+	Acquire(
+		ctx context.Context, limit int,
+	) ([]brokernats.TransportMessage, error)
+}
+
+// newTransportConsumer constructs a consumer through the broker-neutral
+// Backend.NewConsumer contract and asserts the dynamic consumer still
+// carries the transport acquisition method raw-pull scenarios need.
+func newTransportConsumer(
+	t *testing.T, backend *brokernats.Backend, cfg broker.ConsumerConfig,
+) transportConsumer {
+	t.Helper()
+	dynamic := backend.NewConsumer(cfg)
+	consumer, ok := dynamic.(transportConsumer)
+	if !ok {
+		t.Fatalf(
+			"NewConsumer = %T, want a consumer exposing Acquire", dynamic)
+	}
+	return consumer
+}
 
 // admin is a test-owned connection used to create, inspect, and delete the
 // stream independently of the backend under test.
@@ -85,8 +112,23 @@ func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
 	if tweak != nil {
 		tweak(&cfg)
 	}
+	// Unless the scenario named its own bucket (an existing, unsafe, or
+	// deliberately missing one), provision a unique invocation-state bucket:
+	// startup binding validates the bucket beside a pre-existing stream and
+	// fails closed when it is missing, so most scenarios need one present.
+	ownBucket := cfg.KVBucket == ""
+	if ownBucket {
+		cfg.KVBucket = uniqueName(t, "relay_state")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
+	if ownBucket {
+		if _, err := adm.js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket: cfg.KVBucket, Storage: jetstream.FileStorage, History: 1,
+		}); err != nil {
+			t.Fatalf("provision invocation-state bucket: %v", err)
+		}
+	}
 	streamResource, err := adm.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name: cfg.Stream, Subjects: []string{cfg.Subject},
 		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
@@ -116,13 +158,16 @@ func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
 		stream:  cfg.Stream,
 		subject: cfg.Subject,
 		group:   cfg.Consumer,
-		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log:     testutil.DiscardLogger(),
 	}
 	t.Cleanup(func() {
 		_ = backend.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 		defer cancel()
 		_ = adm.js.DeleteStream(ctx, stream)
+		if ownBucket {
+			_ = adm.js.DeleteKeyValue(ctx, cfg.KVBucket)
+		}
 	})
 	return h
 }

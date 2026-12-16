@@ -5,10 +5,16 @@
 // build tags, so default integration targets require neither NATS nor a NATS
 // client. TEST_NATS_URI must be set explicitly; there is no default endpoint.
 //
-// These tests prove the transport core: binding externally provisioned
-// stream/durable resources, at-least-once acquisition, readiness, schedule
-// publication deduplication, native retention, server-confirmed settlement
-// acknowledgement with durable evidence, evidence-based settlement inspection,
+// These tests prove the transport core: create-only provision-or-bind
+// of the stream, durable consumer, and invocation-state bucket (a missing
+// stream or consumer is created with safe defaults, and a missing bucket
+// is created only alongside a stream Relay created in the same EnsureGroup
+// call; an existing resource is validated and never modified or
+// reconfigured, and a bucket missing beside an existing stream fails
+// closed instead of being created), at-least-once acquisition, readiness,
+// schedule publication deduplication, native retention, server-confirmed
+// settlement acknowledgement with durable evidence, evidence-based
+// settlement inspection,
 // and durable invocation state in a real key-value bucket. State
 // resilience pins convergent concurrent mutations, durability across a client
 // restart, and conservative behavior under caller cancellation, unreadable or
@@ -29,20 +35,39 @@
 // explicitly for this suite too. The suite does not control the server and
 // does not claim server-restart coverage.
 //
-// The source stream requires WorkQueue+File retention, unlimited message/byte/
-// age limits, DiscardNew, and a duplicate window at least as large as Relay's
-// configured publication window. The consumer requires explicit ACKs,
-// unlimited delivery, a matching filter, deliver-all policy, an ACK wait at
-// least as long as Relay's configured minimum, and MaxAckPending >= 1000.
-// The invocation-state bucket requires file storage, no TTL, no global
-// count/byte/age eviction, and a per-key history equal to its KV configuration.
-// Publish pressure must not expire or evict unresolved messages. nats.go
-// reconnects indefinitely with a 2s wait plus default jitter; there is no
-// application retry loop. Connection readiness is distinct from resource
-// readiness. Test fixtures own resource provisioning and cleanup; production
-// Relay never administers them. Settlement coverage acknowledges an authorized
-// delivery with a server-confirmed DoubleAck, proves it through recorded evidence
-// and the delivery inspector, retries the idempotent dead-letter settlement
+// A stream Relay creates uses WorkQueue retention with file storage and
+// DiscardNew, no maximum age, unlimited MaxMsgs/MaxBytes/MaxMsgsPerSubject,
+// and exactly the configured duplicate window. An existing stream is
+// accepted only when its subjects cover the configured subject and it
+// already uses WorkQueue retention with file storage and DiscardNew, has
+// no maximum age, and has a duplicate window at least the configured
+// minimum. Finite MaxMsgs, MaxBytes, or MaxMsgsPerSubject values are
+// accepted on such a stream, because DiscardNew refuses a publication at
+// capacity instead of evicting unresolved work. An existing stream
+// outside that contract (for example Limits retention with DiscardOld,
+// memory storage, a nonzero maximum age, or a duplicate window below the
+// configured minimum) is rejected untouched. A consumer Relay creates
+// uses explicit ACKs, unlimited delivery, the configured ACK wait,
+// MaxAckPending 1000, a matching filter, and deliver-all policy; an
+// existing consumer must match on ACK policy, delivery bound, filter, and
+// deliver policy. A bucket Relay creates — only when it also created the
+// stream in the same EnsureGroup call — uses file storage, no TTL, no
+// global count/byte/age eviction, and one retained revision per key; a
+// bucket missing beside an existing stream fails closed instead of being
+// created, and the lazy bind (BindInvocationState/InvocationState) never
+// creates one. An existing bucket is validated against the same
+// requirements, including backing-stream subjects covering
+// $KV.<bucket>.>, and rejected when unsafe. Publish pressure must not
+// expire or evict unresolved messages. nats.go reconnects indefinitely with
+// a 2s wait plus default jitter; there is no application retry loop.
+// Connection readiness is distinct from resource readiness. Test fixtures
+// own cleanup and, where a scenario needs specific settings, provisioning;
+// production provisioning is create-only: Relay creates a missing
+// resource under those rules, validates an existing one untouched, and
+// never updates or reconfigures it. Settlement coverage acknowledges an
+// authorized delivery with a server-confirmed DoubleAck, proves it through
+// recorded evidence and the delivery inspector, retries the idempotent
+// dead-letter settlement
 // mark, refuses an unauthorized delivery, and keeps a stale handle from
 // acknowledging again. An acknowledgment-floor scenario seeds the intent the
 // component persists before an ACK (a lost reply cannot be produced
@@ -68,10 +93,12 @@
 // without proof. The suite does not exercise clustered NATS;
 // dead-letter persistence appears only where settlement authorization requires
 // it, never as automatic routing. Worker-adapter coverage drives the same
-// broker-neutral surface the worker composes (OpenWorker/WorkerBackend/
-// WorkerConsumer): startup binding covers the invocation-state bucket,
+// broker-neutral surface the worker composes (Open/Backend/WorkerConsumer):
+// startup binding covers the invocation-state bucket,
 // readiness follows live acquisition, a delivery is handled and settled,
 // inspection answers Settled, the trimmer stays a native no-op, and
-// cancellation joins the consume loop. BROKER=nats remains gated, so no
-// operational worker constructs this backend.
+// cancellation joins the consume loop. BROKER=nats is an operational
+// selection, so the same composition is reachable from the worker's normal
+// startup path; this suite still avoids a full worker (it controls no app tree)
+// and leaves real-worker startup, readiness, and shutdown to the E2E suite.
 package nats

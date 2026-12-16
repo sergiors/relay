@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
@@ -37,7 +38,7 @@ type consumeScope struct {
 	store    *pgstate.State
 	bucket   string
 	kv       jetstream.KeyValue
-	consumer *brokernats.Consumer
+	consumer transportConsumer
 }
 
 func newConsumeScope(t *testing.T, tweak func(*brokernats.Config)) *consumeScope {
@@ -57,7 +58,7 @@ func newConsumeScope(t *testing.T, tweak func(*brokernats.Config)) *consumeScope
 		store:   store,
 		bucket:  bucket,
 		kv:      kv,
-		consumer: h.backend.NewConsumer(brokernats.ConsumerConfig{
+		consumer: newTransportConsumer(t, h.backend, broker.ConsumerConfig{
 			Log:           h.log,
 			MaxEventBytes: 1 << 20,
 			DLQStore:      store,

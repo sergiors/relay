@@ -12,6 +12,7 @@ services:
         condition: service_healthy
 
     environment:
+      BROKER: redis
       REDIS_URI: redis:6379
       REDIS_STREAM: events
       REDIS_GROUP: relay

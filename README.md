@@ -2,8 +2,8 @@
 
 Relay is an event-driven serverless runtime for apps that combine functions,
 scheduled jobs, and persistent services. It runs on infrastructure you control
-and uses Redis Streams[^1] for external events and Docker[^2] for workload
-execution.
+and uses Redis Streams or NATS JetStream[^1] for external events and Docker[^2]
+for workload execution.
 
 Functions execute handlers triggered by event patterns or schedules, with
 automatic retries and dead-letter queues for failed executions. Persistent
@@ -30,9 +30,9 @@ do not expose this stack to untrusted networks.
 
 ## What you get
 
-- **Event-driven functions** — Redis Streams, declarative event matching,
-  at-least-once delivery, automatic retries, pending-message recovery, and
-  dead-letter queues.
+- **Event-driven functions** — Redis Streams or NATS JetStream, declarative
+  event matching, at-least-once delivery, automatic retries, pending-message
+  recovery, and dead-letter queues.
 - **Managed runtimes** — Python 3.14/3.15 and Node.js 24/26, with JavaScript
   and TypeScript support, reusable warm containers, and bounded concurrency.
 - **Cron schedules** — Minute-precision scheduling, IANA timezones,
@@ -186,9 +186,15 @@ Relay is licensed under the GNU General Public License v3.0.
 See [LICENSE.md](LICENSE.md).
 
 [^1]:
-    Relay currently operates Redis Streams only (`BROKER=redis`).
-    `BROKER=nats` validates its NATS settings and then fails startup as not
-    implemented. Support for additional event brokers is planned
+    Redis Streams (`BROKER=redis`) and NATS JetStream
+    (`BROKER=nats`) are both operational; `BROKER` is required and has no
+    default. NATS creates missing stream and durable
+    consumer resources on startup. A missing key-value bucket is created only
+    when that startup also creates the source stream; otherwise it fails closed.
+    See
+    [configuration](docs/configuration.md#broker) and
+    [development](docs/development.md#nats-service). Support for
+    additional event brokers is planned
     ([#9](https://github.com/sergiors/relay/issues/9)).
 
 [^2]:

@@ -5,8 +5,6 @@ package nats_test
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +21,7 @@ import (
 // contract against the real JetStream duplicate window.
 func TestBackendSchedulePublisherConformance(t *testing.T) {
 	adm := requireAdmin(t)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := testutil.DiscardLogger()
 
 	brokertest.RunSchedulePublisherConformance(t, brokertest.SchedulePublisherFixture{
 		UniqueApp: func(t testing.TB) string {

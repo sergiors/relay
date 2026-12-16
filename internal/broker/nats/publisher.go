@@ -48,7 +48,7 @@ func NewPublisher(
 	reg *metrics.Registry,
 ) *SchedulePublisher {
 	if logger == nil {
-		logger = slog.Default()
+		panic("nats: publisher logger is required")
 	}
 	return &SchedulePublisher{
 		js:      js,

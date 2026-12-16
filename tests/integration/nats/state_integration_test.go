@@ -4,8 +4,7 @@ package nats_test
 
 import (
 	"context"
-	"io"
-	"log/slog"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -13,22 +12,24 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/invocation"
 	"relay/internal/schedule"
+	"relay/internal/testutil"
 	"relay/internal/testutil/brokertest"
 )
 
 // TestInvocationStateConformance runs the shared invocation.State contract
-// against durable state in a real, externally provisioned JetStream key-value
-// bucket. Each scenario's msgID maps to one published message, so the state key
+// against durable state in a real JetStream key-value bucket. Each
+// scenario's msgID maps to one published message, so the state key
 // is derived from a genuine transport identity; the fixture clock is
 // deterministic so protection and backoff boundaries never sleep.
 func TestInvocationStateConformance(t *testing.T) {
 	h := newHarness(t, nil)
 	h.ensureGroup()
 	_, kv := newStateBucket(t, h.admin)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := testutil.DiscardLogger()
 
 	var clockMu sync.Mutex
 	now := time.Now()
@@ -88,11 +89,14 @@ func TestBackendInvocationStateUsesConfiguredBucket(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
-	messages, err := h.backend.NewConsumer(brokernats.ConsumerConfig{}).Acquire(ctx, 1)
+	messages, err := newTransportConsumer(
+		t, h.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		}).Acquire(ctx, 1)
 	if err != nil || len(messages) != 1 {
 		t.Fatalf("Acquire = %d messages, %v", len(messages), err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := testutil.DiscardLogger()
 	state, err := h.backend.InvocationState(ctx, messages[0], log)
 	if err != nil {
 		t.Fatalf("InvocationState: %v", err)
@@ -115,18 +119,38 @@ func TestBackendInvocationStateUsesConfiguredBucket(t *testing.T) {
 	}
 }
 
+// TestBackendInvocationStateRequiresExistingBucket proves the lazy state
+// bind fails closed when the configured bucket is missing: unlike fresh
+// deployment provisioning in EnsureGroup (where Relay also created the
+// stream in the same call), BindInvocationState has no stream it created
+// to justify creating a bucket beside, so silently creating one could
+// mask lost durable state.
 func TestBackendInvocationStateRequiresExistingBucket(t *testing.T) {
 	h := newHarness(t, func(cfg *brokernats.Config) {
 		cfg.KVBucket = uniqueName(t, "missing_state")
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
+
+	// Given: the harness stream exists but the named bucket does not.
+	// When: the backend binds invocation state, directly or lazily.
+	// Then: both fail closed and no bucket is created.
 	err := h.backend.BindInvocationState(ctx)
 	if err == nil {
 		t.Fatal("BindInvocationState accepted a missing bucket")
 	}
 	if !strings.Contains(err.Error(), h.config.KVBucket) {
 		t.Fatalf("error = %v, want it to name bucket %q", err, h.config.KVBucket)
+	}
+	if _, err := h.backend.InvocationState(ctx,
+		brokernats.TransportMessage{Identity: h.identity(1)}, nil); err == nil {
+		t.Fatal("InvocationState accepted a delivery with a missing bucket")
+	}
+	if _, err := h.admin.js.KeyValue(ctx, h.config.KVBucket); !errors.Is(
+		err, jetstream.ErrBucketNotFound) {
+		t.Fatalf(
+			"bucket lookup after the failed binds = %v, want "+
+				"ErrBucketNotFound: nothing may be created", err)
 	}
 
 	_, err = h.backend.InvocationState(ctx, brokernats.TransportMessage{
@@ -198,6 +222,64 @@ func TestBackendInvocationStateRejectsStreamMessageLimit(t *testing.T) {
 	}
 }
 
+// TestBackendInvocationStateRejectsBucketWithUncoveredSubject proves the
+// backing-stream subject check in lookupKV: a bucket whose KV_<bucket>
+// stream does not cover $KV.<bucket>.> is rejected, even when every other
+// compatibility setting is safe, because state writes would publish to a
+// subject no stream captures.
+func TestBackendInvocationStateRejectsBucketWithUncoveredSubject(t *testing.T) {
+	adm := requireAdmin(t)
+	bucket := uniqueName(t, "state")
+	other := uniqueName(t, "other_state")
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	if _, err := adm.js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: "KV_" + bucket, Subjects: []string{"$KV." + other + ".>"},
+		Retention: jetstream.LimitsPolicy, Storage: jetstream.FileStorage,
+		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: 1,
+		Discard: jetstream.DiscardNew,
+	}); err != nil {
+		t.Fatalf("CreateStream: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+		defer cancel()
+		_ = adm.js.DeleteStream(ctx, "KV_"+bucket)
+	})
+	h := newHarness(t, func(cfg *brokernats.Config) { cfg.KVBucket = bucket })
+
+	// Given: the backing stream is otherwise KV-safe but captures the
+	// wrong bucket's subjects.
+	// When: the backend binds invocation state.
+	// Then: binding fails on subject coverage and leaves the stream alone.
+	err := h.backend.BindInvocationState(ctx)
+	if err == nil {
+		t.Fatal(
+			"BindInvocationState accepted a bucket with uncovered " +
+				"backing subjects")
+	}
+	for _, want := range []string{
+		bucket, "backing stream subjects", "do not cover",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want it to contain %q", err, want)
+		}
+	}
+	stream, err := adm.js.Stream(ctx, "KV_"+bucket)
+	if err != nil {
+		t.Fatalf("backing stream lookup after the failed bind: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("backing stream info after the failed bind: %v", err)
+	}
+	if len(info.Config.Subjects) != 1 ||
+		info.Config.Subjects[0] != "$KV."+other+".>" {
+		t.Fatalf("failed bind modified the backing stream subjects: %v",
+			info.Config.Subjects)
+	}
+}
+
 func TestBackendEnsureGroupAcceptsLargerDuplicateWindow(t *testing.T) {
 	h := newHarness(t, func(cfg *brokernats.Config) {
 		cfg.DuplicateWindow = time.Minute
@@ -237,7 +319,7 @@ func TestBackendEnsureGroupAcceptsLargerDuplicateWindow(t *testing.T) {
 func TestBackendSchedulePublisherEnforcesExpectedStream(t *testing.T) {
 	h := newHarness(t, nil)
 	h.ensureGroup()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := testutil.DiscardLogger()
 	publisher := brokernats.NewPublisherForStream(
 		h.admin.js, uniqueName(t, "other_stream"), h.subject, log, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
@@ -251,8 +333,10 @@ func TestBackendSchedulePublisherEnforcesExpectedStream(t *testing.T) {
 	}
 }
 
-// newStateBucket provisions one isolated key-value bucket, standing in for the
-// operator-provisioned resource Relay binds in production.
+// newStateBucket provisions one isolated key-value bucket, standing in for
+// an existing bucket Relay binds without reconfiguring it. (On a fresh
+// deployment Relay creates the bucket itself; that path is covered by the
+// provisioning tests.)
 func newStateBucket(t *testing.T, adm *admin) (string, jetstream.KeyValue) {
 	t.Helper()
 	bucket := uniqueName(t, "relay_state")

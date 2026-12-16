@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/observability/metrics"
+	"relay/internal/testutil"
 )
 
 // TestRecordRedisReadErrorOperationLabels verifies the helper increments the
@@ -81,7 +82,7 @@ func TestRecordRedisReadErrorNoErrorLabel(t *testing.T) {
 
 func TestNewConsumerInitializesBufferedEventsGauge(t *testing.T) {
 	m := metrics.New()
-	NewConsumer(ConsumerConfig{Metrics: m})
+	NewConsumer(ConsumerConfig{Metrics: m, Log: testutil.DiscardLogger()})
 	if got := m.Gauge(metrics.MetricBufferedEvents); got != 0 {
 		t.Fatalf("buffered_events = %v after consumer construction, want 0", got)
 	}

@@ -3,14 +3,13 @@ package nats
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 	"regexp"
 	"sync"
 	"testing"
 	"time"
 
 	"relay/internal/invocation"
+	"relay/internal/testutil"
 	"relay/internal/testutil/brokertest"
 )
 
@@ -81,13 +80,9 @@ func (f *fakeStateStore) update(
 	return next, nil
 }
 
-func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
 func TestInvocationStateConformance(t *testing.T) {
 	store := newFakeStateStore()
-	log := discardLogger()
+	log := testutil.DiscardLogger()
 
 	var clockMu sync.Mutex
 	now := time.Now()
@@ -169,7 +164,7 @@ func TestInvocationStateRejectsCorruptRecords(t *testing.T) {
 			store := newFakeStateStore()
 			store.records[key] = fakeStateRecord{value: []byte(tt.data), revision: 1}
 			state := newInvocationState(
-				t.Context(), store, key, discardLogger())
+				t.Context(), store, key, testutil.DiscardLogger())
 
 			if state.IsComplete("a/b") {
 				t.Error("corrupt record reads complete")

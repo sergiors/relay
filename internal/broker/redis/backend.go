@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/redis/go-redis/v9"
@@ -10,6 +11,18 @@ import (
 	"relay/internal/broker/redis/redisopts"
 	"relay/internal/observability/metrics"
 )
+
+// Config identifies one Redis stream source. It is the explicit constructor
+// input; the worker maps its validated REDIS_* environment surface onto it.
+type Config struct {
+	// Address is the Redis address or DSN (REDIS_URI), including credentials
+	// when required. It is never logged or echoed in an error.
+	Address string
+	// Stream is the Redis stream Relay consumes (REDIS_STREAM).
+	Stream string
+	// Group is the consumer group Relay consumes through (REDIS_GROUP).
+	Group string
+}
 
 // Backend is the Redis implementation of the broker-neutral backend contract. It
 // owns the single go-redis client the worker shares across consumption,
@@ -21,17 +34,21 @@ type Backend struct {
 }
 
 // Open resolves a Redis address or DSN, creates its client, and returns the
-// backend that owns it. A malformed DSN is reported without echoing credentials.
-// Open performs no network I/O; EnsureGroup is the first server round trip.
-func Open(address, stream, group string) (*Backend, error) {
-	opts, err := options(address)
+// backend that owns it. A nil logger is rejected and a malformed DSN is
+// reported without echoing credentials. Open performs no network I/O;
+// EnsureGroup is the first server round trip.
+func Open(cfg Config, logger *slog.Logger) (*Backend, error) {
+	if logger == nil {
+		return nil, fmt.Errorf("redis: logger is required")
+	}
+	opts, err := options(cfg.Address)
 	if err != nil {
 		return nil, err
 	}
 	return &Backend{
 		client: redis.NewClient(opts),
-		stream: stream,
-		group:  group,
+		stream: cfg.Stream,
+		group:  cfg.Group,
 	}, nil
 }
 

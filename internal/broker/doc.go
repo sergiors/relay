@@ -6,9 +6,9 @@
 // publication. The worker owns the backend's lifecycle through Backend and never
 // imports a broker client directly.
 //
-// Redis Streams is the only operational backend (internal/broker/redis).
-// internal/broker/nats is an opt-in transport core: the worker adapts it to this
-// contract through WorkerBackend, but the configuration gate still rejects
-// BROKER=nats, so it is never constructed by an operational worker. Relay has no
-// fallback backend or fake production implementation.
+// Two operational backends implement this contract: Redis Streams
+// (internal/broker/redis) and NATS JetStream (internal/broker/nats). The worker
+// selects one through the required BROKER setting; the NATS backend directly
+// implements this contract. Relay has no default, fallback backend, or fake
+// production implementation.
 package broker

@@ -113,6 +113,9 @@ func NewPublisher(
 	logger *slog.Logger,
 	metrics *metrics.Registry,
 ) *SchedulePublisher {
+	if logger == nil {
+		panic("redis: publisher logger is required")
+	}
 	return &SchedulePublisher{
 		client:     client,
 		stream:     stream,

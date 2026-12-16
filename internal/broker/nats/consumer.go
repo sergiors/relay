@@ -26,7 +26,7 @@ const defaultMaxBufferedMessages = 16
 // uses Log and MaxBuffered; the delivery lifecycle Consume starts also needs the
 // broker-neutral processing settings the worker normally supplies.
 type ConsumerConfig struct {
-	// Log receives transport diagnostics. A nil logger selects slog.Default.
+	// Log receives transport diagnostics. It is required.
 	Log *slog.Logger
 	// MaxBuffered bounds every acquisition and the number of deliveries Consume
 	// may hold in flight at once. Zero selects a small default.
@@ -181,18 +181,17 @@ type Consumer struct {
 }
 
 func newConsumer(backend *Backend, cfg ConsumerConfig) *Consumer {
+	if cfg.Log == nil {
+		panic("nats: consumer logger is required")
+	}
 	maxBuffered := cfg.MaxBuffered
 	if maxBuffered < 1 {
 		maxBuffered = defaultMaxBufferedMessages
 	}
-	log := cfg.Log
-	if log == nil {
-		log = slog.Default()
-	}
 	dispatchTimeout := resolveDispatchTimeout(cfg.DispatchTimeout)
 	return &Consumer{
 		backend:         backend,
-		log:             log,
+		log:             cfg.Log,
 		maxBuffered:     maxBuffered,
 		metrics:         cfg.Metrics,
 		maxEventBytes:   cfg.MaxEventBytes,
@@ -298,11 +297,11 @@ func (c *Consumer) ensureConsumer(ctx context.Context) (jetstream.Consumer, erro
 	if c.consumer != nil {
 		return c.consumer, nil
 	}
-	stream, err := c.backend.ensureStream(ctx)
+	stream, _, _, err := c.backend.ensureStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	consumer, info, err := c.backend.ensureConsumer(ctx, stream)
+	consumer, info, _, err := c.backend.ensureConsumer(ctx, stream)
 	if err != nil {
 		return nil, err
 	}

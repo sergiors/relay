@@ -7,16 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
+	"relay/internal/testutil"
 )
 
 // This file pins the resource-generation identity of a NATS delivery against a
@@ -31,8 +31,10 @@ func acquireFrom(
 	t *testing.T, ctx context.Context, backend *brokernats.Backend,
 ) brokernats.TransportMessage {
 	t.Helper()
-	messages, err := backend.NewConsumer(
-		brokernats.ConsumerConfig{MaxBuffered: 1}).Acquire(ctx, 1)
+	messages, err := newTransportConsumer(
+		t, backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(), MaxBufferedEvents: 1,
+		}).Acquire(ctx, 1)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -40,10 +42,6 @@ func acquireFrom(
 		t.Fatalf("Acquire = %d messages, want 1", len(messages))
 	}
 	return messages[0]
-}
-
-func discardLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
 // TestDeliveryIdentityIsGenerationScopedAcrossRedeliveryAndNodes proves the
@@ -81,8 +79,10 @@ func TestDeliveryIdentityIsGenerationScopedAcrossRedeliveryAndNodes(t *testing.T
 	deadline := time.Now().Add(10 * time.Second)
 	var redelivered brokernats.TransportMessage
 	for time.Now().Before(deadline) {
-		messages, err := scope.harness.backend.NewConsumer(
-			brokernats.ConsumerConfig{MaxBuffered: 1}).Acquire(ctx, 1)
+		messages, err := newTransportConsumer(
+			t, scope.harness.backend, broker.ConsumerConfig{
+				Log: testutil.DiscardLogger(), MaxBufferedEvents: 1,
+			}).Acquire(ctx, 1)
 		if err != nil {
 			t.Fatalf("Acquire (redelivery): %v", err)
 		}
@@ -216,7 +216,7 @@ func TestRecreatedStreamIsRefusedAndKeepsGenerationIsolated(t *testing.T) {
 		t.Fatal("a recreated stream reused the previous delivery identity")
 	}
 
-	fresh, err := restarted.InvocationState(ctx, acquired, discardLog())
+	fresh, err := restarted.InvocationState(ctx, acquired, testutil.DiscardLogger())
 	if err != nil {
 		t.Fatalf("InvocationState (new generation): %v", err)
 	}
@@ -324,8 +324,10 @@ func TestRecreatedConsumerIsDetectedBeforeAcquisition(t *testing.T) {
 	oldKey := soleRecordKey(t, scope.kv)
 
 	scope.harness.recreateConsumer()
-	if _, err := scope.harness.backend.NewConsumer(
-		brokernats.ConsumerConfig{MaxBuffered: 1},
+	if _, err := newTransportConsumer(
+		t, scope.harness.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(), MaxBufferedEvents: 1,
+		},
 	).Acquire(ctx, 1); !errors.Is(err, brokernats.ErrResourceReplaced) {
 		t.Fatalf("Acquire after consumer recreation error = %v, want "+
 			"ErrResourceReplaced", err)
@@ -343,7 +345,7 @@ func TestRecreatedConsumerIsDetectedBeforeAcquisition(t *testing.T) {
 	if redelivered.Identity.Generation == identity.Generation {
 		t.Fatal("a recreated consumer kept the previous generation")
 	}
-	stateNew, err := restarted.InvocationState(ctx, redelivered, discardLog())
+	stateNew, err := restarted.InvocationState(ctx, redelivered, testutil.DiscardLogger())
 	if err != nil {
 		t.Fatalf("InvocationState (restarted): %v", err)
 	}

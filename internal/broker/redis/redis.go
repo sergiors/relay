@@ -220,6 +220,9 @@ func NewConsumer(cfg ConsumerConfig) *Consumer {
 }
 
 func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
+	if cfg.Log == nil {
+		panic("redis: consumer logger is required")
+	}
 	if cfg.Block == 0 {
 		cfg.Block = DefaultBlock
 	}

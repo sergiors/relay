@@ -11,7 +11,7 @@ import (
 // stateStore is the narrow compare-and-set surface the invocation state needs.
 // It keeps the lifecycle logic independent of the JetStream client so the
 // contract is unit-testable without a server, while the production adapter
-// wraps one externally provisioned key-value bucket.
+// wraps one key-value bucket already bound by the backend.
 type stateStore interface {
 	get(ctx context.Context, key string) (value []byte, revision uint64, err error)
 	create(ctx context.Context, key string, value []byte) (revision uint64, err error)

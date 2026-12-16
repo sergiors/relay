@@ -16,11 +16,12 @@ import (
 	"relay/internal/invocation"
 	"relay/internal/processing"
 	"relay/internal/schedule"
+	"relay/internal/testutil"
 )
 
 func testConsumerForTiming(ackWait time.Duration) *Consumer {
 	backend := &Backend{config: Config{AckWait: ackWait}}
-	return &Consumer{backend: backend, log: discardLogger()}
+	return &Consumer{backend: backend, log: testutil.DiscardLogger()}
 }
 
 func TestAckKeepAliveExtendsWindowUntilDispatchStops(t *testing.T) {
@@ -128,7 +129,9 @@ func TestDispatchTimeoutResolution(t *testing.T) {
 	if got := resolveDispatchTimeout(5 * time.Minute); got != 5*time.Minute {
 		t.Fatalf("configured dispatch timeout = %s, want 5m", got)
 	}
-	consumer := newConsumer(&Backend{config: Config{}}, ConsumerConfig{})
+	consumer := newConsumer(&Backend{config: Config{}}, ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
 	if consumer.dispatchTimeout != DefaultDispatchTimeout {
 		t.Fatalf("consumer dispatch timeout = %s, want %s",
 			consumer.dispatchTimeout, DefaultDispatchTimeout)
@@ -366,7 +369,7 @@ func newDeadLetterFixture() (deliveryCoordinator, *fakeDeliveryBackend, *[]strin
 	state := &fakeDeliveryState{ops: &ops, traces: map[string]string{}}
 	backend := &fakeDeliveryBackend{state: state, ops: &ops}
 	return deliveryCoordinator{
-		consumer: &Consumer{log: discardLogger(), dlqStore: newTestDLQStore()},
+		consumer: &Consumer{log: testutil.DiscardLogger(), dlqStore: newTestDLQStore()},
 		backend:  backend,
 		message:  TransportMessage{Identity: cleanupIdentity(20)},
 	}, backend, &ops
@@ -515,7 +518,7 @@ func TestSettlementResultRequiresConfirmedEvidence(t *testing.T) {
 
 func TestDeliveryCoordinatorRejectsForeignMessageID(t *testing.T) {
 	coordinator := deliveryCoordinator{
-		consumer: &Consumer{log: discardLogger()},
+		consumer: &Consumer{log: testutil.DiscardLogger()},
 		message:  TransportMessage{Identity: cleanupIdentity(9)},
 	}
 	_, err := coordinator.PrepareState(

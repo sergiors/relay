@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -18,13 +20,16 @@ const (
 	DefaultMaxAckPending = 1000
 	// DefaultFetchWait bounds one pull request when Config.FetchWait is unset.
 	DefaultFetchWait = time.Second
-	// DefaultDuplicateWindow is the schedule-publication dedup window. It matches
-	// the Redis backend's 14-day occurrence marker lifetime and must not exceed a
-	// positive Config.MaxAge.
+	// DefaultDuplicateWindow is the schedule-publication dedup window used when
+	// Relay creates a missing stream. It matches the Redis backend's 14-day
+	// occurrence marker lifetime.
 	DefaultDuplicateWindow = 14 * 24 * time.Hour
-	// DefaultKVBucket is the externally provisioned JetStream key-value bucket
-	// holding durable invocation state. Relay only binds it.
+	// DefaultKVBucket is the JetStream key-value bucket holding durable
+	// invocation state. Relay creates it when missing and binds an existing one.
 	DefaultKVBucket = "relay_state"
+	// DefaultKVHistory is the per-key history of a bucket Relay creates. One
+	// retains the current invocation-state record.
+	DefaultKVHistory uint8 = 1
 	// DefaultInvocationRetention is the terminal invocation-state window used
 	// when Config.InvocationRetention is nil. It mirrors the shared
 	// default, so both brokers keep settled records long enough to be inspected
@@ -49,8 +54,7 @@ const (
 )
 
 // Config identifies one NATS JetStream source. It is the explicit constructor
-// input; production environment wiring is intentionally not opened while the
-// backend remains gated (see package documentation).
+// input; the worker maps its validated NATS_* environment surface onto it.
 type Config struct {
 	// URI is the NATS server endpoint, including credentials when required. It
 	// is never logged or echoed in an error.
@@ -67,9 +71,9 @@ type Config struct {
 	// Consumer is the durable pull-consumer name and the Relay consumer identity.
 	// It follows JetStream consumer naming rules.
 	Consumer string
-	// KVBucket is the externally provisioned JetStream key-value bucket used for
-	// durable invocation state. Zero selects DefaultKVBucket. Relay only looks up
-	// and binds the bucket; it never creates or reconfigures it.
+	// KVBucket is the JetStream key-value bucket used for durable invocation
+	// state. Zero selects DefaultKVBucket. Relay creates a missing bucket with
+	// safe defaults and binds an existing one without reconfiguring it.
 	KVBucket string
 	// AckWait is the server redelivery window. Zero selects DefaultAckWait.
 	AckWait time.Duration
@@ -125,6 +129,65 @@ func (c Config) withDefaults() Config {
 		c.DuplicateWindow = DefaultDuplicateWindow
 	}
 	return c
+}
+
+// streamConfig is the create-only definition Relay uses when the configured
+// stream is missing. WorkQueue retention with file storage, unlimited message
+// limits, and DiscardNew prefer publish backpressure over evicting unresolved
+// work.
+func (c Config) streamConfig() jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:              c.Stream,
+		Subjects:          []string{c.Subject},
+		Retention:         jetstream.WorkQueuePolicy,
+		Storage:           jetstream.FileStorage,
+		Duplicates:        c.DuplicateWindow,
+		MaxMsgs:           -1,
+		MaxBytes:          -1,
+		MaxAge:            0,
+		MaxMsgsPerSubject: -1,
+		Discard:           jetstream.DiscardNew,
+	}
+}
+
+// consumerConfig is the create-only definition Relay uses when the configured
+// durable consumer is missing. It is shared across nodes and applies the
+// configured ack window and the default pending-ack bound.
+func (c Config) consumerConfig() jetstream.ConsumerConfig {
+	return jetstream.ConsumerConfig{
+		Durable:       c.Consumer,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       c.AckWait,
+		MaxDeliver:    -1,
+		MaxAckPending: DefaultMaxAckPending,
+		FilterSubject: c.Subject,
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+		ReplayPolicy:  jetstream.ReplayInstantPolicy,
+	}
+}
+
+// keyValueStreamConfig is the backing-stream definition Relay uses when the
+// configured invocation-state bucket is missing. It mirrors the standard
+// JetStream key-value layout with file storage, no expiry or eviction limits,
+// and one retained revision per key.
+func (c Config) keyValueStreamConfig() jetstream.StreamConfig {
+	return jetstream.StreamConfig{
+		Name:              "KV_" + c.KVBucket,
+		Subjects:          []string{"$KV." + c.KVBucket + ".>"},
+		MaxMsgsPerSubject: int64(DefaultKVHistory),
+		MaxMsgs:           -1,
+		MaxBytes:          -1,
+		MaxMsgSize:        -1,
+		MaxConsumers:      -1,
+		MaxAge:            0,
+		Storage:           jetstream.FileStorage,
+		Replicas:          1,
+		Discard:           jetstream.DiscardNew,
+		Duplicates:        2 * time.Minute,
+		AllowRollup:       true,
+		DenyDelete:        true,
+		AllowDirect:       true,
+	}
 }
 
 // validate rejects configurations Relay cannot use. It runs before any network

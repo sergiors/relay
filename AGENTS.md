@@ -6,7 +6,7 @@ invariants, or shared engineering practices change.
 
 Relay is an event-driven app runner (Go 1.27, module `relay`; main package
 `./cmd`).
-Producers publish to Redis Streams, Relay's only implemented event broker; Relay
+Producers publish to Redis Streams or NATS JetStream, Relay's operational event brokers; Relay
 matches events to app handlers and runs them in isolated Docker containers.
 `relay start` owns the long-running worker; admin commands communicate with it or
 read persistent state.
@@ -36,17 +36,16 @@ read persistent state.
   consumer-group bootstrap/fencing, retention trimming, settlement inspection,
   the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
   invocation-state store with its Lua transitions, consumer readiness/metrics,
-  and cluster-wide schedule publication. `broker/nats` is an opt-in,
-  non-operational transport core (stream/durable bootstrap, readiness,
+  and cluster-wide schedule publication. `broker/nats` is an operational
+  transport core (stream/durable bootstrap, readiness,
   event/schedule publication, bounded message acquisition, a KV-backed
   `invocation.State`, an explicit component `Consume` that runs the shared
   processing path with native-redelivery and ack-timing bounds,
   server-confirmed component acknowledgment with durable intent/evidence,
   evidence-based settlement inspection, and resource-generation-scoped delivery
-  identity) that is never constructed by an operational
-  worker: `WorkerBackend`/`OpenWorker` adapt it to the broker-neutral contract
-  behind the configuration gate, and its component dispatch is not operational
-  worker wiring.
+  identity) constructed for `BROKER=nats`: `Open` constructs it directly as the
+  broker-neutral backend, and its dispatch reuses the worker's
+  shared processing and settlement loops.
 - `schedule` owns occurrence identity and semantic validation; `broker/redis`
   owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
@@ -63,23 +62,24 @@ read persistent state.
   app state is only a view: it must not drive matching, builds, or reconciliation.
   Post-start state-write failures are non-fatal. Staged Docker build contexts
   live under private temp storage, not `/apps` or state storage.
-- `BROKER` is a closed selector: unset or empty defaults to `redis`; explicit
-  `redis` is the same path; `nats` is recognized, validates its NATS settings,
-  then fails startup as not implemented before any broker client or state
-  resource is constructed; any other value is invalid. Redis connection and
-  retention settings are read,
+- `BROKER` is a required, closed selector over operational transports: missing
+  or empty is an error before any backend-specific setting is read; `redis` and
+  `nats` are the only valid values; there is no default or implicit fallback.
+  Redis connection and retention settings are read,
   required, and validated only for the Redis backend, while `DATABASE_URI` and
-  `NODE_ID` are required for every operational selection (the NATS gate runs
-  before them). The worker owns the backend lifecycle through `broker.Backend`
-  and must not import go-redis. The gated `broker/nats` package is not a
-  production implementation and is not wired to `BROKER=nats`: the approved
-  NATS settings are validated and then rejected, so no NATS client is
-  constructed. The worker maps a NATS selection onto `broker/nats` through
-  `OpenWorker`, whose `EnsureGroup` also binds the invocation-state bucket, but
-  that path is unreachable while the configuration gate rejects the selection.
+  `NODE_ID` are required for every operational selection. The worker owns the
+  backend lifecycle through `broker.Backend`
+  and must not import go-redis. Both backend packages expose
+  `Open(cfg Config, logger *slog.Logger) (*Backend, error)` and require an
+  explicit non-nil logger. `broker/nats` is an operational backend wired to
+  `BROKER=nats`: the worker maps the validated NATS surface through `Open` and
+  the returned `Backend`, which directly implements `broker.Backend`. NATS
+  initialization creates missing streams and consumers with safe defaults,
+  never modifies existing resources, and creates a missing invocation-state
+  bucket only when the same startup creates the source stream. If the source
+  stream already exists but the bucket is missing, startup fails closed.
   NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
-  `NATS_CONSUMER=relay`, `NATS_KV_BUCKET=relay_state` (the externally
-  provisioned invocation-state bucket, bound but never created); only
+  `NATS_CONSUMER=relay`, `NATS_KV_BUCKET=relay_state`; only
   `NATS_URI` is required. Invocation-state cleanup uses the shared 48h default
   without reading Redis retention settings. There is no fake backend, fallback backend, or URI
   alias. Delivery identity is scoped by the stream and durable-consumer creation
@@ -249,13 +249,15 @@ or troubleshooting.
   `integration`-tagged packages, 20m per-package timeout)
 - `make test-e2e` / `make test-e2e-race` (positive `e2e`-tagged packages,
   20m per-package timeout), `make test-all` (unit + integration + E2E)
-- The optional Compose NATS service is infrastructure only: `make ci-local-nats`
-  starts it, `ci-local-nats-test` runs the opt-in `broker/nats` transport suite
-  in the CI runner, `ci-local-nats-down` stops it, and `ci-local-nats-clean`
-  removes it with its volume. Host runs use `make test-integration-nats` with an
-  explicit `TEST_NATS_URI` and `TEST_DATABASE_URI` (the settlement scenarios
-  persist dead-letter rows). No default test target starts it, and Relay has no
-  operational NATS backend.
+- The optional Compose NATS service backs the operational NATS broker: `make
+  ci-local-nats` starts it, `ci-local-nats-test` runs the opt-in `broker/nats`
+  transport suite in the CI runner, `ci-local-nats-e2e` runs the real-worker
+  NATS E2E in the CI runner, `ci-local-nats-down` stops it, and
+  `ci-local-nats-clean` removes it with its volume. Host runs use `make
+  test-integration-nats` or `make test-e2e-nats` with an explicit
+  `TEST_NATS_URI` and `TEST_DATABASE_URI` (the settlement scenarios persist
+  dead-letter rows; the E2E uses Docker and Relay's fixed runtime paths). No
+  default test target starts it.
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
   `-tags=integration` or `-tags=e2e` when needed. Tagged tests in the physical
   trees focus the same way via `./tests/<integration|e2e>/<area>`.

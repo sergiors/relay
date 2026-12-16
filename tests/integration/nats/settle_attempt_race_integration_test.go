@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
 	"relay/internal/testutil"
@@ -74,7 +75,10 @@ func acquireRedelivery(
 	s *settlementScope, first brokernats.TransportMessage,
 ) brokernats.TransportMessage {
 	t.Helper()
-	consumer := s.harness.backend.NewConsumer(brokernats.ConsumerConfig{})
+	consumer := newTransportConsumer(
+		t, s.harness.backend, broker.ConsumerConfig{
+			Log: testutil.DiscardLogger(),
+		})
 	var second brokernats.TransportMessage
 	for second.Identity.Sequence == 0 && ctx.Err() == nil {
 		messages, err := consumer.Acquire(ctx, 1)

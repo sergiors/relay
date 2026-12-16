@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"relay/internal/invocation"
+	"relay/internal/testutil"
 )
 
 // The tests in this file are APPLICATION-LEVEL fault injection: the test store
@@ -100,7 +101,7 @@ func TestSimulatedResponseLossTryStartCommitStaysProtective(t *testing.T) {
 	clock := responseLossClock()
 
 	state := newInvocationState(
-		t.Context(), store, key, discardLogger(), WithClock(clock))
+		t.Context(), store, key, testutil.DiscardLogger(), WithClock(clock))
 
 	started, claim, wait, err := state.TryStart(invocationID, protection)
 	if !errors.Is(err, errSimulatedResponseLoss) {
@@ -117,7 +118,7 @@ func TestSimulatedResponseLossTryStartCommitStaysProtective(t *testing.T) {
 	}
 
 	next := newInvocationState(
-		t.Context(), store, key, discardLogger(), WithClock(clock))
+		t.Context(), store, key, testutil.DiscardLogger(), WithClock(clock))
 	started, refused, wait, err := next.TryStart(invocationID, protection)
 	if err != nil {
 		t.Fatalf("next-view TryStart: %v", err)
@@ -156,7 +157,7 @@ func TestSimulatedResponseLossMarkCompleteCommitBecomesTerminal(t *testing.T) {
 	clock := responseLossClock()
 
 	claimer := newInvocationState(
-		t.Context(), seed, key, discardLogger(), WithClock(clock))
+		t.Context(), seed, key, testutil.DiscardLogger(), WithClock(clock))
 	started, claim, wait, err := claimer.TryStart(invocationID, protection)
 	if err != nil || !started || claim.Attempt != 1 || claim.Token == "" ||
 		wait != 0 {
@@ -167,13 +168,13 @@ func TestSimulatedResponseLossMarkCompleteCommitBecomesTerminal(t *testing.T) {
 
 	faulted := &lostResponseStore{inner: seed}
 	completing := newInvocationState(
-		t.Context(), faulted, key, discardLogger(), WithClock(clock))
+		t.Context(), faulted, key, testutil.DiscardLogger(), WithClock(clock))
 	if completing.MarkComplete(invocationID, claim) {
 		t.Fatal("MarkComplete confirmed a completion whose response was lost")
 	}
 
 	later := newInvocationState(
-		t.Context(), seed, key, discardLogger(), WithClock(clock))
+		t.Context(), seed, key, testutil.DiscardLogger(), WithClock(clock))
 	if !later.IsComplete(invocationID) {
 		t.Error("the committed completion was not observed by a later read")
 	}

@@ -3,6 +3,8 @@ package redis
 import (
 	"strings"
 	"testing"
+
+	"relay/internal/testutil"
 )
 
 // TestOptions covers the two accepted REDIS_URI forms: a plain host:port address
@@ -69,7 +71,11 @@ func TestOptionsErrorRedactsCredentials(t *testing.T) {
 // TestOpenWrapsClient proves the backend carries its configured source identity
 // and owns the client it constructs. Open performs no network I/O.
 func TestOpenWrapsClient(t *testing.T) {
-	backend, err := Open("localhost:6379", "events", "relay")
+	backend, err := Open(Config{
+		Address: "localhost:6379",
+		Stream:  "events",
+		Group:   "relay",
+	}, testutil.DiscardLogger())
 	if err != nil {
 		t.Fatalf("Open() error: %v", err)
 	}
@@ -82,10 +88,27 @@ func TestOpenWrapsClient(t *testing.T) {
 	}
 }
 
+// TestOpenRequiresLogger proves the backend constructor requires an explicit
+// logger instead of selecting a process-global fallback.
+func TestOpenRequiresLogger(t *testing.T) {
+	_, err := Open(Config{
+		Address: "localhost:6379",
+		Stream:  "events",
+		Group:   "relay",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "logger is required") {
+		t.Fatalf("Open(nil logger) error = %v, want logger validation", err)
+	}
+}
+
 // TestOpenRedactsInvalidDSN proves an invalid configured DSN fails construction
 // before any client exists, without echoing credentials.
 func TestOpenRedactsInvalidDSN(t *testing.T) {
-	_, err := Open("redis://default:s3cr3t-pw@:63799x", "events", "relay")
+	_, err := Open(Config{
+		Address: "redis://default:s3cr3t-pw@:63799x",
+		Stream:  "events",
+		Group:   "relay",
+	}, testutil.DiscardLogger())
 	if err == nil {
 		t.Fatal("Open() = nil error, want error")
 	}

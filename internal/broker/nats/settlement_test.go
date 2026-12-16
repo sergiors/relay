@@ -10,6 +10,7 @@ import (
 
 	"relay/internal/dlq"
 	"relay/internal/invocation"
+	"relay/internal/testutil"
 )
 
 const settlementInvocation = "fn/index.run"
@@ -114,7 +115,7 @@ func newSettlementTestState(
 ) *invocationState {
 	t.Helper()
 	return newInvocationStateForIdentity(
-		t.Context(), store, identity, discardLogger())
+		t.Context(), store, identity, testutil.DiscardLogger())
 }
 
 func startTestInvocation(
@@ -183,7 +184,7 @@ func TestAuthorizeSettlementRefusesIncompleteIdentity(t *testing.T) {
 	for name, identity := range identities {
 		t.Run(name, func(t *testing.T) {
 			state := NewInvocationState(
-				t.Context(), nil, identity, discardLogger())
+				t.Context(), nil, identity, testutil.DiscardLogger())
 			if authorized, err := state.AuthorizeSettlement(nil, nil); err == nil || authorized {
 				t.Fatalf("AuthorizeSettlement = (%v, %v), want error", authorized, err)
 			}
@@ -191,7 +192,7 @@ func TestAuthorizeSettlementRefusesIncompleteIdentity(t *testing.T) {
 	}
 
 	legacy := newInvocationState(
-		t.Context(), newFakeStateStore(), "unit.key", discardLogger())
+		t.Context(), newFakeStateStore(), "unit.key", testutil.DiscardLogger())
 	if authorized, err := legacy.AuthorizeSettlement(nil, nil); err == nil || authorized {
 		t.Fatalf("legacy AuthorizeSettlement = (%v, %v), want error", authorized, err)
 	}

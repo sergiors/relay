@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"relay/internal/testutil"
 )
 
 // TestInvocationStateContextRoundTrip verifies the WithInvocationState /
@@ -165,7 +167,7 @@ func TestRetentionTTLMillis(t *testing.T) {
 // changing production semantics (production passes no option → time.Now).
 func TestNewInvocationStateClockOption(t *testing.T) {
 	frozen := time.Unix(0, 1757000000000000000)
-	p := NewInvocationState(context.Background(), &invocationStore{}, "s", "g", "m", nil,
+	p := NewInvocationState(context.Background(), &invocationStore{}, "s", "g", "m", testutil.DiscardLogger(),
 		WithClock(func() time.Time { return frozen }))
 	ip, ok := p.(*invocationState)
 	if !ok {

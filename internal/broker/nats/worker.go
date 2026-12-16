@@ -2,7 +2,6 @@ package nats
 
 import (
 	"context"
-	"log/slog"
 	"time"
 
 	broker "relay/internal/broker"
@@ -16,37 +15,19 @@ import (
 // configured.
 const WorkerMetricsInterval = 15 * time.Second
 
-// OpenWorker opens the transport core and returns it through the worker's
-// broker-neutral contract. It is the constructor the worker uses for a NATS
-// selection; the operational gate in internal/config still rejects that
-// selection at startup, so this is a gated integration surface rather than a
-// released backend.
-func OpenWorker(cfg Config, logger *slog.Logger) (broker.Backend, error) {
-	backend, err := Open(cfg, logger)
-	if err != nil {
-		return nil, err
-	}
-	return WorkerBackend{Backend: backend}, nil
-}
+// Backend implements the worker's broker-neutral contract while retaining its
+// transport-specific consumer internally.
+var _ broker.Backend = (*Backend)(nil)
 
-// WorkerBackend adapts the transport core to broker.Backend. It shares the
-// single connection the core owns and never creates or reconfigures JetStream
-// resources.
-type WorkerBackend struct {
-	*Backend
-}
-
-var _ broker.Backend = WorkerBackend{}
-
-// EnsureGroup binds the configured stream, durable consumer, and the externally
-// provisioned invocation-state bucket. The bucket is required before any
-// delivery can be claimed, so binding it here fails startup closed instead of
-// letting the first delivery discover a missing or incompatible bucket.
-func (w WorkerBackend) EnsureGroup(ctx context.Context) error {
-	if err := w.Backend.EnsureGroup(ctx); err != nil {
+// EnsureGroup provisions or binds the configured stream, durable consumer, and
+// invocation-state bucket. The bucket is required before any delivery can be
+// claimed, so binding it here ensures startup fails closed on an incompatible
+// resource instead of deferring the failure to the first delivery.
+func (b *Backend) EnsureGroup(ctx context.Context) error {
+	if err := b.ensureGroup(ctx); err != nil {
 		return err
 	}
-	return w.Backend.BindInvocationState(ctx)
+	return b.BindInvocationState(ctx)
 }
 
 // NewConsumer constructs a transport consumer through the broker-neutral
@@ -57,9 +38,9 @@ func (w WorkerBackend) EnsureGroup(ctx context.Context) error {
 // Terminal invocation-state retention is a bucket concern
 // (Config.InvocationRetention), not a per-delivery TTL, so
 // broker.ConsumerConfig.InvocationRetention has no transport equivalent here.
-func (w WorkerBackend) NewConsumer(cfg broker.ConsumerConfig) broker.Consumer {
+func (b *Backend) NewConsumer(cfg broker.ConsumerConfig) broker.Consumer {
 	return &WorkerConsumer{
-		Consumer: w.Backend.NewConsumer(transportConsumerConfig(cfg)),
+		Consumer: b.newConsumer(transportConsumerConfig(cfg)),
 		metrics:  cfg.Metrics,
 		interval: WorkerMetricsInterval,
 	}

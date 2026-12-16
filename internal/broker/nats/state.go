@@ -44,8 +44,8 @@ func WithClock(next func() time.Time) Option {
 // NATS message. The key is derived from identity (stream, consumer, resource
 // generation, sequence); repeated calls for the same identity observe the same
 // record, and distinct deliveries — including a sequence reused by a recreated
-// resource — are isolated. The bucket must be externally provisioned; this
-// constructor never creates it.
+// resource — are isolated. The backend provisions or binds the bucket before
+// passing it here; this constructor never administers broker resources.
 func NewInvocationState(
 	ctx context.Context,
 	kv jetstream.KeyValue,
@@ -53,6 +53,9 @@ func NewInvocationState(
 	logger *slog.Logger,
 	opts ...Option,
 ) State {
+	if logger == nil {
+		panic("nats: invocation state logger is required")
+	}
 	return newInvocationStateForIdentity(
 		ctx, jetStreamStateStore{kv: kv}, identity, logger, opts...)
 }
@@ -77,11 +80,11 @@ func newInvocationState(
 	logger *slog.Logger,
 	opts ...Option,
 ) *invocationState {
+	if logger == nil {
+		panic("nats: invocation state logger is required")
+	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if logger == nil {
-		logger = slog.Default()
 	}
 	state := &invocationState{
 		ctx:   ctx,

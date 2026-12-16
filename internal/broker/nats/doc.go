@@ -1,23 +1,29 @@
 // Package nats implements Relay's broker-neutral contract over NATS JetStream.
 //
 // This is the transport core. A Backend owns one NATS connection, the source
-// stream, one durable pull consumer, and a binding to the externally
-// provisioned invocation-state key-value bucket. It binds existing resources,
+// stream, one durable pull consumer, and an invocation-state key-value bucket.
+// It creates a missing source stream and
+// durable consumer with safe defaults, and binds existing resources without
+// modifying them. A missing bucket is created only when the same startup also
+// creates the source stream; when the stream already exists, a missing bucket
+// fails closed. It
 // acquires raw envelopes, can run the shared broker-neutral delivery lifecycle
 // over them when explicitly driven by an embedding component, reports live
 // readiness, publishes events and schedule occurrences, serves durable
 // per-delivery invocation state, and acknowledges explicitly authorized
-// deliveries. It never creates or mutates JetStream resources. WorkerBackend
-// exposes it through broker.Backend for the worker, but the operational gate
-// still rejects BROKER=nats, so no production worker constructs it.
+// deliveries. Open validates its explicit Config and non-nil logger, and
+// Backend implements broker.Backend directly. BROKER=nats is an operational
+// selection: the worker constructs it from validated NATS_* settings and shares
+// the broker-neutral consumer path with the Redis backend.
 //
-// The stream uses WorkQueue retention with file storage, unlimited message
-// count, byte, and age limits, and DiscardNew. When the stream is full, publish
-// backpressure/errors are preferred over evicting unresolved messages.
-// MaxMsgsPerSubject is unlimited. The shared durable consumer requires
-// MaxAckPending >= 1000 across all nodes, AckWait >= the configured minimum
-// (30s by default), and MaxDeliver=-1; unresolved messages are neither expired
-// nor dropped by Relay.
+// The stream uses WorkQueue retention with file storage and DiscardNew. Finite
+// message, byte, or per-subject capacity is compatible because publication is
+// rejected rather than recoverable messages being evicted; age expiration is
+// not compatible. The duplicate window must cover Relay's 14-day schedule
+// publication guarantee. LimitsPolicy and InterestPolicy are not supported:
+// settlement recovery relies on WorkQueue removal semantics. The shared durable
+// consumer requires MaxDeliver=-1; unresolved messages are neither expired nor
+// dropped by Relay.
 //
 // Publication names the expected stream in the JetStream request, so a publish
 // acknowledged by any other stream fails instead of being accepted. The stream's
@@ -31,10 +37,10 @@
 //
 // # Delivery lifecycle
 //
-// Consume is a component entry point, not worker wiring: it runs the shared
-// processing.Processor over acquired messages, so decode, dispatch ordering, and
-// disposition are the broker-neutral path and this package supplies only NATS
-// transport facts and durable state transitions. A successful or otherwise
+// Consume runs the shared processing.Processor over acquired messages, so
+// decode, dispatch ordering, and disposition are the broker-neutral path and
+// this package supplies only NATS transport facts and durable state transitions.
+// A successful or otherwise
 // terminal delivery is acknowledged only after settlement authorization is
 // durable; exhaustion and invalid schedule occurrences persist their required
 // dead-letter rows first. A confirmed tombstone or an unmatched event claims its
@@ -65,10 +71,10 @@
 // not from the configured minimum alone. Extension stops when InProgress fails
 // (a stale handle whose delivery moved) and at DispatchTimeout even if the
 // handler has not returned, so a stuck worker cannot hold the delivery forever;
-// an earlier context cancellation wins. Consume is not worker-wired, so the
-// dispatch context is not assumed to carry the runner's per-invocation deadline;
-// the default bound is the supported 15-minute handler cap, and an embedding
-// caller may raise it to its own execution horizon.
+// an earlier context cancellation wins. The worker supplies the runner's
+// per-invocation deadline through the dispatch context; the default bound is the
+// supported 15-minute handler cap, and an embedding caller may raise it to its
+// own execution horizon.
 // A confirmed ACK records durable evidence before the delivery's dead-letter rows
 // are marked settled; an unproven acknowledgment leaves them unsettled for
 // reconciliation.
@@ -76,13 +82,14 @@
 // # Invocation state
 //
 // Durable invocation state is stored in the configured NATS_KV_BUCKET. The
-// bucket is operator-provisioned: Relay only looks it up and binds it, never
-// creating or reconfiguring it. Binding requires file-backed storage, a zero
+// Relay creates it only alongside a source stream freshly created in the same
+// startup; otherwise it must already exist. Existing buckets are only bound,
+// never reconfigured. Binding requires file-backed storage, a zero
 // TTL, and unlimited bucket and backing-stream message and byte limits, because
 // state must survive restarts and must not expire or be evicted while a delivery
-// is recoverable. Relay performs no automatic expiry or scheduled cleanup;
-// terminal records are compacted to a durable settlement receipt only by an
-// explicit, bounded cleanup pass, and their keys are never deleted.
+// is recoverable. The worker periodically compacts eligible terminal records
+// to durable settlement receipts in bounded passes; Relay never expires or
+// physically deletes invocation-state keys.
 //
 // One JSON record per delivery holds every invocation marker, the one-time
 // classification claim, the pinned schedule descriptor, any reserved schedule
@@ -220,20 +227,20 @@
 // answers Settled for the generation it names, even after that resource was
 // replaced, because the rows it protects describe that generation's delivery.
 //
-// # Deliberately not implemented
+// # Operational composition
 //
-// The worker does not construct this backend (BROKER=nats remains a fail-fast
-// configuration error). The worker's broker-neutral adapter is prepared and
-// tested, but it is unreachable from an operational selection until the
-// configuration gate is removed:
+// BROKER=nats constructs this backend directly through Open: the worker opens
+// the connection, creates missing source resources and conditionally creates
+// the invocation-state bucket, then binds the resources during preflight,
+// supplies the shared broker-neutral consumer settings, runs the shared
+// processing path, and schedules terminal compaction on the configured
+// invocation retention. Existing resources must have the
+// compatible settings described above; incompatible resources fail startup.
 //
-//   - no operational activation: configuration rejects BROKER=nats before a
-//     client is constructed;
-//   - worker-scheduled terminal compaction is prepared and starts with the
-//     worker, using the configured invocation retention; the worker's initial
-//     pass and periodic retries remain unreachable until operational activation;
-//   - application-level retention trimming remains a native no-op, because
-//     JetStream stream limits own retention.
+// Source retention remains native: application-level trimming is a no-op because
+// JetStream stream limits own retention. The transport suite controls no server,
+// so client-observed resource replacement and client restarts are covered, while
+// a controlled server restart and clustered NATS remain outside its contract.
 //
 // The NATS message body is the Relay envelope value itself (the JSON event,
 // Debezium change, tombstone sentinel, or schedule envelope). There is no Redis
@@ -241,7 +248,6 @@
 // and the trace headers carry W3C trace context directly.
 //
 // An acquired message that is never settled remains pending and is redelivered
-// by JetStream after the ack window. Consume drives that lifecycle only when an
-// embedding component calls it; the worker adapter does so only after the
-// operational gate is removed.
+// by JetStream after the ack window. Consume drives that lifecycle for the
+// worker's operational consumer.
 package nats

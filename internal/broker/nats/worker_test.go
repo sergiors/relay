@@ -13,14 +13,14 @@ import (
 	"relay/internal/testutil"
 )
 
-func TestOpenWorkerValidatesBeforeConnecting(t *testing.T) {
-	_, err := OpenWorker(Config{}, testutil.DiscardLogger())
+func TestOpenValidatesBeforeConnecting(t *testing.T) {
+	_, err := Open(Config{}, testutil.DiscardLogger())
 	if err == nil || !strings.Contains(err.Error(), "URI is required") {
-		t.Fatalf("OpenWorker(empty config) error = %v, want a missing URI error", err)
+		t.Fatalf("Open(empty config) error = %v, want a missing URI error", err)
 	}
 }
 
-func TestWorkerBackendReportsConfiguredIdentities(t *testing.T) {
+func TestBackendReportsConfiguredIdentities(t *testing.T) {
 	cfg := Config{
 		URI:      "nats://nats:4222",
 		NodeID:   "node-a",
@@ -29,7 +29,7 @@ func TestWorkerBackendReportsConfiguredIdentities(t *testing.T) {
 		Consumer: "relay",
 		KVBucket: "relay_state",
 	}
-	backend := WorkerBackend{Backend: &Backend{config: cfg.withDefaults()}}
+	backend := &Backend{config: cfg.withDefaults()}
 	if got := backend.Stream(); got != "events" {
 		t.Fatalf("Stream = %q, want %q", got, "events")
 	}
@@ -46,7 +46,7 @@ func TestTransportConsumerConfigMapsWorkerSettings(t *testing.T) {
 	store := newTestDLQStore()
 	cfg := broker.ConsumerConfig{
 		Consumer:          "node-a",
-		Log:               discardLogger(),
+		Log:               testutil.DiscardLogger(),
 		Metrics:           registry,
 		MaxBufferedEvents: 7,
 		MaxEventBytes:     4096,

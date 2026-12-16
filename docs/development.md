@@ -9,6 +9,7 @@ go build -o relay ./cmd
 To run the binary against your own Redis, PostgreSQL, and Docker Engine:
 
 ```sh
+BROKER=redis \
 REDIS_URI=localhost:6379 \
 REDIS_STREAM=events \
 REDIS_GROUP=relay \
@@ -17,10 +18,11 @@ DATABASE_URI='postgres://relay:relay@localhost:5432/relay?sslmode=disable' \
 ./relay start
 ```
 
-Relay reads apps from the fixed `/apps` root. `NODE_ID` is the required,
-stable identity for the Redis consumer and persisted statistics; it must be
-unique among concurrent workers and reused across restarts. `DATABASE_URI` is
-required and points to the shared state database. See
+Relay reads apps from the fixed `/apps` root. `BROKER` is required and selects
+the event broker (`redis` or `nats`). `NODE_ID` is the required, stable
+identity for the Redis consumer and persisted statistics; it must be unique
+among concurrent workers and reused across restarts. `DATABASE_URI` is required
+and points to the shared state database. See
 [operations](operations.md#state-paths-and-persistence) and
 [configuration](configuration.md) for details.
 
@@ -109,7 +111,8 @@ make ci-local-nats-clean
 
 Unit, Python, and Node-only commands do not start Docker-in-Docker, PostgreSQL,
 or Redis. Integration commands start PostgreSQL and Redis; E2E commands start
-PostgreSQL. Complete CI commands start both services. The runner starts its
+PostgreSQL. The opt-in NATS targets additionally start NATS. Complete CI
+commands start both services. The runner starts its
 private Docker daemon only for Docker-backed suites. The standard `ci-local`
 mirrors pull-request CI, including
 unit race tests and normal integration/E2E tests. `ci-local-full` additionally
@@ -123,16 +126,21 @@ The project name defaults to
 `CI_LOCAL_PROJECT`. All local CI services and runners use this project, so NATS
 and the runner share a network without sharing state across worktrees.
 
-## Optional NATS service
+## NATS service
 
-Relay has no operational NATS backend. `BROKER=nats` validates its `NATS_*`
-settings and then fails startup as not implemented, and the worker never
-constructs a NATS client. NATS exists as an optional Compose-managed service
-plus an opt-in transport-core test suite; no default test target starts it.
+NATS JetStream is an operational broker selection (`BROKER=nats`). A minimal
+worker configuration uses `BROKER=nats`, `NATS_URI`, `DATABASE_URI`, and
+`NODE_ID`; the other `NATS_*` settings have defaults. The worker does not read
+Redis settings. It creates missing stream, durable consumer, and key-value
+bucket resources, but only binds existing resources and never modifies them.
+Incompatible existing resources fail startup. NATS exists as an optional Compose-managed
+service plus opt-in integration and real-worker E2E suites; no default test
+target starts it.
 
 ```sh
 make ci-local-nats        # start the JetStream-enabled service and wait for readiness
 make ci-local-nats-test   # start it and run the opt-in transport suite in the CI runner
+make ci-local-nats-e2e    # start it and run the real-worker E2E in the CI runner
 make ci-local-nats-down   # stop it, preserving its data volume
 make ci-local-nats-clean  # remove the container and its nats-data volume
 ```
@@ -145,15 +153,29 @@ not published to a host port, so host runs must set `TEST_NATS_URI` to an
 explicit reachable endpoint:
 
 ```sh
-TEST_NATS_URI=nats://localhost:4222 make test-integration-nats
-TEST_NATS_URI=nats://localhost:4222 make test-integration-nats-race
+TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-integration-nats
+TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-integration-nats-race
+TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-e2e-nats
 ```
 
-The suite lives under `tests/integration/nats` behind the `integration` and
-`nats` build tags and exercises `internal/broker/nats` directly: binding to
-externally provisioned work-queue streams and durable consumers, bounded
-acquisition that never settles workload by itself, identity-preserving
-redelivery, confirmed event and schedule publication,
+`make test-e2e-nats` invokes the real worker entry point with the production
+`BROKER=nats` selection. It provisions isolated resources, then verifies
+production startup creates missing resources and reuses compatible existing
+ones. It prepares real Node and Python apps under Relay's fixed `/apps` root,
+and covers
+missing/incompatible resources, control-socket readiness, handler callbacks from
+Docker workload containers, filtering and multi-handler matching, durable
+settlement evidence, dead-letter persistence before acknowledgment, schedule
+execution across a sequential restart, and graceful shutdown. It therefore runs
+as root inside the scoped CI container (`ci-local-nats-e2e`), which provides
+temporary `/apps` and `/run/relay` filesystems; on a host it requires root,
+those paths, and reachable NATS/PostgreSQL and Docker endpoints.
+
+The integration suite lives under `tests/integration/nats` behind the
+`integration` and `nats` build tags and exercises `internal/broker/nats`
+directly: creating or binding to compatible work-queue streams and durable
+consumers, bounded acquisition that never settles workload by itself,
+identity-preserving redelivery, confirmed event and schedule publication,
 schedule message-id deduplication, durable invocation-state claims and schedule
 admission against a real key-value bucket, server-confirmed settlement
 acknowledgement with durable evidence and evidence-based inspection, and the
@@ -163,21 +185,20 @@ refused, a reused sequence addresses a fresh record, a replacement's
 acknowledgment floor cannot prove an older intent, and state, evidence, and
 terminal compaction stay isolated per generation.
 
-The suite also drives the worker's broker-neutral adapter
-(`OpenWorker`/`WorkerBackend`/`WorkerConsumer`) against real JetStream and
+The integration suite also drives the worker's broker-neutral adapter
+(`Open`/`Backend`/`WorkerConsumer`) against real JetStream and
 PostgreSQL: startup binding covers the invocation-state bucket, readiness tracks
 live acquisition, a delivery is handled and settled through the worker's
 contract, the settlement inspector reports it settled, the trimmer stays a
 native no-op, and cancellation joins the consume loop.
 
-The transport core is not operational. The worker composes it behind the same
-configuration gate, which still rejects `BROKER=nats` before any NATS client is
-constructed, so no operational worker consumes from NATS yet. It keeps
-durable invocation state in the configured key-value bucket and enforces
-per-invocation claim fencing. It records durable, monotonic settlement
-authorization after terminal invocation state and required dead-letter rows have
-been persisted, then acknowledges an authorized delivery with a
-server-confirmed DoubleAck, stores durable evidence, and only then marks its
+The worker composes the transport core through the same broker-neutral contract
+as Redis. It keeps durable invocation state in the configured key-value bucket
+and enforces per-invocation claim fencing. It records durable, monotonic
+settlement authorization after terminal invocation state and required
+dead-letter rows have been persisted, then acknowledges an authorized delivery
+with a server-confirmed DoubleAck, stores durable evidence, and only then marks
+its
 dead-letter rows settled. If the evidence write cannot be confirmed and the
 consumer's acknowledgment floor does not yet cover the recorded attempt, the rows
 stay unsettled and the attempt reports the confirmed ACK without durable evidence.
@@ -206,19 +227,25 @@ and the earliest consumer attempt recorded before an ACK; an earlier
 unacknowledged delivery blocks that floor, so a gap keeps the outcome unknown
 instead of being inferred as settled.
 
-Operators provision the stream, durable consumer, and key-value bucket; Relay
-only looks them up and validates required capabilities. The stream uses
-WorkQueue retention and file storage, with no age, message, or byte limits
-that can evict pending events. Its duplicate window must be at least Relay's
-configured publication window. The durable consumer requires explicit ACKs,
-unlimited delivery, a matching filter, deliver-all policy, an ACK wait no
-shorter than Relay's configured minimum, and at least 1000 pending ACKs. The
-bucket requires file storage, no TTL, and no bucket/backing-stream global
-message or byte limits. Its per-key history must match the configured KV
-history; a history of one retains the current record and is compatible. When
-NATS is operationally enabled, the worker runs an initial terminal-state
-compaction pass and retries it periodically using the configured invocation
-retention window. The explicit cleanup operation can reduce a settled record to a durable
+Relay creates a missing stream and durable consumer with safe defaults during
+initial provisioning, then reuses compatible existing resources without changing
+them. Existing streams must use WorkQueue retention, file storage, `DiscardNew`,
+no maximum age, and a duplicate window at least as large as Relay's 14-day
+schedule guarantee. Finite message, byte, or per-subject limits are compatible
+with `DiscardNew`, which rejects new publications rather than evicting pending
+work. LimitsPolicy and InterestPolicy are not supported because settlement
+recovery relies on WorkQueue removal semantics. Consumers require explicit ACKs,
+unlimited delivery, the configured filter, and deliver-all policy; there is no
+minimum `MaxAckPending` or `AckWait`, and Relay adapts keepalives to discovered
+AckWait and BackOff settings. A missing state bucket is created only when the
+same startup creates the stream; it fails closed beside an existing stream.
+Existing buckets require file storage, no TTL, and no bucket/backing-stream
+global message or byte limits. Their per-key history must match the backing
+stream's per-subject limit; a history of one retains the current record and is
+compatible. The
+worker runs an initial terminal-state compaction pass and retries it
+periodically using the configured invocation retention window. The explicit
+cleanup operation can reduce a settled record to a durable
 settlement receipt only after confirmed settlement evidence is older than the
 configured retention window; unresolved, unsettled, or unreadable records are
 always preserved, and receipt keys are never deleted because a stale handle could
@@ -262,9 +289,8 @@ State written by an earlier version of this transport core (the previous key
 grammar) is not read by this version. It is preserved untouched, never rewritten
 or deleted. Dead-letter provenance written by that earlier version carries the
 previous message-identity grammar; it is not parsed, so inspection reports those
-deliveries as unknown and their rows are preserved. Because this backend is not
-operational, there is no supported live migration between grammars: adopt the
-current format with fresh resources.
+deliveries as unknown and their rows are preserved. There is no supported live
+migration between grammars: adopt the current format with fresh resources.
 
 To replace the source stream, its durable consumer, or the state bucket:
 
@@ -308,11 +334,12 @@ documented no-op rather than a destructive substitute. Schedule deduplication is
 bounded by the stream's duplicate window rather than a permanent marker, and a
 recreated stream starts with an empty window. NATS clustering and actual network
 fault injection remain unverified, and the test suite does not control the
-server: controlled server-restart coverage is not
-provided here. A missing individual state record is indistinguishable from an
-untouched delivery, so it starts again at attempt one; this is the at-least-once
-recovery boundary and handlers must be idempotent. Do not treat the NATS package
-as production ready or as a replacement for the Redis backend.
+server: controlled server-restart coverage is not provided here. A missing
+individual state record is indistinguishable from an untouched delivery, so it
+starts again at attempt one; this is the at-least-once recovery boundary and
+handlers must be idempotent. Initial startup can create missing application
+resources, but Relay does not recreate resources lost after startup or repair
+incompatible resources.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

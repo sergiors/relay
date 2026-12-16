@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"relay/internal/testutil"
 )
 
 func testStreamCreated() time.Time {
@@ -17,7 +19,7 @@ func testConsumerCreated() time.Time {
 func newGenerationBackend() *Backend {
 	return &Backend{
 		config: Config{Stream: "events", Consumer: "relay"},
-		log:    discardLogger(),
+		log:    testutil.DiscardLogger(),
 	}
 }
 
@@ -126,7 +128,7 @@ func TestSettleDeliveryRefusesHandleFromAnotherGeneration(t *testing.T) {
 		t.Fatalf("SettleDelivery error = %v, want ErrResourceReplaced", err)
 	}
 	if _, err := backend.AuthorizeSettlement(
-		t.Context(), message, discardLogger(), &markDLQStore{}, nil,
+		t.Context(), message, testutil.DiscardLogger(), &markDLQStore{}, nil,
 	); !errors.Is(err, ErrResourceReplaced) {
 		t.Fatalf("AuthorizeSettlement error = %v, want ErrResourceReplaced", err)
 	}
