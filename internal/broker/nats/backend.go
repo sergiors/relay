@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -392,7 +393,7 @@ func (b *Backend) ensureConsumer(
 ) (jetstream.Consumer, jetstream.ConsumerInfo, bool, error) {
 	consumer, info, err := b.lookupConsumer(ctx, stream)
 	if err == nil {
-		if err := b.observeConsumerCreation(info.Created); err != nil {
+		if err := b.observeConsumer(info); err != nil {
 			return nil, jetstream.ConsumerInfo{}, false, err
 		}
 		return consumer, info, false, nil
@@ -401,7 +402,15 @@ func (b *Backend) ensureConsumer(
 		return nil, jetstream.ConsumerInfo{}, false, err
 	}
 
-	createdConsumer, createErr := stream.CreateConsumer(ctx, b.config.consumerConfig())
+	identity, err := newConsumerGenerationIdentity()
+	if err != nil {
+		return nil, jetstream.ConsumerInfo{}, false, err
+	}
+	cfg := b.config.consumerConfig()
+	cfg.Metadata = map[string]string{
+		consumerGenerationMetadataKey: strconv.FormatInt(identity, 10),
+	}
+	createdConsumer, createErr := stream.CreateConsumer(ctx, cfg)
 	if createErr == nil {
 		info, infoErr := createdConsumer.Info(ctx)
 		if infoErr != nil {
@@ -409,7 +418,7 @@ func (b *Backend) ensureConsumer(
 				"nats: consumer %q info: %w", b.config.Consumer,
 				redactedError(infoErr))
 		}
-		if err := b.observeConsumerCreation(info.Created); err != nil {
+		if err := b.observeConsumer(*info); err != nil {
 			return nil, jetstream.ConsumerInfo{}, false, err
 		}
 		return createdConsumer, *info, true, nil
@@ -424,7 +433,7 @@ func (b *Backend) ensureConsumer(
 		}
 		return nil, jetstream.ConsumerInfo{}, false, lookupErr
 	}
-	if err := b.observeConsumerCreation(info.Created); err != nil {
+	if err := b.observeConsumer(info); err != nil {
 		return nil, jetstream.ConsumerInfo{}, false, err
 	}
 
@@ -528,7 +537,12 @@ func (b *Backend) ackFloor(
 			identity.Consumer, info.Stream, info.Name)
 	}
 
-	observed := NewResourceGeneration(streamInfo.Created, info.Created)
+	observed, err := NewResourceGenerationFromConsumer(streamInfo.Created, info)
+	if err != nil {
+		return jetstream.SequencePair{}, fmt.Errorf(
+			"nats: acknowledgment floor consumer %q generation: %w",
+			identity.Consumer, redactedError(err))
+	}
 	if observed != identity.Generation {
 		return jetstream.SequencePair{}, fmt.Errorf(
 			"%w: acknowledgment floor of %s belongs to generation %s",

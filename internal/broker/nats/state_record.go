@@ -173,9 +173,9 @@ func emptyStateRecord() stateRecord {
 // invocationStateKey is the deterministic, injective key of one delivery's
 // durable record. Stream and consumer names are hex-encoded so separators and
 // arbitrary name characters cannot alias two scopes; an empty component becomes
-// "-" (hex output never contains a dash). Both resource creation timestamps are
-// encoded so a sequence reused by a recreated stream or consumer addresses a new
-// record, and the stream sequence is the decimal JetStream sequence.
+// "-" (hex output never contains a dash). Both resource generation components
+// are encoded so a sequence reused by a recreated stream or consumer addresses
+// a new record, and the stream sequence is the decimal JetStream sequence.
 func invocationStateKey(identity MessageIdentity) string {
 	return stateKeyPrefix + "." +
 		encodeStateKeyPart(identity.Stream) + "." +
@@ -192,9 +192,10 @@ func encodeStateKeyPart(value string) string {
 	return hex.EncodeToString([]byte(value))
 }
 
-// encodeStateKeyNanos encodes one creation timestamp as lowercase hex. An
-// unknown generation is encoded as "0", which parsing rejects: without the real
-// creation timestamps a key cannot be bound to a resource generation.
+// encodeStateKeyNanos encodes one positive resource generation component as
+// lowercase hex. An unknown generation is encoded as "0", which parsing rejects:
+// without both generation components a key cannot be bound to a resource
+// generation.
 func encodeStateKeyNanos(nanos int64) string {
 	if nanos <= 0 {
 		return "0"
@@ -204,7 +205,7 @@ func encodeStateKeyNanos(nanos int64) string {
 
 // parseInvocationStateKey decodes a Relay delivery key back into its identity.
 // It accepts only keys this package wrote: the prefix, two encoded names, two
-// known creation timestamps, and a non-zero decimal sequence, re-encoded exactly.
+// known generation components, and a non-zero decimal sequence, re-encoded exactly.
 // A foreign, malformed, legacy, generation-less, or non-canonical key fails
 // closed, so cleanup cannot expire data it cannot bind to one delivery of one
 // resource generation.
@@ -294,7 +295,7 @@ func decodeStateKeyPart(value string) (string, error) {
 func parseStateKeyNanos(value string) (int64, error) {
 	nanos, err := strconv.ParseInt(value, 16, 64)
 	if err != nil || nanos <= 0 {
-		return 0, errors.New("generation component is not a positive hex timestamp")
+		return 0, errors.New("generation component is not a positive hex value")
 	}
 	return nanos, nil
 }

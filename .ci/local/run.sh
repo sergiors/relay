@@ -68,6 +68,19 @@ run_nats_test() {
     su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats
 }
 
+# The server-restart suite controls only a disposable JetStream container it
+# provisions itself through this container's NESTED dockerd (DOCKER_HOST), so
+# it starts dockerd like the other Docker-backed suites but needs no compose
+# NATS, no PostgreSQL, and no TEST_NATS_URI: an externally managed server on
+# the outer daemon is neither required nor touched by this suite.
+run_nats_restart_test() {
+    start_docker
+    ensure_go_cache_ownership
+    su-exec ci env GOCACHE=/home/ci/.cache/go-build \
+        go vet -tags='integration nats' ./tests/integration/nats
+    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats-restart
+}
+
 # The real-worker NATS E2E uses Relay's fixed /apps and /run/relay paths, so it
 # runs as root inside this disposable CI container. The worker itself still uses
 # the DinD daemon through DOCKER_HOST, exactly like the normal E2E suites.
@@ -114,6 +127,9 @@ case "${1:-all}" in
     nats-test)
         run_nats_test
         ;;
+    nats-restart-test)
+        run_nats_restart_test
+        ;;
     e2e-nats)
         run_e2e_nats
         ;;
@@ -140,7 +156,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|nats-test|e2e-nats|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|e2e-nats|python|node|all|full]"
         exit 2
         ;;
 esac

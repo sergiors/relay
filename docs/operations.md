@@ -449,6 +449,51 @@ consumer group has acknowledged. Relay checks that its own group still exists
 and issues the trim in one atomic step; while the group is absent it skips trims
 and keeps checking instead of trimming unprotected or recreating the group.
 
+## NATS recovery and limitations
+
+With `BROKER=nats`, deliveries Relay has not acknowledged stay pending on the
+durable consumer and are redelivered by the server after the ACK window;
+everything else follows the common delivery semantics and the DLQ controls
+below, which this section does not change.
+
+Verified: restarting a single JetStream server over its persistent file storage
+preserves the Relay-created stream, durable consumer, and invocation-state
+bucket with their identity, keeps a pending unacknowledged delivery and its
+durable invocation state, and lets a running backend's connection recover on
+its own. This is proven by the opt-in restart suite, which provisions and
+restarts its own disposable server (see
+[Development](development.md#nats-service)). Network partitions, clustered
+failover, hard kills, and a real worker interrupted during a restart remain
+unverified, and Relay does not manage or orchestrate NATS cluster failover.
+
+Initial startup is create-only under the documented provisioning rules: a
+missing stream or durable consumer is created with safe defaults, and a
+consumer missing beside an existing stream is provisioned the same way. The
+stream and its bucket are paired more strictly: a missing invocation-state
+bucket beside an existing stream fails closed instead of being created, and so
+does a missing stream beside a surviving bucket.
+
+A running, bound backend never adopts a generation it has not bound: stream
+or invocation-state bucket loss or replacement and consumer replacement all
+fail closed with an error instead of being recreated or rebound. A deleted
+durable consumer differs only in side effect: the next bind attempt
+provisionally creates a fresh, empty consumer under the same name, but the
+currently bound process refuses that new generation — only a worker restart
+can acquire it, and it starts a fresh, empty generation rather than recovered
+state. Relay never migrates durable state across generations: records written
+under the old generation stay with it and are never read as the new
+generation's. Investigate a suspected administrative deletion before
+restarting the worker, and do not rely on startup provisioning or a recreated
+consumer to restore prior-generation state.
+
+A durable consumer created by Relay carries a durable identity, so it keeps its
+generation across such a restart. A pre-existing tokenless consumer — one
+created outside Relay or before that identity existed — keeps its
+server-reported creation timestamp as its identity instead. nats-server can
+rewrite that timestamp while persisting the consumer across a restart, so
+tokenless consumers remain vulnerable to that timestamp drift until they are
+recreated; Relay never modifies an existing consumer to add the identity.
+
 ## DLQ controls
 
 The DLQ is a durable PostgreSQL table. `relay dlq inspect` shows the original

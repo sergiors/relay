@@ -95,9 +95,10 @@ type MessageIdentity struct {
 	Stream   string
 	Consumer string
 	Sequence uint64
-	// Generation is derived from the JetStream server's creation metadata for the
-	// stream and durable consumer. A zero value means the generation is unknown
-	// and no durable state may be bound to it.
+	// Generation names the resource generation Relay bound: the stream creation
+	// timestamp and the durable consumer identity (or legacy creation timestamp).
+	// A zero value means the generation is unknown and no durable state may be
+	// bound to it.
 	Generation ResourceGeneration
 }
 
@@ -341,7 +342,13 @@ func (c *Consumer) boundConsumer(
 	if err != nil {
 		return nil, ResourceGeneration{}, err
 	}
-	if creationNanos(info.Created) != generation.ConsumerCreatedNanos {
+	observed, err := consumerGenerationIdentity(*info)
+	if err != nil {
+		return nil, ResourceGeneration{}, fmt.Errorf(
+			"nats: consumer %q generation: %w",
+			c.backend.config.Consumer, redactedError(err))
+	}
+	if observed != generation.ConsumerCreatedNanos {
 		return nil, ResourceGeneration{}, fmt.Errorf(
 			"%w: consumer %q", ErrResourceReplaced, c.backend.config.Consumer)
 	}

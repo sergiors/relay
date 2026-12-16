@@ -54,14 +54,25 @@ type admin struct {
 
 func requireAdmin(t *testing.T) *admin {
 	t.Helper()
-	uri := testutil.RequireEnv(t, "TEST_NATS_URI")
+	return connectAdmin(
+		t, testutil.RequireEnv(t, "TEST_NATS_URI"), "TEST_NATS_URI")
+}
+
+// connectAdmin opens a test-owned admin connection to uri, failing the test
+// when the endpoint does not expose JetStream. endpoint names the source of
+// that URI in diagnostics (requireAdmin passes TEST_NATS_URI; scenarios that
+// control their own server pass their disposable server), and the URI itself
+// is never echoed because it may carry credentials. Every connection is
+// closed via t.Cleanup.
+func connectAdmin(t *testing.T, uri, endpoint string) *admin {
+	t.Helper()
 	conn, err := natsio.Connect(uri,
 		natsio.Name("relay-nats-backend-integration"),
 		natsio.Timeout(5*time.Second),
 		natsio.NoReconnect(),
 	)
 	if err != nil {
-		t.Fatalf("connect to TEST_NATS_URI: %v", err)
+		t.Fatalf("connect to %s: %v", endpoint, err)
 	}
 	t.Cleanup(conn.Close)
 	js, err := jetstream.New(conn)
@@ -71,7 +82,7 @@ func requireAdmin(t *testing.T) *admin {
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 	if _, err := js.AccountInfo(ctx); err != nil {
-		t.Fatalf("TEST_NATS_URI does not expose JetStream: %v", err)
+		t.Fatalf("%s does not expose JetStream: %v", endpoint, err)
 	}
 	return &admin{js: js}
 }

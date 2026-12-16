@@ -141,6 +141,7 @@ target starts it.
 make ci-local-nats        # start the JetStream-enabled service and wait for readiness
 make ci-local-nats-test   # start it and run the opt-in transport suite in the CI runner
 make ci-local-nats-e2e    # start it and run the real-worker E2E in the CI runner
+make ci-local-nats-restart-test  # run the opt-in server-restart suite (needs only Docker)
 make ci-local-nats-down   # stop it, preserving its data volume
 make ci-local-nats-clean  # remove the container and its nats-data volume
 ```
@@ -148,14 +149,19 @@ make ci-local-nats-clean  # remove the container and its nats-data volume
 `ci-local-nats-down` preserves PostgreSQL, Redis, and CI caches;
 `ci-local-nats-clean` removes only the NATS container and its `nats-data`
 volume. `make ci-local-down` and `make ci-local-clean` include the NATS
-service alongside the other local CI containers and volumes. The service is
-not published to a host port, so host runs must set `TEST_NATS_URI` to an
+service alongside the other local CI containers and volumes. The
+`ci-local-nats-restart-test` target does not start the compose NATS service:
+each restart scenario provisions its own disposable, file-backed server
+container through the CI runner's nested Docker daemon and removes it
+afterwards, so it needs no `TEST_NATS_URI` or `TEST_DATABASE_URI`. The service
+is not published to a host port, so host runs must set `TEST_NATS_URI` to an
 explicit reachable endpoint:
 
 ```sh
 TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-integration-nats
 TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-integration-nats-race
 TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-e2e-nats
+make test-integration-nats-restart   # needs only Docker, no TEST_* URIs
 ```
 
 `make test-e2e-nats` invokes the real worker entry point with the production
@@ -183,7 +189,23 @@ resource-generation identity of a delivery: a redelivery and a second node keep
 one identity and one record, a recreated stream or consumer is detected and
 refused, a reused sequence addresses a fresh record, a replacement's
 acknowledgment floor cannot prove an older intent, and state, evidence, and
-terminal expiry stay isolated per generation.
+terminal expiry stay isolated per generation. Generation identity comes from
+the source stream's creation timestamp plus the durable consumer identity
+Relay records when it creates the consumer; a pre-existing tokenless consumer
+keeps its server-reported creation timestamp as a legacy identity and stays
+exposed to that timestamp's drift across a server restart until it is
+recreated, so restart stability is not claimed for tokenless consumers.
+
+The opt-in server-restart suite (`make ci-local-nats-restart-test`, or
+`make test-integration-nats-restart` on a host with a Docker daemon) provisions
+its own disposable single server with persistent file storage, gracefully stops
+and starts it, and verifies that stored source messages, the invocation-state
+record, an unacknowledged pending delivery and its resumed settlement under
+both WorkQueue and Limits retention, claim fencing with attempt accounting, the
+schedule publication duplicate window, and the durable-identity-derived
+generation all reload from storage. It controls only its own container.
+Explicitly unverified: network partitions, clustered NATS, hard kills, and
+real-worker interruption during a restart.
 
 The integration suite also runs the shared broker-neutral delivery settlement
 conformance suite (`internal/testutil/brokertest`) under both supported source
@@ -286,8 +308,8 @@ settlement. Generation checks cannot distinguish a stale same-generation handle
 in either backend. Handlers must therefore remain idempotent, and dead-letter
 reconciliation should settle rows within the retention window.
 
-State keys are scoped by the stream, the durable consumer, and the creation
-generation of both resources, so a sequence reused after a resource is recreated
+State keys are scoped by the stream, the durable consumer, and the generation
+of both resources, so a sequence reused after a resource is recreated
 addresses a new record instead of an older one. The same generation scopes
 acknowledgment intents and evidence, dead-letter delivery identities, inspection
 answers, and terminal expiry. Relay compares it when it binds resources, when
@@ -298,12 +320,15 @@ binds or authorizes durable state. Whenever the comparison finds that a resource
 was replaced, Relay stops and fails closed; it does not continue against the
 replacement.
 
-The generation is derived from the creation timestamps the NATS server reports for
-the stream and consumer. It is client-visible metadata, not a fence: it cannot
-make an acknowledgment atomic with a resource's lifetime, cannot detect a
-replacement committed between two observations, and cannot distinguish two
-resources created in the same nanosecond. A replacement is therefore a
-destructive, operator-controlled event.
+The generation is derived from the source stream's creation time as reported
+by the NATS server plus Relay's durable consumer identity, recorded when Relay
+creates the consumer; a pre-existing tokenless consumer falls back to the
+server's consumer creation timestamp as its identity. It is client-visible
+metadata, not a fence: it cannot make an acknowledgment atomic with a
+resource's lifetime, cannot detect a replacement committed between two
+observations, and cannot distinguish two resources created in the same
+nanosecond. A replacement is therefore a destructive, operator-controlled
+event.
 
 ### Replacing NATS resources
 
@@ -356,9 +381,11 @@ Reclaiming pending or unsettled records still belongs to the bucket lifecycle
 JetStream stream limits own retention, so Relay's ACK-aware trimming is a
 documented no-op rather than a destructive substitute. Schedule deduplication is
 bounded by the stream's duplicate window rather than a permanent marker, and a
-recreated stream starts with an empty window. NATS clustering and actual network
-fault injection remain unverified, and the test suite does not control the
-server: controlled server-restart coverage is not provided here. A missing
+recreated stream starts with an empty window. Controlled restart coverage is
+opt-in and limited to the disposable single server the restart suite provisions
+itself (see the NATS service section); NATS clustering, network partitions,
+and hard kills or real-worker interruption during a restart remain
+unverified. A missing
 individual state record is indistinguishable from an untouched delivery, so it
 starts again at attempt one; this is the at-least-once recovery boundary and
 handlers must be idempotent. Initial startup can create missing application

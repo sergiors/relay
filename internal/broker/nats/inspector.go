@@ -232,12 +232,12 @@ func parseMessageIdentity(
 	return identity, nil
 }
 
-// parseIdentityNanos decodes one positive creation timestamp written by
-// MessageIdentity.String.
+// parseIdentityNanos decodes one positive resource generation component written
+// by MessageIdentity.String.
 func parseIdentityNanos(value string) (int64, error) {
 	nanos, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || nanos <= 0 {
-		return 0, errors.New("not a positive timestamp")
+		return 0, errors.New("not a positive generation component")
 	}
 	return nanos, nil
 }

@@ -26,15 +26,42 @@
 // sequence addresses a fresh record with fresh evidence, the acknowledgment floor
 // of a replacement cannot prove an older intent, and terminal expiry stays
 // per generation while records from the previous key grammar are preserved.
-// The suite controls no server, so it proves client-observed metadata and client
-// restarts, never a controlled server restart; that coverage is deferred.
+// Outside the opt-in server-restart scenarios the suite controls no server:
+// it proves client-observed metadata and client restarts. The restart
+// scenarios (TEST_NATS_RESTART, run through make test-integration-nats-restart;
+// they need a Docker daemon and neither TEST_NATS_URI nor TEST_DATABASE_URI,
+// and they start no compose server) provision their own disposable JetStream
+// container with a private file-storage volume on the daemon at DOCKER_HOST,
+// gracefully stop and start only that container, and assert persistence of
+// the stored source message, the invocation-state record's key, revision, and
+// bytes, a pending unacknowledged delivery and its completed state read back
+// through the surviving connection under both WorkQueue and Limits retention,
+// claim fencing with attempt accounting, the schedule publication duplicate
+// window, and a stable resource generation across the restart. The generation
+// derives from the source stream's creation timestamp plus Relay's durable
+// consumer identity recorded when Relay creates the consumer; the raw
+// consumer creation timestamp is deliberately not asserted because the
+// server legitimately rewrites it while persisting the consumer. Every
+// consumer in these scenarios is created by the production EnsureGroup path
+// and carries that identity. A pre-existing consumer without it keeps its
+// server-reported creation timestamp as a legacy tokenless identity and stays
+// exposed to that timestamp drift until recreated; restart-stability is not
+// claimed for tokenless consumers here (the fallback itself is unit-tested at
+// the derivation layer). Identity-dependent steps — the fresh bind accepting
+// a pre-restart delivery identity, the completed-state rebind, and the
+// settlement resume with its retention-dependent post-ACK source count — run
+// behind the generation assertions and stop the run before them on any
+// mismatch. The scenarios control only their own container — never an
+// externally managed server — and claim one server's restart only: no
+// cluster, no network partition, no hard kill.
 // Settlement authorization pins the
 // terminal-state and delivery-bound dead-letter-row requirements, the
 // monotonic flag that blocks new claims, schedule-rejection evidence, and
 // fail-closed behavior on corrupt authorized records; those dead-letter rows
-// persist in schema-isolated PostgreSQL, so TEST_DATABASE_URI must be set
-// explicitly for this suite too. The suite does not control the server and
-// does not claim server-restart coverage.
+// persist in schema-isolated PostgreSQL, so the PostgreSQL-backed settlement
+// scenarios require TEST_DATABASE_URI explicitly (the standard
+// test-integration-nats target enforces it), while the standalone
+// server-restart target requires neither URI — only a Docker daemon.
 //
 // A stream Relay creates uses WorkQueue retention with file storage and
 // DiscardNew, no maximum age, unlimited MaxMsgs/MaxBytes/MaxMsgsPerSubject,

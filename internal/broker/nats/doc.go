@@ -122,9 +122,15 @@
 //
 // # Resource generation
 //
-// A delivery identity includes the resource generation Relay bound: the creation
-// timestamps the JetStream server reports for the source stream and its durable
-// consumer. Deleting and recreating either resource under the same name restarts
+// A delivery identity includes the resource generation Relay bound: the source
+// stream's creation timestamp and the durable consumer's identity. When Relay
+// creates the consumer it records an opaque durable identity in the consumer's
+// create-only metadata, because a JetStream server can restore a consumer with a
+// new in-memory creation timestamp after a restart. A pre-existing consumer
+// without that metadata keeps its server-reported creation timestamp as a legacy
+// identity; Relay never modifies an existing consumer to add the identity, so a
+// legacy consumer remains exposed to that server timestamp drift until it is
+// recreated. Deleting and recreating either resource under the same name restarts
 // sequences, so a reused (stream, consumer, sequence) is a different delivery,
 // with a different key, acknowledgment intent, evidence, dead-letter delivery ID,
 // and inspection answer. The previous generation's records stay authoritative for
@@ -239,10 +245,10 @@
 // Relay's durable consumer is not reset or recreated behind the record. Relay
 // never administers either resource; manual stream purge, limit changes, or
 // consumer intervention invalidates the high-water mark. The floor is read only
-// when the current stream and consumer creation metadata still reports the
-// delivery's own resource generation, so a replacement cannot prove an older
-// delivery. That comparison is a client-side metadata check made before the
-// floor is read, not a fence around the acknowledgment.
+// when the current stream and consumer metadata still reports the delivery's
+// own resource generation, so a replacement cannot prove an older delivery. That
+// comparison is a client-side metadata check made before the floor is read, not a
+// fence around the acknowledgment.
 //
 // Repeated and concurrent settlement calls are idempotent. Recorded evidence
 // short-circuits a second acknowledgment, a concurrent attempt's evidence is

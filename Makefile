@@ -1,8 +1,10 @@
 .PHONY: test test-unit test-integration test-integration-race test-integration-nats \
-	test-integration-nats-race test-e2e test-e2e-nats test-e2e-race test-e2e-incontainer test-all \
+	test-integration-nats-race test-integration-nats-restart test-e2e test-e2e-nats \
+	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
-	ci-local-nats-e2e ci-local-nats-down ci-local-nats-clean ci-local-down ci-local-clean
+	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-down ci-local-nats-clean \
+	ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
 GO := go
@@ -72,6 +74,17 @@ test-integration-nats-race:
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 10m -count=1 -tags='integration nats' ./tests/integration/nats
 
+# Opt-in JetStream server-restart suite. Each scenario provisions its OWN
+# disposable nats container (file storage on a private named volume) through
+# the Docker daemon at DOCKER_HOST, gracefully stops and starts only that
+# container, and removes its own resources afterwards; an externally managed
+# server such as the compose NATS service is never controlled and no shared
+# volume is touched. The selector runs only the restart scenarios, so neither
+# TEST_NATS_URI nor TEST_DATABASE_URI is needed; a missing Docker daemon fails
+# the run instead of skipping.
+test-integration-nats-restart:
+	TEST_NATS_RESTART=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 -tags='integration nats' -run '^TestJetStreamServerRestart' ./tests/integration/nats
+
 # Opt-in real-worker NATS E2E. It invokes the production worker entry point
 # (BROKER=nats) against explicit NATS and PostgreSQL endpoints plus the Docker
 # runtime. Because the worker uses Relay's fixed /apps and /run/relay paths, this
@@ -134,6 +147,13 @@ ci-local-nats-test: ci-local-nats
 ci-local-nats-e2e: ci-local-nats
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-nats
+
+# Runs the restart suite inside the scoped CI container against its NESTED
+# dockerd: the disposable server is created and restarted there, so no compose
+# NATS or PostgreSQL service is started and the outer daemon's resources are
+# never touched.
+ci-local-nats-restart-test:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci nats-restart-test
 
 ci-local-nats-down:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats
