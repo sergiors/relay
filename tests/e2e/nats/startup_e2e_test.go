@@ -201,14 +201,25 @@ func TestWorkerNATSRejectsIncompatibleExistingResources(t *testing.T) {
 			ReplayPolicy:  jetstream.ReplayInstantPolicy,
 			DeliverPolicy: jetstream.DeliverAllPolicy,
 		})
+		// A valid bucket must already exist beside the stream so startup
+		// reaches consumer validation instead of rejecting the missing
+		// bucket first.
+		provisionBucket(t, adm, res)
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 			defer cancel()
+			_ = adm.js.DeleteKeyValue(ctx, res.bucket)
 			_ = adm.js.DeleteStream(ctx, res.stream)
 		})
+		before := creationOf(t, adm, res)
+
 		err := runWorkerToFailure(t, res)
 		requireStartupFailure(t, err, "incompatible")
-		requireBucketAbsent(t, adm, res.bucket)
+		if after := creationOf(t, adm, res); !after.bucket.Equal(before.bucket) {
+			t.Fatalf("failed startup replaced the existing bucket: created %v, want %v",
+				after.bucket, before.bucket)
+		}
+		requireBucketTTL(t, adm, res.bucket, 0)
 		if got := consumerConfig(t, adm, res); got.MaxDeliver != 1 {
 			t.Fatalf("failed startup modified the existing consumer: %+v", got)
 		}
