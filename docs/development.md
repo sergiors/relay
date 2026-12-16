@@ -183,10 +183,14 @@ resource-generation identity of a delivery: a redelivery and a second node keep
 one identity and one record, a recreated stream or consumer is detected and
 refused, a reused sequence addresses a fresh record, a replacement's
 acknowledgment floor cannot prove an older intent, and state, evidence, and
-terminal compaction stay isolated per generation.
+terminal expiry stay isolated per generation.
 
-The integration suite also drives the worker's broker-neutral adapter
-(`Open`/`Backend`/`WorkerConsumer`) against real JetStream and
+The integration suite also runs the shared broker-neutral delivery settlement
+conformance suite (`internal/testutil/brokertest`) under both supported source
+retention policies (WorkQueue and Limits), covering successful settlement,
+retryable failure, exhaustion with dead-letter persistence/marking, and
+malformed placeholder delivery. It also drives the worker's broker-neutral
+adapter (`Open`/`Backend`/`WorkerConsumer`) against real JetStream and
 PostgreSQL: startup binding covers the invocation-state bucket, readiness tracks
 live acquisition, a delivery is handled and settled through the worker's
 contract, the settlement inspector reports it settled, the trimmer stays a
@@ -255,37 +259,43 @@ buckets require file storage, no TTL, and no bucket/backing-stream global
 message or byte limits. Their per-key
 history must match the backing stream's per-subject limit; a history of one
 retains the current record and is compatible. The
-worker runs an initial terminal-state compaction pass and retries it
-periodically using the configured invocation retention window. The explicit
-cleanup operation can reduce a settled record to a durable
-settlement receipt only after confirmed settlement evidence is older than the
-configured retention window; unresolved, unsettled, or unreadable records are
-always preserved, and receipt keys are never deleted because a stale handle could
-otherwise resurrect a settled delivery. Bucket capacity for terminal receipts is
-an operational responsibility. The default compaction age is 48 hours, matching
-Redis terminal-state retention. Each explicit pass examines at most 1000 KV keys
-and stores no cursor; repeated passes may revisit the same prefix, so cleanup
-does not guarantee progress through a larger bucket. Compaction removes trace
-lineages and completed-claim retry detail, so a receipt stores less than the live
-record; actual size varies with invocation names, descriptors, rejection details,
-and trace context. Compaction keeps terminal markers, schedule metadata,
-settlement authorization, ACK intent, and confirmed evidence. It replaces the latest value without reducing the number of keys: one
-receipt remains for every settled delivery, so storage grows with settled
-delivery volume until the bucket is recreated with its source. KV history
-greater than one also retains prior revisions until JetStream evicts them;
-compaction reduces stored payload only as those revisions age out. A history of
-one retains only the current compacted value.
+worker runs an initial terminal-state expiry pass and retries it periodically
+using the shared 48-hour invocation retention window (NATS does not read
+`REDIS_INVOCATION_RETENTION`). Cleanup deletes a settled record only after
+confirmed settlement evidence is older than the retention window; pending,
+unresolved, unsettled, intent-only, unauthorized, malformed, foreign, or
+unreadable records are always preserved, so pending invocation state remains
+durable indefinitely. Expiry uses a conditional delete on the exact KV revision
+that was read: a record changed by another writer conflicts and is re-evaluated
+instead of being removed. Each explicit pass examines at most 1000 KV keys and
+stores no cursor; repeated passes may revisit the same prefix, so cleanup does
+not guarantee progress through a larger bucket. A Relay-created bucket retains
+one revision per key, so deletion leaves only a delete marker; KV history
+greater than one retains prior revisions until JetStream evicts them.
+
+This matches Redis terminal-state expiry rather than a stronger post-expiry
+contract. Within the retention window, terminal markers and settlement
+authorization make stale same-generation transitions fail closed. Once the
+record is gone, an absent key is indistinguishable from an untouched delivery:
+JetStream `Create` can overwrite the deletion tombstone with a fresh record, so
+a same-generation stale handle can claim attempt one, and inspection reports
+Unknown so dead-letter rows are preserved. Redis behaves the same after its
+terminal hash TTL expires: all markers and ACK receipts disappear, the
+at-least-once boundary applies, and a bodyless receipt no longer proves
+settlement. Generation checks cannot distinguish a stale same-generation handle
+in either backend. Handlers must therefore remain idempotent, and dead-letter
+reconciliation should settle rows within the retention window.
 
 State keys are scoped by the stream, the durable consumer, and the creation
 generation of both resources, so a sequence reused after a resource is recreated
 addresses a new record instead of an older one. The same generation scopes
 acknowledgment intents and evidence, dead-letter delivery identities, inspection
-answers, and terminal compaction. Relay compares it when it binds resources, when
+answers, and terminal expiry. Relay compares it when it binds resources, when
 it acquires a delivery, before it sends a settlement acknowledgment, before it
 proves settlement from the acknowledgment floor, during inspection, and during
-compaction; a process that has bound resources also compares it when it binds or
-authorizes durable state. Whenever the comparison finds that a resource was
-replaced, Relay stops and fails closed; it does not continue against the
+terminal expiry; a process that has bound resources also compares it when it
+binds or authorizes durable state. Whenever the comparison finds that a resource
+was replaced, Relay stops and fails closed; it does not continue against the
 replacement.
 
 The generation is derived from the creation timestamps the NATS server reports for
@@ -317,8 +327,9 @@ To replace the source stream, its durable consumer, or the state bucket:
    deliveries of the generation being replaced, and the dead-letter rows in
    PostgreSQL name those deliveries. Keep both until dead-letter reconciliation
    for that generation has finished. Retaining the bucket is safe: the old records
-   are inert once the source is replaced. Reclaiming them is a bucket-lifecycle
-   decision, never a per-record deletion.
+   are inert once the source is replaced, and the worker's retention expiry
+   removes settled records after the configured window. Retiring the bucket
+   remains a separate operator action.
 4. Use distinct namespaces when the old and new resources must coexist. A
    resource generation is fixed when Relay binds, so an operator who needs two
    live sources at once must use different stream, consumer, and bucket names.
@@ -334,11 +345,12 @@ reconciled as unknown, so it is preserved rather than settled. A bucket restored
 from a snapshot can prove only the deliveries of the generation it names; records
 that predate a source replacement stay inert.
 
-Settlement receipts are retained deliberately. A receipt preserves settlement
-authorization and confirmed evidence, so a stale handle for an already settled
-delivery cannot claim a new attempt or resurrect settled work. Deleting a receipt
-would silently reset that delivery even though its dead-letter rows describe it as
-settled. Reclaiming receipt keys therefore belongs to the bucket lifecycle
+Terminal state is retained for the configured invocation retention window after
+confirmed settlement and then removed by cleanup, mirroring Redis terminal TTL.
+After removal a same-generation stale handle observes an absent record like an
+untouched delivery, and dead-letter rows whose delivery has no retained evidence
+remain unknown and are preserved, exactly as with an expired Redis receipt.
+Reclaiming pending or unsettled records still belongs to the bucket lifecycle
 (step 3 above), not to cleanup.
 
 JetStream stream limits own retention, so Relay's ACK-aware trimming is a

@@ -96,8 +96,8 @@ type Config struct {
 	// stream: it is the TTL the Redis stream layer applies to a message's
 	// invocation-state hash ONLY after the message has left the PEL (a
 	// successful XACK on the success/obsolete/DLQ path, or a cleared
-	// missing-payload PEL reference), and the NATS cleanup window for settled
-	// records. While the message is recoverable its state stays PERSISTENT
+	// missing-payload PEL reference), and the NATS cleanup window for removing
+	// settled records. While the message is recoverable its state stays durable
 	// regardless of this value. When disabled (0) the terminal marker is still
 	// written atomically, so the state stays persistent and terminal/stale-
 	// transition guards are unchanged — only the expiry is omitted.

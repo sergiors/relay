@@ -24,7 +24,7 @@ import (
 // generation-scoped identity and record, a recreated stream or consumer is
 // detected at every lifecycle boundary Relay can observe, a reused sequence
 // addresses a new record, and neither durable state, acknowledgment evidence,
-// dead-letter provenance, nor terminal compaction crosses that boundary.
+// dead-letter provenance, nor terminal expiry crosses that boundary.
 
 // acquireFrom pulls exactly one delivery from a fresh consumer over the backend.
 func acquireFrom(
@@ -156,8 +156,8 @@ func (s *settleScope) scopePublish(
 // through settlement in one generation, replaces the stream (and with it the
 // consumer) under the same names, and pins that the bound backend refuses to
 // continue, a restarted backend binds the new generation, the reused sequence
-// starts a fresh record, the old record and evidence stay intact and inspectable,
-// and terminal compaction stays per generation.
+// starts a fresh record, the old record and evidence stay intact and inspectable
+// until expiry, and terminal expiry stays per generation.
 func TestRecreatedStreamIsRefusedAndKeepsGenerationIsolated(t *testing.T) {
 	retention := time.Millisecond
 	scope := newConsumeScope(t, func(cfg *brokernats.Config) {
@@ -253,36 +253,30 @@ func TestRecreatedStreamIsRefusedAndKeepsGenerationIsolated(t *testing.T) {
 	}
 	newBefore := append([]byte(nil), records[newKey]...)
 
-	// Compaction stays per generation: only the old settled record becomes a
-	// receipt, the in-flight record and the previous key grammar are untouched.
+	// Expiry stays per generation: only the old settled record is removed, the
+	// in-flight record and the previous key grammar are untouched.
 	time.Sleep(50 * time.Millisecond)
 	result, err := restarted.CleanupInvocationState(ctx)
 	if err != nil {
 		t.Fatalf("CleanupInvocationState: %v", err)
 	}
 	want := brokernats.StateCleanup{
-		Scanned: 2, Compacted: 1, Retained: 0, Preserved: 1,
+		Scanned: 2, Deleted: 1, Retained: 0, Preserved: 1,
 	}
 	if result != want {
 		t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 	}
 	after := scope.records(t)
+	if _, exists := after[oldKey]; exists {
+		t.Fatalf("expired previous-generation record %q was not deleted", oldKey)
+	}
 	if !bytes.Equal(after[newKey], newBefore) {
-		t.Fatal("compaction rewrote the new generation's in-flight record")
+		t.Fatal("expiry rewrote the new generation's in-flight record")
 	}
 	if !bytes.Equal(after[legacyKey], legacyValue) {
-		t.Fatal("compaction rewrote the previous key grammar")
+		t.Fatal("expiry rewrote the previous key grammar")
 	}
-	var receipt observedStateRecord
-	if err := json.Unmarshal(after[oldKey], &receipt); err != nil {
-		t.Fatalf("decode previous-generation receipt: %v", err)
-	}
-	if !receipt.SettledReceipt || !receipt.SettlementAuthorized ||
-		receipt.AckEvidence == nil {
-		t.Fatalf("previous-generation record = %+v, want a settlement receipt",
-			receipt)
-	}
-	scope.requireDisposition(t, identity, delivery.Settled)
+	scope.requireDisposition(t, identity, delivery.Unknown)
 }
 
 // soleRecordKey returns the single delivery record key the bucket holds.

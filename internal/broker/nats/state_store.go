@@ -77,6 +77,26 @@ func (s jetStreamStateStore) update(
 	return next, nil
 }
 
+// delete removes a record only when its latest revision is still revision. The
+// server's expected-last-subject-sequence check makes the delete conditional,
+// so a concurrent write or another cleanup pass is reported as a conflict and
+// re-evaluated rather than deleting state that changed since it was read.
+func (s jetStreamStateStore) delete(
+	ctx context.Context, key string, revision uint64,
+) error {
+	if revision == 0 {
+		return errStateConflict
+	}
+	if err := s.kv.Delete(ctx, key, jetstream.LastRevision(revision)); err != nil {
+		if errors.Is(err, jetstream.ErrKeyRevisionMismatch) ||
+			errors.Is(err, jetstream.ErrKeyNotFound) {
+			return errStateConflict
+		}
+		return fmt.Errorf("nats: invocation state delete %q: %w", key, redactedError(err))
+	}
+	return nil
+}
+
 // list opens a bounded key iterator over only Relay-owned records. The filter
 // is evaluated by the server, so a bucket with many operator keys never streams
 // them here and cannot consume the pass budget. Keys are streamed instead of

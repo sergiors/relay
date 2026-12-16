@@ -24,7 +24,7 @@
 // second node keep one identity and one record, a recreated stream or consumer
 // under the same names is detected and refused by the bound process, a reused
 // sequence addresses a fresh record with fresh evidence, the acknowledgment floor
-// of a replacement cannot prove an older intent, and terminal compaction stays
+// of a replacement cannot prove an older intent, and terminal expiry stays
 // per generation while records from the previous key grammar are preserved.
 // The suite controls no server, so it proves client-observed metadata and client
 // restarts, never a controlled server restart; that coverage is deferred.

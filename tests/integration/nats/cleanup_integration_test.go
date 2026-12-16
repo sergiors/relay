@@ -13,18 +13,19 @@ import (
 	"relay/internal/delivery"
 )
 
-// This file pins terminal invocation-state compaction against the REAL
-// JetStream key-value bucket: an expired, settled, evidenced record is reduced
-// to a durable settlement receipt, every record that is not provably eligible
-// is preserved byte-for-byte, no key is ever deleted, and the receipt keeps
-// settlement authorization, the inspector, and stale handles failing closed.
+// This file pins terminal invocation-state expiry against the REAL JetStream
+// key-value bucket: an expired, settled, evidenced record is removed with a
+// conditional delete, every record that is not provably eligible is preserved
+// byte-for-byte, pending state stays durable indefinitely, and the post-expiry
+// behavior matches Redis: stale handles observe an absent record and dead-letter
+// reconciliation reports Unknown rather than a stronger post-expiry guarantee.
 
 const traceLineage = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
 // settleOneDelivery drives one delivery through the production settlement path
 // the Consume coordinator uses — acquire, claim, complete, durably authorize,
 // confirmed acknowledgment — leaving a settled record with durable evidence and
-// one trace lineage for compaction to evaluate.
+// one trace lineage for expiry to evaluate.
 func (s *consumeScope) settleOneDelivery(
 	t *testing.T, ctx context.Context, invocationID string,
 ) (brokernats.MessageIdentity, brokernats.TransportMessage) {
@@ -82,15 +83,13 @@ func locateSettledKey(t *testing.T, records map[string][]byte) (string, observed
 	return "", observedStateRecord{}
 }
 
-// TestCleanupInvocationStateTerminalCompactionOverRealKV drives real
-// settlement, then one explicit compaction pass over the actual key-value
-// bucket. The expired settled record must become a receipt that preserves
-// authorization and evidence while dropping retry-only detail; a claim-protected
-// record must stay byte-identical; and after compaction every stale transition
-// fails closed while the inspector keeps answering Settled from the evidence
-// the receipt retained.
-func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
-	t.Run("expired settled record compacts while a running record is preserved",
+// TestCleanupInvocationStateTerminalExpiryOverRealKV drives real settlement,
+// then one explicit expiry pass over the actual key-value bucket. The expired
+// settled record must be removed while claim-protected state stays byte-identical;
+// inside the retention window stale transitions fail closed, and after deletion
+// the absent record behaves like Redis after terminal TTL expiry.
+func TestCleanupInvocationStateTerminalExpiryOverRealKV(t *testing.T) {
+	t.Run("expired settled record is deleted while a running record is preserved",
 		func(t *testing.T) {
 			retention := time.Millisecond
 			scope := newConsumeScope(t, func(cfg *brokernats.Config) {
@@ -126,15 +125,19 @@ func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
 					"deliveries", recordKeysOf(before))
 			}
 			settledKey, settledBefore := locateSettledKey(t, before)
-			if settledBefore.SettledReceipt {
-				t.Fatal("the settled record is a receipt before compaction")
-			}
 			if len(settledBefore.Traces) != 1 {
-				t.Fatalf("traces = %v, want the recorded lineage compaction "+
-					"must drop", settledBefore.Traces)
+				t.Fatalf("traces = %v, want the recorded lineage", settledBefore.Traces)
 			}
+			runningKey := ""
+			for key := range before {
+				if key != settledKey {
+					runningKey = key
+				}
+			}
+			runningBefore := before[runningKey]
+			scope.requireDisposition(t, identity, delivery.Settled)
 
-			// Let the millisecond retention window pass; compaction compares the
+			// Let the millisecond retention window pass; expiry compares the
 			// durable evidence time against the real clock.
 			time.Sleep(50 * time.Millisecond)
 
@@ -143,54 +146,31 @@ func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
 				t.Fatalf("CleanupInvocationState: %v", err)
 			}
 			want := brokernats.StateCleanup{
-				Scanned: 2, Compacted: 1, Retained: 0, Preserved: 1,
+				Scanned: 2, Deleted: 1, Retained: 0, Preserved: 1,
 			}
 			if result != want {
 				t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 			}
 
 			after := scope.records(t)
-			if len(after) != len(before) {
-				t.Fatalf("compaction changed the key set: %v -> %v — Relay "+
-					"never deletes these keys", recordKeysOf(before),
-					recordKeysOf(after))
+			if len(after) != 1 {
+				t.Fatalf("record keys = %v, want only the preserved running "+
+					"delivery", recordKeysOf(after))
 			}
-			var rewritten []string
-			for key, raw := range before {
-				if !bytes.Equal(after[key], raw) {
-					rewritten = append(rewritten, key)
-				}
+			if _, exists := after[settledKey]; exists {
+				t.Fatalf("expired settled record %q was not deleted", settledKey)
 			}
-			if len(rewritten) != 1 || rewritten[0] != settledKey {
-				t.Fatalf("compacted records = %v, want exactly the settled "+
-					"delivery %q; every other record stays byte-identical",
-					rewritten, settledKey)
+			if !bytes.Equal(after[runningKey], runningBefore) {
+				t.Fatal("the running record was rewritten by cleanup")
 			}
 
-			receipt, ok := func() (observedStateRecord, bool) {
-				var record observedStateRecord
-				err := json.Unmarshal(after[settledKey], &record)
-				return record, err == nil
-			}()
-			if !ok {
-				t.Fatalf("decode receipt: %s", after[settledKey])
-			}
-			if !receipt.SettledReceipt || !receipt.SettlementAuthorized ||
-				receipt.AckEvidence == nil || receipt.AckIntent == nil {
-				t.Fatalf("receipt = %+v, want a settlement-authorized receipt "+
-					"that keeps its acknowledgment intent and evidence", receipt)
-			}
-			if len(receipt.Traces) != 0 {
-				t.Fatalf("receipt kept trace lineages: %v", receipt.Traces)
-			}
-			entry, ok := receipt.Invocations[settledInvocation]
-			if !ok || entry.Phase != "complete" || entry.Token != "" ||
-				entry.DeadlineMillis != 0 {
-				t.Fatalf("terminal marker = %+v (%v), want a compact complete "+
-					"marker without claim token or deadline", entry, ok)
-			}
+			// Once terminal state is gone, inspection is Unknown and preserves
+			// dead-letter rows, matching an expired bodyless Redis receipt.
+			scope.requireDisposition(t, identity, delivery.Unknown)
 
-			// Stale transitions against the receipt must fail closed.
+			// The absent record is the at-least-once boundary shared with Redis
+			// post-expiry: a same-generation stale handle can create fresh state
+			// at attempt one, overwriting the JetStream deletion tombstone.
 			staleState, err := scope.harness.backend.InvocationState(
 				ctx, message, scope.harness.log)
 			if err != nil {
@@ -198,31 +178,15 @@ func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
 			}
 			started, staleClaim, wait, err := staleState.TryStart(
 				settledInvocation, resilienceHorizon)
-			if err != nil || started || wait != 0 {
-				t.Fatalf("TryStart after compaction = (started %v, claim %+v, "+
-					"wait %s, err %v), want no claim", started, staleClaim, wait,
-					err)
+			if err != nil || !started || staleClaim.Attempt != 1 ||
+				staleClaim.Token == "" || wait != 0 {
+				t.Fatalf("TryStart after expiry = (started %v, claim %+v, "+
+					"wait %s, err %v), want a fresh attempt-1 claim",
+					started, staleClaim, wait, err)
 			}
-			if classified, err := staleState.ClaimClassification(); err != nil ||
-				classified {
-				t.Fatalf("ClaimClassification after compaction = (%v, %v), want "+
-					"a spent claim", classified, err)
-			}
-			repeat, err := scope.harness.backend.SettleDelivery(
-				ctx, message, scope.store)
-			if err != nil || !repeat.Acknowledged ||
-				repeat.Evidence != brokernats.SettlementEvidenceRecord {
-				t.Fatalf("stale SettleDelivery = (%+v, %v), want resolution from "+
-					"the receipt's recorded evidence", repeat, err)
-			}
-			if !bytes.Equal(scope.records(t)[settledKey], after[settledKey]) {
-				t.Fatal("the stale handle rewrote the settlement receipt")
-			}
-
-			scope.requireDisposition(t, identity, delivery.Settled)
 		})
 
-	t.Run("settled record inside the retention window is retained",
+	t.Run("stale handle fails closed while the record is retained",
 		func(t *testing.T) {
 			retention := time.Hour
 			scope := newConsumeScope(t, func(cfg *brokernats.Config) {
@@ -231,30 +195,100 @@ func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 			defer cancel()
 
-			identity, _ := scope.settleOneDelivery(t, ctx, "billing/retain.run")
+			const settledInvocation = "billing/retain.run"
+			identity, message := scope.settleOneDelivery(
+				t, ctx, settledInvocation)
 			before := scope.records(t)
+			if len(before) != 1 {
+				t.Fatalf("record keys = %v, want one settled record",
+					recordKeysOf(before))
+			}
+			settledKey, _ := locateSettledKey(t, before)
 
 			result, err := scope.harness.backend.CleanupInvocationState(ctx)
 			if err != nil {
 				t.Fatalf("CleanupInvocationState: %v", err)
 			}
 			want := brokernats.StateCleanup{
-				Scanned: 1, Compacted: 0, Retained: 1, Preserved: 0,
+				Scanned: 1, Deleted: 0, Retained: 1, Preserved: 0,
 			}
 			if result != want {
 				t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 			}
 			after := scope.records(t)
-			if len(after) != len(before) {
-				t.Fatal("retention changed the key set")
+			if !bytes.Equal(after[settledKey], before[settledKey]) {
+				t.Fatal("record inside the retention window was rewritten")
 			}
-			for key, raw := range before {
-				if !bytes.Equal(after[key], raw) {
-					t.Fatalf("record %q was rewritten inside the retention "+
-						"window", key)
-				}
+
+			staleState, err := scope.harness.backend.InvocationState(
+				ctx, message, scope.harness.log)
+			if err != nil {
+				t.Fatalf("InvocationState (stale): %v", err)
+			}
+			started, staleClaim, wait, err := staleState.TryStart(
+				settledInvocation, resilienceHorizon)
+			if err != nil || started || wait != 0 {
+				t.Fatalf("TryStart inside retention = (started %v, claim %+v, "+
+					"wait %s, err %v), want no claim", started, staleClaim,
+					wait, err)
+			}
+			if classified, err := staleState.ClaimClassification(); err != nil ||
+				classified {
+				t.Fatalf("ClaimClassification inside retention = (%v, %v), want "+
+					"a spent claim", classified, err)
+			}
+			repeat, err := scope.harness.backend.SettleDelivery(
+				ctx, message, scope.store)
+			if err != nil || !repeat.Acknowledged ||
+				repeat.Evidence != brokernats.SettlementEvidenceRecord {
+				t.Fatalf("stale SettleDelivery = (%+v, %v), want resolution from "+
+					"durable evidence", repeat, err)
+			}
+			if !bytes.Equal(scope.records(t)[settledKey], before[settledKey]) {
+				t.Fatal("the stale handle rewrote the retained record")
 			}
 			scope.requireDisposition(t, identity, delivery.Settled)
+		})
+
+	t.Run("dead-letter reconciliation settles while retained and preserves rows after expiry",
+		func(t *testing.T) {
+			retention := time.Millisecond
+			scope := newConsumeScope(t, func(cfg *brokernats.Config) {
+				cfg.InvocationRetention = &retention
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+			defer cancel()
+
+			const settledInvocation = "billing/dlq.run"
+			identity, _ := scope.settleOneDelivery(t, ctx, settledInvocation)
+			row := deliveryRow(t, identity, settledInvocation, 1)
+			if _, err := scope.store.SaveDLQEntry(ctx, row); err != nil {
+				t.Fatalf("SaveDLQEntry: %v", err)
+			}
+			// Before expiry the inspector proves settlement, so the worker's
+			// reconciliation can mark the row.
+			scope.requireDisposition(t, identity, delivery.Settled)
+
+			time.Sleep(50 * time.Millisecond)
+			result, err := scope.harness.backend.CleanupInvocationState(ctx)
+			if err != nil {
+				t.Fatalf("CleanupInvocationState: %v", err)
+			}
+			if result.Deleted != 1 {
+				t.Fatalf("CleanupInvocationState = %+v, want the settled record deleted",
+					result)
+			}
+			scope.requireDisposition(t, identity, delivery.Unknown)
+
+			rows := scope.rows(t)
+			if len(rows) != 1 || rows[0].ID != row.ID {
+				t.Fatalf("dead-letter rows = %+v, want the single persisted row",
+					rows)
+			}
+			if rows[0].SettledAt != "" {
+				t.Fatalf("row %s settled at %q without a retained settlement record",
+					row.ID, rows[0].SettledAt)
+			}
 		})
 
 	t.Run("explicit disable scans nothing", func(t *testing.T) {
@@ -269,7 +303,7 @@ func TestCleanupInvocationStateTerminalCompactionOverRealKV(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CleanupInvocationState: %v", err)
 		}
-		if !result.Disabled || result.Scanned != 0 || result.Compacted != 0 {
+		if !result.Disabled || result.Scanned != 0 || result.Deleted != 0 {
 			t.Fatalf("disabled cleanup = %+v, want an explicit no-scan result",
 				result)
 		}

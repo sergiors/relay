@@ -149,7 +149,6 @@ type observedInvocationRecord struct {
 type observedStateRecord struct {
 	Schema               int                                 `json:"schema"`
 	SettlementAuthorized bool                                `json:"settlement_authorized"`
-	SettledReceipt       bool                                `json:"settled_receipt"`
 	Traces               map[string]string                   `json:"traces"`
 	AckIntent            *json.RawMessage                    `json:"ack_intent"`
 	AckEvidence          *json.RawMessage                    `json:"ack_evidence"`
@@ -455,7 +454,7 @@ func TestConsumeProtectedClaimRedeliverySpendsNoNewAttempt(t *testing.T) {
 		t.Fatalf("invocation record = %+v, want attempt 1 parked in the retry backoff",
 			entry)
 	}
-	if record.SettlementAuthorized || record.SettledReceipt ||
+	if record.SettlementAuthorized ||
 		record.AckIntent != nil || record.AckEvidence != nil {
 		t.Fatalf("record = %+v, want no settlement authorization or evidence",
 			record)

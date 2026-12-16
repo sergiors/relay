@@ -81,8 +81,9 @@ read persistent state.
   NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
   `NATS_CONSUMER=relay`, `NATS_KV_BUCKET=relay_state`; only
   `NATS_URI` is required. Invocation-state cleanup uses the shared 48h default
-  without reading Redis retention settings. There is no fake backend, fallback backend, or URI
-  alias. Delivery identity is scoped by the stream and durable-consumer creation
+  without reading Redis retention settings: pending state stays durable
+  indefinitely and only confirmed settled records expire. There is no fake
+  backend, fallback backend, or URI alias. Delivery identity is scoped by the stream and durable-consumer creation
   generation: a reused sequence after a replacement is a new delivery, a bound
   process fails closed when it observes the replacement, and durable state is
   never migrated across generations.

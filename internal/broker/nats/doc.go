@@ -107,9 +107,9 @@
 // requires file-backed storage, a zero TTL, and unlimited bucket and
 // backing-stream message and byte limits, because state must survive restarts
 // and must not expire or be evicted while a delivery is recoverable. The worker
-// periodically compacts eligible terminal records to durable settlement receipts
-// in bounded passes; Relay never expires or physically deletes invocation-state
-// keys.
+// runs terminal-state expiry periodically: settled records with confirmed
+// settlement evidence older than the configured retention window are deleted in
+// bounded passes, while pending state stays durable indefinitely.
 //
 // One JSON record per delivery holds every invocation marker, the one-time
 // classification claim, the pinned schedule descriptor, any reserved schedule
@@ -128,7 +128,7 @@
 // sequences, so a reused (stream, consumer, sequence) is a different delivery,
 // with a different key, acknowledgment intent, evidence, dead-letter delivery ID,
 // and inspection answer. The previous generation's records stay authoritative for
-// the deliveries they describe, and no record is deleted or read as another
+// the deliveries they describe until expiry, and no record is read as another
 // generation: no evidence for one generation can ever be produced from another.
 // A stale handle held across the boundary can still write an inert acknowledgment
 // intent on its own generation's record before the generation check refuses its
@@ -138,8 +138,8 @@
 // The generation is client-visible resource metadata, not a fencing token. Relay
 // compares it at lifecycle boundaries it can observe — resource binding,
 // acquisition, state binding once resources are bound, settlement authorization,
-// acknowledgment-floor proof, inspection, and compaction — and fails closed when
-// the observed generation no longer matches. It cannot make an acknowledgment
+// acknowledgment-floor proof, inspection, and terminal expiry — and fails closed
+// when the observed generation no longer matches. It cannot make an acknowledgment
 // atomic with the resource's lifetime, cannot detect a replacement committed
 // between two observations, and cannot distinguish two resources created in the
 // same nanosecond. A replacement is therefore a destructive administrative event:
@@ -147,30 +147,40 @@
 // retire the durable state, and bind the replacement generation before restarting.
 // A bound process refuses to continue and must be restarted.
 //
-// The bucket has no cross-generation cleanup. Because Relay never removes a key,
-// recreating the source without recreating the bucket leaves the previous
-// generation's records and receipts behind; they are inert, and reclaiming them is
-// an operator bucket-lifecycle decision, not a per-record deletion. A bucket
-// recreated without its source is treated as lost state: a missing record cannot
-// be distinguished from an untouched delivery, so the next claim starts at
-// attempt one. Relay has no automatic expiry or garbage collection for these keys:
-// a terminal record is compacted to a durable settlement receipt only by an
-// explicit cleanup pass, and only once confirmed settlement evidence is older than
-// the configured retention window. Records written under the previous key grammar
-// are preserved untouched because they cannot be bound to a resource generation.
-// Cleanup never removes a record and never rewrites an unresolved, unsettled,
-// unauthorized, intent-only, malformed, or foreign one, so native JetStream
-// redelivery and dead-letter reconciliation keep their authoritative state. A
-// receipt preserves authorization and evidence, so a stale handle for an already
-// settled delivery cannot claim a new attempt. The bucket therefore needs
-// capacity for terminal records until compaction runs, and running it is an
-// operational responsibility; a compacted receipt stays until the bucket is
-// recreated with its source.
-// Each pass examines at most 1000 KV keys and stores no cursor; a later pass can
-// revisit the same prefix, so compaction does not guarantee progress through a
-// bucket larger than one pass.
-// If an individual record is missing, it cannot be distinguished from an
-// untouched delivery: the next claim starts at attempt one. This is the
+// The bucket has no cross-generation cleanup. Terminal records from a retired
+// generation are removed by the same retention-based expiry as current records,
+// but never under another generation's key. A bucket recreated without its
+// source is treated as lost state: a missing record cannot be distinguished from
+// an untouched delivery, so the next claim starts at attempt one.
+//
+// Cleanup removes only settled records whose confirmed settlement evidence is at
+// least Config.InvocationRetention old (DefaultInvocationRetention, 48h). Zero or
+// negative disables expiry and leaves terminal state persistent, matching Redis
+// with terminal retention disabled. Pending state never expires. Each pass
+// examines at most 1000 KV keys and stores no cursor; a later pass can revisit
+// the same prefix, so expiry does not guarantee progress through a bucket larger
+// than one pass. A record is eligible only when its key round-trips to the
+// identity carried by its evidence and both name the same resource generation.
+// Records written under the previous key grammar are preserved untouched because
+// they cannot be bound to a resource generation; unresolved, unsettled,
+// unauthorized, intent-only, malformed, foreign, or unreadable records are also
+// preserved, so native JetStream redelivery and dead-letter reconciliation keep
+// their authoritative state.
+//
+// Expiry is a conditional delete on the exact revision read: a record changed by
+// another writer conflicts and is re-evaluated. Within the retention window
+// terminal markers and settlement authorization make stale same-generation
+// transitions fail closed. Once the key is deleted, its deletion tombstone is
+// indistinguishable from an untouched delivery: JetStream Create can write a
+// fresh record over it, so a same-generation stale handle can claim attempt one.
+// This matches the Redis backend's terminal TTL expiry, where an expired hash
+// likewise forgets every marker and receipt; it is not a stronger post-expiry
+// guarantee. Inspection also reports Unknown once the record is gone, preserving
+// dead-letter rows, matching an expired Redis ACK receipt for a bodyless
+// delivery. With per-key history above one, JetStream retains prior revisions
+// until its per-subject limit evicts them; a history of one retains only the
+// delete marker. If an individual record is missing, it cannot be distinguished
+// from an untouched delivery: the next claim starts at attempt one. This is the
 // at-least-once recovery boundary, so handler side effects must remain
 // idempotent.
 //
@@ -258,7 +268,7 @@
 // the connection, creates missing source resources and conditionally creates
 // the invocation-state bucket, then binds the resources during preflight,
 // supplies the shared broker-neutral consumer settings, runs the shared
-// processing path, and schedules terminal compaction on the configured
+// processing path, and schedules terminal-state expiry on the configured
 // invocation retention. Existing resources must have the
 // compatible settings described above; incompatible resources fail startup.
 //

@@ -252,53 +252,64 @@ func TestBackendEnsureGroupRejectsIncompatibleStream(t *testing.T) {
 }
 
 // TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits proves an
-// operator-provisioned WorkQueue/File stream with finite message, byte, and
-// per-subject limits is accepted untouched when both discard modes reject new
-// publications instead of evicting unresolved work.
+// operator-provisioned WorkQueue or Limits/File stream with finite message,
+// byte, and per-subject limits is accepted untouched when both discard modes
+// reject new publications instead of evicting unresolved work.
 func TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits(t *testing.T) {
-	h := newHarness(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
-	defer cancel()
-	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
-		t.Fatalf("delete provisioned stream: %v", err)
-	}
-	const (
-		maxMsgs           = 1000
-		maxBytes          = 8 << 20
-		maxMsgsPerSubject = 100
-	)
-	if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: h.stream, Subjects: []string{h.subject},
-		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
-		MaxMsgs: maxMsgs, MaxBytes: maxBytes, MaxAge: 0,
-		MaxMsgsPerSubject:    maxMsgsPerSubject,
-		Discard:              jetstream.DiscardNew,
-		DiscardNewPerSubject: true,
-		Duplicates:           h.config.DuplicateWindow,
-	}); err != nil {
-		t.Fatalf("create stream with finite limits: %v", err)
-	}
-	created := h.streamInfo().Created
-	if err := h.backend.EnsureGroup(ctx); err != nil {
-		t.Fatalf(
-			"EnsureGroup rejected existing stream with finite "+
-				"DiscardNew limits: %v", err)
-	}
-	info := h.streamInfo()
-	cfg := info.Config
-	if cfg.Retention != jetstream.WorkQueuePolicy ||
-		cfg.Storage != jetstream.FileStorage ||
-		cfg.MaxMsgs != maxMsgs ||
-		cfg.MaxBytes != maxBytes ||
-		cfg.MaxAge != 0 ||
-		cfg.MaxMsgsPerSubject != maxMsgsPerSubject ||
-		cfg.Discard != jetstream.DiscardNew ||
-		!cfg.DiscardNewPerSubject {
-		t.Fatalf("EnsureGroup modified the existing stream: %+v", cfg)
-	}
-	if !info.Created.Equal(created) {
-		t.Fatalf("EnsureGroup recreated the existing stream: created %v, want %v",
-			info.Created, created)
+	for _, tc := range []struct {
+		name      string
+		retention jetstream.RetentionPolicy
+	}{
+		{"work_queue", jetstream.WorkQueuePolicy},
+		{"limits", jetstream.LimitsPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			ctx, cancel := context.WithTimeout(
+				t.Context(), operationTimeout)
+			defer cancel()
+			if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+				t.Fatalf("delete provisioned stream: %v", err)
+			}
+			const (
+				maxMsgs           = 1000
+				maxBytes          = 8 << 20
+				maxMsgsPerSubject = 100
+			)
+			if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
+				Name: h.stream, Subjects: []string{h.subject},
+				Retention: tc.retention, Storage: jetstream.FileStorage,
+				MaxMsgs: maxMsgs, MaxBytes: maxBytes, MaxAge: 0,
+				MaxMsgsPerSubject:    maxMsgsPerSubject,
+				Discard:              jetstream.DiscardNew,
+				DiscardNewPerSubject: true,
+				Duplicates:           h.config.DuplicateWindow,
+			}); err != nil {
+				t.Fatalf("create stream with finite limits: %v", err)
+			}
+			created := h.streamInfo().Created
+			if err := h.backend.EnsureGroup(ctx); err != nil {
+				t.Fatalf(
+					"EnsureGroup rejected existing stream with finite "+
+						"DiscardNew limits: %v", err)
+			}
+			info := h.streamInfo()
+			cfg := info.Config
+			if cfg.Retention != tc.retention ||
+				cfg.Storage != jetstream.FileStorage ||
+				cfg.MaxMsgs != maxMsgs ||
+				cfg.MaxBytes != maxBytes ||
+				cfg.MaxAge != 0 ||
+				cfg.MaxMsgsPerSubject != maxMsgsPerSubject ||
+				cfg.Discard != jetstream.DiscardNew ||
+				!cfg.DiscardNewPerSubject {
+				t.Fatalf("EnsureGroup modified the existing stream: %+v", cfg)
+			}
+			if !info.Created.Equal(created) {
+				t.Fatalf("EnsureGroup recreated the existing stream: created %v, want %v",
+					info.Created, created)
+			}
+		})
 	}
 }
 

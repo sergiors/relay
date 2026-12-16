@@ -41,9 +41,9 @@ const (
 	// concurrently provisioned bucket.
 	kvProvisioningPollInterval = 50 * time.Millisecond
 	// DefaultInvocationRetention is the terminal invocation-state window used
-	// when Config.InvocationRetention is nil. It mirrors the shared
-	// default, so both brokers keep settled records long enough to be inspected
-	// after their source delivery is gone.
+	// when Config.InvocationRetention is nil. It mirrors the shared default, so
+	// both brokers keep settled state long enough to be inspected after their
+	// source delivery is gone and then expire it.
 	DefaultInvocationRetention = 48 * time.Hour
 	// DefaultDispatchTimeout is the component-level upper bound on how long one
 	// dispatch may keep extending the server ack window with InProgress. It is the
@@ -94,14 +94,14 @@ type Config struct {
 	// selects DefaultDuplicateWindow.
 	DuplicateWindow time.Duration
 	// InvocationRetention is how long a settled delivery's durable record is
-	// retained before explicit cleanup may compact it. It is a pointer so an
+	// retained before explicit cleanup may remove it. It is a pointer so an
 	// explicit disable (0) is distinguishable from unconfigured. A nil value
-	// selects DefaultInvocationRetention; zero or negative disables compaction.
+	// selects DefaultInvocationRetention; zero or negative disables expiry.
 	InvocationRetention *time.Duration
 }
 
 // invocationRetention resolves the terminal invocation-state window. Zero or
-// negative disables cleanup; nil falls back to the default.
+// negative disables expiry; nil falls back to the default.
 func (c Config) invocationRetention() time.Duration {
 	if c.InvocationRetention == nil {
 		return DefaultInvocationRetention

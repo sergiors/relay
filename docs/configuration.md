@@ -87,7 +87,10 @@ An existing key-value bucket must use file storage, have no TTL, and have
 unlimited bucket/backing-stream message and byte limits. Its configured name
 must match, and per-key history must be positive and match the backing stream's
 per-subject message limit. A bucket Relay creates inherits the source stream's
-replica count. Relay does not modify existing buckets.
+replica count. Relay does not modify existing buckets. Settled invocation
+records whose confirmed settlement is older than 48 hours are deleted;
+pending invocation state never expires. See
+[development](development.md#nats-service) for cleanup and bucket lifecycle.
 
 If the stream exists but the state bucket is missing, Relay cannot determine
 whether durable invocation state was lost, so it fails closed rather than

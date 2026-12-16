@@ -80,6 +80,25 @@ func (f *fakeStateStore) update(
 	return next, nil
 }
 
+func (f *fakeStateStore) delete(
+	ctx context.Context, key string, revision uint64,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	record, ok := f.records[key]
+	if !ok {
+		return errStateKeyNotFound
+	}
+	if record.revision != revision {
+		return errStateConflict
+	}
+	delete(f.records, key)
+	return nil
+}
+
 func TestInvocationStateConformance(t *testing.T) {
 	store := newFakeStateStore()
 	log := testutil.DiscardLogger()

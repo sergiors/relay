@@ -1,6 +1,7 @@
 package nats
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strconv"
@@ -12,16 +13,18 @@ import (
 	"relay/internal/testutil"
 )
 
-// fakeCleanupStore is the state surface plus a streamed key lister for terminal
-// compaction. It injects one-shot revision conflicts and list failures without a
-// NATS client, and records whether the lister was stopped at the pass budget.
+// fakeCleanupStore is the state surface plus a streamed key lister and
+// conditional delete for terminal expiry. It injects one-shot revision conflicts
+// and list failures without a NATS client, and records whether the lister was
+// stopped at the pass budget.
 type fakeCleanupStore struct {
 	*fakeStateStore
-	listErr    error
-	listOrder  []string
-	conflicts  map[string]int
-	lastLister *fakeKeyLister
-	lastFilter string
+	listErr      error
+	listOrder    []string
+	conflicts    map[string]int
+	beforeDelete func(key string)
+	lastLister   *fakeKeyLister
+	lastFilter   string
 }
 
 func newFakeCleanupStore() *fakeCleanupStore {
@@ -72,14 +75,18 @@ func keyMatchesFilter(filter, key string) bool {
 	return strings.HasPrefix(key, prefix+".")
 }
 
-func (f *fakeCleanupStore) update(
-	ctx context.Context, key string, value []byte, revision uint64,
-) (uint64, error) {
+func (f *fakeCleanupStore) delete(
+	ctx context.Context, key string, revision uint64,
+) error {
 	if f.conflicts[key] > 0 {
 		f.conflicts[key]--
-		return 0, errStateConflict
+		return errStateConflict
 	}
-	return f.fakeStateStore.update(ctx, key, value, revision)
+	if hook := f.beforeDelete; hook != nil {
+		f.beforeDelete = nil
+		hook(key)
+	}
+	return f.fakeStateStore.delete(ctx, key, revision)
 }
 
 func (f *fakeCleanupStore) put(t *testing.T, key string, data []byte) {
@@ -131,8 +138,7 @@ func cleanupIdentity(sequence uint64) MessageIdentity {
 }
 
 // settledRecord builds a valid, settlement-authorized record with confirmed
-// evidence ackedAgo before the cleanup clock plus retry-only detail that
-// compaction must drop.
+// evidence ackedAgo before the cleanup clock plus retry-only detail.
 func settledRecord(
 	t *testing.T, identity MessageIdentity, ackedAgo time.Duration,
 ) []byte {
@@ -197,6 +203,15 @@ func runningRecord(t *testing.T, identity MessageIdentity) []byte {
 	return encodeRecord(t, record)
 }
 
+func completeUnsettledRecord(t *testing.T, identity MessageIdentity) []byte {
+	t.Helper()
+	record := emptyStateRecord()
+	record.Invocations["payments/run"] = stateInvocation{
+		Attempt: 1, Phase: phaseComplete,
+	}
+	return encodeRecord(t, record)
+}
+
 func encodeRecord(t *testing.T, record stateRecord) []byte {
 	t.Helper()
 	data, err := encodeStateRecord(record)
@@ -249,13 +264,14 @@ func TestCleanupInvocationStateDisabledRetentionScansNothing(t *testing.T) {
 	}
 }
 
-func TestCleanupInvocationStateCompactsExpiredSettledRecords(t *testing.T) {
+func TestCleanupInvocationStateDeletesExpiredSettledRecords(t *testing.T) {
 	store := newFakeCleanupStore()
 	expired := cleanupIdentity(11)
 	young := cleanupIdentity(12)
 	intentOnly := cleanupIdentity(13)
 	running := cleanupIdentity(14)
-	corrupt := cleanupIdentity(15)
+	completeUnsettled := cleanupIdentity(15)
+	corrupt := cleanupIdentity(16)
 	expiredKey := invocationStateKey(expired)
 	youngKey := invocationStateKey(young)
 	store.put(t, expiredKey, settledRecord(t, expired, cleanupRetention+time.Hour))
@@ -263,61 +279,30 @@ func TestCleanupInvocationStateCompactsExpiredSettledRecords(t *testing.T) {
 	store.put(t, youngKey, youngBytes)
 	store.put(t, invocationStateKey(intentOnly), authorizedIntentRecord(t, intentOnly))
 	store.put(t, invocationStateKey(running), runningRecord(t, running))
+	store.put(t, invocationStateKey(completeUnsettled),
+		completeUnsettledRecord(t, completeUnsettled))
 	store.put(t, invocationStateKey(corrupt), []byte(`{"schema":2,"unexpected":true}`))
 	store.put(t, "operator.foreign", []byte("not relay state"))
-
-	// The representative one-invocation receipt must shrink: capture the exact
-	// encoded bytes compaction starts from.
-	compactedBefore := store.bytes(t, expiredKey)
 
 	result, err := runCleanup(store, cleanupRetention)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	want := StateCleanup{Scanned: 5, Compacted: 1, Retained: 1, Preserved: 3}
+	want := StateCleanup{Scanned: 6, Deleted: 1, Retained: 1, Preserved: 4}
 	if result != want {
 		t.Fatalf("cleanup = %+v, want %+v", result, want)
 	}
 
-	if !store.has(expiredKey) {
-		t.Fatal("settled record was deleted instead of compacted")
+	if store.has(expiredKey) {
+		t.Fatal("settled record older than the retention window was not deleted")
 	}
-	record, err := decodeStateRecord(store.bytes(t, expiredKey))
-	if err != nil {
-		t.Fatalf("decode receipt: %v", err)
-	}
-	if !record.SettledReceipt || !record.SettlementAuthorized {
-		t.Fatalf("receipt = %+v, want a settlement-authorized receipt", record)
-	}
-	if record.AckIntent == nil || record.AckEvidence == nil {
-		t.Fatal("receipt dropped settlement authorization or evidence")
-	}
-	if len(record.Traces) != 0 {
-		t.Fatalf("receipt kept trace lineages: %v", record.Traces)
-	}
-	entry := record.Invocations["payments/run"]
-	if entry.Phase != phaseComplete || entry.Attempt != 2 ||
-		entry.Token != "" || entry.DeadlineMillis != 0 {
-		t.Fatalf("terminal marker = %+v, want a compact complete marker", entry)
-	}
-	if record.Descriptor == nil || record.Descriptor.Schedule != "payments.settle" {
-		t.Fatal("receipt dropped the pinned schedule descriptor")
-	}
-	compactedAfter := store.bytes(t, expiredKey)
-	if len(compactedAfter) >= len(compactedBefore) {
-		t.Fatalf("compaction did not shrink the settled record: %d -> %d bytes",
-			len(compactedBefore), len(compactedAfter))
-	}
-	t.Logf("settled record receipt: %d -> %d bytes (-%d)",
-		len(compactedBefore), len(compactedAfter),
-		len(compactedBefore)-len(compactedAfter))
-
 	if got := store.bytes(t, youngKey); string(got) != string(youngBytes) {
 		t.Fatal("a settled record inside the retention window was rewritten")
 	}
 	for _, key := range []string{
 		invocationStateKey(intentOnly),
 		invocationStateKey(running),
+		invocationStateKey(completeUnsettled),
 		invocationStateKey(corrupt),
 		"operator.foreign",
 	} {
@@ -327,20 +312,24 @@ func TestCleanupInvocationStateCompactsExpiredSettledRecords(t *testing.T) {
 	}
 }
 
-// TestCleanupInvocationStateStaleHandleCannotResurrect proves the regression the
-// receipt exists for: after compaction a stale handle for the same settled
-// delivery cannot claim a new attempt, spend classification, link a trace,
-// re-admit a schedule, or rewrite the receipt.
-func TestCleanupInvocationStateStaleHandleCannotResurrect(t *testing.T) {
+// TestCleanupInvocationStateStaleHandleFailsClosedInsideRetention proves that
+// while terminal state is retained, a stale handle for the same delivery cannot
+// claim a new attempt, spend classification, link a trace, re-admit a schedule,
+// or rewrite the terminal record.
+func TestCleanupInvocationStateStaleHandleFailsClosedInsideRetention(t *testing.T) {
 	store := newFakeCleanupStore()
 	identity := cleanupIdentity(41)
 	key := invocationStateKey(identity)
-	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+	store.put(t, key, settledRecord(t, identity, cleanupRetention-time.Hour))
 
-	if _, err := runCleanup(store, cleanupRetention); err != nil {
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	receipt := store.bytes(t, key)
+	if result.Retained != 1 || result.Deleted != 0 {
+		t.Fatalf("cleanup = %+v, want the settled record retained", result)
+	}
+	kept := store.bytes(t, key)
 
 	ctx := context.Background()
 	state := newInvocationStateForIdentity(ctx, store, identity, testutil.DiscardLogger(),
@@ -350,18 +339,18 @@ func TestCleanupInvocationStateStaleHandleCannotResurrect(t *testing.T) {
 		started, claim, wait, err := state.TryStart(invocationID, time.Hour)
 		if err != nil || started || wait != 0 ||
 			claim != (invocation.Claim{}) {
-			t.Fatalf("TryStart(%q) after cleanup = (started %v, claim %+v, "+
+			t.Fatalf("TryStart(%q) inside retention = (started %v, claim %+v, "+
 				"wait %s, err %v), want no claim", invocationID, started,
 				claim, wait, err)
 		}
 	}
 	if claimed, err := state.ClaimClassification(); err != nil || claimed {
-		t.Fatalf("ClaimClassification after cleanup = (%v, %v), want a "+
+		t.Fatalf("ClaimClassification inside retention = (%v, %v), want a "+
 			"spent claim", claimed, err)
 	}
 	state.RecordTrace("payments/run", "00-stale")
-	if got := state.TraceReference("payments/run"); got != "" {
-		t.Fatalf("TraceReference after cleanup = %q, want none", got)
+	if got := state.TraceReference("payments/run"); got == "" {
+		t.Fatal("TraceReference inside retention lost the recorded lineage")
 	}
 	admission, err := state.TryStartScheduled(
 		invocation.ScheduleDescriptor{
@@ -374,25 +363,62 @@ func TestCleanupInvocationStateStaleHandleCannotResurrect(t *testing.T) {
 	)
 	if err != nil || admission.Started || admission.Claim.Valid() ||
 		admission.Descriptor.Schedule != "payments.settle" {
-		t.Fatalf("TryStartScheduled after cleanup = (%+v, %v), want the "+
+		t.Fatalf("TryStartScheduled inside retention = (%+v, %v), want the "+
 			"terminal admission without a claim", admission, err)
 	}
 	admission, err = state.ReserveScheduleRejection(
 		invocation.ScheduleRejectionInvalid)
 	if err != nil || admission.Rejected {
-		t.Fatalf("ReserveScheduleRejection after cleanup = (%+v, %v), want "+
+		t.Fatalf("ReserveScheduleRejection inside retention = (%+v, %v), want "+
 			"no reservation", admission, err)
 	}
 	if authorized, err := state.AuthorizeSettlement(nil, nil); err != nil ||
 		!authorized {
-		t.Fatalf("AuthorizeSettlement after cleanup = (%v, %v), want the "+
+		t.Fatalf("AuthorizeSettlement inside retention = (%v, %v), want the "+
 			"idempotent authorization", authorized, err)
 	}
 	if !state.IsComplete("payments/run") || !state.IsTerminal("payments/run") {
-		t.Fatal("the terminal marker did not survive compaction")
+		t.Fatal("the terminal marker was not visible inside retention")
 	}
-	if got := store.bytes(t, key); string(got) != string(receipt) {
-		t.Fatal("a stale handle rewrote the receipt")
+	if got := store.bytes(t, key); !bytes.Equal(got, kept) {
+		t.Fatal("a stale handle rewrote the retained terminal record")
+	}
+}
+
+// TestCleanupInvocationStateExpiredRecordStartsFreshLikeRedis pins the
+// post-expiry contract shared with Redis: once the terminal record is gone, a
+// same-generation stale handle observes an absent record and can claim a fresh
+// attempt one, because no terminal state remains.
+func TestCleanupInvocationStateExpiredRecordStartsFreshLikeRedis(t *testing.T) {
+	store := newFakeCleanupStore()
+	identity := cleanupIdentity(42)
+	key := invocationStateKey(identity)
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
+		t.Fatalf("cleanup = %v", err)
+	}
+	if result.Deleted != 1 || store.has(key) {
+		t.Fatalf("cleanup = %+v, want the expired record deleted", result)
+	}
+
+	ctx := context.Background()
+	state := newInvocationStateForIdentity(ctx, store, identity, testutil.DiscardLogger(),
+		WithClock(cleanupNow))
+	started, claim, wait, err := state.TryStart("payments/run", time.Hour)
+	if err != nil || !started || claim.Attempt != 1 || claim.Token == "" ||
+		wait != 0 {
+		t.Fatalf("TryStart after expiry = (started %v, claim %+v, wait %s, "+
+			"err %v), want a fresh attempt-1 claim", started, claim, wait, err)
+	}
+	if state.SettlementAuthorized() || state.IsComplete("payments/run") ||
+		state.IsTerminal("payments/run") {
+		t.Fatal("expired terminal state survived into the fresh record")
+	}
+	if claimed, err := state.ClaimClassification(); err != nil || !claimed {
+		t.Fatalf("ClaimClassification after expiry = (%v, %v), want a fresh "+
+			"classification claim", claimed, err)
 	}
 }
 
@@ -407,18 +433,56 @@ func TestCleanupInvocationStateRetriesRevisionConflicts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result.Compacted != 1 || result.Preserved != 0 {
-		t.Fatalf("cleanup = %+v, want the record compacted after conflicts", result)
+	if result.Deleted != 1 || result.Preserved != 0 {
+		t.Fatalf("cleanup = %+v, want the record deleted after conflicts", result)
 	}
-	record, err := decodeStateRecord(store.bytes(t, key))
-	if err != nil || !record.SettledReceipt {
-		t.Fatalf("receipt = (%+v, %v), want a compacted record", record, err)
+	if store.has(key) {
+		t.Fatal("the record survived a conflict retry")
 	}
 }
 
-func TestCleanupInvocationStateCompactsAtRetentionBoundary(t *testing.T) {
+// TestCleanupInvocationStateReevaluatesChangedRecord drives a concurrent write
+// between the cleanup read and conditional delete: the delete conflicts, the
+// pass re-reads, and the changed non-settled record is preserved.
+func TestCleanupInvocationStateReevaluatesChangedRecord(t *testing.T) {
 	store := newFakeCleanupStore()
-	identity := cleanupIdentity(16)
+	identity := cleanupIdentity(52)
+	key := invocationStateKey(identity)
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+	changed := runningRecord(t, identity)
+	store.beforeDelete = func(key string) {
+		_, revision, err := store.get(context.Background(), key)
+		if err != nil {
+			t.Fatalf("read before concurrent write: %v", err)
+		}
+		if _, err := store.fakeStateStore.update(
+			context.Background(), key, changed, revision); err != nil {
+			t.Fatalf("concurrent update: %v", err)
+		}
+	}
+
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
+		t.Fatalf("cleanup = %v", err)
+	}
+	if result.Deleted != 0 || result.Preserved != 1 {
+		t.Fatalf("cleanup = %+v, want the changed record preserved", result)
+	}
+	if !store.has(key) {
+		t.Fatal("cleanup deleted a record that changed before the conditional delete")
+	}
+	record, err := decodeStateRecord(store.bytes(t, key))
+	if err != nil {
+		t.Fatalf("decode changed record: %v", err)
+	}
+	if record.Invocations["payments/run"].Phase != phaseRunning {
+		t.Fatalf("record = %+v, want the concurrent running state preserved", record)
+	}
+}
+
+func TestCleanupInvocationStateDeletesAtRetentionBoundary(t *testing.T) {
+	store := newFakeCleanupStore()
+	identity := cleanupIdentity(17)
 	key := invocationStateKey(identity)
 	store.put(t, key, settledRecord(t, identity, cleanupRetention))
 
@@ -426,16 +490,12 @@ func TestCleanupInvocationStateCompactsAtRetentionBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result.Compacted != 1 || result.Retained != 0 {
-		t.Fatalf("cleanup = %+v, want record compacted at retention boundary",
+	if result.Deleted != 1 || result.Retained != 0 {
+		t.Fatalf("cleanup = %+v, want record deleted at retention boundary",
 			result)
 	}
-	record, err := decodeStateRecord(store.bytes(t, key))
-	if err != nil {
-		t.Fatalf("decode compacted receipt: %v", err)
-	}
-	if !record.SettledReceipt {
-		t.Fatal("record at retention boundary was not compacted")
+	if store.has(key) {
+		t.Fatal("record at retention boundary was not deleted")
 	}
 }
 
@@ -443,46 +503,45 @@ func TestCleanupInvocationStatePreservesMismatchedKeyBinding(t *testing.T) {
 	store := newFakeCleanupStore()
 	identity := cleanupIdentity(61)
 	other := cleanupIdentity(62)
-	store.put(t, invocationStateKey(other),
-		settledRecord(t, identity, cleanupRetention+time.Hour))
+	otherKey := invocationStateKey(other)
+	original := settledRecord(t, identity, cleanupRetention+time.Hour)
+	store.put(t, otherKey, original)
 
 	result, err := runCleanup(store, cleanupRetention)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result.Compacted != 0 || result.Preserved != 1 {
+	if result.Deleted != 0 || result.Preserved != 1 {
 		t.Fatalf("cleanup = %+v, want the mismatched record preserved", result)
 	}
-	record, err := decodeStateRecord(store.bytes(t, invocationStateKey(other)))
-	if err != nil || record.SettledReceipt {
-		t.Fatalf("mismatched record = (%+v, %v), want it untouched", record, err)
+	if got := store.bytes(t, otherKey); !bytes.Equal(got, original) {
+		t.Fatal("the mismatched record was rewritten")
 	}
 }
 
 // TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration pins that a
 // record whose evidence belongs to a different resource generation is not
-// compacted under this generation's key: compaction never rewards state that
-// crosses a replacement boundary.
+// removed under this generation's key: expiry never rewards state that crosses a
+// replacement boundary.
 func TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration(t *testing.T) {
 	store := newFakeCleanupStore()
 	identity := cleanupIdentity(63)
 	earlier := identity
 	earlier.Generation.ConsumerCreatedNanos--
-	store.put(t, invocationStateKey(identity),
-		settledRecord(t, earlier, cleanupRetention+time.Hour))
+	key := invocationStateKey(identity)
+	original := settledRecord(t, earlier, cleanupRetention+time.Hour)
+	store.put(t, key, original)
 
 	result, err := runCleanup(store, cleanupRetention)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result.Compacted != 0 || result.Preserved != 1 {
+	if result.Deleted != 0 || result.Preserved != 1 {
 		t.Fatalf("cleanup = %+v, want the foreign-generation record preserved",
 			result)
 	}
-	record, err := decodeStateRecord(store.bytes(t, invocationStateKey(identity)))
-	if err != nil || record.SettledReceipt {
-		t.Fatalf("foreign-generation record = (%+v, %v), want it untouched",
-			record, err)
+	if got := store.bytes(t, key); !bytes.Equal(got, original) {
+		t.Fatal("the foreign-generation record was rewritten")
 	}
 }
 
@@ -497,8 +556,8 @@ func TestCleanupInvocationStateListingFailureIsReported(t *testing.T) {
 func TestCleanupInvocationStateCancellationStops(t *testing.T) {
 	store := newFakeCleanupStore()
 	identity := cleanupIdentity(71)
-	store.put(t, invocationStateKey(identity),
-		settledRecord(t, identity, cleanupRetention+time.Hour))
+	key := invocationStateKey(identity)
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cleanup := stateCleanup{
@@ -508,9 +567,8 @@ func TestCleanupInvocationStateCancellationStops(t *testing.T) {
 	if _, err := cleanup.run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cleanup error = %v, want cancellation", err)
 	}
-	record, err := decodeStateRecord(store.bytes(t, invocationStateKey(identity)))
-	if err != nil || record.SettledReceipt {
-		t.Fatalf("cancelled cleanup rewrote the record: (%+v, %v)", record, err)
+	if !store.has(key) {
+		t.Fatal("cancelled cleanup deleted the record")
 	}
 }
 
@@ -526,8 +584,8 @@ func TestCleanupInvocationStateStopsAtKeyBudget(t *testing.T) {
 		t.Fatalf("cleanup = %v", err)
 	}
 	if result.Scanned != maxCleanupKeysPerPass ||
-		result.Compacted != maxCleanupKeysPerPass {
-		t.Fatalf("cleanup = %+v, want exactly %d records compacted",
+		result.Deleted != maxCleanupKeysPerPass {
+		t.Fatalf("cleanup = %+v, want exactly %d records deleted",
 			result, maxCleanupKeysPerPass)
 	}
 	if store.lastLister == nil || !store.lastLister.stopped {
@@ -557,54 +615,17 @@ func TestCleanupInvocationStateExcludesForeignKeysFromScan(t *testing.T) {
 	if store.lastFilter != stateKeyFilter {
 		t.Fatalf("list filter = %q, want %q", store.lastFilter, stateKeyFilter)
 	}
-	if result.Scanned != 1 || result.Compacted != 1 || result.Preserved != 0 {
-		t.Fatalf("cleanup = %+v, want only the Relay record listed and compacted",
+	if result.Scanned != 1 || result.Deleted != 1 || result.Preserved != 0 {
+		t.Fatalf("cleanup = %+v, want only the Relay record listed and deleted",
 			result)
 	}
-	record, err := decodeStateRecord(store.bytes(t, key))
-	if err != nil || !record.SettledReceipt {
-		t.Fatalf("Relay record = (%+v, %v), want a compacted receipt", record, err)
+	if store.has(key) {
+		t.Fatal("the expired Relay record was not deleted")
 	}
 	for _, key := range foreign {
 		if !store.has(key) {
 			t.Fatalf("foreign key %q was removed", key)
 		}
-	}
-}
-
-func TestStateRecordValidationOfSettledReceipt(t *testing.T) {
-	valid := emptyStateRecord()
-	valid.Invocations["payments/run"] = stateInvocation{Phase: phaseComplete}
-	valid.SettlementAuthorized = true
-	valid.AckIntent = &stateAckIntent{
-		Stream: "events", Consumer: "relay",
-		StreamCreatedNanos:   testGeneration.StreamCreatedNanos,
-		ConsumerCreatedNanos: testGeneration.ConsumerCreatedNanos,
-		StreamSequence:       1, ConsumerSequence: 2,
-	}
-	valid.AckEvidence = &stateAckEvidence{
-		Stream: "events", Consumer: "relay",
-		StreamCreatedNanos:   testGeneration.StreamCreatedNanos,
-		ConsumerCreatedNanos: testGeneration.ConsumerCreatedNanos,
-		StreamSequence:       1, ConsumerSequence: 2,
-		Proof: SettlementProofDoubleAck, AckedAtMillis: 1,
-	}
-	valid.SettledReceipt = true
-	if err := valid.validate(); err != nil {
-		t.Fatalf("valid receipt: %v", err)
-	}
-
-	withoutEvidence := valid
-	withoutEvidence.AckEvidence = nil
-	withoutEvidence.AckIntent = nil
-	if err := withoutEvidence.validate(); err == nil {
-		t.Fatal("a receipt without evidence was accepted")
-	}
-
-	withTrace := valid
-	withTrace.Traces = map[string]string{"payments/run": "lineage"}
-	if err := withTrace.validate(); err == nil {
-		t.Fatal("a receipt with trace lineages was accepted")
 	}
 }
 
@@ -671,7 +692,7 @@ func TestInvocationStateKeySeparatesResourceGenerations(t *testing.T) {
 	}
 }
 
-// TestCleanupPreservesPreviousGrammarAndGenerationlessKeys pins that compaction
+// TestCleanupPreservesPreviousGrammarAndGenerationlessKeys pins that cleanup
 // only ever binds a record to one delivery of one known resource generation: keys
 // written under the previous key grammar, and keys without a generation, are
 // never read as eligible records.
@@ -684,14 +705,15 @@ func TestCleanupPreservesPreviousGrammarAndGenerationlessKeys(t *testing.T) {
 	generationless := stateKeyPrefix + "." +
 		encodeStateKeyPart("events") + "." +
 		encodeStateKeyPart("relay") + ".0.0.1"
-	store.put(t, generationless, settledRecord(
-		t, cleanupIdentity(2), cleanupRetention+time.Hour))
+	generationlessRecord := settledRecord(
+		t, cleanupIdentity(2), cleanupRetention+time.Hour)
+	store.put(t, generationless, generationlessRecord)
 
 	result, err := runCleanup(store, cleanupRetention)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result.Scanned != 1 || result.Compacted != 0 || result.Preserved != 1 {
+	if result.Scanned != 1 || result.Deleted != 0 || result.Preserved != 1 {
 		t.Fatalf("cleanup = %+v, want only the generationless key listed and preserved",
 			result)
 	}
@@ -703,5 +725,8 @@ func TestCleanupPreservesPreviousGrammarAndGenerationlessKeys(t *testing.T) {
 	}
 	if !store.has(generationless) {
 		t.Fatal("a generationless record was removed")
+	}
+	if got := store.bytes(t, generationless); string(got) != string(generationlessRecord) {
+		t.Fatal("a generationless record was rewritten")
 	}
 }

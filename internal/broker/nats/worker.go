@@ -35,9 +35,11 @@ func (b *Backend) EnsureGroup(ctx context.Context) error {
 // Config.Consumer, so broker.ConsumerConfig.Consumer (NODE_ID) is deliberately
 // not applied here; the node identity names the connection instead.
 //
-// Terminal invocation-state retention is a bucket concern
+// Terminal invocation-state expiry is a bucket concern
 // (Config.InvocationRetention), not a per-delivery TTL, so
 // broker.ConsumerConfig.InvocationRetention has no transport equivalent here.
+// Pending state never expires; only settled records are removed after the
+// retention window.
 func (b *Backend) NewConsumer(cfg broker.ConsumerConfig) broker.Consumer {
 	return &WorkerConsumer{
 		Consumer: b.newConsumer(transportConsumerConfig(cfg)),

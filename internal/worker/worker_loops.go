@@ -37,7 +37,7 @@ func invocationStateCleanupLoop(
 		}
 		logger.Debug("Invocation state cleanup: pass complete",
 			"scanned", result.Scanned,
-			"compacted", result.Compacted,
+			"deleted", result.Deleted,
 			"retained", result.Retained,
 			"preserved", result.Preserved,
 		)

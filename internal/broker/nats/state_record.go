@@ -61,13 +61,6 @@ type stateRecord struct {
 	// AckEvidence records confirmed broker settlement. It is written only after
 	// JetStream confirms the ACK or its acknowledgment floor proves it.
 	AckEvidence *stateAckEvidence `json:"ack_evidence,omitempty"`
-	// SettledReceipt marks a compacted terminal record. It keeps every field a
-	// later decision needs — settlement authorization, acknowledgment intent and
-	// evidence, the pinned schedule descriptor, any rejection, and terminal
-	// invocation markers — while dropping retry-only detail. The marker makes
-	// compaction idempotent and lets readers distinguish a receipt from an
-	// untouched delivery.
-	SettledReceipt bool `json:"settled_receipt,omitempty"`
 }
 
 // stateAckIntent binds an acknowledgment attempt to the exact transport
@@ -213,7 +206,7 @@ func encodeStateKeyNanos(nanos int64) string {
 // It accepts only keys this package wrote: the prefix, two encoded names, two
 // known creation timestamps, and a non-zero decimal sequence, re-encoded exactly.
 // A foreign, malformed, legacy, generation-less, or non-canonical key fails
-// closed, so cleanup cannot compact data it cannot bind to one delivery of one
+// closed, so cleanup cannot expire data it cannot bind to one delivery of one
 // resource generation.
 func parseInvocationStateKey(key string) (MessageIdentity, error) {
 	rest, ok := strings.CutPrefix(key, stateKeyPrefix+".")
@@ -441,16 +434,6 @@ func (record stateRecord) validate() error {
 		if record.AckEvidence.ConsumerSequence < record.AckIntent.ConsumerSequence {
 			return fmt.Errorf(
 				"nats: invocation state acknowledgment evidence precedes its intent")
-		}
-	}
-	if record.SettledReceipt {
-		if !record.SettlementAuthorized || record.AckEvidence == nil {
-			return fmt.Errorf(
-				"nats: invocation state receipt is missing settlement authorization or evidence")
-		}
-		if len(record.Traces) > 0 {
-			return fmt.Errorf(
-				"nats: invocation state receipt still carries trace lineages")
 		}
 	}
 	return nil

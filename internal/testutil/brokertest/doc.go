@@ -1,16 +1,18 @@
 // Package brokertest provides reusable, behavior-focused conformance
 // scenarios for Relay's broker-neutral contracts: the invocation lifecycle
-// contract (invocation.State) and the schedule-publication boundary
-// (cron.Publisher's publish-if-new contract).
+// contract (invocation.State), the schedule-publication boundary
+// (cron.Publisher's publish-if-new contract), and delivery settlement through
+// the broker-neutral consumer and inspector contracts.
 //
 // The suites live in test-support code, never in a broker adapter: a backend
-// fixture adapts its real durable storage to InvocationStateFixture /
-// SchedulePublisherFixture and runs the shared scenarios unchanged, so each
-// broker backend proves the same mandatory semantics against its own storage.
-// Provider-specific mechanics (Redis Lua atomicity, XPENDING/XAUTOCLAIM
-// recovery, key grammar, retention trimming, publish-script rollback) stay in
-// the adapter's own suites; this package never reaches below the neutral
-// contracts and introduces no production interface of its own.
+// fixture adapts its real durable storage to InvocationStateFixture,
+// SchedulePublisherFixture, or SettlementFixture and runs the shared scenarios
+// unchanged, so each broker backend proves the same mandatory semantics
+// against its own storage. Provider-specific mechanics (Redis Lua atomicity,
+// XPENDING/XAUTOCLAIM recovery, key grammar, retention trimming, publish-script
+// rollback, NATS generation fencing and terminal expiry) stay in the adapter's own
+// suites; this package never reaches below the neutral contracts and
+// introduces no production interface of its own.
 //
 // # Fixture contract
 //
@@ -27,6 +29,21 @@
 //     exact boundaries without sleeping.
 //   - The fixture is scoped to one RunInvocationStateConformance call and
 //     owns cleanup of the state it creates.
+//
+// SettlementFixture binds one isolated backend namespace per subtest and
+// drives the production consumer and inspector through the broker-neutral
+// contracts:
+//
+//   - NewScope returns a SettlementScope owning one unique stream/group
+//     namespace, a Publish callback that stores one raw event payload and
+//     returns its logical source message ID, an Inspect callback backed by the
+//     backend's production broker.Inspector, and a NewConsumer callback backed
+//     by the backend's production broker.Consumer composition. The fixture
+//     owns cleanup, and callbacks run on the test goroutine with the subtest T.
+//   - The suite supplies its own in-memory dlq.Store, so it can observe the
+//     exact rows and settlement marks the adapter performs without requiring
+//     PostgreSQL; provider suites retain the real-PostgreSQL and
+//     fault-injection coverage.
 //
 // SchedulePublisherFixture binds one run-unique occurrence-identity family
 // and one isolated storage scope per subtest:
@@ -72,6 +89,13 @@
 //	stable_identity_deduplicates_across_publishers
 //	concurrent_duplicate_publishes_store_once
 //
+// RunDeliverySettlementConformance runs these subtests, in order:
+//
+//	successful_delivery_settles_and_inspects_settled
+//	retryable_failure_leaves_delivery_unsettled
+//	exhausted_delivery_dead_letters_before_settlement
+//	malformed_delivery_dead_letters_placeholder
+//
 // # Guarantee matrix
 //
 // Mandatory semantics covered by these suites (backend-neutral contracts):
@@ -114,6 +138,19 @@
 //     repeat_publish_is_clean_duplicate,
 //     stable_identity_deduplicates_across_publishers,
 //     concurrent_duplicate_publishes_store_once.
+//   - Broker-neutral delivery settlement through the production consumer and
+//     inspector: a successful event acknowledges and inspects settled with no
+//     dead-letter rows or marks; a retryable failure leaves the delivery
+//     unsettled with no rows or row-matching marks; an exhausted invocation
+//     persists its stable exactly-attributed row and marks it settled only
+//     after the inspector can prove settlement; and a malformed (pre-handler)
+//     delivery persists and settles its placeholder row without running the
+//     handler. Every dead-letter mark observes its row already persisted and
+//     the delivery already Settled:
+//     successful_delivery_settles_and_inspects_settled,
+//     retryable_failure_leaves_delivery_unsettled,
+//     exhausted_delivery_dead_letters_before_settlement,
+//     malformed_delivery_dead_letters_placeholder.
 //
 // Guarantees deliberately NOT duplicated here, covered by existing tests:
 //
@@ -141,16 +178,15 @@
 //
 // Known limitations (documented, not redesigned):
 //
-//   - There is no exported backend-neutral seam below processing.Coordinator,
-//     so cross-provider conformance of the delivery -> ACK -> DLQ settlement
-//     path cannot be automated without introducing a universal broker
-//     interface. That boundary stays provider-tested (Redis) and
-//     orchestration-tested (processing unit tests) instead.
-//   - Transport-error and ambiguous-claim paths (fail-open reads, unknown
-//     claim outcomes) require fault injection into a specific backend and
-//     remain provider-specific suites.
-//   - The invocation suite exercises invocation.State and the publication
-//     suite exercises cron.Publisher; processing.Coordinator is already
+//   - The settlement suite covers the shared success, retryable-failure,
+//     exhaustion, and malformed-placeholder paths through broker.Consumer and
+//     broker.Inspector with an in-memory dlq.Store. Transport errors, forced
+//     ACK failures, ambiguous acknowledgments, real PostgreSQL row persistence
+//     and ordering, redelivery, and terminal expiry require provider
+//     fault injection or real services and remain provider-specific suites.
+//   - The invocation suite exercises invocation.State, the publication suite
+//     exercises cron.Publisher, and the settlement suite exercises the shared
+//     processing/consumer/inspector boundary; processing.Coordinator is already
 //     broker-neutral and unit-tested in internal/processing.
 //   - Schedule-publication dedup is asserted only WITHIN one logical backend
 //     namespace (one deployment's stream/storage): distinct namespaces may
@@ -166,8 +202,12 @@
 // wherever a backend fixture invokes them. Current fixtures are the
 // package-local white-box integration suites in internal/broker/redis
 // (they need the private invocationStore and the real SchedulePublisher):
-// conformance_integration_test.go and
-// publisher_conformance_integration_test.go.
+// conformance_integration_test.go,
+// publisher_conformance_integration_test.go, and
+// settlement_conformance_integration_test.go; the NATS fixtures live under
+// tests/integration/nats (state_integration_test.go, publisher_conformance_
+// test.go, and settlement_conformance_test.go, the last run under both
+// WorkQueue and Limits retention).
 //
 //	# focused conformance against real Redis (TEST_REDIS_URI must be set
 //	# explicitly; fails, never skips, when unreachable)
@@ -179,15 +219,31 @@
 //	  -run '^TestSchedulePublisherConformance$' -count=1
 //	go test ./internal/broker/redis -tags=integration \
 //	  -run '^TestSchedulePublisherConformance$' -race -count=3
+//	go test ./internal/broker/redis -tags=integration \
+//	  -run '^TestDeliverySettlementConformance$' -count=1
+//	go test ./internal/broker/redis -tags=integration \
+//	  -run '^TestDeliverySettlementConformance$' -race -count=3
 //
-//	# both suites together
+//	# all Redis conformance suites together
 //	go test ./internal/broker/redis -tags=integration \
 //	  -run 'Conformance$' -count=1 -v
 //
-//	# discovery: the file sits in ./internal/broker/redis, already listed in
-//	# the Makefile integration-packages, so the standard targets include it:
+//	# focused NATS conformance (TEST_NATS_URI must be set; TEST_DATABASE_URI
+//	# is also required by the opt-in NATS package)
+//	go test ./tests/integration/nats -tags='integration nats' \
+//	  -run '^TestInvocationStateConformance$' -count=1
+//	go test ./tests/integration/nats -tags='integration nats' \
+//	  -run '^TestBackendSchedulePublisherConformance$' -count=1
+//	go test ./tests/integration/nats -tags='integration nats' \
+//	  -run '^TestDeliverySettlementConformance$' -count=1
+//
+//	# discovery: the Redis files sit in ./internal/broker/redis, already
+//	# listed in the Makefile integration-packages, so the standard targets
+//	# include them; the NATS suite is opt-in through the NATS targets:
 //	make test-integration
 //	make test-integration-race
+//	make test-integration-nats
+//	make test-integration-nats-race
 //
 // Isolated service runs use a unique compose project, for example:
 //
