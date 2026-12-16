@@ -297,7 +297,7 @@ func (c *Consumer) ensureConsumer(ctx context.Context) (jetstream.Consumer, erro
 	if c.consumer != nil {
 		return c.consumer, nil
 	}
-	stream, _, _, err := c.backend.ensureStream(ctx)
+	stream, err := c.backend.bindStream(ctx)
 	if err != nil {
 		return nil, err
 	}

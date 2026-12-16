@@ -493,10 +493,15 @@ func recordAckEvidence(
 // Unknown instead of being inferred from an aggregate count, a missing message,
 // or a partial floor.
 //
-// The proof assumes the configured WorkQueue stream removes a message only when
-// it is acknowledged and that Relay's durable consumer is not reset or recreated
-// behind the state record. Relay never administers either resource, so manual
-// stream or consumer intervention invalidates the high-water mark.
+// The proof assumes the stream never removes a message Relay has not
+// acknowledged. WorkQueue retention removes a message only when it is
+// acknowledged; Limits retention with DiscardNew and no age expiration rejects
+// new publications at capacity instead of evicting stored messages. Streaming
+// limits that expire or evict unresolved work are rejected at bind time, because
+// they could let the floor advance past a delivery without its ACK. The proof
+// also assumes Relay's durable consumer is not reset or recreated behind the
+// state record. Relay never administers either resource, so manual stream purge,
+// limit changes, or consumer intervention invalidates the high-water mark.
 func ackFloorProves(floor jetstream.SequencePair, intent stateAckIntent) bool {
 	return floor.Stream >= intent.StreamSequence &&
 		floor.Consumer >= intent.ConsumerSequence

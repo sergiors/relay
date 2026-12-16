@@ -25,11 +25,21 @@ const (
 	// occurrence marker lifetime.
 	DefaultDuplicateWindow = 14 * 24 * time.Hour
 	// DefaultKVBucket is the JetStream key-value bucket holding durable
-	// invocation state. Relay creates it when missing and binds an existing one.
+	// invocation state. Relay creates it only beside a stream it creates in the
+	// same startup and binds an existing one without reconfiguring it.
 	DefaultKVBucket = "relay_state"
 	// DefaultKVHistory is the per-key history of a bucket Relay creates. One
 	// retains the current invocation-state record.
 	DefaultKVHistory uint8 = 1
+	// DefaultProvisioningGrace bounds how long startup waits for an
+	// invocation-state bucket that a peer provisioner may still be creating
+	// beside a stream that was created moments ago. It is a bounded wait, not a
+	// fallback: Relay never creates the bucket for an existing stream, and a
+	// bucket still missing after the grace fails startup closed.
+	DefaultProvisioningGrace = 2 * time.Second
+	// kvProvisioningPollInterval is how often the bounded wait re-checks for a
+	// concurrently provisioned bucket.
+	kvProvisioningPollInterval = 50 * time.Millisecond
 	// DefaultInvocationRetention is the terminal invocation-state window used
 	// when Config.InvocationRetention is nil. It mirrors the shared
 	// default, so both brokers keep settled records long enough to be inspected
@@ -72,8 +82,9 @@ type Config struct {
 	// It follows JetStream consumer naming rules.
 	Consumer string
 	// KVBucket is the JetStream key-value bucket used for durable invocation
-	// state. Zero selects DefaultKVBucket. Relay creates a missing bucket with
-	// safe defaults and binds an existing one without reconfiguring it.
+	// state. Zero selects DefaultKVBucket. Relay creates a missing bucket only
+	// beside a source stream it creates in the same startup, and binds an
+	// existing one without reconfiguring it.
 	KVBucket string
 	// AckWait is the server redelivery window. Zero selects DefaultAckWait.
 	AckWait time.Duration

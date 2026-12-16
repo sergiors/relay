@@ -327,3 +327,72 @@ func TestBackendConcurrentEnsureGroupCreatesMissingResources(t *testing.T) {
 			consumer)
 	}
 }
+
+// TestBackendEnsureGroupRefusesStreamBesideExistingBucket proves the
+// reverse fail-closed half of provisioning: a surviving bucket beside a
+// missing source stream means the source may have been lost while durable
+// state lived on, so EnsureGroup must not create a fresh stream beside it.
+// Only both-resources-missing permits fresh automatic setup.
+func TestBackendEnsureGroupRefusesStreamBesideExistingBucket(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
+	bucketCreated := kvBackingStreamCreated(t, h.admin, h.config.KVBucket)
+	deleteProvisionedStream(t, h)
+
+	// Given: the bucket exists, the source stream does not.
+	// When: the backend binds its startup resources.
+	err := h.backend.EnsureGroup(ctx)
+
+	// Then: binding fails closed, creates no stream, and leaves the
+	// surviving bucket untouched.
+	if err == nil {
+		t.Fatal("EnsureGroup = nil error, want a missing-stream failure")
+	}
+	for _, want := range []string{
+		h.stream, h.config.KVBucket,
+		"refusing to create a source stream beside surviving durable state",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want it to contain %q", err, want)
+		}
+	}
+	if _, err := h.admin.js.Stream(ctx, h.stream); !errors.Is(
+		err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("stream lookup after the failed EnsureGroup = %v, want "+
+			"ErrStreamNotFound: nothing may be created", err)
+	}
+	if got := kvBackingStreamCreated(t, h.admin, h.config.KVBucket); !got.Equal(bucketCreated) {
+		t.Fatalf("surviving bucket recreated by the failed EnsureGroup: %v, want %v",
+			got, bucketCreated)
+	}
+}
+
+// TestBackendAcquireDoesNotRecreateMissingStream proves lazy consumer
+// binding only binds resources startup already provisioned: a stream lost
+// mid-run fails acquisition closed instead of being replaced under live
+// durable state.
+func TestBackendAcquireDoesNotRecreateMissingStream(t *testing.T) {
+	h := newHarness(t, nil)
+	h.ensureGroup()
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
+	deleteProvisionedStream(t, h)
+
+	// Given: startup provisioned everything, then the stream was lost
+	// while its bucket survived.
+	// When: a fresh consumer tries to acquire.
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
+	if _, err := consumer.Acquire(ctx, 1); err == nil {
+		t.Fatal("Acquire = nil error, want a missing-stream failure")
+	}
+
+	// Then: no stream was recreated beside the surviving bucket.
+	if _, err := h.admin.js.Stream(ctx, h.stream); !errors.Is(
+		err, jetstream.ErrStreamNotFound) {
+		t.Fatalf("stream lookup after the failed Acquire = %v, want "+
+			"ErrStreamNotFound: nothing may be created", err)
+	}
+}

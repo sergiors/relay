@@ -9,8 +9,9 @@ environment variables, see [Configuration](configuration.md); for commands, see
 `relay start` runs in the foreground. Use Docker, systemd, Kubernetes, or another
 process manager to supervise it.
 
-At startup Relay requires Redis, PostgreSQL, Docker, and any configured
-`NETWORKS` networks. A missing dependency or configured network stops startup.
+At startup Relay requires the configured event broker (Redis Streams or NATS
+JetStream), PostgreSQL, Docker, and any configured `NETWORKS` networks. A
+missing dependency or configured network stops startup.
 See [Configuration](configuration.md) for network settings.
 
 Relay and Docker Engine must have a working route for handler execution.

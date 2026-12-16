@@ -229,20 +229,32 @@ instead of being inferred as settled.
 
 Relay creates a missing stream and durable consumer with safe defaults during
 initial provisioning, then reuses compatible existing resources without changing
-them. Existing streams must use WorkQueue retention, file storage, `DiscardNew`,
-no maximum age, and a duplicate window at least as large as Relay's 14-day
-schedule guarantee. Finite message, byte, or per-subject limits are compatible
-with `DiscardNew`, which rejects new publications rather than evicting pending
-work. LimitsPolicy and InterestPolicy are not supported because settlement
-recovery relies on WorkQueue removal semantics. Consumers require explicit ACKs,
-unlimited delivery, the configured filter, and deliver-all policy; there is no
-minimum `MaxAckPending` or `AckWait`, and Relay adapts keepalives to discovered
-AckWait and BackOff settings. A missing state bucket is created only when the
-same startup creates the stream; it fails closed beside an existing stream.
-Existing buckets require file storage, no TTL, and no bucket/backing-stream
-global message or byte limits. Their per-key history must match the backing
-stream's per-subject limit; a history of one retains the current record and is
-compatible. The
+them. Existing streams must use WorkQueue or Limits retention, file storage,
+`DiscardNew`, no maximum age or per-message TTL, no roll-up headers, and a
+duplicate window at least as large as Relay's 14-day schedule guarantee. Finite
+message and byte limits are compatible, because `DiscardNew` rejects new
+publications rather than evicting pending work. A finite per-subject limit also
+requires `DiscardNewPerSubject`; without it the server evicts the oldest message
+for that subject even under `DiscardNew`. WorkQueue is preferred because
+acknowledgment removes a message; under Limits, acknowledged messages stay in
+the stream until it is purged or expanded, so finite capacity eventually rejects
+new publications and a recreated consumer replays retained messages. Interest
+retention and any evicting, purging, or expiring configuration are rejected
+because they could remove unresolved work and let acknowledgment-floor
+settlement advance past a delivery without its acknowledgment. Consumers require
+explicit ACKs, unlimited delivery,
+the configured filter, and deliver-all policy; there is no minimum
+`MaxAckPending` or `AckWait`, and Relay adapts keepalives to discovered AckWait
+and BackOff settings. A missing state bucket is created only when the same
+startup creates the stream, inheriting that stream's replica count; it fails
+closed beside an existing stream, after a bounded grace for a peer that is still
+provisioning a freshly created stream. A missing stream beside an existing
+bucket also fails closed, because the source may have been lost while durable
+state survived; automatic setup is allowed only when both are missing. Existing
+buckets require file storage, no TTL, and no bucket/backing-stream global
+message or byte limits. Their per-key
+history must match the backing stream's per-subject limit; a history of one
+retains the current record and is compatible. The
 worker runs an initial terminal-state compaction pass and retries it
 periodically using the configured invocation retention window. The explicit
 cleanup operation can reduce a settled record to a durable

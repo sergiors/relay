@@ -10,8 +10,9 @@
 // stream or consumer is created with safe defaults, and a missing bucket
 // is created only alongside a stream Relay created in the same EnsureGroup
 // call; an existing resource is validated and never modified or
-// reconfigured, and a bucket missing beside an existing stream fails
-// closed instead of being created), at-least-once acquisition, readiness,
+// reconfigured, a bucket missing beside an existing stream fails closed
+// instead of being created, and a stream missing beside a surviving
+// bucket fails closed too), at-least-once acquisition, readiness,
 // schedule publication deduplication, native retention, server-confirmed
 // settlement acknowledgement with durable evidence, evidence-based
 // settlement inspection,
@@ -39,14 +40,18 @@
 // DiscardNew, no maximum age, unlimited MaxMsgs/MaxBytes/MaxMsgsPerSubject,
 // and exactly the configured duplicate window. An existing stream is
 // accepted only when its subjects cover the configured subject and it
-// already uses WorkQueue retention with file storage and DiscardNew, has
-// no maximum age, and has a duplicate window at least the configured
-// minimum. Finite MaxMsgs, MaxBytes, or MaxMsgsPerSubject values are
-// accepted on such a stream, because DiscardNew refuses a publication at
-// capacity instead of evicting unresolved work. An existing stream
-// outside that contract (for example Limits retention with DiscardOld,
-// memory storage, a nonzero maximum age, or a duplicate window below the
-// configured minimum) is rejected untouched. A consumer Relay creates
+// already uses WorkQueue or Limits retention with file storage and
+// DiscardNew, has no maximum age, no per-message TTL or subject-delete
+// marker TTL, no roll-up headers, and a duplicate window at least the
+// configured minimum. Finite MaxMsgs and MaxBytes values are accepted on
+// such a stream, because DiscardNew refuses a publication at capacity
+// instead of evicting unresolved work; a finite MaxMsgsPerSubject also
+// requires DiscardNewPerSubject, because otherwise the server evicts the
+// oldest message for that subject. An existing stream outside that
+// contract (for example Interest retention, Limits retention with
+// DiscardOld, memory storage, a nonzero maximum age, per-message TTLs,
+// roll-up headers, an evicting per-subject limit, or a duplicate window
+// below the configured minimum) is rejected untouched. A consumer Relay creates
 // uses explicit ACKs, unlimited delivery, the configured ACK wait,
 // MaxAckPending 1000, a matching filter, and deliver-all policy; an
 // existing consumer must match on ACK policy, delivery bound, filter, and
@@ -84,8 +89,9 @@
 // preserved, and durable evidence survives a client restart. A lost
 // acknowledgment confirmation is simulated only at the application level — a
 // fire-and-forget Ack whose reply is never read, never a network fault — and
-// stays Unknown until the contiguous floor covers the recorded intent, even
-// though the WorkQueue body is already gone. Attempt-ordering coverage pins
+// stays Unknown until the contiguous floor covers the recorded intent,
+// regardless of whether the WorkQueue body is already gone or the Limits
+// body remains stored. Attempt-ordering coverage pins
 // that a later attempt's intent yields to the earliest observed attempt so a
 // confirmed earlier-handle ACK cannot strand, and that concurrent handles for
 // one delivery (the first delivery and its redelivery, which carry different

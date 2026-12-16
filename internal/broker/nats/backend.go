@@ -107,16 +107,23 @@ func (b *Backend) ensureGroup(ctx context.Context) error {
 		return err
 	}
 	b.log.Info("NATS stream initialized", streamLogAttrs(b.config.Stream, streamInfo, streamCreated)...)
+	// Provision the bucket before the consumer so an interrupted first startup
+	// leaves the durable pair complete. A stream without its bucket cannot be
+	// recovered automatically on the next start.
+	if _, err := b.provisionKV(ctx, kvProvisioning{
+		streamCreated:   streamCreated,
+		streamCreatedAt: streamInfo.Created,
+		streamReplicas:  streamInfo.Config.Replicas,
+	}); err != nil {
+		b.log.Error("NATS invocation-state bucket unavailable", "reason", redactedError(err))
+		return err
+	}
 	_, consumerInfo, consumerCreated, err := b.ensureConsumer(ctx, stream)
 	if err != nil {
 		b.log.Error("NATS consumer initialization failed", "reason", redactedError(err))
 		return err
 	}
 	b.log.Info("NATS consumer initialized", consumerLogAttrs(b.config.Consumer, consumerInfo, consumerCreated)...)
-	if _, err := b.ensureKV(ctx, streamCreated); err != nil {
-		b.log.Error("NATS invocation-state bucket unavailable", "reason", redactedError(err))
-		return err
-	}
 	return nil
 }
 
@@ -143,17 +150,85 @@ func (b *Backend) lookupStream(ctx context.Context) (
 			b.config.Stream, info.Config.Subjects, b.config.Subject)
 	}
 
-	cfg := info.Config
-	if cfg.Retention != jetstream.WorkQueuePolicy ||
-		cfg.Storage != jetstream.FileStorage ||
-		cfg.Duplicates < b.config.DuplicateWindow ||
-		cfg.MaxAge != 0 ||
-		cfg.Discard != jetstream.DiscardNew {
-		return nil, nil, fmt.Errorf(
-			"nats: stream %q has incompatible retention, storage, duplicate window, expiration, or discard policy",
-			b.config.Stream)
+	if err := b.validateStreamConfig(info.Config); err != nil {
+		return nil, nil, err
 	}
 	return stream, info, nil
+}
+
+// validateStreamConfig reports whether an existing stream can safely hold
+// Relay's at-least-once workload. WorkQueue and Limits retention are accepted,
+// but only when no stream setting can remove a message Relay has not
+// acknowledged: file storage, DiscardNew, no age or per-message expiry, no
+// roll-up purge capability, and no per-subject limit that evicts old messages.
+// A finite per-subject limit is compatible only with
+// DiscardNewPerSubject, because otherwise the server removes the oldest message
+// for that subject even when the stream's discard policy is DiscardNew. Under
+// these settings capacity rejects new publications instead of evicting stored
+// work, so the consumer's contiguous acknowledgment floor cannot advance over
+// an unacked delivery. Interest retention is rejected because a message can be
+// removed whenever no durable consumer is interested, including before or
+// between consumer bindings, so an event could be lost before Relay ever
+// acquires it.
+func (b *Backend) validateStreamConfig(cfg jetstream.StreamConfig) error {
+	switch cfg.Retention {
+	case jetstream.WorkQueuePolicy, jetstream.LimitsPolicy:
+	case jetstream.InterestPolicy:
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: InterestPolicy removes messages "+
+				"when no durable consumer is interested, so an event can be lost "+
+				"before Relay acquires it",
+			b.config.Stream)
+	default:
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: unsupported retention policy %s",
+			b.config.Stream, cfg.Retention)
+	}
+	if cfg.Storage != jetstream.FileStorage {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: %s storage; Relay requires file "+
+				"storage so messages survive restarts",
+			b.config.Stream, cfg.Storage)
+	}
+	if cfg.MaxAge != 0 {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: messages expire after %s; Relay "+
+				"requires no age expiration so an unresolved message is never removed",
+			b.config.Stream, cfg.MaxAge)
+	}
+	if cfg.AllowMsgTTL || cfg.SubjectDeleteMarkerTTL > 0 {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: per-message TTLs can expire an "+
+				"unresolved message; Relay requires no message expiry",
+			b.config.Stream)
+	}
+	if cfg.AllowRollup {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: roll-up headers can purge unresolved "+
+				"messages; Relay requires capacity backpressure instead of eviction",
+			b.config.Stream)
+	}
+	if cfg.Discard != jetstream.DiscardNew {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: discard policy %s can evict "+
+				"recoverable messages; Relay requires DiscardNew so capacity "+
+				"rejects new publications",
+			b.config.Stream, cfg.Discard)
+	}
+	if cfg.MaxMsgsPerSubject > 0 && !cfg.DiscardNewPerSubject {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: per-subject limit %d evicts the "+
+				"oldest message for that subject unless DiscardNewPerSubject is "+
+				"set; Relay cannot let an unresolved message be evicted",
+			b.config.Stream, cfg.MaxMsgsPerSubject)
+	}
+	if cfg.Duplicates < b.config.DuplicateWindow {
+		return fmt.Errorf(
+			"nats: stream %q is incompatible: duplicate window %s is shorter "+
+				"than Relay's %s schedule publication window",
+			b.config.Stream, cfg.Duplicates, b.config.DuplicateWindow)
+	}
+	return nil
 }
 
 func (b *Backend) ensureStream(
@@ -169,19 +244,24 @@ func (b *Backend) ensureStream(
 	if !errors.Is(err, jetstream.ErrStreamNotFound) {
 		return nil, nil, false, err
 	}
+
+	// A surviving invocation-state bucket beside a missing source stream means
+	// the source was lost while durable state lives on. Creating a fresh stream
+	// would silently attach new work to state Relay did not create alongside it.
+	stream, info, err = b.guardFreshProvisioning(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if stream != nil {
+		// A peer created both resources after the initial lookup; bind its
+		// stream and leave its bucket for the observe-only path below.
+		return stream, info, false, nil
+	}
+
 	createdStream, createErr := b.js.CreateStream(ctx, b.config.streamConfig())
 	if createErr == nil {
-		info, infoErr := createdStream.Info(ctx)
-		if infoErr != nil {
-			return nil, nil, false, fmt.Errorf(
-				"nats: stream %q info: %w", b.config.Stream, redactedError(infoErr))
-		}
-		if !subjectCovered(info.Config.Subjects, b.config.Subject) {
-			return nil, nil, false, fmt.Errorf(
-				"nats: stream %q subjects %v do not cover configured subject %q",
-				b.config.Stream, info.Config.Subjects, b.config.Subject)
-		}
-		if err := b.observeStreamCreation(info.Created); err != nil {
+		info, err := b.createdStreamInfo(ctx, createdStream)
+		if err != nil {
 			return nil, nil, false, err
 		}
 		return createdStream, info, true, nil
@@ -191,7 +271,8 @@ func (b *Backend) ensureStream(
 			"nats: create stream %q: %w", b.config.Stream, redactedError(createErr))
 	}
 	// Another process may have created the stream concurrently; read and
-	// validate that resource instead of retrying or modifying it.
+	// validate that resource instead of retrying or modifying it. That process
+	// owns the bucket for this fresh stream, so this backend only observes it.
 	stream, info, lookupErr := b.lookupStream(ctx)
 	if lookupErr != nil {
 		if errors.Is(lookupErr, jetstream.ErrStreamNotFound) {
@@ -204,6 +285,76 @@ func (b *Backend) ensureStream(
 		return nil, nil, false, err
 	}
 	return stream, info, false, nil
+}
+
+// guardFreshProvisioning decides whether a missing source stream may be created.
+// A configured invocation-state bucket that already exists means the source may
+// have been lost while durable state survived, so Relay must not create a stream
+// beside it. If the bucket exists only because a peer recreated both resources
+// after the caller's initial lookup, the peer's stream is returned instead. Both
+// resources missing is the only state that permits fresh automatic setup.
+func (b *Backend) guardFreshProvisioning(
+	ctx context.Context,
+) (jetstream.Stream, *jetstream.StreamInfo, error) {
+	_, err := b.lookupKV(ctx)
+	if errors.Is(err, jetstream.ErrBucketNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	// The bucket exists. Check whether the stream also exists now: a peer may
+	// have created both between the caller's lookup and this check.
+	stream, info, lookupErr := b.lookupStream(ctx)
+	switch {
+	case lookupErr == nil:
+		if err := b.observeStreamCreation(info.Created); err != nil {
+			return nil, nil, err
+		}
+		return stream, info, nil
+	case errors.Is(lookupErr, jetstream.ErrStreamNotFound):
+		return nil, nil, fmt.Errorf(
+			"nats: stream %q is missing but invocation-state bucket %q exists; "+
+				"refusing to create a source stream beside surviving durable state",
+			b.config.Stream, b.config.KVBucket)
+	default:
+		return nil, nil, lookupErr
+	}
+}
+
+// createdStreamInfo validates the stream this startup just created and records
+// its generation.
+func (b *Backend) createdStreamInfo(
+	ctx context.Context, stream jetstream.Stream,
+) (*jetstream.StreamInfo, error) {
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"nats: stream %q info: %w", b.config.Stream, redactedError(err))
+	}
+	if !subjectCovered(info.Config.Subjects, b.config.Subject) {
+		return nil, fmt.Errorf(
+			"nats: stream %q subjects %v do not cover configured subject %q",
+			b.config.Stream, info.Config.Subjects, b.config.Subject)
+	}
+	if err := b.observeStreamCreation(info.Created); err != nil {
+		return nil, err
+	}
+	return info, nil
+}
+
+// bindStream looks up and validates the configured stream without creating it.
+// Lazy consumers bind only resources startup already provisioned, so a stream
+// lost mid-run fails closed instead of being replaced under live durable state.
+func (b *Backend) bindStream(ctx context.Context) (jetstream.Stream, error) {
+	stream, info, err := b.lookupStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.observeStreamCreation(info.Created); err != nil {
+		return nil, err
+	}
+	return stream, nil
 }
 
 func (b *Backend) lookupConsumer(
@@ -280,9 +431,10 @@ func (b *Backend) ensureConsumer(
 	return consumer, info, false, nil
 }
 
-// BindInvocationState looks up and validates the configured key-value bucket,
-// creating it with safe defaults when missing. An existing bucket is validated
-// and never reconfigured. The bucket must use file storage, keep no TTL or
+// BindInvocationState looks up and validates the configured key-value bucket.
+// It never creates one: startup provisioning creates a missing bucket only
+// beside a source stream it also created. An existing bucket is validated and
+// never reconfigured. The bucket must use file storage, keep no TTL or
 // stream-level message/byte limit, and report its configured name. The first
 // successful bind is cached for the lifetime of the shared connection.
 func (b *Backend) BindInvocationState(ctx context.Context) error {
@@ -437,7 +589,7 @@ func (b *Backend) lookupKV(ctx context.Context) (keyValueBinding, error) {
 		return keyValueBinding{}, fmt.Errorf(
 			"nats: key-value bucket %q has a stream message limit of %d; invocation state must not be evicted",
 			b.config.KVBucket, streamCfg.MaxMsgs)
-	case streamCfg.MaxBytes != -1 || streamCfg.MaxAge != 0:
+	case streamCfg.MaxBytes != -1 || streamCfg.MaxAge != 0 || streamCfg.AllowMsgTTL:
 		return keyValueBinding{}, fmt.Errorf(
 			"nats: key-value bucket %q has backing stream eviction or expiry limits; invocation state must not be evicted",
 			b.config.KVBucket)
@@ -453,52 +605,42 @@ func (b *Backend) lookupKV(ctx context.Context) (keyValueBinding, error) {
 	return keyValueBinding{kv: kv, status: status, config: cfg, streamCfg: streamCfg}, nil
 }
 
-func (b *Backend) ensureKV(
-	ctx context.Context, streamCreated ...bool,
+// kvProvisioning describes the source stream state observed when startup binds
+// the invocation-state bucket. It lets a missing bucket be created only when
+// this same startup created the stream, and lets a peer's concurrent creation
+// be awaited without ever recreating bucket state that was lost.
+type kvProvisioning struct {
+	streamCreated   bool
+	streamCreatedAt time.Time
+	streamReplicas  int
+}
+
+// ensureKV binds the invocation-state bucket for lazy callers. It never creates
+// a missing bucket: a delivery-time or cleanup-time bind has no fresh source
+// stream to justify provisioning, so a missing bucket fails closed.
+func (b *Backend) ensureKV(ctx context.Context) (jetstream.KeyValue, error) {
+	return b.bindKV(ctx, kvProvisioning{}, false)
+}
+
+// provisionKV binds or, only when this startup created the source stream,
+// creates the invocation-state bucket.
+func (b *Backend) provisionKV(
+	ctx context.Context, provision kvProvisioning,
+) (jetstream.KeyValue, error) {
+	return b.bindKV(ctx, provision, true)
+}
+
+func (b *Backend) bindKV(
+	ctx context.Context, provision kvProvisioning, allowProvision bool,
 ) (jetstream.KeyValue, error) {
 	b.kvMu.Lock()
 	defer b.kvMu.Unlock()
 	if b.kv != nil {
 		return b.kv, nil
 	}
-	binding, err := b.lookupKV(ctx)
-	created := false
+	binding, created, err := b.bindOrProvisionKV(ctx, provision, allowProvision)
 	if err != nil {
-		if !errors.Is(err, jetstream.ErrBucketNotFound) {
-			b.log.Error("NATS invocation-state bucket unavailable",
-				"bucket", b.config.KVBucket, "reason", redactedError(err))
-			return nil, err
-		}
-		if len(streamCreated) == 0 || !streamCreated[0] {
-			return nil, fmt.Errorf(
-				"nats: invocation-state bucket %q is missing for an existing stream",
-				b.config.KVBucket)
-		}
-		createErr := b.createKV(ctx)
-		if createErr == nil {
-			created = true
-		} else {
-			// A concurrent provisioner may have created the bucket after the
-			// lookup. Read and validate that bucket instead of modifying it.
-			binding, err = b.lookupKV(ctx)
-			if err != nil {
-				b.log.Error("NATS invocation-state bucket unavailable",
-					"bucket", b.config.KVBucket, "reason", redactedError(err))
-				if errors.Is(err, jetstream.ErrBucketNotFound) {
-					return nil, fmt.Errorf(
-						"nats: create key-value bucket %q: %w",
-						b.config.KVBucket, redactedError(createErr))
-				}
-				return nil, err
-			}
-		}
-	}
-	if created {
-		if binding, err = b.lookupKV(ctx); err != nil {
-			b.log.Error("NATS invocation-state bucket unavailable",
-				"bucket", b.config.KVBucket, "reason", redactedError(err))
-			return nil, err
-		}
+		return nil, err
 	}
 	b.kv = binding.kv
 	b.log.Info(
@@ -507,8 +649,146 @@ func (b *Backend) ensureKV(
 	return binding.kv, nil
 }
 
-func (b *Backend) createKV(ctx context.Context) error {
-	if _, err := b.js.CreateStream(ctx, b.config.keyValueStreamConfig()); err != nil {
+func (b *Backend) bindOrProvisionKV(
+	ctx context.Context, provision kvProvisioning, allowProvision bool,
+) (keyValueBinding, bool, error) {
+	binding, err := b.lookupKV(ctx)
+	if err == nil {
+		return binding, false, nil
+	}
+	if !errors.Is(err, jetstream.ErrBucketNotFound) {
+		return keyValueBinding{}, false, err
+	}
+	if !allowProvision {
+		return keyValueBinding{}, false, b.missingKVBucket()
+	}
+	if provision.streamCreated {
+		return b.createKVBinding(ctx, provision.streamReplicas)
+	}
+	return b.awaitKVBinding(ctx, provision.streamCreatedAt)
+}
+
+// createKVBinding creates the bucket this startup owns and reads it back for
+// validation. A concurrent creation is bound and validated rather than
+// recreated. The create attempt happens once; only the read-back is retried
+// within a bounded, cancel-aware grace, because a bucket that still cannot be
+// observed is not something retrying creation would fix.
+func (b *Backend) createKVBinding(
+	ctx context.Context, replicas int,
+) (keyValueBinding, bool, error) {
+	createErr := b.createKV(ctx, replicas)
+	created := createErr == nil
+	if created {
+		binding, err := b.lookupKV(ctx)
+		if err == nil {
+			return binding, true, nil
+		}
+		if !errors.Is(err, jetstream.ErrBucketNotFound) {
+			return keyValueBinding{}, false, err
+		}
+	}
+	// The bucket may already belong to a concurrent provisioner whose creation
+	// won the race, or this creation succeeded but is not yet readable.
+	binding, err := b.awaitNewKVBinding(ctx)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrBucketNotFound) {
+			cause := createErr
+			if cause == nil {
+				cause = err
+			}
+			return keyValueBinding{}, false, fmt.Errorf(
+				"nats: create key-value bucket %q: %w",
+				b.config.KVBucket, redactedError(cause))
+		}
+		return keyValueBinding{}, false, err
+	}
+	return binding, created, nil
+}
+
+// awaitNewKVBinding polls for a bucket that a just-created stream should own.
+// It never creates anything and gives up after the shared provisioning grace.
+func (b *Backend) awaitNewKVBinding(
+	ctx context.Context,
+) (keyValueBinding, error) {
+	deadline := time.Now().Add(DefaultProvisioningGrace)
+	for {
+		binding, err := b.lookupKV(ctx)
+		if err == nil {
+			return binding, nil
+		}
+		if !errors.Is(err, jetstream.ErrBucketNotFound) {
+			return keyValueBinding{}, err
+		}
+		if !time.Now().Before(deadline) {
+			return keyValueBinding{}, err
+		}
+		if !sleepContext(ctx, kvProvisioningPollInterval) {
+			return keyValueBinding{}, ctx.Err()
+		}
+	}
+}
+
+// awaitKVBinding waits, within a bounded grace period, for a bucket that a peer
+// provisioner is expected to create when the source stream was created moments
+// ago. It never creates the bucket: once the grace expires, a missing bucket
+// beside a stream that is not fresh is treated as possible state loss and fails
+// closed. Cancellation stops the wait immediately.
+func (b *Backend) awaitKVBinding(
+	ctx context.Context, streamCreatedAt time.Time,
+) (keyValueBinding, bool, error) {
+	missing := b.missingKVBucket()
+	if !streamProvisioningFresh(streamCreatedAt) {
+		return keyValueBinding{}, false, missing
+	}
+	b.log.Info(
+		"NATS invocation-state bucket pending; waiting for concurrent provisioning",
+		"bucket", b.config.KVBucket, "grace", DefaultProvisioningGrace)
+	timer := time.NewTimer(DefaultProvisioningGrace)
+	defer timer.Stop()
+	ticker := time.NewTicker(kvProvisioningPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return keyValueBinding{}, false, ctx.Err()
+		case <-timer.C:
+			return keyValueBinding{}, false, missing
+		case <-ticker.C:
+			binding, err := b.lookupKV(ctx)
+			if err == nil {
+				return binding, false, nil
+			}
+			if !errors.Is(err, jetstream.ErrBucketNotFound) {
+				return keyValueBinding{}, false, err
+			}
+		}
+	}
+}
+
+func (b *Backend) missingKVBucket() error {
+	return fmt.Errorf(
+		"nats: invocation-state bucket %q is missing for an existing stream",
+		b.config.KVBucket)
+}
+
+// streamProvisioningFresh reports whether a source stream could still be inside
+// the provisioning window of the peer that will create its bucket. A creation
+// instant at or after now is treated as fresh, so a server clock ahead of the
+// local one cannot disable the bounded wait.
+func streamProvisioningFresh(created time.Time) bool {
+	if created.IsZero() {
+		return false
+	}
+	return time.Since(created) <= DefaultProvisioningGrace
+}
+
+func (b *Backend) createKV(ctx context.Context, replicas int) error {
+	cfg := b.config.keyValueStreamConfig()
+	if replicas > 0 {
+		// Invocation state shares the source stream's durability.
+		cfg.Replicas = replicas
+	}
+	if _, err := b.js.CreateStream(ctx, cfg); err != nil {
 		return redactedError(err)
 	}
 	return nil
@@ -525,7 +805,10 @@ func streamLogAttrs(stream string, info *jetstream.StreamInfo, created bool) []a
 		"max_msgs", cfg.MaxMsgs,
 		"max_bytes", cfg.MaxBytes,
 		"max_age", cfg.MaxAge,
+		"allow_msg_ttl", cfg.AllowMsgTTL,
+		"allow_rollup", cfg.AllowRollup,
 		"max_msgs_per_subject", cfg.MaxMsgsPerSubject,
+		"discard_new_per_subject", cfg.DiscardNewPerSubject,
 		"duplicate_window", cfg.Duplicates,
 		"discard", cfg.Discard.String(),
 		"replicas", cfg.Replicas,
@@ -574,10 +857,9 @@ func (b *Backend) newConsumer(cfg ConsumerConfig) *Consumer {
 	return newConsumer(b, cfg)
 }
 
-// NewTrimmer returns a native no-op: JetStream stream limits (MaxAge and the
-// work-queue retention policy) own source retention. Relay's Redis ACK-aware
-// trimming has no direct equivalent here and must not be emulated by deleting
-// recoverable work.
+// NewTrimmer returns a native no-op: the stream's retention policy owns source
+// retention, and Relay must not emulate its Redis ACK-aware trimming by deleting
+// work that settlement still depends on.
 func (b *Backend) NewTrimmer() broker.Trimmer {
 	return nativeTrimmer{}
 }

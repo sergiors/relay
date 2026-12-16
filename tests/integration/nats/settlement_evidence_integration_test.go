@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go/jetstream"
+
 	broker "relay/internal/broker"
 	brokernats "relay/internal/broker/nats"
 	"relay/internal/delivery"
@@ -218,10 +220,16 @@ func (s *flakyMarkStore) MarkDLQDeliverySettled(
 // acknowledgment window long enough that the earlier delivery stays pending
 // while the later one is acknowledged.
 func newGapScope(t *testing.T) *settlementScope {
+	return newGapScopeWithRetention(t, jetstream.WorkQueuePolicy)
+}
+
+func newGapScopeWithRetention(
+	t *testing.T, retention jetstream.RetentionPolicy,
+) *settlementScope {
 	t.Helper()
 	adm := requireAdmin(t)
 	bucket, kv := newStateBucket(t, adm)
-	h := newHarness(t, func(cfg *brokernats.Config) {
+	h := newHarnessWithRetention(t, retention, func(cfg *brokernats.Config) {
 		cfg.KVBucket = bucket
 		cfg.AckWait = 30 * time.Second
 	})
@@ -571,17 +579,35 @@ func TestSettleDeliveryMarkFailureReconciledThroughInspector(t *testing.T) {
 // the application never reads. No network fault, connection failure, or server
 // misbehavior is simulated or claimed.
 //
-// The SIMULATION pins the conservative floor semantics: with an earlier
-// delivery still pending, the contiguous acknowledgment floor cannot reach the
-// recorded intent, so the outcome stays Unknown — even though the WorkQueue
-// stream has already removed the acknowledged body — and the real PostgreSQL
-// row stays unsettled. Only when the gap closes and the floor covers both
-// recorded sequences does the inspector report Settled and reconciliation mark
-// the row.
+// The SIMULATION pins the conservative floor semantics under both supported
+// retention policies: with an earlier delivery still pending, the contiguous
+// acknowledgment floor cannot reach the recorded intent, so the outcome stays
+// Unknown regardless of whether the acknowledged body remains in the stream.
+// Only when the gap closes and the floor covers both recorded sequences does
+// the inspector report Settled and reconciliation mark the row.
 func TestSimulatedLostAckConfirmationStaysUnknownUntilFloorCoversIntent(
 	t *testing.T,
 ) {
-	s := newGapScope(t)
+	for _, tc := range []struct {
+		name      string
+		retention jetstream.RetentionPolicy
+		wantMsgs  uint64
+	}{
+		{"work-queue", jetstream.WorkQueuePolicy, 1},
+		{"limits", jetstream.LimitsPolicy, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runSimulatedLostAckConfirmation(t, tc.retention, tc.wantMsgs)
+		})
+	}
+}
+
+func runSimulatedLostAckConfirmation(
+	t *testing.T,
+	retention jetstream.RetentionPolicy,
+	wantMsgs uint64,
+) {
+	s := newGapScopeWithRetention(t, retention)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()
 
@@ -634,8 +660,8 @@ func TestSimulatedLostAckConfirmationStaysUnknownUntilFloorCoversIntent(
 	// --- SIMULATION END ---
 
 	testutil.WaitFor(t, operationTimeout,
-		"the acknowledged body to leave the WorkQueue stream", func() bool {
-			return s.harness.streamInfo().State.Msgs == 1
+		"the stream state to reflect its retention policy", func() bool {
+			return s.harness.streamInfo().State.Msgs == wantMsgs
 		})
 
 	floor := s.harness.consumerInfo().AckFloor

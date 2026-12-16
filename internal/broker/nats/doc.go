@@ -5,8 +5,9 @@
 // It creates a missing source stream and
 // durable consumer with safe defaults, and binds existing resources without
 // modifying them. A missing bucket is created only when the same startup also
-// creates the source stream; when the stream already exists, a missing bucket
-// fails closed. It
+// creates the source stream; a bucket missing beside an existing stream fails
+// closed, and a surviving bucket beside a missing stream fails closed too,
+// because either shape may mean durable state was lost. It
 // acquires raw envelopes, can run the shared broker-neutral delivery lifecycle
 // over them when explicitly driven by an embedding component, reports live
 // readiness, publishes events and schedule occurrences, serves durable
@@ -16,14 +17,25 @@
 // selection: the worker constructs it from validated NATS_* settings and shares
 // the broker-neutral consumer path with the Redis backend.
 //
-// The stream uses WorkQueue retention with file storage and DiscardNew. Finite
-// message, byte, or per-subject capacity is compatible because publication is
-// rejected rather than recoverable messages being evicted; age expiration is
-// not compatible. The duplicate window must cover Relay's 14-day schedule
-// publication guarantee. LimitsPolicy and InterestPolicy are not supported:
-// settlement recovery relies on WorkQueue removal semantics. The shared durable
-// consumer requires MaxDeliver=-1; unresolved messages are neither expired nor
-// dropped by Relay.
+// The stream uses WorkQueue or Limits retention with file storage and
+// DiscardNew. It must not expire messages by age or per-message TTL, and
+// roll-up headers, which can purge pending work, must be disabled. Finite
+// message and byte capacity is compatible because DiscardNew rejects new
+// publications rather than evicting recoverable messages. A finite
+// per-subject capacity also requires DiscardNewPerSubject, because otherwise
+// the server evicts the oldest message for that subject even under DiscardNew.
+// WorkQueue removes a message when it is acknowledged; Limits retains it, so
+// acknowledgment-floor settlement still works because the floor advances only
+// over contiguous acknowledgments, never because a message is absent. Under
+// Limits, acknowledged messages keep consuming capacity until the stream is
+// purged or expanded, and a recreated consumer replays them, so WorkQueue
+// remains the preferred operator choice. Interest retention is rejected: a
+// message can be removed whenever no durable consumer is interested, including
+// before or between consumer bindings, so an event could be lost before Relay
+// acquires it. The duplicate window must cover Relay's 14-day schedule
+// publication guarantee. The shared durable consumer requires MaxDeliver=-1;
+// unresolved messages are neither expired nor dropped by Relay, and neither
+// MaxAckPending nor AckWait has a minimum.
 //
 // Publication names the expected stream in the JetStream request, so a publish
 // acknowledged by any other stream fails instead of being accepted. The stream's
@@ -81,15 +93,23 @@
 //
 // # Invocation state
 //
-// Durable invocation state is stored in the configured NATS_KV_BUCKET. The
-// Relay creates it only alongside a source stream freshly created in the same
-// startup; otherwise it must already exist. Existing buckets are only bound,
-// never reconfigured. Binding requires file-backed storage, a zero
-// TTL, and unlimited bucket and backing-stream message and byte limits, because
-// state must survive restarts and must not expire or be evicted while a delivery
-// is recoverable. The worker periodically compacts eligible terminal records
-// to durable settlement receipts in bounded passes; Relay never expires or
-// physically deletes invocation-state keys.
+// Durable invocation state is stored in the configured NATS_KV_BUCKET. Relay
+// creates it only alongside a source stream freshly created in the same startup
+// and mirrors that stream's replica count so state has the same durability as
+// the work it records. When the stream already exists but the bucket is missing,
+// startup waits a bounded grace for a peer that is still provisioning the same
+// fresh stream, then fails closed instead of creating a fresh bucket; a bucket
+// missing beside an established stream fails closed immediately. A missing
+// source stream beside an existing bucket also fails closed, because the source
+// may have been lost while durable state survived. Automatic setup is therefore
+// allowed only when both are missing, and that case cannot prove no earlier
+// state was lost. Existing buckets are only bound, never reconfigured. Binding
+// requires file-backed storage, a zero TTL, and unlimited bucket and
+// backing-stream message and byte limits, because state must survive restarts
+// and must not expire or be evicted while a delivery is recoverable. The worker
+// periodically compacts eligible terminal records to durable settlement receipts
+// in bounded passes; Relay never expires or physically deletes invocation-state
+// keys.
 //
 // One JSON record per delivery holds every invocation marker, the one-time
 // classification claim, the pinned schedule descriptor, any reserved schedule
@@ -200,14 +220,19 @@
 // evidence write fails and whose floor is still blocked leaves the dead-letter
 // rows unsettled and reports the acknowledgment without durable evidence.
 //
-// The floor proof assumes the operator-provisioned WorkQueue stream removes
-// messages only when they are acknowledged and that Relay's durable consumer is
-// not reset or recreated behind it. Relay never administers either resource;
-// manual stream or consumer intervention invalidates the high-water mark. The
-// floor is read only when the current stream and consumer creation metadata still
-// reports the delivery's own resource generation, so a replacement cannot prove
-// an older delivery. That comparison is a client-side metadata check made before
-// the floor is read, not a fence around the acknowledgment.
+// The floor proof assumes the stream never removes a message Relay has not
+// acknowledged: WorkQueue retention removes a message only when it is
+// acknowledged, and Limits retention with DiscardNew and no age expiration
+// rejects new publications at capacity instead of evicting stored messages.
+// Limits with eviction or expiry is rejected at bind time because it could let
+// the floor advance past a delivery without its ACK. The proof also assumes
+// Relay's durable consumer is not reset or recreated behind the record. Relay
+// never administers either resource; manual stream purge, limit changes, or
+// consumer intervention invalidates the high-water mark. The floor is read only
+// when the current stream and consumer creation metadata still reports the
+// delivery's own resource generation, so a replacement cannot prove an older
+// delivery. That comparison is a client-side metadata check made before the
+// floor is read, not a fence around the acknowledgment.
 //
 // Repeated and concurrent settlement calls are idempotent. Recorded evidence
 // short-circuits a second acknowledgment, a concurrent attempt's evidence is

@@ -30,9 +30,15 @@ type settlementScope struct {
 }
 
 func newSettlementScope(t *testing.T) *settlementScope {
+	return newSettlementScopeWithRetention(t, jetstream.WorkQueuePolicy)
+}
+
+func newSettlementScopeWithRetention(
+	t *testing.T, retention jetstream.RetentionPolicy,
+) *settlementScope {
 	t.Helper()
 	return &settlementScope{
-		stateScope: newStateScope(t),
+		stateScope: newStateScopeWithRetention(t, retention),
 		store:      testutil.OpenState(t, testutil.NewStateDSN(t)),
 	}
 }

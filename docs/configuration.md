@@ -44,7 +44,8 @@ minimal worker setup is `BROKER=nats`, `NATS_URI`, and the always-required
 resources using its defaults. It creates a missing key-value bucket only when
 the same startup freshly creates the source stream. If the stream already exists
 but the bucket is missing, startup fails closed because the missing state could
-reflect data loss. Existing resources are only bound: Relay never updates or
+reflect data loss; the reverse, a surviving bucket beside a missing stream, also
+fails closed. Existing resources are only bound: Relay never updates or
 reconfigures them, and startup fails closed if they are incompatible.
 
 | Variable          | Default       | Purpose |
@@ -55,32 +56,49 @@ reconfigures them, and startup fails closed if they are incompatible.
 | `NATS_CONSUMER`   | `relay`       | Shared durable pull-consumer identity. |
 | `NATS_KV_BUCKET`  | `relay_state` | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
 
-Existing streams must cover `NATS_SUBJECT`, use WorkQueue retention and file
-storage, use `DiscardNew`, have no age expiration, and provide a duplicate
-window at least as large as Relay's 14-day schedule publication guarantee.
-Finite message, byte, or per-subject capacity limits are accepted with
-`DiscardNew`; publications are rejected at capacity rather than evicting
-recoverable messages. LimitsPolicy and InterestPolicy are not supported:
-settlement recovery relies on WorkQueue removal semantics. Existing durable
-consumers must use explicit ACKs, unlimited delivery, the exact
-`NATS_SUBJECT` filter, and deliver-all policy. Relay discovers and logs
-effective resource settings at startup and never changes existing resources.
-New resources use file storage to survive server restarts, WorkQueue retention
-so acknowledged messages are removed, `DiscardNew` to avoid evicting pending
-work, unlimited capacity and age, and a 14-day duplicate window. The longer
-window preserves Relay's schedule publication guarantee instead of JetStream's
-short native default. Consumers use explicit ACKs, unlimited delivery, and
-deliver-all.
+Existing streams must cover `NATS_SUBJECT`, use WorkQueue or Limits
+retention, use file storage, use `DiscardNew`, disallow age and per-message TTL
+expiration and roll-up headers, and provide a duplicate window at least as
+large as Relay's 14-day schedule publication guarantee. Finite message and byte
+limits are accepted; with `DiscardNew`, capacity rejects new publications rather
+than evicting recoverable messages. A finite per-subject limit additionally
+requires `DiscardNewPerSubject`; without it the server evicts the oldest message
+for that subject even under `DiscardNew`. WorkQueue is preferred because it
+removes a message on acknowledgment. With Limits retention, acknowledged
+messages stay in the stream until it is purged or expanded, so finite capacity
+eventually rejects new publications and a recreated consumer replays retained
+messages. Interest retention is rejected because a message can be removed
+whenever no durable consumer is interested, including before or between
+consumer bindings. Age expiration, per-message TTLs, roll-up headers, or a
+discard policy that evicts stored messages are rejected because they could
+remove unresolved work and let settlement recovery advance past a delivery
+without its acknowledgment. Existing durable consumers must use
+explicit ACKs, unlimited delivery, the exact `NATS_SUBJECT` filter, and
+deliver-all policy; there is no minimum `MaxAckPending` or `AckWait`. Relay
+discovers and logs effective resource settings at startup and never changes
+existing resources. New resources use file storage to survive server restarts,
+WorkQueue retention so acknowledged messages are removed, `DiscardNew` to avoid
+evicting pending work, unlimited capacity and age, and a 14-day duplicate
+window. The longer window preserves Relay's schedule publication guarantee
+instead of JetStream's short native default. Consumers use explicit ACKs,
+unlimited delivery, and deliver-all.
 
 An existing key-value bucket must use file storage, have no TTL, and have
 unlimited bucket/backing-stream message and byte limits. Its configured name
 must match, and per-key history must be positive and match the backing stream's
-per-subject message limit. Relay does not modify existing buckets.
+per-subject message limit. A bucket Relay creates inherits the source stream's
+replica count. Relay does not modify existing buckets.
 
 If the stream exists but the state bucket is missing, Relay cannot determine
 whether durable invocation state was lost, so it fails closed rather than
-creating a fresh bucket. Treat this as a possible state-loss incident; investigate
-before allowing processing to resume.
+creating a fresh bucket. A bucket still being created by a peer for a stream
+that was created moments ago is awaited for a bounded grace first. Conversely,
+if the stream is missing but the bucket exists, the source stream may have been
+lost while durable state survived, so Relay fails closed instead of creating a
+stream beside that state. Fresh automatic setup is therefore allowed only when
+both the stream and bucket are missing. Relay cannot prove in that case that no
+previous state was lost; treat a missing stream or bucket as a possible
+state-loss incident and investigate before allowing processing to resume.
 See [development](development.md#nats-service) for local service targets.
 
 Redis connection and retention settings (`REDIS_URI`, `REDIS_STREAM`,

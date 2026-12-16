@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
@@ -172,41 +173,88 @@ func TestBackendEnsureGroupValidatesSubject(t *testing.T) {
 }
 
 // TestBackendEnsureGroupRejectsIncompatibleStream proves an existing stream
-// whose retention, limits, or discard policy could evict unresolved work is
+// whose retention, expiry, or discard policy could remove unresolved work is
 // rejected and left untouched: only a stream Relay can safely bound passes.
+// Every case is otherwise bindable (subjects covered, file storage, duplicate
+// window satisfied), so the rejection comes from the unsafe setting alone.
 func TestBackendEnsureGroupRejectsIncompatibleStream(t *testing.T) {
-	h := newHarness(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
-	defer cancel()
-	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
-		t.Fatalf("delete provisioned stream: %v", err)
+	cases := []struct {
+		name   string
+		mutate func(*jetstream.StreamConfig)
+		want   string
+	}{
+		{"limits discard-old", func(cfg *jetstream.StreamConfig) {
+			cfg.MaxMsgs = 100
+			cfg.Discard = jetstream.DiscardOld
+		}, "discard policy"},
+		{"interest retention", func(cfg *jetstream.StreamConfig) {
+			cfg.Retention = jetstream.InterestPolicy
+		}, "InterestPolicy"},
+		{"per-message ttl", func(cfg *jetstream.StreamConfig) {
+			cfg.AllowMsgTTL = true
+		}, "per-message TTLs"},
+		{"rollup", func(cfg *jetstream.StreamConfig) {
+			cfg.AllowRollup = true
+		}, "roll-up headers"},
+		{"per-subject eviction", func(cfg *jetstream.StreamConfig) {
+			cfg.MaxMsgsPerSubject = 100
+		}, "per-subject limit 100 evicts"},
 	}
-	if _, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: h.stream, Subjects: []string{h.subject},
-		Retention: jetstream.LimitsPolicy, Storage: jetstream.FileStorage,
-		MaxMsgs: 100, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: -1,
-		Discard: jetstream.DiscardOld,
-	}); err != nil {
-		t.Fatalf("create incompatible stream: %v", err)
-	}
-	if err := h.backend.EnsureGroup(ctx); err == nil {
-		t.Fatal("EnsureGroup accepted an incompatible stream")
-	} else if !strings.Contains(err.Error(), "incompatible") {
-		t.Fatalf("EnsureGroup error = %v, want an incompatible-stream rejection", err)
-	}
-	info := h.streamInfo()
-	if info.Config.Retention != jetstream.LimitsPolicy ||
-		info.Config.MaxMsgs != 100 ||
-		info.Config.Discard != jetstream.DiscardOld {
-		t.Fatalf("failed EnsureGroup modified the existing stream: %+v", info.Config)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			ctx, cancel := context.WithTimeout(
+				t.Context(), operationTimeout)
+			defer cancel()
+			if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
+				t.Fatalf("delete provisioned stream: %v", err)
+			}
+			cfg := jetstream.StreamConfig{
+				Name: h.stream, Subjects: []string{h.subject},
+				Retention: jetstream.LimitsPolicy,
+				Storage:   jetstream.FileStorage,
+				MaxMsgs:   -1, MaxBytes: -1, MaxAge: 0,
+				MaxMsgsPerSubject: -1,
+				Discard:           jetstream.DiscardNew,
+				Duplicates:        h.config.DuplicateWindow,
+			}
+			tc.mutate(&cfg)
+			if _, err := h.admin.js.CreateStream(ctx, cfg); err != nil {
+				t.Fatalf("create incompatible stream: %v", err)
+			}
+			created := h.streamInfo().Created
+
+			// Given: an existing stream Relay must not safely bound.
+			// When: the backend binds its startup resources.
+			err := h.backend.EnsureGroup(ctx)
+
+			// Then: binding fails closed on the unsafe setting and leaves
+			// the stream byte-for-byte the operator's resource.
+			if err == nil {
+				t.Fatal("EnsureGroup accepted an incompatible stream")
+			}
+			for _, want := range []string{"incompatible", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %v, want it to contain %q",
+						err, want)
+				}
+			}
+			info := h.streamInfo()
+			if !info.Created.Equal(created) ||
+				info.Config.Retention != cfg.Retention ||
+				info.Config.Discard != cfg.Discard {
+				t.Fatalf("failed EnsureGroup modified the existing "+
+					"stream: %+v (created %v, want %v)",
+					info.Config, info.Created, created)
+			}
+		})
 	}
 }
 
 // TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits proves an
 // operator-provisioned WorkQueue/File stream with finite message, byte, and
-// per-subject limits is accepted untouched: under DiscardNew a full stream
-// refuses new publications instead of evicting unresolved work, so capacity
-// limits alone give EnsureGroup no reason to reject the stream.
+// per-subject limits is accepted untouched when both discard modes reject new
+// publications instead of evicting unresolved work.
 func TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
@@ -223,9 +271,10 @@ func TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits(t *testing.T) {
 		Name: h.stream, Subjects: []string{h.subject},
 		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
 		MaxMsgs: maxMsgs, MaxBytes: maxBytes, MaxAge: 0,
-		MaxMsgsPerSubject: maxMsgsPerSubject,
-		Discard:           jetstream.DiscardNew,
-		Duplicates:        h.config.DuplicateWindow,
+		MaxMsgsPerSubject:    maxMsgsPerSubject,
+		Discard:              jetstream.DiscardNew,
+		DiscardNewPerSubject: true,
+		Duplicates:           h.config.DuplicateWindow,
 	}); err != nil {
 		t.Fatalf("create stream with finite limits: %v", err)
 	}
@@ -243,13 +292,62 @@ func TestBackendEnsureGroupAcceptsExistingStreamWithFiniteLimits(t *testing.T) {
 		cfg.MaxBytes != maxBytes ||
 		cfg.MaxAge != 0 ||
 		cfg.MaxMsgsPerSubject != maxMsgsPerSubject ||
-		cfg.Discard != jetstream.DiscardNew {
+		cfg.Discard != jetstream.DiscardNew ||
+		!cfg.DiscardNewPerSubject {
 		t.Fatalf("EnsureGroup modified the existing stream: %+v", cfg)
 	}
 	if !info.Created.Equal(created) {
 		t.Fatalf("EnsureGroup recreated the existing stream: created %v, want %v",
 			info.Created, created)
 	}
+}
+
+// TestBackendEnsureGroupAcceptsExistingLimitsStream proves an
+// operator-provisioned Limits/File stream with DiscardNew is accepted
+// untouched and carries traffic: acknowledged messages stay in the stream,
+// but the contiguous acknowledgment floor still bounds settlement (pinned
+// by the settlement-evidence Limits scenario).
+func TestBackendEnsureGroupAcceptsExistingLimitsStream(t *testing.T) {
+	h := newHarnessWithRetention(t, jetstream.LimitsPolicy, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	created := h.streamInfo().Created
+
+	// Given: an operator-provisioned Limits stream Relay did not create.
+	// When: the backend binds its startup resources.
+	if err := h.backend.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup rejected existing Limits stream: %v", err)
+	}
+
+	// Then: the stream is bound, not recreated or reconfigured.
+	info := h.streamInfo()
+	if info.Config.Retention != jetstream.LimitsPolicy ||
+		info.Config.Storage != jetstream.FileStorage ||
+		info.Config.Discard != jetstream.DiscardNew {
+		t.Fatalf("EnsureGroup modified the existing stream: %+v", info.Config)
+	}
+	if !info.Created.Equal(created) {
+		t.Fatalf("EnsureGroup recreated the existing stream: created %v, want %v",
+			info.Created, created)
+	}
+
+	// Then: published work is acquired and remains stored under Limits
+	// retention until acknowledged, with one pending delivery.
+	h.publish(`{"limits":true}`)
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
+	messages, err := consumer.Acquire(ctx, 1)
+	if err != nil || len(messages) != 1 {
+		t.Fatalf("Acquire = %d messages, %v", len(messages), err)
+	}
+	if string(messages[0].Payload) != `{"limits":true}` {
+		t.Fatalf("payload = %s, want the published message", messages[0].Payload)
+	}
+	testutil.WaitFor(t, operationTimeout, "Limits message to remain stored", func() bool {
+		return h.streamInfo().State.Msgs == 1 &&
+			h.consumerInfo().NumAckPending == 1
+	})
 }
 
 func TestBackendEnsureGroupPreservesExistingConsumer(t *testing.T) {
@@ -278,6 +376,60 @@ func TestBackendEnsureGroupPreservesExistingConsumer(t *testing.T) {
 	}
 }
 
+// TestBackendSmallMaxAckPendingIsEffective proves an operator-provisioned
+// consumer with a small MaxAckPending (there is no Relay minimum) is accepted
+// untouched and actually bounds outstanding deliveries: with one delivery
+// pending, the server does not deliver the next message.
+func TestBackendSmallMaxAckPendingIsEffective(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	stream, err := h.admin.js.Stream(ctx, h.stream)
+	if err != nil {
+		t.Fatalf("stream lookup: %v", err)
+	}
+	if err := stream.DeleteConsumer(ctx, h.group); err != nil {
+		t.Fatalf("delete provisioned consumer: %v", err)
+	}
+	if _, err := stream.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: h.group, AckPolicy: jetstream.AckExplicitPolicy,
+		AckWait: 30 * time.Second, MaxDeliver: -1, MaxAckPending: 1,
+		FilterSubject: h.subject, ReplayPolicy: jetstream.ReplayInstantPolicy,
+	}); err != nil {
+		t.Fatalf("create small-MaxAckPending consumer: %v", err)
+	}
+
+	// Given: the operator bound is far below Relay's create default.
+	// When: the backend binds and pulls work.
+	if err := h.backend.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup rejected small MaxAckPending: %v", err)
+	}
+	h.publish(`{"first":1}`)
+	h.publish(`{"second":2}`)
+	consumer := newTransportConsumer(t, h.backend, broker.ConsumerConfig{
+		Log: testutil.DiscardLogger(),
+	})
+	first, err := consumer.Acquire(ctx, 1)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first Acquire = %d messages, %v", len(first), err)
+	}
+
+	// Then: the effective bound is still the operator's one, EnsureGroup
+	// did not raise it to the default, and no second delivery is made
+	// while the first is pending.
+	if got := h.consumerInfo().Config.MaxAckPending; got != 1 {
+		t.Fatalf("effective MaxAckPending = %d, want 1", got)
+	}
+	second, err := consumer.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatalf("second Acquire: %v", err)
+	}
+	if len(second) != 0 {
+		t.Fatalf("second Acquire delivered %d messages while one was "+
+			"pending, want the MaxAckPending=1 bound to hold", len(second))
+	}
+}
+
 // TestBackendEnsureGroupCreatesMissingStream proves a missing stream and durable
 // consumer are created with safe defaults.
 func TestBackendEnsureGroupCreatesMissingStream(t *testing.T) {
@@ -286,6 +438,9 @@ func TestBackendEnsureGroupCreatesMissingStream(t *testing.T) {
 	defer cancel()
 	if err := h.admin.js.DeleteStream(ctx, h.stream); err != nil {
 		t.Fatalf("delete provisioned stream: %v", err)
+	}
+	if err := h.admin.js.DeleteKeyValue(ctx, h.config.KVBucket); err != nil {
+		t.Fatalf("delete provisioned bucket: %v", err)
 	}
 	if err := h.backend.EnsureGroup(ctx); err != nil {
 		t.Fatalf("EnsureGroup: %v", err)

@@ -85,17 +85,26 @@ func uniqueName(t *testing.T, prefix string) string {
 // harness is one isolated backend scope: a unique stream, subject, and durable
 // group, plus the admin connection used for observations and cleanup.
 type harness struct {
-	t       *testing.T
-	admin   *admin
-	backend *brokernats.Backend
-	config  brokernats.Config
-	stream  string
-	subject string
-	group   string
-	log     *slog.Logger
+	t         *testing.T
+	admin     *admin
+	backend   *brokernats.Backend
+	config    brokernats.Config
+	stream    string
+	subject   string
+	group     string
+	retention jetstream.RetentionPolicy
+	log       *slog.Logger
 }
 
 func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
+	return newHarnessWithRetention(t, jetstream.WorkQueuePolicy, tweak)
+}
+
+func newHarnessWithRetention(
+	t *testing.T,
+	retention jetstream.RetentionPolicy,
+	tweak func(*brokernats.Config),
+) *harness {
 	t.Helper()
 	adm := requireAdmin(t)
 	stream := uniqueName(t, "relay_events")
@@ -131,7 +140,7 @@ func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
 	}
 	streamResource, err := adm.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name: cfg.Stream, Subjects: []string{cfg.Subject},
-		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
+		Retention: retention, Storage: jetstream.FileStorage,
 		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, Discard: jetstream.DiscardNew,
 		Duplicates: cfg.DuplicateWindow,
 	})
@@ -151,14 +160,15 @@ func newHarness(t *testing.T, tweak func(*brokernats.Config)) *harness {
 		t.Fatalf("open backend: %v", err)
 	}
 	h := &harness{
-		t:       t,
-		admin:   adm,
-		backend: backend,
-		config:  cfg,
-		stream:  cfg.Stream,
-		subject: cfg.Subject,
-		group:   cfg.Consumer,
-		log:     testutil.DiscardLogger(),
+		t:         t,
+		admin:     adm,
+		backend:   backend,
+		config:    cfg,
+		stream:    cfg.Stream,
+		subject:   cfg.Subject,
+		group:     cfg.Consumer,
+		retention: retention,
+		log:       testutil.DiscardLogger(),
 	}
 	t.Cleanup(func() {
 		_ = backend.Close()
@@ -193,7 +203,7 @@ func (h *harness) recreateStream() {
 	}
 	streamResource, err := h.admin.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name: h.stream, Subjects: []string{h.subject},
-		Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage,
+		Retention: h.retention, Storage: jetstream.FileStorage,
 		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, Discard: jetstream.DiscardNew,
 		Duplicates: h.config.DuplicateWindow,
 	})

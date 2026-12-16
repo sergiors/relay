@@ -35,10 +35,18 @@ type stateScope struct {
 }
 
 func newStateScope(t *testing.T) *stateScope {
+	return newStateScopeWithRetention(t, jetstream.WorkQueuePolicy)
+}
+
+func newStateScopeWithRetention(
+	t *testing.T, retention jetstream.RetentionPolicy,
+) *stateScope {
 	t.Helper()
 	adm := requireAdmin(t)
 	bucket, kv := newStateBucket(t, adm)
-	h := newHarness(t, func(cfg *brokernats.Config) { cfg.KVBucket = bucket })
+	h := newHarnessWithRetention(t, retention, func(cfg *brokernats.Config) {
+		cfg.KVBucket = bucket
+	})
 	h.ensureGroup()
 	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
 	defer cancel()

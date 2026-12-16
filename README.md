@@ -190,7 +190,8 @@ See [LICENSE.md](LICENSE.md).
     (`BROKER=nats`) are both operational; `BROKER` is required and has no
     default. NATS creates missing stream and durable
     consumer resources on startup. A missing key-value bucket is created only
-    when that startup also creates the source stream; otherwise it fails closed.
+    when that startup also creates the source stream; otherwise it fails closed,
+    and a missing stream beside an existing bucket also fails closed.
     See
     [configuration](docs/configuration.md#broker) and
     [development](docs/development.md#nats-service). Support for

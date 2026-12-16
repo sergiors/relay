@@ -222,6 +222,43 @@ func TestBackendInvocationStateRejectsStreamMessageLimit(t *testing.T) {
 	}
 }
 
+// TestBackendInvocationStateRejectsBucketWithMsgTTLBackingStream proves a
+// bucket whose backing stream allows per-message TTL expiry is rejected:
+// invocation state must never expire while a delivery is recoverable.
+func TestBackendInvocationStateRejectsBucketWithMsgTTLBackingStream(t *testing.T) {
+	adm := requireAdmin(t)
+	bucket := uniqueName(t, "state")
+	ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+	defer cancel()
+	if _, err := adm.js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: "KV_" + bucket, Subjects: []string{"$KV." + bucket + ".>"},
+		Retention: jetstream.LimitsPolicy, Storage: jetstream.FileStorage,
+		MaxMsgs: -1, MaxBytes: -1, MaxAge: 0, MaxMsgsPerSubject: 1,
+		Discard: jetstream.DiscardNew, AllowMsgTTL: true,
+	}); err != nil {
+		t.Fatalf("CreateStream: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+		defer cancel()
+		_ = adm.js.DeleteStream(ctx, "KV_"+bucket)
+	})
+	h := newHarness(t, func(cfg *brokernats.Config) { cfg.KVBucket = bucket })
+
+	// Given: an otherwise unlimited backing stream that permits TTL expiry.
+	// When: the backend binds invocation state.
+	// Then: binding fails closed and names the bucket.
+	err := h.backend.BindInvocationState(ctx)
+	if err == nil {
+		t.Fatal("BindInvocationState accepted a TTL-expiring backing stream")
+	}
+	for _, want := range []string{bucket, "must not be evicted"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want it to contain %q", err, want)
+		}
+	}
+}
+
 // TestBackendInvocationStateRejectsBucketWithUncoveredSubject proves the
 // backing-stream subject check in lookupKV: a bucket whose KV_<bucket>
 // stream does not cover $KV.<bucket>.> is rejected, even when every other
