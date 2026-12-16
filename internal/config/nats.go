@@ -6,16 +6,9 @@ import (
 	"time"
 )
 
-// Approved NATS namespace defaults. Only the server endpoint is required; the
-// stream, subject, durable consumer, and the reserved key-value bucket follow
-// the approved contract and may be overridden explicitly.
-const (
-	DefaultNATSStream              = "events"
-	DefaultNATSSubject             = "events"
-	DefaultNATSConsumer            = "relay"
-	DefaultNATSKVBucket            = "relay_state"
-	DefaultNATSInvocationRetention = DefaultInvocationRetention
-)
+// Shared terminal invocation-state retention used by the NATS transport. It is
+// independent of the Redis-specific retention settings.
+const DefaultNATSInvocationRetention = DefaultInvocationRetention
 
 // NATSConfig is the validated connection and source identity for the NATS
 // transport core (internal/broker/nats).
@@ -25,40 +18,53 @@ const (
 // worker's transport-core composition is wired from resolved values.
 type NATSConfig struct {
 	// URI is the NATS server endpoint (NATS_URI), including credentials when
-	// required. It is never logged. There is no default endpoint.
+	// required. It is never logged.
 	URI string
-	// Stream is the JetStream stream (NATS_STREAM); it defaults to "events".
+	// Stream is the JetStream stream (NATS_STREAM).
 	Stream string
-	// Subject is the concrete event subject (NATS_SUBJECT); it defaults to
-	// "events".
+	// Subject is the concrete event subject (NATS_SUBJECT).
 	Subject string
-	// Consumer is the durable pull-consumer identity (NATS_CONSUMER); it
-	// defaults to "relay".
+	// Consumer is the durable pull-consumer identity (NATS_CONSUMER).
 	Consumer string
-	// KVBucket is the key-value bucket name (NATS_KV_BUCKET), defaulting to
-	// "relay_state". The transport core creates it only alongside a source
-	// stream it creates during the same startup; otherwise the bucket must
-	// already exist.
+	// KVBucket is the key-value bucket name (NATS_KV_BUCKET). The transport
+	// core creates it only alongside a source stream it creates during the same
+	// startup; otherwise the bucket must already exist.
 	KVBucket string
 	// InvocationRetention is the terminal invocation-state retention window.
 	// NATS uses the shared 48h default without reading Redis-specific settings.
 	InvocationRetention time.Duration
 }
 
-// LoadNATSConfig resolves the approved NATS settings. Only NATS_URI is
-// required; the remaining values fall back to the approved defaults. There is
-// no fallback to Redis and no NATS_GROUP alias.
+// LoadNATSConfig resolves the required NATS settings. All five NATS variables
+// are required when BROKER=nats and have no defaults. There is no fallback to
+// Redis and no NATS_GROUP alias.
 func LoadNATSConfig() (NATSConfig, error) {
 	uri, err := requiredEnv("NATS_URI")
 	if err != nil {
 		return NATSConfig{}, err
 	}
+	stream, err := requiredEnv("NATS_STREAM")
+	if err != nil {
+		return NATSConfig{}, err
+	}
+	subject, err := requiredEnv("NATS_SUBJECT")
+	if err != nil {
+		return NATSConfig{}, err
+	}
+	consumer, err := requiredEnv("NATS_CONSUMER")
+	if err != nil {
+		return NATSConfig{}, err
+	}
+	kvBucket, err := requiredEnv("NATS_KV_BUCKET")
+	if err != nil {
+		return NATSConfig{}, err
+	}
 	cfg := NATSConfig{
 		URI:                 uri,
-		Stream:              getEnv("NATS_STREAM", DefaultNATSStream),
-		Subject:             getEnv("NATS_SUBJECT", DefaultNATSSubject),
-		Consumer:            getEnv("NATS_CONSUMER", DefaultNATSConsumer),
-		KVBucket:            getEnv("NATS_KV_BUCKET", DefaultNATSKVBucket),
+		Stream:              stream,
+		Subject:             subject,
+		Consumer:            consumer,
+		KVBucket:            kvBucket,
 		InvocationRetention: DefaultNATSInvocationRetention,
 	}
 	for _, field := range []struct {

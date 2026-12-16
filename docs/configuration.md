@@ -37,24 +37,24 @@ With `BROKER=redis`, these settings are required:
 | `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
 | `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
 
-With `BROKER=nats`, only `NATS_URI` is required. `NATS_STREAM`,
-`NATS_SUBJECT`, `NATS_CONSUMER`, and `NATS_KV_BUCKET` have defaults, so a
-minimal worker setup is `BROKER=nats`, `NATS_URI`, and the always-required
-`DATABASE_URI` and `NODE_ID`. Relay creates missing stream and durable consumer
-resources using its defaults. It creates a missing key-value bucket only when
-the same startup freshly creates the source stream. If the stream already exists
-but the bucket is missing, startup fails closed because the missing state could
-reflect data loss; the reverse, a surviving bucket beside a missing stream, also
-fails closed. Existing resources are only bound: Relay never updates or
-reconfigures them, and startup fails closed if they are incompatible.
+With `BROKER=nats`, these settings are all required and have no defaults:
 
-| Variable          | Default       | Purpose |
-| ----------------- | ------------- | ------- |
-| `NATS_URI`        | —             | Required NATS server endpoint, including credentials when required. |
-| `NATS_STREAM`     | `events`      | JetStream stream name. |
-| `NATS_SUBJECT`    | `events`      | Concrete event publication and consumer-filter subject. |
-| `NATS_CONSUMER`   | `relay`       | Shared durable pull-consumer identity. |
-| `NATS_KV_BUCKET`  | `relay_state` | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
+| Variable          | Purpose |
+| ----------------- | ------- |
+| `NATS_URI`        | NATS server endpoint, including credentials when required. |
+| `NATS_STREAM`     | JetStream stream name. |
+| `NATS_SUBJECT`    | Concrete event publication and consumer-filter subject. |
+| `NATS_CONSUMER`   | Shared durable pull-consumer identity. |
+| `NATS_KV_BUCKET`  | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
+
+A NATS worker therefore also requires `DATABASE_URI` and `NODE_ID`. Relay
+creates missing stream and durable consumer resources using the configured
+names. It creates a missing key-value bucket only when the same startup freshly
+creates the source stream. If the stream already exists but the bucket is
+missing, startup fails closed because the missing state could reflect data loss;
+the reverse, a surviving bucket beside a missing stream, also fails closed.
+Existing resources are only bound: Relay never updates or reconfigures them, and
+startup fails closed if they are incompatible.
 
 Existing streams must cover `NATS_SUBJECT`, use WorkQueue or Limits
 retention, use file storage, use `DiscardNew`, disallow age and per-message TTL

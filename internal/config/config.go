@@ -44,10 +44,9 @@ type Config struct {
 	RedisURI    string
 	RedisStream string
 	RedisGroup  string
-	// NATS is the validated NATS transport surface (NATS_URI plus the approved
-	// namespace defaults, see LoadNATSConfig). The worker maps it onto the
-	// transport core when Broker is BrokerNATS; the Redis selection leaves it
-	// zero.
+	// NATS is the validated NATS transport surface (the five required NATS_*
+	// settings, see LoadNATSConfig). The worker maps it onto the transport core
+	// when Broker is BrokerNATS; the Redis selection leaves it zero.
 	NATS NATSConfig
 	// DatabaseURI is the PostgreSQL DSN (DATABASE_URI) of the shared state
 	// database. It is REQUIRED: Relay's operator state view, per-node stats
@@ -412,10 +411,9 @@ const (
 //
 // The broker is selected first: BROKER is required, so a missing or empty
 // value fails before any backend-specific setting is read. NATS is operational:
-// NATS_URI is required, NATS_STREAM and NATS_SUBJECT default to events,
-// NATS_CONSUMER defaults to relay, and NATS_KV_BUCKET defaults to the reserved
-// relay_state; the settings are validated and recorded on Config.NATS. Any
-// other BROKER value is invalid. The three
+// NATS_URI, NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and NATS_KV_BUCKET are
+// all required and have no defaults; the settings are validated and recorded on
+// Config.NATS. Any other BROKER value is invalid. The three
 // REDIS_* values are required only for the Redis backend. DATABASE_URI and
 // NODE_ID are required
 // independently of the broker selection: PostgreSQL backs the operator state

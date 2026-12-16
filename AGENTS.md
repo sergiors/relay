@@ -78,9 +78,9 @@ read persistent state.
   never modifies existing resources, and creates a missing invocation-state
   bucket only when the same startup creates the source stream. If the source
   stream already exists but the bucket is missing, startup fails closed.
-  NATS defaults are `NATS_STREAM=events`, `NATS_SUBJECT=events`,
-  `NATS_CONSUMER=relay`, `NATS_KV_BUCKET=relay_state`; only
-  `NATS_URI` is required. Invocation-state cleanup uses the shared 48h default
+  `NATS_URI`, `NATS_STREAM`, `NATS_SUBJECT`, `NATS_CONSUMER`, and
+  `NATS_KV_BUCKET` are all required when `BROKER=nats` and have no defaults.
+  Invocation-state cleanup uses the shared 48h default
   without reading Redis retention settings: pending state stays durable
   indefinitely and only confirmed settled records expire. There is no fake
   backend, fallback backend, or URI alias. Delivery identity is scoped by the stream and durable-consumer creation

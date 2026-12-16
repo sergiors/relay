@@ -492,7 +492,15 @@ created outside Relay or before that identity existed — keeps its
 server-reported creation timestamp as its identity instead. nats-server can
 rewrite that timestamp while persisting the consumer across a restart, so
 tokenless consumers remain vulnerable to that timestamp drift until they are
-recreated; Relay never modifies an existing consumer to add the identity.
+recreated; Relay never modifies an existing consumer to add the identity. To
+avoid this limitation, an operator can pre-provision a compatible consumer with
+`relay.consumer_generation` metadata set to a positive base-10 integer before
+Relay first binds it. Relay accepts that metadata as the generation identity but
+does not validate or update it beyond requiring a positive integer. Keep the
+value unchanged for the lifetime of that consumer generation, including server
+restarts, and choose a different value when recreating the consumer; otherwise
+Relay cannot distinguish the replacement from the prior generation. Relay
+generates a random positive value when it creates a consumer itself.
 
 ## DLQ controls
 

@@ -25,16 +25,23 @@ func setRequiredEnv(t *testing.T) {
 	t.Setenv("NODE_ID", "test-worker")
 }
 
-// setNATSEnv sets only the required NATS endpoint and clears the optional
-// namespace settings so tests observe the approved defaults. Legacy NATS_GROUP
+const (
+	testNATSURI      = "nats://nats:4222"
+	testNATSStream   = "nats_stream"
+	testNATSSubject  = "events.created"
+	testNATSConsumer = "nats_consumer"
+	testNATSKVBucket = "nats_state"
+)
+
+// setNATSEnv sets the five NATS settings to sentinel values. Legacy NATS_GROUP
 // is cleared because it is not part of the contract.
 func setNATSEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("NATS_URI", "nats://nats:4222")
-	t.Setenv("NATS_STREAM", "")
-	t.Setenv("NATS_SUBJECT", "")
-	t.Setenv("NATS_CONSUMER", "")
-	t.Setenv("NATS_KV_BUCKET", "")
+	t.Setenv("NATS_URI", testNATSURI)
+	t.Setenv("NATS_STREAM", testNATSStream)
+	t.Setenv("NATS_SUBJECT", testNATSSubject)
+	t.Setenv("NATS_CONSUMER", testNATSConsumer)
+	t.Setenv("NATS_KV_BUCKET", testNATSKVBucket)
 	t.Setenv("NATS_GROUP", "")
 }
 

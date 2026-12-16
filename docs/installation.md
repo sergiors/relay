@@ -33,7 +33,8 @@ Create `.env` beside `compose.prod.yaml`. Compose requires `RELAY_IMAGE`,
 is optional and defaults to `SERVICE_BIND_ADDR` when empty. The same file must
 set `BROKER` to `redis` or `nats` and configure that broker's settings together
 with `DATABASE_URI`: Redis requires `REDIS_URI`, `REDIS_STREAM`, and
-`REDIS_GROUP`, while NATS requires `NATS_URI` with optional namespace defaults.
+`REDIS_GROUP`, while NATS requires `NATS_URI`, `NATS_STREAM`, `NATS_SUBJECT`,
+`NATS_CONSUMER`, and `NATS_KV_BUCKET`.
 There is no default broker. Choose values appropriate to your
 deployment; do not use development credentials or an untested Relay image.
 

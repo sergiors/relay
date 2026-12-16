@@ -70,7 +70,10 @@ func TestLoadRequiresBrokerBeforeBackendSettings(t *testing.T) {
 			if !strings.Contains(err.Error(), "BROKER") {
 				t.Fatalf("Load() error = %q, want it to name BROKER", err)
 			}
-			for _, variable := range []string{"REDIS_URI", "NATS_URI"} {
+			for _, variable := range []string{
+				"REDIS_URI", "NATS_URI", "NATS_STREAM", "NATS_SUBJECT",
+				"NATS_CONSUMER", "NATS_KV_BUCKET",
+			} {
 				if strings.Contains(err.Error(), variable) {
 					t.Fatalf("Load() error = %q, must not require %s before selecting a broker", err, variable)
 				}
@@ -113,7 +116,8 @@ func TestLoadBrokerTrulyUnsetFailsBeforeBackendSettings(t *testing.T) {
 	for _, variable := range []string{
 		"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP",
 		"REDIS_STREAM_RETENTION", "REDIS_INVOCATION_RETENTION",
-		"NATS_URI", "DATABASE_URI", "NODE_ID",
+		"NATS_URI", "NATS_STREAM", "NATS_SUBJECT", "NATS_CONSUMER",
+		"NATS_KV_BUCKET", "DATABASE_URI", "NODE_ID",
 	} {
 		if strings.Contains(err.Error(), variable) {
 			t.Fatalf("Load() error = %q, must not require %s before BROKER", err, variable)
@@ -121,9 +125,15 @@ func TestLoadBrokerTrulyUnsetFailsBeforeBackendSettings(t *testing.T) {
 	}
 }
 
-// TestLoadExplicitRedisBroker proves BROKER=redis resolves the Redis settings.
+// TestLoadExplicitRedisBroker proves BROKER=redis resolves the Redis settings
+// without requiring any NATS setting.
 func TestLoadExplicitRedisBroker(t *testing.T) {
 	setRequiredEnv(t)
+	for _, variable := range []string{
+		"NATS_URI", "NATS_STREAM", "NATS_SUBJECT", "NATS_CONSUMER", "NATS_KV_BUCKET",
+	} {
+		t.Setenv(variable, "")
+	}
 	cfg := mustLoad(t)
 	if cfg.Broker != BrokerRedis {
 		t.Fatalf("Broker = %q, want %q", cfg.Broker, BrokerRedis)
@@ -133,28 +143,35 @@ func TestLoadExplicitRedisBroker(t *testing.T) {
 	}
 }
 
-// TestLoadNATSRequiresURI proves the approved NATS surface fails closed on a
-// missing endpoint, while no Redis setting is read for the NATS selection.
-func TestLoadNATSRequiresURI(t *testing.T) {
-	t.Setenv("BROKER", "nats")
-	t.Setenv("REDIS_URI", "")
-	t.Setenv("REDIS_STREAM", "")
-	t.Setenv("REDIS_GROUP", "")
-	t.Setenv("REDIS_STREAM_RETENTION", "not-a-duration")
-	t.Setenv("REDIS_INVOCATION_RETENTION", "not-a-duration")
-	t.Setenv("NATS_URI", "")
+// TestLoadNATSRequiresAllSettings proves every NATS setting fails closed when
+// BROKER=nats, while no Redis setting is read for the NATS selection.
+func TestLoadNATSRequiresAllSettings(t *testing.T) {
+	for _, missing := range []string{
+		"NATS_URI", "NATS_STREAM", "NATS_SUBJECT", "NATS_CONSUMER", "NATS_KV_BUCKET",
+	} {
+		t.Run(missing, func(t *testing.T) {
+			t.Setenv("BROKER", "nats")
+			setNATSEnv(t)
+			t.Setenv("REDIS_URI", "")
+			t.Setenv("REDIS_STREAM", "")
+			t.Setenv("REDIS_GROUP", "")
+			t.Setenv("REDIS_STREAM_RETENTION", "not-a-duration")
+			t.Setenv("REDIS_INVOCATION_RETENTION", "not-a-duration")
+			t.Setenv(missing, "")
 
-	_, err := Load(discardLogger())
-	if err == nil {
-		t.Fatal("Load() with BROKER=nats = nil error, want a missing-setting error")
-	}
-	if !strings.Contains(err.Error(), "NATS_URI") {
-		t.Fatalf("Load() error = %q, want it to name NATS_URI", err)
-	}
-	for _, variable := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP"} {
-		if strings.Contains(err.Error(), variable) {
-			t.Fatalf("Load() error = %q, must not require %s for BROKER=nats", err, variable)
-		}
+			_, err := Load(discardLogger())
+			if err == nil {
+				t.Fatal("Load() with BROKER=nats = nil error, want a missing-setting error")
+			}
+			if !strings.Contains(err.Error(), missing) {
+				t.Fatalf("Load() error = %q, want it to name %s", err, missing)
+			}
+			for _, variable := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP"} {
+				if strings.Contains(err.Error(), variable) {
+					t.Fatalf("Load() error = %q, must not require %s for BROKER=nats", err, variable)
+				}
+			}
+		})
 	}
 }
 
@@ -209,11 +226,11 @@ func TestLoadNATSResolvesOperationalConfig(t *testing.T) {
 		t.Fatalf("Broker = %q, want %q", cfg.Broker, BrokerNATS)
 	}
 	wantNATS := NATSConfig{
-		URI:                 "nats://nats:4222",
-		Stream:              DefaultNATSStream,
-		Subject:             DefaultNATSSubject,
-		Consumer:            DefaultNATSConsumer,
-		KVBucket:            DefaultNATSKVBucket,
+		URI:                 testNATSURI,
+		Stream:              testNATSStream,
+		Subject:             testNATSSubject,
+		Consumer:            testNATSConsumer,
+		KVBucket:            testNATSKVBucket,
 		InvocationRetention: DefaultInvocationRetention,
 	}
 	if cfg.NATS != wantNATS {
@@ -240,33 +257,29 @@ func TestLoadNATSResolvesOperationalConfig(t *testing.T) {
 	}
 }
 
-// TestLoadNATSConfigDefaults pins the approved namespace defaults and proves no
-// NATS_GROUP alias is honored.
-func TestLoadNATSConfigDefaults(t *testing.T) {
+// TestLoadNATSConfigResolvesSettings pins the resolved NATS settings and their
+// shared invocation retention; no NATS_GROUP alias is honored.
+func TestLoadNATSConfigResolvesSettings(t *testing.T) {
 	setNATSEnv(t)
 	cfg, err := LoadNATSConfig()
 	if err != nil {
 		t.Fatalf("LoadNATSConfig: %v", err)
 	}
 	want := NATSConfig{
-		URI:                 "nats://nats:4222",
-		Stream:              DefaultNATSStream,
-		Subject:             DefaultNATSSubject,
-		Consumer:            DefaultNATSConsumer,
-		KVBucket:            DefaultNATSKVBucket,
+		URI:                 testNATSURI,
+		Stream:              testNATSStream,
+		Subject:             testNATSSubject,
+		Consumer:            testNATSConsumer,
+		KVBucket:            testNATSKVBucket,
 		InvocationRetention: DefaultInvocationRetention,
 	}
 	if cfg != want {
 		t.Fatalf("LoadNATSConfig = %+v, want %+v", cfg, want)
 	}
-	if want.Stream != "events" || want.Subject != "events" ||
-		want.Consumer != "relay" || want.KVBucket != "relay_state" {
-		t.Fatalf("approved NATS defaults changed: %+v", want)
-	}
 }
 
-// TestLoadNATSConfigOverrides proves every approved namespace setting is read
-// from its own variable.
+// TestLoadNATSConfigOverrides proves every setting is read from its own
+// variable.
 func TestLoadNATSConfigOverrides(t *testing.T) {
 	setNATSEnv(t)
 	t.Setenv("NATS_STREAM", "custom_stream")
@@ -296,18 +309,24 @@ func TestLoadNATSConfigIgnoresGroupAlias(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadNATSConfig: %v", err)
 	}
-	if cfg.Consumer != DefaultNATSConsumer {
+	if cfg.Consumer != testNATSConsumer {
 		t.Fatalf("Consumer = %q, want %q (NATS_GROUP must not be honored)",
-			cfg.Consumer, DefaultNATSConsumer)
+			cfg.Consumer, testNATSConsumer)
 	}
 }
 
-func TestLoadNATSConfigRequiresURI(t *testing.T) {
-	setNATSEnv(t)
-	t.Setenv("NATS_URI", "")
-	_, err := LoadNATSConfig()
-	if err == nil || !strings.Contains(err.Error(), "NATS_URI") {
-		t.Fatalf("LoadNATSConfig() error = %v, want it to name NATS_URI", err)
+func TestLoadNATSConfigRequiresEachSetting(t *testing.T) {
+	for _, variable := range []string{
+		"NATS_URI", "NATS_STREAM", "NATS_SUBJECT", "NATS_CONSUMER", "NATS_KV_BUCKET",
+	} {
+		t.Run(variable, func(t *testing.T) {
+			setNATSEnv(t)
+			t.Setenv(variable, "")
+			_, err := LoadNATSConfig()
+			if err == nil || !strings.Contains(err.Error(), variable) {
+				t.Fatalf("LoadNATSConfig() error = %v, want it to name %s", err, variable)
+			}
+		})
 	}
 }
 

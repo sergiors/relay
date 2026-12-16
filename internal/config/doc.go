@@ -8,10 +8,9 @@
 // SECRETS_PROVIDER and provider-specific settings, and InstanceID is always
 // generated per process. BROKER is required and selects the event backend:
 // missing or empty is an error before backend-specific settings are read; NATS
-// validates its settings (only NATS_URI is required;
-// NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and NATS_KV_BUCKET default to
-// events, events, relay, and relay_state) and never reads Redis settings, and
-// any other value is invalid. The NATS key-value bucket is created only when
+// requires and validates its settings (NATS_URI, NATS_STREAM, NATS_SUBJECT,
+// NATS_CONSUMER, and NATS_KV_BUCKET all have no defaults) and never reads Redis
+// settings, and any other value is invalid. The NATS key-value bucket is created only when
 // the same startup creates the source stream; otherwise it must already exist.
 // The
 // REDIS_* connection and retention settings are parsed only for the Redis
