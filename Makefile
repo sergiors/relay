@@ -3,6 +3,7 @@
 	test-e2e test-e2e-nats test-e2e-nats-cluster \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
+	benchmark-broker \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
 	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
@@ -119,6 +120,21 @@ test-e2e-nats-cluster:
 		exit 2; \
 	fi
 	TEST_NATS_CLUSTER=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
+
+# Opt-in broker benchmark. It publishes identical unmatched events through
+# the real Redis and NATS adapters and settles them through the shared
+# processing/settlement path, reporting medians, correctness, operation
+# counts, and Go profiles (artifacts go to a unique directory under the
+# system temporary directory; the standard TMPDIR variable redirects it).
+# Connectivity comes only from the three TEST_* variables below. The fixed
+# workload is 1k/10k/100k events plus the 10k buffer sweep on both brokers;
+# the target is not part of any default test target.
+benchmark-broker:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_REDIS_URI, TEST_NATS_URI, and TEST_DATABASE_URI must be set explicitly" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 60m -count=1 -tags=benchmark -run '^TestBrokerBenchmark$$' ./tests/benchmarks
 
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
