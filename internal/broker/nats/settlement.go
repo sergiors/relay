@@ -67,6 +67,30 @@ func (s *invocationState) AuthorizeSettlement(
 	}
 	entries = append([]dlq.Entry(nil), entries...)
 
+	if len(entries) > 0 && store == nil {
+		return false, errors.New("nats: settlement authorization requires a dead-letter store")
+	}
+	if len(entries) == 0 {
+		authorized := false
+		err := s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
+			authorized = record.SettlementAuthorized
+			if authorized {
+				return false, nil
+			}
+			if err := validateSettlementAuthorization(*record, delivery, entries); err != nil {
+				return false, err
+			}
+			record.SettlementAuthorized = true
+			record.DLQPersistence = stateDLQNone
+			authorized = true
+			return true, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return authorized, nil
+	}
+
 	record, _, exists, err := s.readRecord(s.ctx)
 	if err != nil {
 		return false, err
@@ -79,9 +103,6 @@ func (s *invocationState) AuthorizeSettlement(
 	}
 	if err := validateSettlementAuthorization(record, delivery, entries); err != nil {
 		return false, err
-	}
-	if len(entries) > 0 && store == nil {
-		return false, errors.New("nats: settlement authorization requires a dead-letter store")
 	}
 	for _, entry := range entries {
 		if _, err := store.SaveDLQEntry(s.ctx, entry); err != nil {
