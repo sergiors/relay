@@ -81,6 +81,17 @@ run_nats_restart_test() {
     su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats-restart
 }
 
+# The clustered suite likewise controls only a disposable three-server
+# cluster it provisions itself through the nested dockerd, so it starts
+# dockerd but needs no compose NATS, no PostgreSQL, and no TEST_NATS_URI.
+run_nats_cluster_test() {
+    start_docker
+    ensure_go_cache_ownership
+    su-exec ci env GOCACHE=/home/ci/.cache/go-build \
+        go vet -tags='integration nats' ./tests/integration/nats
+    su-exec ci make GOCACHE=/home/ci/.cache/go-build test-integration-nats-cluster
+}
+
 # The real-worker NATS E2E uses Relay's fixed /apps and /run/relay paths, so it
 # runs as root inside this disposable CI container. The worker itself still uses
 # the DinD daemon through DOCKER_HOST, exactly like the normal E2E suites.
@@ -92,6 +103,19 @@ run_e2e_nats() {
     go vet -tags='e2e nats' ./tests/e2e/nats
     mkdir -p /apps /run/relay
     go test -timeout 20m -count=1 -tags='e2e nats' ./tests/e2e/nats
+}
+
+# The clustered real-worker E2E follows run_e2e_nats but selects only
+# the clustered scenarios, which provision their own three-server
+# cluster through the nested dockerd instead of using TEST_NATS_URI.
+run_e2e_nats_cluster() {
+    start_docker
+    ensure_go_cache_ownership
+    export HOME=/root
+    export GOCACHE=/tmp/relay-e2e-gocache
+    go vet -tags='e2e nats' ./tests/e2e/nats
+    mkdir -p /apps /run/relay
+    TEST_NATS_CLUSTER=1 go test -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
 }
 
 run_python() {
@@ -130,8 +154,14 @@ case "${1:-all}" in
     nats-restart-test)
         run_nats_restart_test
         ;;
+    nats-cluster-test)
+        run_nats_cluster_test
+        ;;
     e2e-nats)
         run_e2e_nats
+        ;;
+    e2e-nats-cluster)
+        run_e2e_nats_cluster
         ;;
     python)
         run_python
@@ -156,7 +186,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|e2e-nats|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|nats-cluster-test|e2e-nats|e2e-nats-cluster|python|node|all|full]"
         exit 2
         ;;
 esac

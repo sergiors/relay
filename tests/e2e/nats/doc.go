@@ -17,6 +17,13 @@
 // in the same startup: a bucket missing beside an existing stream fails
 // closed instead of being created (possible lost durable state).
 //
+// The opt-in clustered scenarios (TEST_NATS_CLUSTER, run through
+// make ci-local-nats-cluster-e2e) provision their own disposable
+// three-server file-backed JetStream cluster instead of TEST_NATS_URI
+// and verify a real worker through stream-leader loss with quorum
+// intact, quorum loss and recovery, dead-letter persistence before
+// settlement, and schedule execution.
+//
 // Coverage pins missing-resource initialization and reuse, an unsafe or
 // otherwise incompatible existing stream, a missing bucket beside an
 // existing stream, and other incompatible existing startup resources,
@@ -26,7 +33,8 @@
 // matching, terminal-failure dead-letter persistence before acknowledgment, and
 // schedule occurrence execution across a sequential worker restart. Linux-only
 // scenarios also verify TCP interruption and recovery with a running worker
-// process, plus claim recovery after abrupt process termination.
+// process, a file-backed JetStream server restart while a real handler is
+// running, and claim recovery after abrupt process termination.
 //
 // The worker uses Relay's fixed application and runtime paths (/apps and
 // /run/relay), so the suite must run inside the scoped CI container as root,

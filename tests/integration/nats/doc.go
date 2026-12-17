@@ -123,7 +123,17 @@
 // confirmed earlier-handle ACK cannot strand, and that concurrent handles for
 // one delivery (the first delivery and its redelivery, which carry different
 // consumer sequences) never regress recorded evidence and never mark rows
-// without proof. The suite does not exercise clustered NATS;
+// without proof. The opt-in clustered scenarios (TEST_NATS_CLUSTER, run
+// through make test-integration-nats-cluster; they need a Docker daemon
+// and neither TEST_NATS_URI nor TEST_DATABASE_URI, and they start no
+// compose server) provision their own disposable three-server
+// file-backed JetStream cluster and pin Relay-created effective
+// replication, create-only binding of externally provisioned R3
+// resources, pending-delivery settlement resumption and stable resource
+// generation across stream-leader loss with quorum intact, claim
+// fencing with attempt accounting and schedule deduplication across
+// leader loss, and quorum loss refusing confirmation until recovery
+// resumes the same delivery identity.
 // dead-letter persistence appears only where settlement authorization requires
 // it, never as automatic routing. Worker-adapter coverage drives the same
 // broker-neutral surface the worker composes (Open/Backend/WorkerConsumer):

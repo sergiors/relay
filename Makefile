@@ -1,9 +1,11 @@
 .PHONY: test test-unit test-integration test-integration-race test-integration-nats \
-	test-integration-nats-race test-integration-nats-restart test-e2e test-e2e-nats \
+	test-integration-nats-race test-integration-nats-restart test-integration-nats-cluster \
+	test-e2e test-e2e-nats test-e2e-nats-cluster \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
-	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-down ci-local-nats-clean \
+	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
+	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
 	ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
@@ -85,6 +87,16 @@ test-integration-nats-race:
 test-integration-nats-restart:
 	TEST_NATS_RESTART=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 -tags='integration nats' -run '^TestJetStreamServerRestart' ./tests/integration/nats
 
+# Opt-in clustered JetStream suite. Each scenario provisions its OWN
+# disposable three-server cluster (file storage, one volume per server)
+# through the Docker daemon at DOCKER_HOST and controls only those
+# servers: leader loss with quorum remaining and quorum loss/recovery
+# are exercised against Relay's operational backend. Neither
+# TEST_NATS_URI nor TEST_DATABASE_URI is needed; a missing Docker
+# daemon fails the run instead of skipping.
+test-integration-nats-cluster:
+	TEST_NATS_CLUSTER=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 10m -count=1 -tags='integration nats' -run '^TestClustered' ./tests/integration/nats
+
 # Opt-in real-worker NATS E2E. It invokes the production worker entry point
 # (BROKER=nats) against explicit NATS and PostgreSQL endpoints plus the Docker
 # runtime. Because the worker uses Relay's fixed /apps and /run/relay paths, this
@@ -95,6 +107,18 @@ test-e2e-nats:
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' ./tests/e2e/nats
+
+# Opt-in real-worker clustered NATS E2E. Each scenario provisions its
+# own disposable three-server cluster through Docker (no TEST_NATS_URI
+# needed) and drives the production worker against it; TEST_DATABASE_URI
+# remains required explicitly. Like test-e2e-nats it runs as root inside
+# the scoped CI container; use ci-local-nats-cluster-e2e.
+test-e2e-nats-cluster:
+	@if [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_DATABASE_URI must be set explicitly; use make ci-local-nats-cluster-e2e" >&2; \
+		exit 2; \
+	fi
+	TEST_NATS_CLUSTER=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
 
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
@@ -154,6 +178,19 @@ ci-local-nats-e2e: ci-local-nats
 # never touched.
 ci-local-nats-restart-test:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci nats-restart-test
+
+# Runs the clustered integration suite inside the scoped CI container
+# against its NESTED dockerd: the disposable cluster is created and
+# controlled there, so no compose NATS or PostgreSQL service is started.
+ci-local-nats-cluster-test:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci nats-cluster-test
+
+# Runs the real-worker clustered E2E inside the scoped CI container:
+# the disposable cluster is created through the nested dockerd while
+# PostgreSQL comes from the compose service.
+ci-local-nats-cluster-e2e:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-nats-cluster
 
 ci-local-nats-down:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml --profile nats stop nats

@@ -25,17 +25,10 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
-	"net/netip"
 	"os"
-	"strconv"
 	"testing"
 	"time"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
-	"github.com/moby/moby/api/types/network"
-	"github.com/moby/moby/client"
-	natsio "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	broker "relay/internal/broker"
@@ -44,22 +37,11 @@ import (
 	"relay/internal/invocation"
 	"relay/internal/schedule"
 	"relay/internal/testutil"
+	"relay/tests/testutil/natsserver"
 )
 
-const (
-	// restartServerImage matches the scoped CI Compose server so host and CI
-	// runs exercise the same JetStream version.
-	restartServerImage = "nats:2.11.8-alpine"
-	// restartTimeout bounds every Docker operation, container (re)start, and
-	// server readiness wait these scenarios perform.
-	restartTimeout = 60 * time.Second
-)
+const restartTimeout = 60 * time.Second
 
-// requireServerRestartControl gates the Docker-controlled server scenarios.
-// They are opt-in because they need a reachable Docker daemon, which the
-// plain NATS transport suite does not require: without the selector the
-// scenarios skip, and a selected run never skips on missing infrastructure —
-// RequireDocker fails it instead.
 func requireServerRestartControl(t *testing.T) {
 	t.Helper()
 	if os.Getenv("TEST_NATS_RESTART") == "" {
@@ -69,195 +51,25 @@ func requireServerRestartControl(t *testing.T) {
 	}
 }
 
-// restartServer is one disposable JetStream server the test itself controls:
-// a single container whose file storage lives on its own named volume.
-// Stopping and starting the container is a real server restart over
-// persistent storage, isolated from every shared or compose-managed NATS
-// deployment; the volume and container are removed by test cleanup.
+// restartServer adapts the shared private file-backed server fixture to the
+// integration suite's existing naming.
 type restartServer struct {
-	t           *testing.T
-	cli         *client.Client
-	containerID string
-	volume      string
-	hostPort    string
-	uri         string
+	t      *testing.T
+	server *natsserver.Server
+	uri    string
 }
 
 func newRestartServer(t *testing.T) *restartServer {
 	t.Helper()
-	cli := testutil.RequireDocker(t)
-	testutil.RequireImage(t, cli, restartServerImage)
-	ctx, cancel := context.WithTimeout(t.Context(), restartTimeout)
-	defer cancel()
-
-	volume := uniqueName(t, "relay_nats_restart_data")
-	if _, err := cli.VolumeCreate(ctx, client.VolumeCreateOptions{
-		Name:   volume,
-		Labels: map[string]string{"relay.test": "nats-restart"},
-	}); err != nil {
-		t.Fatalf("create persistent volume: %v", err)
-	}
-	t.Cleanup(func() {
-		rc, cc := context.WithTimeout(context.Background(), restartTimeout)
-		defer cc()
-		if _, err := cli.VolumeRemove(
-			rc, volume, client.VolumeRemoveOptions{Force: true},
-		); err != nil {
-			t.Logf("cleanup: remove volume %s: %v", volume, err)
-		}
-	})
-
-	// The host port is pinned at create time: a Docker-allocated (empty) port
-	// is re-resolved on every container start, which would move the endpoint
-	// across the restart these scenarios depend on. A port stolen between the
-	// probe and the bind fails the run loudly instead.
-	hostPort := strconv.Itoa(testutil.FreePort(t))
-	created, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config: &container.Config{
-			Image:        restartServerImage,
-			Cmd:          []string{"--jetstream", "--store_dir", "/data"},
-			Labels:       map[string]string{"relay.test": "nats-restart"},
-			ExposedPorts: network.PortSet{network.MustParsePort("4222/tcp"): {}},
-		},
-		HostConfig: &container.HostConfig{
-			Mounts: []mount.Mount{{
-				Type:   mount.TypeVolume,
-				Source: volume,
-				Target: "/data",
-			}},
-			PortBindings: network.PortMap{
-				network.MustParsePort("4222/tcp"): []network.PortBinding{{
-					HostIP:   netip.MustParseAddr("127.0.0.1"),
-					HostPort: hostPort,
-				}},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("create server container: %v", err)
-	}
-	t.Cleanup(func() {
-		rc, cc := context.WithTimeout(context.Background(), restartTimeout)
-		defer cc()
-		_, _ = cli.ContainerRemove(rc, created.ID, client.ContainerRemoveOptions{
-			Force: true,
-		})
-	})
-	if _, err := cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
-		t.Fatalf("start server container: %v", err)
-	}
-
-	uri := "nats://127.0.0.1:" + hostPort
-	waitJetStream(t, uri, "the disposable JetStream server to accept clients")
-
-	return &restartServer{
-		t:           t,
-		cli:         cli,
-		containerID: created.ID,
-		volume:      volume,
-		hostPort:    hostPort,
-		uri:         uri,
-	}
+	server := natsserver.New(t)
+	return &restartServer{t: t, server: server, uri: server.URI()}
 }
 
-// restart stops and starts the server container: a full process restart over
-// the same persistent volume. It fails the test when the replacement process
-// does not accept clients or the process start instant did not change, so a
-// silently surviving process can never masquerade as a restart.
 func (s *restartServer) restart() {
 	s.t.Helper()
-	before := s.startedAt()
-	ctx, cancel := context.WithTimeout(context.Background(), restartTimeout)
-	defer cancel()
-	stopTimeout := 10
-	if _, err := s.cli.ContainerStop(
-		ctx, s.containerID, client.ContainerStopOptions{Timeout: &stopTimeout},
-	); err != nil {
-		s.t.Fatalf("stop server container: %v", err)
+	if err := s.server.Restart(); err != nil {
+		s.t.Fatalf("restart disposable JetStream server: %v", err)
 	}
-	if _, err := s.cli.ContainerStart(
-		ctx, s.containerID, client.ContainerStartOptions{},
-	); err != nil {
-		s.t.Fatalf("start server container: %v", err)
-	}
-	testutil.WaitFor(s.t, restartTimeout,
-		"the restarted server to publish its client port", func() bool {
-			return s.publishedPort() != ""
-		})
-	if got := s.publishedPort(); got != s.hostPort {
-		s.t.Fatalf(
-			"published client port = %q after restart, want the pinned %q",
-			got, s.hostPort)
-	}
-	waitJetStream(s.t, s.uri, "the restarted JetStream server to accept clients")
-	if after := s.startedAt(); after == before {
-		s.t.Fatalf(
-			"server start instant %q unchanged: the container process did "+
-				"not restart", after)
-	}
-}
-
-// startedAt returns the running container's process start instant.
-func (s *restartServer) startedAt() string {
-	s.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	insp, err := s.cli.ContainerInspect(
-		ctx, s.containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		s.t.Fatalf("inspect server container: %v", err)
-	}
-	if insp.Container.State == nil || !insp.Container.State.Running {
-		s.t.Fatalf(
-			"server container state = %+v, want a running process",
-			insp.Container.State)
-	}
-	return insp.Container.State.StartedAt
-}
-
-// publishedPort returns the loopback host port bound to the container's client
-// port, or "" while no binding exists yet.
-func (s *restartServer) publishedPort() string {
-	s.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	insp, err := s.cli.ContainerInspect(
-		ctx, s.containerID, client.ContainerInspectOptions{})
-	if err != nil {
-		s.t.Fatalf("inspect server container: %v", err)
-	}
-	if insp.Container.NetworkSettings == nil {
-		return ""
-	}
-	bindings := insp.Container.NetworkSettings.Ports[network.MustParsePort("4222/tcp")]
-	if len(bindings) == 0 {
-		return ""
-	}
-	return bindings[0].HostPort
-}
-
-// waitJetStream polls until a fresh client connection completes one JetStream
-// round trip against uri.
-func waitJetStream(t *testing.T, uri, what string) {
-	t.Helper()
-	testutil.WaitFor(t, restartTimeout, what, func() bool {
-		conn, err := natsio.Connect(uri,
-			natsio.Name("relay-nats-restart-probe"),
-			natsio.Timeout(2*time.Second),
-			natsio.NoReconnect())
-		if err != nil {
-			return false
-		}
-		defer conn.Close()
-		js, err := jetstream.New(conn)
-		if err != nil {
-			return false
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, err = js.AccountInfo(ctx)
-		return err == nil
-	})
 }
 
 // restartFixture pairs the disposable server with one provisioned backend

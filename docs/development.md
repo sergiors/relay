@@ -143,6 +143,8 @@ make ci-local-nats        # start the JetStream-enabled service and wait for rea
 make ci-local-nats-test   # start it and run the opt-in transport suite in the CI runner
 make ci-local-nats-e2e    # start it and run the real-worker E2E in the CI runner
 make ci-local-nats-restart-test  # run the opt-in server-restart suite (needs only Docker)
+make ci-local-nats-cluster-test  # run the opt-in clustered suite (needs only Docker)
+make ci-local-nats-cluster-e2e   # run the real-worker clustered E2E in the CI runner
 make ci-local-nats-down   # stop it, preserving its data volume
 make ci-local-nats-clean  # remove the container and its nats-data volume
 ```
@@ -163,6 +165,7 @@ TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-i
 TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-integration-nats-race
 TEST_NATS_URI=nats://localhost:4222 TEST_DATABASE_URI=postgres://... make test-e2e-nats
 make test-integration-nats-restart   # needs only Docker, no TEST_* URIs
+make test-integration-nats-cluster   # needs only Docker, no TEST_* URIs
 ```
 
 `make test-e2e-nats` invokes the real worker entry point with the production
@@ -173,12 +176,14 @@ and covers
 missing/incompatible resources, control-socket readiness, handler callbacks from
 Docker workload containers, filtering and multi-handler matching, durable
 settlement evidence, dead-letter persistence before acknowledgment, schedule
-execution across a sequential restart, and graceful shutdown. It therefore runs
-as root inside the scoped CI container (`ci-local-nats-e2e`), which provides
-temporary `/apps` and `/run/relay` filesystems; on a host it requires root,
-those paths, and reachable NATS/PostgreSQL and Docker endpoints. The TCP
-interruption and separate-process recovery scenarios are Linux-tagged, so a
-non-Linux host run omits them; use the scoped CI target for the full suite.
+execution across a sequential restart, and graceful shutdown. Linux-tagged
+scenarios also verify network interruption recovery, recovery after a worker
+process is killed, and a real worker remaining operational across a restart of
+its private file-backed JetStream server. It therefore runs as root inside the
+scoped CI container (`ci-local-nats-e2e`), which provides temporary `/apps` and
+`/run/relay` filesystems; on a host it requires root, those paths, and reachable
+NATS/PostgreSQL and Docker endpoints. Non-Linux hosts omit the Linux-tagged
+scenarios; use the scoped CI target for the full suite.
 
 The integration suite lives under `tests/integration/nats` behind the
 `integration` and `nats` build tags and exercises `internal/broker/nats`
@@ -207,10 +212,22 @@ record, an unacknowledged pending delivery and its resumed settlement under
 both WorkQueue and Limits retention, claim fencing with attempt accounting, the
 schedule publication duplicate window, and the durable-identity-derived
 generation all reload from storage. It controls only its own container.
-The real-worker E2E suite also verifies a test-owned TCP interruption and
-recovery to a single JetStream server. Clustered NATS, broader network
-partitions, abrupt NATS server termination, and a real worker interrupted
-during a server restart remain unverified.
+The opt-in clustered suite (`make ci-local-nats-cluster-test`, or
+`TEST_NATS_CLUSTER=1 make test-integration-nats-cluster` on a host with a
+Docker daemon) provisions its own disposable three-server, file-backed
+JetStream cluster and verifies Relay-created resources' effective
+replication, create-only binding of externally provisioned R3 resources,
+pending-delivery settlement and claim fencing across stream-leader loss
+with quorum intact, schedule deduplication across leader loss, and
+quorum loss blocking confirmation until recovery resumes the same
+delivery identity. The real-worker E2E suite also verifies a test-owned
+TCP interruption and recovery to a single JetStream server, plus a real
+worker surviving a graceful restart of its test-owned file-backed server
+and, in the opt-in clustered scenarios (`make ci-local-nats-cluster-e2e`),
+leader loss and quorum loss/recovery of its test-owned cluster,
+including dead-letter persistence before settlement and schedule
+execution. Broader network partitions and abrupt NATS server termination
+remain unverified.
 
 The integration suite also runs the shared broker-neutral delivery settlement
 conformance suite (`internal/testutil/brokertest`) under both supported source
@@ -388,9 +405,9 @@ documented no-op rather than a destructive substitute. Schedule deduplication is
 bounded by the stream's duplicate window rather than a permanent marker, and a
 recreated stream starts with an empty window. Controlled restart coverage is
 opt-in and limited to the disposable single server the restart suite provisions
-itself (see the NATS service section); NATS clustering, network partitions,
-and hard kills or real-worker interruption during a restart remain
-unverified. A missing
+itself (see the NATS service section), complemented by the opt-in clustered
+suite's disposable three-server cluster; network partitions beyond
+whole-server loss and hard kills remain unverified. A missing
 individual state record is indistinguishable from an untouched delivery, so it
 starts again at attempt one; this is the at-least-once recovery boundary and
 handlers must be idempotent. Initial startup can create missing application

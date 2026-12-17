@@ -463,11 +463,24 @@ durable invocation state, and lets a running backend's connection recover on
 its own. This is proven by the opt-in restart suite, which provisions and
 restarts its own disposable server (see
 [Development](development.md#nats-service)). A separate real-worker E2E test
-interrupts its TCP connection to a single JetStream server and verifies native
-reconnection and delivery recovery. Clustered failover, broader network
-partitions, abrupt NATS server termination, and a real worker interrupted
-during a server restart remain unverified; Relay does not manage or orchestrate
-NATS cluster failover.
+gracefully restarts a test-owned JetStream server over file storage while a
+handler is running. It verifies that the worker remains running, loses and
+regains readiness, preserves the protected invocation claim and pending
+delivery, settles the work after reconnection, and processes a later event.
+Clustered operation is likewise proven by opt-in suites that provision
+their own disposable three-server, file-backed cluster. The backend
+integration suite proves that Relay-created resources keep the
+server-assigned single-replica default, that externally provisioned
+three-replica resources are bound create-only, and that a pending
+delivery's claim fencing, durable settlement authorization, and
+confirmed settlement survive stream-leader loss with quorum intact,
+while quorum loss blocks confirmation until recovery resumes the same
+delivery identity. The real-worker E2E suite proves that a running
+worker's in-flight claim, pending delivery, and settlement survive
+stream-leader loss, and that the worker reports not-ready without
+quorum and processes new work after quorum is repaired. Broader network
+partitions and abrupt NATS server termination remain unverified; Relay
+does not manage or orchestrate NATS cluster failover.
 
 Initial startup is create-only under the documented provisioning rules: a
 missing stream or durable consumer is created with safe defaults, and a
