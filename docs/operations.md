@@ -462,9 +462,12 @@ bucket with their identity, keeps a pending unacknowledged delivery and its
 durable invocation state, and lets a running backend's connection recover on
 its own. This is proven by the opt-in restart suite, which provisions and
 restarts its own disposable server (see
-[Development](development.md#nats-service)). Network partitions, clustered
-failover, hard kills, and a real worker interrupted during a restart remain
-unverified, and Relay does not manage or orchestrate NATS cluster failover.
+[Development](development.md#nats-service)). A separate real-worker E2E test
+interrupts its TCP connection to a single JetStream server and verifies native
+reconnection and delivery recovery. Clustered failover, broader network
+partitions, abrupt NATS server termination, and a real worker interrupted
+during a server restart remain unverified; Relay does not manage or orchestrate
+NATS cluster failover.
 
 Initial startup is create-only under the documented provisioning rules: a
 missing stream or durable consumer is created with safe defaults, and a

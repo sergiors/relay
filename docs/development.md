@@ -176,7 +176,9 @@ settlement evidence, dead-letter persistence before acknowledgment, schedule
 execution across a sequential restart, and graceful shutdown. It therefore runs
 as root inside the scoped CI container (`ci-local-nats-e2e`), which provides
 temporary `/apps` and `/run/relay` filesystems; on a host it requires root,
-those paths, and reachable NATS/PostgreSQL and Docker endpoints.
+those paths, and reachable NATS/PostgreSQL and Docker endpoints. The TCP
+interruption and separate-process recovery scenarios are Linux-tagged, so a
+non-Linux host run omits them; use the scoped CI target for the full suite.
 
 The integration suite lives under `tests/integration/nats` behind the
 `integration` and `nats` build tags and exercises `internal/broker/nats`
@@ -205,8 +207,10 @@ record, an unacknowledged pending delivery and its resumed settlement under
 both WorkQueue and Limits retention, claim fencing with attempt accounting, the
 schedule publication duplicate window, and the durable-identity-derived
 generation all reload from storage. It controls only its own container.
-Explicitly unverified: network partitions, clustered NATS, hard kills, and
-real-worker interruption during a restart.
+The real-worker E2E suite also verifies a test-owned TCP interruption and
+recovery to a single JetStream server. Clustered NATS, broader network
+partitions, abrupt NATS server termination, and a real worker interrupted
+during a server restart remain unverified.
 
 The integration suite also runs the shared broker-neutral delivery settlement
 conformance suite (`internal/testutil/brokertest`) under both supported source

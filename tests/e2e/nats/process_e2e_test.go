@@ -117,6 +117,14 @@ type actualWorker struct {
 
 func startActualWorker(t *testing.T, res *resources, dsn, nodeID string) *actualWorker {
 	t.Helper()
+	return startActualWorkerWithEnv(t, res, dsn, nodeID, nil)
+}
+
+func startActualWorkerWithEnv(
+	t *testing.T, res *resources, dsn, nodeID string,
+	overrides map[string]string,
+) *actualWorker {
+	t.Helper()
 	tempDir := t.TempDir()
 	ready := filepath.Join(tempDir, "ready")
 	runtimeDir := filepath.Join(tempDir, "runtime")
@@ -129,7 +137,11 @@ func startActualWorker(t *testing.T, res *resources, dsn, nodeID string) *actual
 		Cloneflags: syscall.CLONE_NEWNS,
 		Pdeathsig:  syscall.SIGTERM,
 	}
-	cmd.Env = mergeEnv(os.Environ(), workerEnv(t, res, dsn, nodeID))
+	env := workerEnv(t, res, dsn, nodeID)
+	for key, value := range overrides {
+		env[key] = value
+	}
+	cmd.Env = mergeEnv(os.Environ(), env)
 	cmd.Stdout, cmd.Stderr = logs, logs
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start worker process %s: %v", nodeID, err)
@@ -159,11 +171,12 @@ func startActualWorker(t *testing.T, res *resources, dsn, nodeID string) *actual
 		}
 		if err, finished := p.result(); finished {
 			t.Fatalf("worker process %s exited before readiness: %v\n%s",
-				nodeID, err, logs.String())
+				nodeID, err, tailString(logs.String(), 8192))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("worker process %s did not become ready\n%s", nodeID, logs.String())
+	t.Fatalf("worker process %s did not become ready\n%s",
+		nodeID, tailString(logs.String(), 8192))
 	return nil
 }
 
@@ -179,7 +192,7 @@ func (p *actualWorker) kill() error {
 		}
 		err, _ := p.result()
 		return fmt.Errorf("worker %s already exited with %v before SIGKILL\n%s",
-			p.nodeID, err, p.logs.String())
+			p.nodeID, err, tailString(p.logs.String(), 8192))
 	}
 	p.mu.Lock()
 	p.killed = true
@@ -192,7 +205,7 @@ func (p *actualWorker) kill() error {
 	case <-p.done:
 	case <-time.After(stopTimeout):
 		return fmt.Errorf("worker %s did not exit after SIGKILL\n%s",
-			p.nodeID, p.logs.String())
+			p.nodeID, tailString(p.logs.String(), 8192))
 	}
 	state := p.cmd.ProcessState
 	signaledKilled := false
@@ -206,7 +219,8 @@ func (p *actualWorker) kill() error {
 	if !signaledKilled {
 		err, _ := p.result()
 		return fmt.Errorf("worker %s exit = err %v state %v, want signal "+
-			"killed\n%s", p.nodeID, err, state, p.logs.String())
+			"killed\n%s", p.nodeID, err, state,
+			tailString(p.logs.String(), 8192))
 	}
 	return nil
 }
@@ -226,13 +240,15 @@ func (p *actualWorker) stop() error {
 	case <-p.done:
 		err, _ := p.result()
 		if err != nil {
-			return fmt.Errorf("worker process exited: %w\n%s", err, p.logs.String())
+			return fmt.Errorf("worker process exited: %w\n%s", err,
+				tailString(p.logs.String(), 8192))
 		}
 		return nil
 	case <-time.After(stopTimeout):
 		_ = p.cmd.Process.Kill()
 		<-p.done
-		return fmt.Errorf("worker process did not stop\n%s", p.logs.String())
+		return fmt.Errorf("worker process did not stop\n%s",
+			tailString(p.logs.String(), 8192))
 	}
 }
 
@@ -245,6 +261,14 @@ func (p *actualWorker) result() (error, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// socketPath resolves the worker's fixed control socket through the child's
+// private mount namespace. The child bind-mounts its private runtime directory
+// over /run/relay, so the parent observes the live socket via /proc rather than
+// the child's hidden mount.
+func (p *actualWorker) socketPath() string {
+	return fmt.Sprintf("/proc/%d/root%s", p.cmd.Process.Pid, worker.SocketPath)
 }
 
 func mergeEnv(base []string, overrides map[string]string) []string {
@@ -322,12 +346,13 @@ func waitActualCallback(t *testing.T, sink *callbackSink, email string, workers 
 			for _, p := range workers {
 				if err, finished := p.result(); finished {
 					t.Fatalf("worker %s exited before callback: %v\n%s",
-						p.nodeID, err, p.logs.String())
+						p.nodeID, err, tailString(p.logs.String(), 8192))
 				}
 			}
 		case <-timer.C:
 			for _, p := range workers {
-				t.Logf("worker %s:\n%s", p.nodeID, p.logs.String())
+				t.Logf("worker %s:\n%s", p.nodeID,
+					tailString(p.logs.String(), 8192))
 			}
 			t.Fatalf("no handler callback for %s", email)
 		}
@@ -474,7 +499,7 @@ func waitGatedEntry(
 				if err, finished := p.result(); finished {
 					t.Fatalf("worker %s exited while waiting for %s "+
 						"callback: %v\n%s", p.nodeID, wantTag, err,
-						p.logs.String())
+						tailString(p.logs.String(), 8192))
 				}
 			}
 		case <-timer.C:
@@ -505,6 +530,7 @@ type procDoc struct {
 	Invocations          map[string]procInvocation `json:"invocations"`
 	Classified           bool                      `json:"classified,omitempty"`
 	SettlementAuthorized bool                      `json:"settlement_authorized,omitempty"`
+	AckIntent            json.RawMessage           `json:"ack_intent,omitempty"`
 	AckEvidence          json.RawMessage           `json:"ack_evidence,omitempty"`
 }
 
@@ -546,15 +572,19 @@ type procDiagContext struct {
 	res          *resources
 	kv           jetstream.KeyValue
 	invocationID string
+	proxy        *natsTCPProxy
 	workers      []*actualWorker
 }
 
 func (d procDiagContext) snapshot() string {
 	if d.adm == nil && d.res == nil && d.kv == nil &&
-		len(d.workers) == 0 {
+		d.proxy == nil && len(d.workers) == 0 {
 		return "(no diagnostics context)"
 	}
 	var b strings.Builder
+	if d.proxy != nil {
+		fmt.Fprintf(&b, "proxy %s\n", d.proxy.snapshot())
+	}
 	if d.adm != nil && d.res != nil {
 		if info, ok := procConsumerSnapshot(d.adm, d.res); ok {
 			fmt.Fprintf(&b, "consumer delivered(stream=%d consumer=%d) "+
@@ -568,10 +598,13 @@ func (d procDiagContext) snapshot() string {
 		}
 	}
 	if d.kv != nil && d.invocationID != "" {
-		if _, inv, ok := procDocForInvocation(d.kv, d.invocationID); ok {
+		if doc, inv, ok := procDocForInvocation(d.kv, d.invocationID); ok {
 			fmt.Fprintf(&b, "invocation %s phase=%s attempt=%d "+
-				"deadline_ms=%d\n", d.invocationID, inv.Phase,
-				inv.Attempt, inv.DeadlineMillis)
+				"deadline_ms=%d settlement_authorized=%v "+
+				"ack_intent_bytes=%d ack_evidence_bytes=%d\n",
+				d.invocationID, inv.Phase, inv.Attempt,
+				inv.DeadlineMillis, doc.SettlementAuthorized,
+				len(doc.AckIntent), len(doc.AckEvidence))
 		} else {
 			fmt.Fprintf(&b, "invocation %s not found in KV\n",
 				d.invocationID)
@@ -663,6 +696,39 @@ func waitForProcSettlement(
 			t.Fatalf("timed out after %s waiting for the "+
 				"SIGKILL-recovered delivery to settle terminally; "+
 				"diagnostics:\n%s", settleTimeout, diag.snapshot())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitForProcInvocationSettlement waits until the delivery carrying
+// invocationID completed terminally with durable settlement authorization and
+// acknowledgment evidence, and reports the full diagnostics snapshot on
+// timeout instead of failing only on the generic wait.
+func waitForProcInvocationSettlement(
+	t *testing.T, kv jetstream.KeyValue, invocationID, what string,
+	diag procDiagContext,
+) procDoc {
+	t.Helper()
+	deadline := time.Now().Add(settleTimeout)
+	for {
+		doc, inv, ok := procDocForInvocation(kv, invocationID)
+		if ok && inv.Phase == "complete" && doc.SettlementAuthorized &&
+			len(doc.AckEvidence) > 0 {
+			return doc
+		}
+		if time.Now().After(deadline) {
+			last := "not found"
+			if ok {
+				last = fmt.Sprintf(
+					"phase=%s attempt=%d settlement_authorized=%v "+
+						"ack_evidence_bytes=%d",
+					inv.Phase, inv.Attempt, doc.SettlementAuthorized,
+					len(doc.AckEvidence))
+			}
+			t.Fatalf("timed out after %s waiting for %s; "+
+				"last invocation state for %s: %s; diagnostics:\n%s",
+				settleTimeout, what, invocationID, last, diag.snapshot())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -823,9 +889,9 @@ export async function second(event) {
 	workerA := startActualWorker(t, res, dsn, uniqueName(t, "e2e_kill_a"))
 	workerB := startActualWorker(t, res, dsn, uniqueName(t, "e2e_kill_b"))
 
-	// Failure diagnostics run before every fixture teardown registered so
-	// far (cleanups are LIFO): the workers are still un-stopped, the gate
-	// still counts executions, and the stream/KV still exist. It only
+	// Failure diagnostics run while the worker fixture teardowns are still
+	// pending (cleanups are LIFO): the workers are still un-stopped, the
+	// gate still counts executions, and the stream/KV still exist. It only
 	// logs, and only on failure.
 	t.Cleanup(func() {
 		if !t.Failed() {
@@ -878,11 +944,15 @@ export async function second(event) {
 	if err := executor.kill(); err != nil {
 		t.Fatalf("SIGKILL executing worker %s: %v", executor.nodeID, err)
 	}
+	cleanupExecutor := sync.OnceFunc(func() {
+		removeNodeContainers(t, executor.nodeID)
+	})
+	t.Cleanup(cleanupExecutor)
 	if err, finished := survivor.result(); finished {
 		t.Fatalf("survivor %s exited with the killed worker: %v\n%s",
-			survivor.nodeID, err, survivor.logs.String())
+			survivor.nodeID, err, tailString(survivor.logs.String(), 8192))
 	}
-	removeNodeContainers(t, executor.nodeID)
+	cleanupExecutor()
 
 	// Claim protection: the survivor's redelivery must refuse to execute
 	// handler.first again while attempt 1's deadline is active. The
@@ -976,6 +1046,6 @@ export async function second(event) {
 	}
 	if err := survivor.stop(); err != nil {
 		t.Fatalf("stop survivor %s: %v\n%s",
-			survivor.nodeID, err, survivor.logs.String())
+			survivor.nodeID, err, tailString(survivor.logs.String(), 8192))
 	}
 }

@@ -24,7 +24,9 @@
 // readiness, real Node and Python handlers that call back from built runtime
 // containers, durable settlement evidence, event filtering and multi-handler
 // matching, terminal-failure dead-letter persistence before acknowledgment, and
-// schedule occurrence execution across a sequential worker restart.
+// schedule occurrence execution across a sequential worker restart. Linux-only
+// scenarios also verify TCP interruption and recovery with a running worker
+// process, plus claim recovery after abrupt process termination.
 //
 // The worker uses Relay's fixed application and runtime paths (/apps and
 // /run/relay), so the suite must run inside the scoped CI container as root,
