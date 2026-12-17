@@ -49,24 +49,21 @@ const (
 	warmupRuns   = 1
 	measuredRuns = 3
 
-	// baselineBuffer is the shared default MaxBufferedEvents (16). The NATS
-	// representative sweep repeats the 10k scenario at 32 and 64.
 	baselineBuffer = 16
-	sweepSize      = 10000
 
 	maxEventBytes = 1 << 20
 	pollInterval  = 200 * time.Millisecond
 )
 
-// sweepBuffers holds the representative buffering sweep beyond the
-// buffer-16 baseline at sweepSize, on both brokers.
-var sweepBuffers = []int{32, 64}
-
 func TestBrokerBenchmark(t *testing.T) {
-	outDir := benchOutDir(t)
-	// Block-profile sampling rate: one recorded sample per 50µs of aggregate
-	// blocking, high enough to stay cheap inside timed runs.
-	runtime.SetBlockProfileRate(int(50 * time.Microsecond))
+	detail := os.Getenv("BENCHMARK_DETAIL") == "1"
+	outDir := ""
+	if detail {
+		outDir = benchOutDir(t)
+		// Block-profile sampling rate: one recorded sample per 50µs of aggregate
+		// blocking, high enough to stay cheap inside timed runs.
+		runtime.SetBlockProfileRate(int(50 * time.Microsecond))
+	}
 
 	stateDSN := testutil.NewStateDSN(t)
 	store := newCountingStore(testutil.OpenState(t, stateDSN))
@@ -87,15 +84,6 @@ func TestBrokerBenchmark(t *testing.T) {
 						t, cli, store, db, outDir, size, baselineBuffer))
 				})
 		}
-		if containsSize(benchSizes, sweepSize) {
-			for _, buffer := range sweepBuffers {
-				t.Run(fmt.Sprintf("size_%d_b%d", sweepSize, buffer),
-					func(t *testing.T) {
-						results = append(results, redisScenario(
-							t, cli, store, db, outDir, sweepSize, buffer))
-					})
-			}
-		}
 	})
 
 	t.Run("nats", func(t *testing.T) {
@@ -107,17 +95,12 @@ func TestBrokerBenchmark(t *testing.T) {
 						t, uri, store, db, outDir, size, baselineBuffer))
 				})
 		}
-		if containsSize(benchSizes, sweepSize) {
-			for _, buffer := range sweepBuffers {
-				t.Run(fmt.Sprintf("size_%d_b%d", sweepSize, buffer),
-					func(t *testing.T) {
-						results = append(results, natsScenario(
-							t, uri, store, db, outDir, sweepSize, buffer))
-					})
-			}
-		}
 	})
 
+	if !detail {
+		t.Log("\n" + renderConcise(results))
+		return
+	}
 	writeStateProfiles(t, outDir)
 	summary := renderSummary(results)
 	t.Log("\n" + summary)
@@ -204,6 +187,34 @@ func median(values []float64) float64 {
 	return (sorted[mid-1] + sorted[mid]) / 2
 }
 
+func renderConcise(results []scenarioResult) string {
+	var b strings.Builder
+	b.WriteString("# Relay broker unmatched-delivery benchmark\n\n")
+	b.WriteString("| Broker | Events | Buffer | Publish med (msg/s) | Settle med (msg/s) | " +
+		"Settle completion | PG marks/event | Runner CPU (s) | Runner alloc (MB) | Correctness |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+	for _, r := range results {
+		var marks, cpus, allocs []float64
+		correctness := "settled"
+		for _, run := range r.runs[warmupRuns:] {
+			marks = append(marks, float64(run.marksOKDelta)/float64(r.size))
+			cpus = append(cpus, run.runnerCPU)
+			allocs = append(allocs, megabytes(run.runnerAlloc))
+		}
+		for _, run := range r.runs {
+			if run.samplesSettled < 3 || run.pendingFinal != 0 ||
+				run.rowsDelta != 0 || run.marksOKDelta != 0 {
+				correctness = "NOT SETTLED (see detail)"
+			}
+		}
+		fmt.Fprintf(&b, "| %s | %d | %d | %.0f | %.0f | %s | %.2f | %s | %.1f | %s |\n",
+			r.broker, r.size, r.buffer, r.medPubRate, r.medSettleRate,
+			r.medSettleDur.Round(time.Millisecond),
+			median(marks), formatSeconds(median(cpus)), median(allocs), correctness)
+	}
+	return b.String()
+}
+
 func renderSummary(results []scenarioResult) string {
 	var b strings.Builder
 	b.WriteString("# Relay broker unmatched-delivery benchmark\n\n")
@@ -281,10 +292,11 @@ func renderSummary(results []scenarioResult) string {
 	b.WriteString("- Source-derived inventory (not measured here): the NATS " +
 		"per-settlement sequence (KV state read, classification CAS, " +
 		"settlement-authorization CAS, acknowledgment-intent write, DoubleAck, " +
-		"evidence CAS with floor/readback, unconditional PostgreSQL mark) and " +
-		"Redis's three Lua scripts per unmatched event (make-recoverable no-op, " +
-		"classification HSETNX, generation-fenced ACK+retain) come from " +
-		"internal/broker/nats and internal/broker/redis package code.\n\n")
+		"evidence CAS with floor/readback, PostgreSQL mark skipped only when " +
+		"durable state proves no rows) and Redis's three Lua scripts per " +
+		"unmatched event (make-recoverable no-op, classification HSETNX, " +
+		"generation-fenced ACK+retain) come from internal/broker/nats and " +
+		"internal/broker/redis package code.\n\n")
 	b.WriteString("Profiles: cpu-<broker>-<size>-b<buffer>-run<n>.prof per measured run, " +
 		"plus heap.prof, allocs.prof, and block.prof for the whole process " +
 		"(block sampled at 50µs per aggregated second; allocs is cumulative and " +
@@ -463,10 +475,9 @@ func (h *unmatchedHandler) samples() []string {
 
 // countingStore wraps the real PostgreSQL-backed dlq.Store to count the
 // database operations the settlement path issues. For the unmatched workload
-// SaveDLQEntry must stay at zero on both brokers; MarkDLQDeliverySettled is
-// the last settlement step of the NATS path (it runs even when no dead-letter
-// rows exist), so its successes and cumulative elapsed time prove what each
-// delivery's final PostgreSQL round trip costs.
+// SaveDLQEntry and MarkDLQDeliverySettled must stay at zero on both brokers:
+// durable state proves the unmatched workload persisted no dead-letter rows, so
+// settlement skips the PostgreSQL mark entirely.
 type countingStore struct {
 	dlq.Store
 	marks     atomic.Int64
@@ -740,7 +751,9 @@ func redisScenario(
 	res := scenarioResult{broker: "redis", size: size, buffer: buffer}
 	for run := 0; run < warmupRuns+measuredRuns; run++ {
 		rr := redisRun(t, env, run)
-		logRun(t, rr)
+		if env.outDir != "" {
+			logRun(t, rr)
+		}
 		res.runs = append(res.runs, rr)
 	}
 	return finalizeScenario(res)
@@ -1018,7 +1031,9 @@ func natsScenario(
 	res := scenarioResult{broker: "nats", size: size, buffer: buffer}
 	for run := 0; run < warmupRuns+measuredRuns; run++ {
 		rr := natsRun(t, env, run)
-		logRun(t, rr)
+		if env.outDir != "" {
+			logRun(t, rr)
+		}
 		res.runs = append(res.runs, rr)
 	}
 	return finalizeScenario(res)
@@ -1076,9 +1091,8 @@ func natsRun(t *testing.T, env natsRunEnv, run int) runResult {
 		icancel()
 		if err == nil {
 			lastInfo, lastInfoErr = info, nil
-			marks := env.store.markOK.Load() - pgBefore.marksOK
 			if info.NumPending == 0 && info.NumAckPending == 0 &&
-				env.handler.calls.Load() == int64(size) && marks == int64(size) {
+				env.handler.calls.Load() == int64(size) {
 				break
 			}
 		} else {
@@ -1158,8 +1172,8 @@ func natsRun(t *testing.T, env natsRunEnv, run int) runResult {
 		t.Fatalf("dead-letter rows grew by %d for an unmatched workload, want 0", rowsDelta)
 	}
 	marksDelta := pgAfter.marksOK - pgBefore.marksOK
-	if marksDelta != int64(size) {
-		t.Fatalf("PostgreSQL settlement marks = %d, want %d", marksDelta, size)
+	if marksDelta != 0 {
+		t.Fatalf("PostgreSQL settlement marks = %d, want 0 for an unmatched workload", marksDelta)
 	}
 	keysAfter := kvMessages(t, env.kvHandle)
 	keysDelta := int64(keysAfter - keysBefore)
@@ -1228,20 +1242,11 @@ func rate(size int, d time.Duration) float64 {
 
 // benchSizes is the fixed workload: no environment input selects sizes, so
 // every invocation runs the identical matrix.
-var benchSizes = []int{1000, 10000, 100000}
-
-func containsSize(sizes []int, want int) bool {
-	for _, size := range sizes {
-		if size == want {
-			return true
-		}
-	}
-	return false
-}
+var benchSizes = []int{10000, 100000}
 
 func benchOutDir(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join(os.TempDir(),
+	dir := filepath.Join("artifacts",
 		fmt.Sprintf("relay-broker-bench-%d", time.Now().UnixNano()))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("create artifact directory: %v", err)
@@ -1261,7 +1266,7 @@ func measuredRunCPUProfile(
 	t *testing.T, outDir string, run int, name string,
 ) func() {
 	t.Helper()
-	if run < warmupRuns {
+	if outDir == "" || run < warmupRuns {
 		return func() {}
 	}
 	return startRunCPUProfile(t, outDir, name)

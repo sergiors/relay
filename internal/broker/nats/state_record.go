@@ -28,6 +28,17 @@ const (
 	stateKeyPrefix = "inv.v2"
 )
 
+// stateDLQPersistence is the durable proof of whether a delivery persisted
+// dead-letter rows. The zero value is unproven and never authorizes skipping the
+// settlement mark.
+type stateDLQPersistence string
+
+const (
+	stateDLQUnproven stateDLQPersistence = ""
+	stateDLQNone     stateDLQPersistence = "none"
+	stateDLQRows     stateDLQPersistence = "rows"
+)
+
 // statePhase is the persisted lifecycle phase of one invocation. Deadlines are
 // integer Unix milliseconds and tokens are opaque claim identities.
 type statePhase string
@@ -53,6 +64,11 @@ type stateRecord struct {
 	// SettlementAuthorized is the durable, monotonic authorization to settle
 	// this delivery. It permits, but never proves, the source ACK.
 	SettlementAuthorized bool `json:"settlement_authorized,omitempty"`
+	// DLQPersistence records whether settlement must mark PostgreSQL dead-letter
+	// rows. "rows" means rows were persisted for this delivery; "none" proves no
+	// rows were persisted and lets settlement skip the mark. Empty is an
+	// unproven legacy record, so settlement still marks conservatively.
+	DLQPersistence stateDLQPersistence `json:"dlq_persistence,omitempty"`
 	// AckIntent records the exact delivery attempt Relay is about to
 	// acknowledge. It is written before the ACK is sent, so a lost
 	// acknowledgment reply can later be resolved against the consumer's
@@ -384,6 +400,18 @@ func (record stateRecord) validate() error {
 		if name == "" || lineage == "" {
 			return fmt.Errorf("nats: invocation state has an empty trace reference")
 		}
+	}
+	switch record.DLQPersistence {
+	case stateDLQUnproven, stateDLQNone, stateDLQRows:
+	default:
+		return fmt.Errorf(
+			"nats: invocation state has unknown dead-letter persistence %q",
+			record.DLQPersistence)
+	}
+	if record.DLQPersistence != stateDLQUnproven &&
+		!record.SettlementAuthorized {
+		return fmt.Errorf(
+			"nats: invocation state has dead-letter persistence without settlement authorization")
 	}
 	if record.SettlementAuthorized {
 		if record.Descriptor != nil && len(record.Invocations) == 0 {

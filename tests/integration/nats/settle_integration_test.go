@@ -125,8 +125,9 @@ func (s *settleScope) inspect(
 // TestSettleDeliveryConfirmsAckRecordsEvidenceAndInspectsSettled pins the
 // direct path: an authorized delivery is acknowledged with a server-confirmed
 // DoubleAck, the source is no longer pending, durable evidence records the
-// exact attempt, the dead-letter mark runs, and the inspector reports Settled
-// from that evidence. A repeated settlement does not acknowledge again.
+// exact attempt, the dead-letter mark is skipped because durable state proves
+// no rows were persisted, and the inspector reports Settled from that
+// evidence. A repeated settlement does not acknowledge again.
 func TestSettleDeliveryConfirmsAckRecordsEvidenceAndInspectsSettled(t *testing.T) {
 	s := newSettleScope(t)
 	s.publish(`{"settle":"direct"}`)
@@ -152,11 +153,8 @@ func TestSettleDeliveryConfirmsAckRecordsEvidenceAndInspectsSettled(t *testing.T
 	if !result.DLQSettled {
 		t.Fatal("dead-letter rows were not marked settled")
 	}
-	marks := s.marks.marks()
-	wantDelivery := dlq.NewDeliveryID(
-		message.Identity.Stream, message.Identity.Consumer, message.Identity.String())
-	if len(marks) != 1 || marks[0] != wantDelivery {
-		t.Fatalf("settlement marks = %v, want [%s]", marks, wantDelivery)
+	if marks := s.marks.marks(); len(marks) != 0 {
+		t.Fatalf("settlement marks = %v, want none for a no-DLQ delivery", marks)
 	}
 
 	testutil.WaitFor(t, operationTimeout, "acknowledged delivery to leave the consumer pending set", func() bool {
@@ -182,8 +180,8 @@ func TestSettleDeliveryConfirmsAckRecordsEvidenceAndInspectsSettled(t *testing.T
 		t.Fatalf("repeated settlement evidence = %q, want a durable record",
 			again.Evidence)
 	}
-	if got := len(s.marks.marks()); got != 2 {
-		t.Fatalf("settlement marks = %d, want the second call to retry the mark", got)
+	if got := len(s.marks.marks()); got != 0 {
+		t.Fatalf("repeated settlement marks = %d, want none for a no-DLQ delivery", got)
 	}
 }
 
@@ -216,8 +214,8 @@ func TestSettleDeliveryRefusesUnauthorizedDelivery(t *testing.T) {
 
 // TestSettleDeliveryStaleHandleUsesRecordedEvidence pins that a handle from an
 // earlier redelivery cannot acknowledge a delivery twice: once any attempt is
-// settled, the stale handle observes the recorded evidence and only retries the
-// idempotent dead-letter mark.
+// settled, the stale handle observes the recorded evidence and skips the
+// dead-letter mark again because durable state proves no rows exist.
 func TestSettleDeliveryStaleHandleUsesRecordedEvidence(t *testing.T) {
 	s := newSettleScope(t)
 	s.publish(`{"settle":"stale"}`)
@@ -266,8 +264,8 @@ func TestSettleDeliveryStaleHandleUsesRecordedEvidence(t *testing.T) {
 		t.Fatalf("stale settlement evidence = %q, want a durable record",
 			stale.Evidence)
 	}
-	if got := len(s.marks.marks()); got != 2 {
-		t.Fatalf("settlement marks = %d, want the stale call to retry the mark", got)
+	if got := len(s.marks.marks()); got != 0 {
+		t.Fatalf("settlement marks = %d, want none for a no-DLQ delivery", got)
 	}
 }
 

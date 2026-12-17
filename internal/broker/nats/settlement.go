@@ -101,6 +101,11 @@ func (s *invocationState) AuthorizeSettlement(
 			return false, err
 		}
 		record.SettlementAuthorized = true
+		if len(entries) > 0 {
+			record.DLQPersistence = stateDLQRows
+		} else {
+			record.DLQPersistence = stateDLQNone
+		}
 		authorized = true
 		return true, nil
 	})

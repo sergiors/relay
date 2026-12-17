@@ -843,6 +843,10 @@ func TestStateRecordValidationOfSettlementAuthorization(t *testing.T) {
 		"active marker": `{"schema":2,"settlement_authorized":true,` +
 			`"classified":true,"invocations":{"fn/index.run":{` +
 			`"attempt":1,"token":"token","phase":"running","deadline_ms":1}}}`,
+		"unknown dlq persistence": `{"schema":2,"settlement_authorized":true,` +
+			`"classified":true,"dlq_persistence":"maybe"}`,
+		"dlq persistence without authorization": `{"schema":2,"classified":true,` +
+			`"dlq_persistence":"none"}`,
 	}
 	for name, data := range invalid {
 		t.Run(name, func(t *testing.T) {
@@ -854,6 +858,8 @@ func TestStateRecordValidationOfSettlementAuthorization(t *testing.T) {
 
 	valid := []string{
 		`{"schema":2,"settlement_authorized":true,"classified":true}`,
+		`{"schema":2,"settlement_authorized":true,` +
+			`"classified":true,"dlq_persistence":"none"}`,
 		`{"schema":2,"settlement_authorized":true,` +
 			`"classified":true,"invocations":{"fn/index.run":{` +
 			`"attempt":0,"phase":"complete"}}}`,

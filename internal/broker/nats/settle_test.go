@@ -761,7 +761,7 @@ func TestEnsureIntentConcurrentAttemptsConvergeOnEarliest(t *testing.T) {
 				errs[index] = err
 				return
 			}
-			_, _, errs[index] = settler.ensureIntent(t.Context(), scoped)
+			_, _, _, errs[index] = settler.ensureIntent(t.Context(), scoped)
 		}()
 	}
 	wg.Wait()
@@ -1196,5 +1196,214 @@ func TestAckFloorProves(t *testing.T) {
 					tt.floor, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSettleDeliverySkipsMarkWhenDurableStateProvesNoDLQRows(t *testing.T) {
+	identity := settlementTestIdentity(70)
+	store := newFakeStateStore()
+	state := newSettlementTestState(t, store, identity)
+	if _, err := state.ClaimClassification(); err != nil {
+		t.Fatalf("ClaimClassification: %v", err)
+	}
+	dlqStore := newTestDLQStore()
+	if authorized, err := state.AuthorizeSettlement(dlqStore, nil); err != nil || !authorized {
+		t.Fatalf("AuthorizeSettlement = (%v, %v), want true", authorized, err)
+	}
+	record, ok := readSettlementRecord(t, store, identity)
+	if !ok || record.DLQPersistence != stateDLQNone {
+		t.Fatalf("record DLQ persistence = %q, want %q", record.DLQPersistence, stateDLQNone)
+	}
+	if dlqStore.saveCalls() != 0 {
+		t.Fatalf("SaveDLQEntry calls = %d, want 0", dlqStore.saveCalls())
+	}
+
+	marks := &markDLQStore{}
+	result, err := newTestSettlement(
+		store, identity, newTestAckHandle(identity, 1),
+		&fakeAckFloor{}, marks,
+	).settle(t.Context())
+	if err != nil || !result.Acknowledged || result.Evidence != SettlementEvidenceRecord {
+		t.Fatalf("settle = (%+v, %v), want evidenced settlement", result, err)
+	}
+	if !result.DLQSettled {
+		t.Fatal("DLQSettled = false for a delivery proven to have no rows")
+	}
+	if marks.markCalls() != 0 {
+		t.Fatalf("settlement marks = %d, want 0", marks.markCalls())
+	}
+
+	repeat, err := newTestSettlement(
+		store, identity, newTestAckHandle(identity, 2),
+		&fakeAckFloor{}, marks,
+	).settle(t.Context())
+	if err != nil || !repeat.Acknowledged || !repeat.DLQSettled {
+		t.Fatalf("repeated settle = (%+v, %v), want recorded settlement", repeat, err)
+	}
+	if marks.markCalls() != 0 {
+		t.Fatalf("repeated settlement marks = %d, want 0", marks.markCalls())
+	}
+}
+
+func TestSettleDeliverySuccessfulInvocationPersistsNoDLQRows(t *testing.T) {
+	identity := settlementTestIdentity(75)
+	store := newFakeStateStore()
+	state := newSettlementTestState(t, store, identity)
+	if _, err := state.ClaimClassification(); err != nil {
+		t.Fatalf("ClaimClassification: %v", err)
+	}
+	completeTestInvocation(t, state, settlementInvocation)
+	dlqStore := newTestDLQStore()
+	if authorized, err := state.AuthorizeSettlement(dlqStore, nil); err != nil || !authorized {
+		t.Fatalf("AuthorizeSettlement = (%v, %v), want true", authorized, err)
+	}
+
+	record, ok := readSettlementRecord(t, store, identity)
+	if !ok || record.DLQPersistence != stateDLQNone {
+		t.Fatalf("record DLQ persistence = %q, want %q", record.DLQPersistence, stateDLQNone)
+	}
+	if dlqStore.saveCalls() != 0 {
+		t.Fatalf("SaveDLQEntry calls = %d, want 0", dlqStore.saveCalls())
+	}
+
+	marks := &markDLQStore{}
+	for index, sequence := range []uint64{1, 2} {
+		result, err := newTestSettlement(
+			store, identity, newTestAckHandle(identity, sequence),
+			&fakeAckFloor{}, marks,
+		).settle(t.Context())
+		if err != nil || !result.Acknowledged ||
+			result.Evidence != SettlementEvidenceRecord || !result.DLQSettled {
+			t.Fatalf("settle[%d] = (%+v, %v), want evidenced settlement with no DLQ rows",
+				index, result, err)
+		}
+		if marks.markCalls() != 0 {
+			t.Fatalf("settlement marks after attempt %d = %d, want 0",
+				index, marks.markCalls())
+		}
+	}
+}
+
+func TestSettleDeliveryMarksWhenDurableStateRecordsDLQRows(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, *invocationState) []dlq.Entry
+	}{
+		{
+			"malformed placeholder",
+			func(t *testing.T, state *invocationState) []dlq.Entry {
+				return []dlq.Entry{settlementEntry(settlementTestIdentity(71), "", 0)}
+			},
+		},
+		{
+			"exhausted invocation",
+			func(t *testing.T, state *invocationState) []dlq.Entry {
+				exhaustTestInvocation(t, state, settlementInvocation)
+				return []dlq.Entry{settlementEntry(settlementTestIdentity(72), settlementInvocation, 1)}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			identity := settlementTestIdentity(71)
+			if tt.name == "exhausted invocation" {
+				identity = settlementTestIdentity(72)
+			}
+			store := newFakeStateStore()
+			state := newSettlementTestState(t, store, identity)
+			if _, err := state.ClaimClassification(); err != nil {
+				t.Fatalf("ClaimClassification: %v", err)
+			}
+			dlqStore := newTestDLQStore()
+			entries := tt.prepare(t, state)
+			if authorized, err := state.AuthorizeSettlement(dlqStore, entries); err != nil || !authorized {
+				t.Fatalf("AuthorizeSettlement = (%v, %v), want true", authorized, err)
+			}
+			record, ok := readSettlementRecord(t, store, identity)
+			if !ok || record.DLQPersistence != stateDLQRows {
+				t.Fatalf("record DLQ persistence = %q, want %q", record.DLQPersistence, stateDLQRows)
+			}
+			marks := &markDLQStore{}
+			result, err := newTestSettlement(
+				store, identity, newTestAckHandle(identity, 1),
+				&fakeAckFloor{}, marks,
+			).settle(t.Context())
+			if err != nil || !result.Acknowledged || !result.DLQSettled {
+				t.Fatalf("settle = (%+v, %v), want settled with mark", result, err)
+			}
+			if marks.markCalls() != 1 {
+				t.Fatalf("settlement marks = %d, want 1", marks.markCalls())
+			}
+			if _, err := newTestSettlement(
+				store, identity, newTestAckHandle(identity, 2),
+				&fakeAckFloor{}, marks,
+			).settle(t.Context()); err != nil {
+				t.Fatalf("repeated settle: %v", err)
+			}
+			if marks.markCalls() != 2 {
+				t.Fatalf("repeated settlement marks = %d, want 2", marks.markCalls())
+			}
+		})
+	}
+}
+
+func TestSettleDeliveryMarksLegacyUnprovenRecordToPreservePriorRows(t *testing.T) {
+	identity := settlementTestIdentity(73)
+	store := newFakeStateStore()
+	seedAuthorizedRecord(t, store, identity)
+	marks := &markDLQStore{}
+	result, err := newTestSettlement(
+		store, identity, newTestAckHandle(identity, 1),
+		&fakeAckFloor{}, marks,
+	).settle(t.Context())
+	if err != nil || !result.Acknowledged || !result.DLQSettled {
+		t.Fatalf("settle = (%+v, %v), want settled", result, err)
+	}
+	if marks.markCalls() != 1 {
+		t.Fatalf("settlement marks = %d, want 1 for an unproven legacy record", marks.markCalls())
+	}
+}
+
+func TestSettleDeliveryInterruptedRowsAuthorizationRetriesMark(t *testing.T) {
+	identity := settlementTestIdentity(74)
+	store := newFakeStateStore()
+	state := newSettlementTestState(t, store, identity)
+	exhaustTestInvocation(t, state, settlementInvocation)
+	entry := settlementEntry(identity, settlementInvocation, 1)
+	dlqStore := newTestDLQStore()
+	saveErr := errors.New("dead-letter store unavailable")
+	dlqStore.failWith(saveErr)
+	if authorized, err := state.AuthorizeSettlement(dlqStore, []dlq.Entry{entry}); authorized || err == nil {
+		t.Fatalf("AuthorizeSettlement = (%v, %v), want persistence failure", authorized, err)
+	}
+	record, ok := readSettlementRecord(t, store, identity)
+	if !ok || record.DLQPersistence != stateDLQUnproven || record.SettlementAuthorized {
+		t.Fatalf("record after failed save = %+v, want unproven and unauthorized", record)
+	}
+	dlqStore.failWith(nil)
+	if authorized, err := state.AuthorizeSettlement(dlqStore, []dlq.Entry{entry}); err != nil || !authorized {
+		t.Fatalf("retry AuthorizeSettlement = (%v, %v), want true", authorized, err)
+	}
+	record, _ = readSettlementRecord(t, store, identity)
+	if record.DLQPersistence != stateDLQRows {
+		t.Fatalf("record DLQ persistence = %q, want %q", record.DLQPersistence, stateDLQRows)
+	}
+	marks := &markDLQStore{failFirst: true}
+	first, err := newTestSettlement(
+		store, identity, newTestAckHandle(identity, 1),
+		&fakeAckFloor{}, marks,
+	).settle(t.Context())
+	if err != nil || !first.Acknowledged || first.DLQSettled {
+		t.Fatalf("first settle = (%+v, %v), want ACK with failed mark", first, err)
+	}
+	second, err := newTestSettlement(
+		store, identity, newTestAckHandle(identity, 2),
+		&fakeAckFloor{}, marks,
+	).settle(t.Context())
+	if err != nil || !second.DLQSettled {
+		t.Fatalf("second settle = (%+v, %v), want mark retried", second, err)
+	}
+	if marks.markCalls() != 2 {
+		t.Fatalf("settlement marks = %d, want 2", marks.markCalls())
 	}
 }

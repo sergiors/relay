@@ -417,11 +417,11 @@ incompatible resources.
 ## Broker benchmark
 
 `make benchmark-broker` runs an opt-in microbenchmark of the broker delivery
-path. It publishes one identical unmatched JSON event through the real Redis
-and NATS adapters and settles it through the shared processing and settlement
-path, with a handler that classifies the event exactly like the runner's
-unmatched path. It needs all three test URIs set explicitly — there is no
-default endpoint, no other environment input, and no default target runs it:
+path from `benchmarks/`. It publishes one identical unmatched JSON event through
+the real Redis and NATS adapters and settles it through the shared processing
+and settlement path, with a handler that classifies the event exactly like the
+runner's unmatched path. It needs all three test URIs set explicitly — there is
+no default endpoint and no default target runs it:
 
 ```sh
 TEST_REDIS_URI='redis://localhost:6379' \
@@ -430,52 +430,52 @@ TEST_DATABASE_URI='postgres://relay:relay@localhost:5432/relay?sslmode=disable' 
 make benchmark-broker
 ```
 
-The workload is fixed: each broker publishes 1k, 10k, and 100k events per run
-at buffer 16, plus a 10k buffering sweep at 16/32/64 on both brokers (NATS
-under WorkQueue retention). Every scenario runs one warmup run
-followed by three measured runs and reports medians for publication
-throughput, settlement throughput, and settlement completion, together with a
-correctness line per run: exact handler and classification counts, an empty
-pending set (Redis) or zero pending/ack-pending over a drained WorkQueue
-stream (NATS), sampled production inspection reporting Settled, no dead-letter
-rows, and persistence deltas for invocation-state records and PostgreSQL rows.
+The fixed workload is the baseline buffer-16 matrix on both brokers: 10k and
+100k events per run (NATS under WorkQueue retention). Every scenario runs one
+warmup run followed by three measured runs. Default output is concise: a
+median comparison table with publication throughput, settlement throughput,
+settlement completion, PostgreSQL marks per event, runner CPU/allocation, and
+correctness. Correctness checks exact handler and classification counts, an
+empty pending set (Redis) or zero pending/ack-pending over a drained WorkQueue
+stream (NATS), sampled production inspection reporting Settled, zero
+dead-letter rows, zero PostgreSQL settlement marks on the unmatched workload
+(durable state proves no rows to mark), and invocation-state deltas for each
+run.
 
 Settle completion is observed by polling every 200ms, so completion times are
-quantized to that grid — most visibly for the 1k scenarios (0.20–0.21s
-observed floor) and Redis at 10k, where a single poll interval is a large share
-of the measured window. The Redis 10k buffer-sweep differences are therefore
-not enough to establish a true capacity gain. Each poll also issues backend
-probes (an XPENDING summary on Redis, two consumer-info round trips on NATS)
-whose cost and cadence differ by broker and sit inside the measured settle
-window.
+quantized to that grid — most visibly for the 10k scenarios, where a single
+poll interval is a large share of the measured window. Each poll also issues
+backend probes (an XPENDING summary on Redis, two consumer-info round trips on
+NATS) whose cost and cadence differ by broker and sit inside the measured
+settle window.
 
-Per-run evidence includes Redis `INFO` command/CPU deltas and sampled memory
-peak, NATS `/varz`
-samples when the server's monitoring port is reachable from the runner,
-PostgreSQL counter and settlement-mark timing deltas plus a test-only counting
-wrapper around the dead-letter store, and Go runtime and getrusage figures.
-Standard Go profiles and the `summary.md` comparison tables are written to a
-unique directory under the system temporary directory (set the standard
-`TMPDIR` variable to redirect them): one CPU profile per measured run and
-heap, allocs, and block profiles at the end.
+Set `BENCHMARK_DETAIL=1` to enable detailed per-run output and profiling. That
+mode logs Redis `INFO` command/CPU deltas and sampled memory peaks, NATS
+`/varz` samples when reachable, PostgreSQL counter and mark-timing deltas,
+Go runtime/getrusage figures, and writes standard Go profiles (one CPU profile
+per measured run plus heap, allocs, and block profiles) and `summary.md` to a
+unique directory under the project-local `benchmarks/artifacts/` tree.
+Connectivity is driven only by the three `TEST_*` variables.
 
 The benchmark provisions only test-owned unique streams, consumer groups,
 durable consumers, key-value buckets, and a temporary PostgreSQL schema, and
 removes exactly those resources afterwards; it never modifies the configured
-services. Connectivity is driven exclusively by the three `TEST_*` variables.
-The scoped CI Compose services publish no host ports, so the benchmark cannot
-reach them from the host as-is: either publish endpoints and point the `TEST_*`
-variables at them, or run the suite as a runner container on the project's
-network (required in that setup), mounting a directory for the artifacts:
+services. The scoped CI Compose services publish no host ports, so the benchmark
+cannot reach them from the host as-is: either publish endpoints and point the
+`TEST_*` variables at them, or run the suite as a runner container on the
+project's network:
 
 ```sh
 docker compose -p relay-ci-<project> -f compose.ci.yaml run --rm --no-deps \
-  -e TMPDIR=/bench-out -v /path/on/host:/bench-out \
   --entrypoint /bin/sh ci -c \
   'su-exec ci env GOCACHE=/home/ci/.cache/go-build \
-     go test -tags=benchmark -timeout 60m -count=1 \
-     -run "^TestBrokerBenchmark$" -v ./tests/benchmarks'
+      go test -tags=benchmark -timeout 60m -count=1 -v \
+      -run "^TestBrokerBenchmark$" ./benchmarks'
 ```
+
+For detailed artifacts from the ephemeral runner, create the host output
+directory and add `-v "$PWD/benchmarks/artifacts:/src/benchmarks/artifacts"`
+to the `docker compose run` command. The directory is git-ignored.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

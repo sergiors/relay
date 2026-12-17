@@ -208,14 +208,14 @@ func (s *settlement) settle(ctx context.Context) (Settlement, error) {
 	if err != nil {
 		return Settlement{}, err
 	}
-	recordedProof, evidenced, err := s.ensureIntent(ctx, intent)
+	recordedProof, evidenced, dlqPersistence, err := s.ensureIntent(ctx, intent)
 	if err != nil {
 		return Settlement{}, fmt.Errorf("nats: settle delivery %s: %w", s.identity, err)
 	}
 	result := Settlement{Acknowledged: evidenced, Proof: recordedProof}
 	if evidenced {
 		result.Evidence = SettlementEvidenceRecord
-		return s.markSettled(ctx, result)
+		return s.markSettled(ctx, result, dlqPersistence)
 	}
 	if s.generation == nil {
 		return Settlement{}, errors.New(
@@ -238,6 +238,9 @@ func (s *settlement) settle(ctx context.Context) (Settlement, error) {
 	}
 
 	record, _, exists, readErr := s.state.readRecord(ctx)
+	if readErr == nil && exists {
+		dlqPersistence = record.DLQPersistence
+	}
 	if readErr == nil && exists && record.AckEvidence != nil {
 		if !record.AckEvidence.matchesDelivery(s.identity) {
 			return Settlement{}, fmt.Errorf(
@@ -288,7 +291,7 @@ func (s *settlement) settle(ctx context.Context) (Settlement, error) {
 			errors.Join(ErrSettlementEvidenceUnrecorded, evidenceErr, floorErr, readErr),
 		)
 	}
-	return s.markSettled(ctx, result)
+	return s.markSettled(ctx, result, dlqPersistence)
 }
 
 // scopeIntent binds the acknowledgment attempt to the handle's exact transport
@@ -335,9 +338,9 @@ func (s *settlement) scopeIntent() (stateAckIntent, error) {
 // can never gain an intent without it.
 func (s *settlement) ensureIntent(
 	ctx context.Context, intent stateAckIntent,
-) (proof SettlementProof, evidenced bool, err error) {
+) (proof SettlementProof, evidenced bool, dlqPersistence stateDLQPersistence, err error) {
 	err = s.state.mutate(ctx, func(record *stateRecord) (bool, error) {
-		proof, evidenced = "", false
+		proof, evidenced, dlqPersistence = "", false, record.DLQPersistence
 		if record.AckEvidence != nil {
 			if !record.AckEvidence.matchesDelivery(s.identity) {
 				return false, fmt.Errorf(
@@ -368,7 +371,7 @@ func (s *settlement) ensureIntent(
 		record.AckIntent = &intent
 		return true, nil
 	})
-	return proof, evidenced, err
+	return proof, evidenced, dlqPersistence, err
 }
 
 // floorCovers reports whether the consumer's contiguous acknowledgment floor
@@ -406,13 +409,19 @@ func (s *settlement) recordEvidence(
 
 // markSettled marks the delivery's dead-letter rows settled. It is called only
 // after durable evidence exists for the delivery. The mark is idempotent and
-// never rolls settlement back.
+// never rolls settlement back. The PostgreSQL mark is skipped only when the
+// delivery's durable record explicitly proves no rows were persisted; an
+// unproven legacy record and any record with rows still marks.
 func (s *settlement) markSettled(
-	ctx context.Context, result Settlement,
+	ctx context.Context, result Settlement, dlqPersistence stateDLQPersistence,
 ) (Settlement, error) {
 	delivery, err := deadLetterIdentityFor(s.identity)
 	if err != nil {
 		return Settlement{}, fmt.Errorf("nats: settle delivery %s: %w", s.identity, err)
+	}
+	if dlqPersistence == stateDLQNone {
+		result.DLQSettled = true
+		return result, nil
 	}
 	if err := s.store.MarkDLQDeliverySettled(
 		ctx, delivery.deliveryID, s.state.now(),
