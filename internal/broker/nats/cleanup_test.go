@@ -13,56 +13,108 @@ import (
 	"relay/internal/testutil"
 )
 
-// fakeCleanupStore is the state surface plus a streamed key lister and
-// conditional delete for terminal expiry. It injects one-shot revision conflicts
-// and list failures without a NATS client, and records whether the lister was
-// stopped at the pass budget.
+// fakeCleanupStore is the state surface plus an in-memory backing-stream
+// revision log, conditional delete markers, and exact-subject purge. It
+// injects one-shot revision conflicts and scan failures without a NATS client.
 type fakeCleanupStore struct {
 	*fakeStateStore
-	listErr      error
-	listOrder    []string
+	lastErr      error
+	purgeErr     error
 	conflicts    map[string]int
 	beforeDelete func(key string)
-	lastLister   *fakeKeyLister
+	nextStarted  chan struct{}
+	nextRelease  <-chan struct{}
 	lastFilter   string
+	lastSeq      uint64
+	messages     map[uint64]fakeCleanupMessage
+	purges       []fakeCleanupPurge
+	active       int
+	maxActive    int
+}
+
+type fakeCleanupMessage struct {
+	key    string
+	marker bool
+}
+
+type fakeCleanupPurge struct {
+	key      string
+	revision uint64
 }
 
 func newFakeCleanupStore() *fakeCleanupStore {
 	return &fakeCleanupStore{
 		fakeStateStore: newFakeStateStore(),
 		conflicts:      make(map[string]int),
+		messages:       make(map[uint64]fakeCleanupMessage),
 	}
 }
 
-func (f *fakeCleanupStore) list(
-	_ context.Context, filter string,
-) (cleanupKeyLister, error) {
-	f.lastFilter = filter
-	if f.listErr != nil {
-		return nil, f.listErr
+func (f *fakeCleanupStore) lastRevision(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if f.lastErr != nil {
+		return 0, f.lastErr
 	}
 	f.mu.Lock()
-	keys := append([]string(nil), f.listOrder...)
-	if keys == nil {
-		keys = make([]string, 0, len(f.records))
-		for key := range f.records {
-			keys = append(keys, key)
-		}
+	defer f.mu.Unlock()
+	return f.lastSeq, nil
+}
+
+func (f *fakeCleanupStore) nextRevision(
+	ctx context.Context, after uint64,
+) (cleanupRevision, bool, error) {
+	f.mu.Lock()
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
 	}
+	f.lastFilter = stateKeyFilter
+	started := f.nextStarted
+	release := f.nextRelease
 	f.mu.Unlock()
-	filtered := keys[:0]
-	for _, key := range keys {
-		if keyMatchesFilter(filter, key) {
-			filtered = append(filtered, key)
+	defer func() {
+		f.mu.Lock()
+		f.active--
+		f.mu.Unlock()
+	}()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
 		}
 	}
-	lister := &fakeKeyLister{ch: make(chan string, len(filtered))}
-	for _, key := range filtered {
-		lister.ch <- key
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return cleanupRevision{}, false, ctx.Err()
+		}
 	}
-	close(lister.ch)
-	f.lastLister = lister
-	return lister, nil
+	if err := ctx.Err(); err != nil {
+		return cleanupRevision{}, false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var bestSeq uint64
+	var best fakeCleanupMessage
+	for seq, message := range f.messages {
+		if seq <= after || !keyMatchesFilter(stateKeyFilter, message.key) {
+			continue
+		}
+		if bestSeq == 0 || seq < bestSeq {
+			bestSeq, best = seq, message
+		}
+	}
+	if bestSeq == 0 {
+		return cleanupRevision{}, false, nil
+	}
+	return cleanupRevision{
+		Key:          best.key,
+		Revision:     bestSeq,
+		DeleteMarker: best.marker,
+	}, true, nil
 }
 
 // keyMatchesFilter emulates the server-side wildcard filter cleanup uses for its
@@ -86,7 +138,39 @@ func (f *fakeCleanupStore) delete(
 		f.beforeDelete = nil
 		hook(key)
 	}
-	return f.fakeStateStore.delete(ctx, key, revision)
+	if err := f.fakeStateStore.delete(ctx, key, revision); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.appendMessageLocked(key, true)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeCleanupStore) purgeMarker(
+	ctx context.Context, key string, revision uint64,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.purgeErr != nil {
+		return f.purgeErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.purges = append(f.purges, fakeCleanupPurge{key: key, revision: revision})
+	for seq, message := range f.messages {
+		if seq <= revision && message.key == key {
+			delete(f.messages, seq)
+		}
+	}
+	return nil
+}
+
+func (f *fakeCleanupStore) appendMessageLocked(key string, marker bool) uint64 {
+	f.lastSeq++
+	f.messages[f.lastSeq] = fakeCleanupMessage{key: key, marker: marker}
+	return f.lastSeq
 }
 
 func (f *fakeCleanupStore) put(t *testing.T, key string, data []byte) {
@@ -94,6 +178,28 @@ func (f *fakeCleanupStore) put(t *testing.T, key string, data []byte) {
 	if _, err := f.fakeStateStore.create(context.Background(), key, data); err != nil {
 		t.Fatalf("seed %q: %v", key, err)
 	}
+	f.mu.Lock()
+	f.appendMessageLocked(key, false)
+	f.mu.Unlock()
+}
+
+func (f *fakeCleanupStore) putMarker(t *testing.T, key string) uint64 {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.appendMessageLocked(key, true)
+}
+
+func (f *fakeCleanupStore) recreate(
+	t *testing.T, key string, data []byte,
+) {
+	t.Helper()
+	if _, err := f.fakeStateStore.create(context.Background(), key, data); err != nil {
+		t.Fatalf("recreate %q: %v", key, err)
+	}
+	f.mu.Lock()
+	f.appendMessageLocked(key, false)
+	f.mu.Unlock()
 }
 
 func (f *fakeCleanupStore) bytes(t *testing.T, key string) []byte {
@@ -112,16 +218,16 @@ func (f *fakeCleanupStore) has(key string) bool {
 	return ok
 }
 
-type fakeKeyLister struct {
-	ch      chan string
-	stopped bool
+func (f *fakeCleanupStore) messageCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.messages)
 }
 
-func (l *fakeKeyLister) Keys() <-chan string { return l.ch }
-
-func (l *fakeKeyLister) Stop() error {
-	l.stopped = true
-	return nil
+func (f *fakeCleanupStore) purgeCalls() []fakeCleanupPurge {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeCleanupPurge(nil), f.purges...)
 }
 
 const cleanupRetention = 48 * time.Hour
@@ -222,11 +328,19 @@ func encodeRecord(t *testing.T, record stateRecord) []byte {
 }
 
 func runCleanup(store cleanupStore, retention time.Duration) (StateCleanup, error) {
+	var cursor uint64
+	return runCleanupAt(store, retention, &cursor)
+}
+
+func runCleanupAt(
+	store cleanupStore, retention time.Duration, cursor *uint64,
+) (StateCleanup, error) {
 	cleanup := stateCleanup{
 		store:     store,
 		retention: retention,
 		now:       cleanupNow,
 		log:       testutil.DiscardLogger(),
+		cursor:    cursor,
 	}
 	return cleanup.run(context.Background())
 }
@@ -547,7 +661,7 @@ func TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration(t *testing
 
 func TestCleanupInvocationStateListingFailureIsReported(t *testing.T) {
 	store := newFakeCleanupStore()
-	store.listErr = errors.New("simulated listing failure")
+	store.lastErr = errors.New("simulated listing failure")
 	if _, err := runCleanup(store, cleanupRetention); err == nil {
 		t.Fatal("cleanup succeeded despite the listing failure")
 	}
@@ -574,12 +688,14 @@ func TestCleanupInvocationStateCancellationStops(t *testing.T) {
 
 func TestCleanupInvocationStateStopsAtKeyBudget(t *testing.T) {
 	store := newFakeCleanupStore()
-	for sequence := uint64(1); sequence <= maxCleanupKeysPerPass+2; sequence++ {
+	total := maxCleanupKeysPerPass + 2
+	for sequence := uint64(1); sequence <= uint64(total); sequence++ {
 		identity := cleanupIdentity(sequence)
 		store.put(t, invocationStateKey(identity),
 			settledRecord(t, identity, cleanupRetention+time.Hour))
 	}
-	result, err := runCleanup(store, cleanupRetention)
+	var cursor uint64
+	result, err := runCleanupAt(store, cleanupRetention, &cursor)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
@@ -588,8 +704,21 @@ func TestCleanupInvocationStateStopsAtKeyBudget(t *testing.T) {
 		t.Fatalf("cleanup = %+v, want exactly %d records deleted",
 			result, maxCleanupKeysPerPass)
 	}
-	if store.lastLister == nil || !store.lastLister.stopped {
-		t.Fatal("the key lister was not stopped at the pass budget")
+	if cursor != maxCleanupKeysPerPass {
+		t.Fatalf("cursor = %d, want the last scanned revision %d",
+			cursor, maxCleanupKeysPerPass)
+	}
+	for _, sequence := range []uint64{1, maxCleanupKeysPerPass} {
+		if store.has(invocationStateKey(cleanupIdentity(sequence))) {
+			t.Fatalf("scanned record %d was not deleted", sequence)
+		}
+	}
+	for _, sequence := range []uint64{
+		maxCleanupKeysPerPass + 1, maxCleanupKeysPerPass + 2,
+	} {
+		if !store.has(invocationStateKey(cleanupIdentity(sequence))) {
+			t.Fatalf("record %d beyond the pass budget was deleted", sequence)
+		}
 	}
 }
 
@@ -597,23 +726,20 @@ func TestCleanupInvocationStateExcludesForeignKeysFromScan(t *testing.T) {
 	store := newFakeCleanupStore()
 	identity := cleanupIdentity(maxCleanupKeysPerPass + 1)
 	key := invocationStateKey(identity)
-	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
 
 	foreign := make([]string, maxCleanupKeysPerPass)
-	store.listOrder = make([]string, maxCleanupKeysPerPass+1)
 	for i := 0; i < maxCleanupKeysPerPass; i++ {
 		foreign[i] = "operator.foreign." + strconv.Itoa(i)
 		store.put(t, foreign[i], []byte("not relay state"))
-		store.listOrder[i] = foreign[i]
 	}
-	store.listOrder[maxCleanupKeysPerPass] = key
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
 
 	result, err := runCleanup(store, cleanupRetention)
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
 	if store.lastFilter != stateKeyFilter {
-		t.Fatalf("list filter = %q, want %q", store.lastFilter, stateKeyFilter)
+		t.Fatalf("server filter = %q, want %q", store.lastFilter, stateKeyFilter)
 	}
 	if result.Scanned != 1 || result.Deleted != 1 || result.Preserved != 0 {
 		t.Fatalf("cleanup = %+v, want only the Relay record listed and deleted",
@@ -626,6 +752,189 @@ func TestCleanupInvocationStateExcludesForeignKeysFromScan(t *testing.T) {
 		if !store.has(key) {
 			t.Fatalf("foreign key %q was removed", key)
 		}
+	}
+}
+
+// TestCleanupInvocationStateIncrementalCursorSweepsAndReclaims proves repeated
+// passes advance through a bucket larger than one pass, wrap at the end, and
+// reclaim every deletion marker with an exact subject and marker revision.
+func TestCleanupInvocationStateIncrementalCursorSweepsAndReclaims(t *testing.T) {
+	store := newFakeCleanupStore()
+	total := maxCleanupKeysPerPass + 2
+	keys := make(map[string]struct{}, total)
+	for sequence := uint64(1); sequence <= uint64(total); sequence++ {
+		identity := cleanupIdentity(sequence)
+		key := invocationStateKey(identity)
+		keys[key] = struct{}{}
+		store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+	}
+
+	var cursor uint64
+	deleted, purged := 0, 0
+	for pass := 0; pass < 10; pass++ {
+		result, err := runCleanupAt(store, cleanupRetention, &cursor)
+		if err != nil {
+			t.Fatalf("cleanup pass %d: %v", pass+1, err)
+		}
+		deleted += result.Deleted
+		purged += result.Purged
+		if result.Deleted == 0 && result.Purged == 0 {
+			break
+		}
+	}
+	if deleted != total || purged != total {
+		t.Fatalf("deleted/purged = %d/%d, want %d/%d",
+			deleted, purged, total, total)
+	}
+	if cursor != 0 {
+		t.Fatalf("cursor = %d after a completed cycle, want 0", cursor)
+	}
+	if store.messageCount() != 0 {
+		t.Fatalf("backing stream messages = %d, want all markers reclaimed",
+			store.messageCount())
+	}
+	for key := range keys {
+		if store.has(key) {
+			t.Fatalf("record %q survived cleanup", key)
+		}
+	}
+	purges := store.purgeCalls()
+	if len(purges) != total {
+		t.Fatalf("purge calls = %d, want %d", len(purges), total)
+	}
+	for _, purge := range purges {
+		if _, known := keys[purge.key]; !known {
+			t.Fatalf("purged unexpected key %q", purge.key)
+		}
+		if purge.revision == 0 {
+			t.Fatalf("purged %q with zero marker revision", purge.key)
+		}
+	}
+}
+
+// TestCleanupInvocationStatePurgeKeepsNewerRevision pins the exclusive sequence
+// boundary: a marker purge removes that key's marker and older revisions but
+// leaves a newer revision for the same key untouched.
+func TestCleanupInvocationStatePurgeKeepsNewerRevision(t *testing.T) {
+	store := newFakeCleanupStore()
+	identity := cleanupIdentity(81)
+	key := invocationStateKey(identity)
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+
+	var cursor uint64
+	first, err := runCleanupAt(store, cleanupRetention, &cursor)
+	if err != nil {
+		t.Fatalf("first cleanup = %v", err)
+	}
+	if first.Deleted != 1 || first.Purged != 0 || store.has(key) {
+		t.Fatalf("first cleanup = %+v, want only the expired record deleted",
+			first)
+	}
+
+	fresh := runningRecord(t, identity)
+	store.recreate(t, key, fresh)
+	markerRevision := uint64(2)
+	if purges := store.purgeCalls(); len(purges) != 0 {
+		t.Fatalf("unexpected purge before marker sweep: %+v", purges)
+	}
+
+	second, err := runCleanupAt(store, cleanupRetention, &cursor)
+	if err != nil {
+		t.Fatalf("second cleanup = %v", err)
+	}
+	if second.Purged != 1 || second.Deleted != 0 || second.Preserved != 1 {
+		t.Fatalf("second cleanup = %+v, want the marker purged and newer "+
+			"revision preserved", second)
+	}
+	if !store.has(key) || !bytes.Equal(store.bytes(t, key), fresh) {
+		t.Fatal("marker purge removed or rewrote the newer live record")
+	}
+	purges := store.purgeCalls()
+	if len(purges) != 1 || purges[0].key != key ||
+		purges[0].revision != markerRevision {
+		t.Fatalf("purges = %+v, want exact key %q at marker revision %d",
+			purges, key, markerRevision)
+	}
+}
+
+func TestCleanupInvocationStatePreservesGenerationlessMarker(t *testing.T) {
+	store := newFakeCleanupStore()
+	generationless := stateKeyPrefix + "." +
+		encodeStateKeyPart("events") + "." +
+		encodeStateKeyPart("relay") + ".0.0.1"
+	store.putMarker(t, generationless)
+	legacy := "inv.v1." + encodeStateKeyPart("events") + "." +
+		encodeStateKeyPart("relay") + ".1"
+	store.putMarker(t, legacy)
+
+	result, err := runCleanup(store, cleanupRetention)
+	if err != nil {
+		t.Fatalf("cleanup = %v", err)
+	}
+	if result != (StateCleanup{}) {
+		t.Fatalf("cleanup = %+v, want no expired records or purged markers",
+			result)
+	}
+	if purges := store.purgeCalls(); len(purges) != 0 {
+		t.Fatalf("purges = %+v, want unknown-generation and previous-grammar "+
+			"markers preserved", purges)
+	}
+	if store.messageCount() != 2 {
+		t.Fatalf("backing stream messages = %d, want both markers preserved",
+			store.messageCount())
+	}
+}
+
+func TestCleanupInvocationStateSerializesPasses(t *testing.T) {
+	store := newFakeCleanupStore()
+	identity := cleanupIdentity(91)
+	key := invocationStateKey(identity)
+	store.put(t, key, settledRecord(t, identity, cleanupRetention+time.Hour))
+	store.nextStarted = make(chan struct{}, 1)
+	release := make(chan struct{})
+	store.nextRelease = release
+
+	backend := &Backend{log: testutil.DiscardLogger()}
+	first := make(chan error, 1)
+	go func() {
+		_, err := backend.cleanupPass(context.Background(), store, cleanupRetention)
+		first <- err
+	}()
+	select {
+	case <-store.nextStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first cleanup pass never reached the store")
+	}
+
+	second := make(chan error, 1)
+	go func() {
+		_, err := backend.cleanupPass(context.Background(), store, cleanupRetention)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		t.Fatalf("second cleanup pass completed while first was active: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	for name, done := range map[string]<-chan error{
+		"first": first, "second": second,
+	} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s cleanup pass: %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s cleanup pass did not finish", name)
+		}
+	}
+	store.mu.Lock()
+	maxActive := store.maxActive
+	store.mu.Unlock()
+	if maxActive != 1 {
+		t.Fatalf("concurrent cleanup store entries = %d, want 1", maxActive)
 	}
 }
 

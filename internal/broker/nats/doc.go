@@ -160,12 +160,14 @@
 // an untouched delivery, so the next claim starts at attempt one.
 //
 // Cleanup removes only settled records whose confirmed settlement evidence is at
-// least Config.InvocationRetention old (DefaultInvocationRetention, 48h). Zero or
-// negative disables expiry and leaves terminal state persistent, matching Redis
-// with terminal retention disabled. Pending state never expires. Each pass
-// examines at most 1000 KV keys and stores no cursor; a later pass can revisit
-// the same prefix, so expiry does not guarantee progress through a bucket larger
-// than one pass. A record is eligible only when its key round-trips to the
+// least Config.InvocationRetention old (DefaultInvocationRetention, 48h), and
+// reclaims their deletion markers from the backing stream. Zero or negative
+// disables expiry and leaves terminal state persistent, matching Redis with
+// terminal retention disabled. Pending state never expires. Each pass is
+// serialized on the backend and examines at most 1000 Relay-owned revisions
+// starting after a per-backend cursor; later passes continue through a bucket
+// larger than one pass and wrap for the next cycle after reaching the end of the
+// backing stream. A record is eligible only when its key round-trips to the
 // identity carried by its evidence and both name the same resource generation.
 // Records written under the previous key grammar are preserved untouched because
 // they cannot be bound to a resource generation; unresolved, unsettled,
@@ -183,12 +185,17 @@
 // likewise forgets every marker and receipt; it is not a stronger post-expiry
 // guarantee. Inspection also reports Unknown once the record is gone, preserving
 // dead-letter rows, matching an expired Redis ACK receipt for a bodyless
-// delivery. With per-key history above one, JetStream retains prior revisions
-// until its per-subject limit evicts them; a history of one retains only the
-// delete marker. If an individual record is missing, it cannot be distinguished
-// from an untouched delivery: the next claim starts at attempt one. This is the
-// at-least-once recovery boundary, so handler side effects must remain
-// idempotent.
+// delivery. A later sweep reclaims a delete or purge tombstone for a valid
+// Relay-owned delivery key by purging that exact key subject through the
+// exclusive sequence immediately after the marker: the server removes the
+// marker and older revisions of that key while any newer revision, other keys,
+// operator keys, previous-grammar keys, and generationless keys stay untouched.
+// Cleanup never recreates or reconfigures the stream or bucket, and with
+// per-key history above one a live key retains prior revisions until its
+// per-subject limit evicts them. If an individual record is missing, it cannot
+// be distinguished from an untouched delivery: the next claim starts at attempt
+// one. This is the at-least-once recovery boundary, so handler side effects must
+// remain idempotent.
 //
 // Settlement authorization is a separate durable transition on that record. It
 // is recorded only after every recorded invocation is terminal, no recoverable

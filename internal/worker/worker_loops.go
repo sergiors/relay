@@ -40,6 +40,7 @@ func invocationStateCleanupLoop(
 			"deleted", result.Deleted,
 			"retained", result.Retained,
 			"preserved", result.Preserved,
+			"purged", result.Purged,
 		)
 	}
 	tick()

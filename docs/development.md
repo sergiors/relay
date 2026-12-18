@@ -311,11 +311,20 @@ unresolved, unsettled, intent-only, unauthorized, malformed, foreign, or
 unreadable records are always preserved, so pending invocation state remains
 durable indefinitely. Expiry uses a conditional delete on the exact KV revision
 that was read: a record changed by another writer conflicts and is re-evaluated
-instead of being removed. Each explicit pass examines at most 1000 KV keys and
-stores no cursor; repeated passes may revisit the same prefix, so cleanup does
-not guarantee progress through a larger bucket. A Relay-created bucket retains
-one revision per key, so deletion leaves only a delete marker; KV history
-greater than one retains prior revisions until JetStream evicts them.
+instead of being removed. Each explicit pass is serialized on its backend and
+examines at most 1000 Relay-owned backing-stream revisions after a per-backend
+revision cursor, so repeated passes advance through a larger bucket and wrap for
+the next cycle rather than restarting at the oldest record every time. Delete and
+purge markers for valid Relay-owned delivery keys are reclaimed on a later pass
+by purging that exact key subject through the exclusive sequence immediately
+after the marker: the NATS server removes the marker and older revisions of that
+key while leaving any newer revision, other keys, operator keys,
+previous-grammar keys, and generationless keys untouched. Cleanup does not
+create, recreate, or reconfigure the stream or bucket. A Relay-created bucket
+retains one revision per key, so deletion leaves only a delete marker until that
+marker is reclaimed; KV history greater than one retains prior revisions of live
+keys until JetStream evicts them, and a marker purge also removes the key's
+older revisions.
 
 This matches Redis terminal-state expiry rather than a stronger post-expiry
 contract. Within the retention window, terminal markers and settlement

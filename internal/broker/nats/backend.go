@@ -37,6 +37,13 @@ type Backend struct {
 
 	kvMu sync.Mutex
 	kv   jetstream.KeyValue
+
+	// cleanupMu serializes terminal-state cleanup passes, and cleanupCursor is
+	// the last backing-stream revision those passes inspected. Both belong to
+	// this backend so a pass resumes incrementally instead of restarting at the
+	// oldest record every time.
+	cleanupMu     sync.Mutex
+	cleanupCursor uint64
 }
 
 // Open validates cfg, connects to the NATS server, reports lifecycle

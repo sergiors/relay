@@ -3,7 +3,7 @@
 	test-e2e test-e2e-nats test-e2e-nats-cluster \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
-	benchmark-broker \
+	benchmark-broker benchmark-storage \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
 	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
@@ -134,6 +134,20 @@ benchmark-broker:
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 60m -count=1 -tags=benchmark -run '^TestBrokerBenchmark$$' ./benchmarks
+
+# Opt-in invocation-state storage lifecycle benchmark. It drives real Redis
+# terminal TTL expiry and production XTRIM ... ACKED trimming plus real NATS
+# bounded CleanupInvocationState over the same test-owned resources across three
+# cycles at 10k and 100k events, reporting keys, memory, stream/KV storage,
+# retained deletion markers, and guard-state preservation. Connectivity comes
+# only from TEST_REDIS_URI and TEST_NATS_URI; no database is required and the
+# target is not part of any default test target.
+benchmark-storage:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_NATS_URI" ]; then \
+		echo "TEST_REDIS_URI and TEST_NATS_URI must be set explicitly" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 90m -count=1 -tags=benchmark -run '^TestStorageLifecycleBenchmark$$' ./benchmarks
 
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
