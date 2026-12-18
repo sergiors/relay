@@ -29,6 +29,18 @@ import (
 
 const traceLineage = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 
+func cleanupCountsEqual(got, want brokernats.StateCleanup) bool {
+	got.EnumerationDuration = 0
+	got.RecordReadDuration = 0
+	got.RecordDeleteDuration = 0
+	got.MarkerPurgeDuration = 0
+	want.EnumerationDuration = 0
+	want.RecordReadDuration = 0
+	want.RecordDeleteDuration = 0
+	want.MarkerPurgeDuration = 0
+	return got == want
+}
+
 // settleOneDelivery drives one delivery through the production settlement path
 // the Consume coordinator uses — acquire, claim, complete, durably authorize,
 // confirmed acknowledgment — leaving a settled record with durable evidence and
@@ -155,7 +167,7 @@ func TestCleanupInvocationStateTerminalExpiryOverRealKV(t *testing.T) {
 			want := brokernats.StateCleanup{
 				Scanned: 2, Deleted: 1, Retained: 0, Preserved: 1,
 			}
-			if result != want {
+			if !cleanupCountsEqual(result, want) {
 				t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 			}
 
@@ -180,7 +192,7 @@ func TestCleanupInvocationStateTerminalExpiryOverRealKV(t *testing.T) {
 			wantSecond := brokernats.StateCleanup{
 				Scanned: 1, Deleted: 0, Retained: 0, Preserved: 1, Purged: 1,
 			}
-			if second != wantSecond {
+			if !cleanupCountsEqual(second, wantSecond) {
 				t.Fatalf("CleanupInvocationState (marker) = %+v, want %+v",
 					second, wantSecond)
 			}
@@ -243,7 +255,7 @@ func TestCleanupInvocationStateTerminalExpiryOverRealKV(t *testing.T) {
 			want := brokernats.StateCleanup{
 				Scanned: 1, Deleted: 0, Retained: 1, Preserved: 0,
 			}
-			if result != want {
+			if !cleanupCountsEqual(result, want) {
 				t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 			}
 			after := scope.records(t)
@@ -750,7 +762,7 @@ func TestCleanupInvocationStateMarkerReclamationOverRealKV(t *testing.T) {
 		want := brokernats.StateCleanup{
 			Scanned: 2, Deleted: 0, Retained: 0, Preserved: 2, Purged: 1,
 		}
-		if result != want {
+		if !cleanupCountsEqual(result, want) {
 			t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 		}
 

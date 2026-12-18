@@ -263,7 +263,7 @@ func TestRecreatedStreamIsRefusedAndKeepsGenerationIsolated(t *testing.T) {
 	want := brokernats.StateCleanup{
 		Scanned: 2, Deleted: 1, Retained: 0, Preserved: 1,
 	}
-	if result != want {
+	if !cleanupCountsEqual(result, want) {
 		t.Fatalf("CleanupInvocationState = %+v, want %+v", result, want)
 	}
 	after := scope.records(t)

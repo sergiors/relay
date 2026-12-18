@@ -30,6 +30,7 @@ type fakeCleanupStore struct {
 	purges       []fakeCleanupPurge
 	active       int
 	maxActive    int
+	opDelay      time.Duration
 }
 
 type fakeCleanupMessage struct {
@@ -62,9 +63,23 @@ func (f *fakeCleanupStore) lastRevision(ctx context.Context) (uint64, error) {
 	return f.lastSeq, nil
 }
 
+func (f *fakeCleanupStore) sleepOp() {
+	if f.opDelay > 0 {
+		time.Sleep(f.opDelay)
+	}
+}
+
+func (f *fakeCleanupStore) get(
+	ctx context.Context, key string,
+) ([]byte, uint64, error) {
+	f.sleepOp()
+	return f.fakeStateStore.get(ctx, key)
+}
+
 func (f *fakeCleanupStore) nextRevision(
 	ctx context.Context, after uint64,
 ) (cleanupRevision, bool, error) {
+	f.sleepOp()
 	f.mu.Lock()
 	f.active++
 	if f.active > f.maxActive {
@@ -130,6 +145,7 @@ func keyMatchesFilter(filter, key string) bool {
 func (f *fakeCleanupStore) delete(
 	ctx context.Context, key string, revision uint64,
 ) error {
+	f.sleepOp()
 	if f.conflicts[key] > 0 {
 		f.conflicts[key]--
 		return errStateConflict
@@ -153,6 +169,7 @@ func (f *fakeCleanupStore) purgeMarker(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	f.sleepOp()
 	if f.purgeErr != nil {
 		return f.purgeErr
 	}
@@ -332,6 +349,18 @@ func runCleanup(store cleanupStore, retention time.Duration) (StateCleanup, erro
 	return runCleanupAt(store, retention, &cursor)
 }
 
+func cleanupCountsEqual(got, want StateCleanup) bool {
+	got.EnumerationDuration = 0
+	got.RecordReadDuration = 0
+	got.RecordDeleteDuration = 0
+	got.MarkerPurgeDuration = 0
+	want.EnumerationDuration = 0
+	want.RecordReadDuration = 0
+	want.RecordDeleteDuration = 0
+	want.MarkerPurgeDuration = 0
+	return got == want
+}
+
 func runCleanupAt(
 	store cleanupStore, retention time.Duration, cursor *uint64,
 ) (StateCleanup, error) {
@@ -373,8 +402,10 @@ func TestCleanupInvocationStateDisabledRetentionScansNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CleanupInvocationState = %v", err)
 	}
-	if !result.Disabled || result.Scanned != 0 {
-		t.Fatalf("disabled cleanup = %+v, want no scan", result)
+	if !result.Disabled || result.Scanned != 0 ||
+		result.EnumerationDuration != 0 || result.RecordReadDuration != 0 ||
+		result.RecordDeleteDuration != 0 || result.MarkerPurgeDuration != 0 {
+		t.Fatalf("disabled cleanup = %+v, want no scan or timings", result)
 	}
 }
 
@@ -403,7 +434,7 @@ func TestCleanupInvocationStateDeletesExpiredSettledRecords(t *testing.T) {
 		t.Fatalf("cleanup = %v", err)
 	}
 	want := StateCleanup{Scanned: 6, Deleted: 1, Retained: 1, Preserved: 4}
-	if result != want {
+	if !cleanupCountsEqual(result, want) {
 		t.Fatalf("cleanup = %+v, want %+v", result, want)
 	}
 
@@ -659,6 +690,54 @@ func TestCleanupInvocationStatePreservesEvidenceFromAnotherGeneration(t *testing
 	}
 }
 
+// TestCleanupInvocationStateRecordsOperationDurations pins that each operation
+// surface contributes its own duration without changing the behavioral counts.
+func TestCleanupInvocationStateRecordsOperationDurations(t *testing.T) {
+	t.Run("read and delete", func(t *testing.T) {
+		store := newFakeCleanupStore()
+		store.opDelay = 5 * time.Millisecond
+		identity := cleanupIdentity(18)
+		store.put(t, invocationStateKey(identity),
+			settledRecord(t, identity, cleanupRetention+time.Hour))
+
+		result, err := runCleanup(store, cleanupRetention)
+		if err != nil {
+			t.Fatalf("cleanup = %v", err)
+		}
+		if result.Deleted != 1 || result.Scanned != 1 {
+			t.Fatalf("cleanup = %+v, want one expired record deleted", result)
+		}
+		if result.EnumerationDuration < store.opDelay ||
+			result.RecordReadDuration < store.opDelay ||
+			result.RecordDeleteDuration < store.opDelay {
+			t.Fatalf("cleanup durations = enumeration %s, read %s, delete %s; "+
+				"want each at least %s", result.EnumerationDuration,
+				result.RecordReadDuration, result.RecordDeleteDuration,
+				store.opDelay)
+		}
+	})
+
+	t.Run("marker purge", func(t *testing.T) {
+		store := newFakeCleanupStore()
+		store.opDelay = 5 * time.Millisecond
+		store.putMarker(t, invocationStateKey(cleanupIdentity(19)))
+
+		result, err := runCleanup(store, cleanupRetention)
+		if err != nil {
+			t.Fatalf("cleanup = %v", err)
+		}
+		if result.Purged != 1 || result.Deleted != 0 {
+			t.Fatalf("cleanup = %+v, want one marker purged", result)
+		}
+		if result.EnumerationDuration < store.opDelay ||
+			result.MarkerPurgeDuration < store.opDelay {
+			t.Fatalf("cleanup durations = enumeration %s, purge %s; "+
+				"want each at least %s", result.EnumerationDuration,
+				result.MarkerPurgeDuration, store.opDelay)
+		}
+	})
+}
+
 func TestCleanupInvocationStateListingFailureIsReported(t *testing.T) {
 	store := newFakeCleanupStore()
 	store.lastErr = errors.New("simulated listing failure")
@@ -871,7 +950,7 @@ func TestCleanupInvocationStatePreservesGenerationlessMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cleanup = %v", err)
 	}
-	if result != (StateCleanup{}) {
+	if !cleanupCountsEqual(result, StateCleanup{}) {
 		t.Fatalf("cleanup = %+v, want no expired records or purged markers",
 			result)
 	}

@@ -38,6 +38,18 @@ type StateCleanup struct {
 	// backing stream. Each purge removes only that exact key's marker and
 	// older revisions, never a newer revision or another key.
 	Purged int
+	// EnumerationDuration is the cumulative time spent enumerating backing-
+	// stream revisions (lastRevision and nextRevision) during this pass.
+	EnumerationDuration time.Duration
+	// RecordReadDuration is the cumulative time spent reading invocation-state
+	// records (cleanupStore.get), including CAS conflict retries.
+	RecordReadDuration time.Duration
+	// RecordDeleteDuration is the cumulative time spent on conditional record
+	// deletes (cleanupStore.delete), including conflict attempts.
+	RecordDeleteDuration time.Duration
+	// MarkerPurgeDuration is the cumulative time spent on exact-subject marker
+	// purges (cleanupStore.purgeMarker).
+	MarkerPurgeDuration time.Duration
 }
 
 // cleanupRevision is one Relay-owned backing-stream revision observed by the
@@ -181,7 +193,9 @@ func (c stateCleanup) run(ctx context.Context) (StateCleanup, error) {
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	enumerationStart := time.Now()
 	last, err := c.store.lastRevision(ctx)
+	result.EnumerationDuration += time.Since(enumerationStart)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return result, ctxErr
@@ -199,11 +213,13 @@ func (c stateCleanup) run(ctx context.Context) (StateCleanup, error) {
 	}
 
 	seen := make(map[string]struct{}, maxCleanupKeysPerPass)
-	for inspected := 0; inspected < maxCleanupKeysPerPass; inspected++ {
+	for range maxCleanupKeysPerPass {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		enumerationStart := time.Now()
 		entry, found, err := c.store.nextRevision(ctx, cursor)
+		result.EnumerationDuration += time.Since(enumerationStart)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return result, ctxErr
@@ -272,7 +288,10 @@ func (c stateCleanup) purgeMarker(
 			"key", entry.Key, "reason", err)
 		return nil
 	}
-	if err := c.store.purgeMarker(ctx, entry.Key, entry.Revision); err != nil {
+	purgeStart := time.Now()
+	err := c.store.purgeMarker(ctx, entry.Key, entry.Revision)
+	result.MarkerPurgeDuration += time.Since(purgeStart)
+	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -298,7 +317,9 @@ func (c stateCleanup) expireOne(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		readStart := time.Now()
 		data, revision, err := c.store.get(ctx, key)
+		result.RecordReadDuration += time.Since(readStart)
 		if errors.Is(err, errStateKeyNotFound) {
 			result.Preserved++
 			return nil
@@ -332,7 +353,9 @@ func (c stateCleanup) expireOne(
 			}
 			return nil
 		case cleanupDelete:
+			deleteStart := time.Now()
 			err := c.store.delete(ctx, key, revision)
+			result.RecordDeleteDuration += time.Since(deleteStart)
 			if err == nil {
 				result.Deleted++
 				return nil

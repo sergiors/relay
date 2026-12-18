@@ -170,7 +170,29 @@ type natsCycleMetrics struct {
 	retentionWait time.Duration
 	cleanupDur    time.Duration
 	cleanupPasses int
-	cleanup       brokernats.StateCleanup
+	// Per-pass durations partition cleanupDur into passes that delete terminal
+	// records, reclaim tombstones, do both, or do neither; the residual is loop
+	// overhead outside the timed CleanupInvocationState calls.
+	cleanupTerminalDur     time.Duration
+	cleanupTerminalPasses  int
+	cleanupTombstoneDur    time.Duration
+	cleanupTombstonePasses int
+	cleanupCombinedDur     time.Duration
+	cleanupCombinedPasses  int
+	cleanupIdleDur         time.Duration
+	cleanupIdlePasses      int
+	cleanupLoopOverhead    time.Duration
+	// Component durations returned by CleanupInvocationState, summed across
+	// passes. Terminal/tombstone/combined enumeration isolate those pass
+	// classes from exact-subject marker purges.
+	cleanupEnumerationDur          time.Duration
+	cleanupTerminalEnumerationDur  time.Duration
+	cleanupTombstoneEnumerationDur time.Duration
+	cleanupCombinedEnumerationDur  time.Duration
+	cleanupRecordReadDur           time.Duration
+	cleanupRecordDeleteDur         time.Duration
+	cleanupMarkerPurgeDur          time.Duration
+	cleanup                        brokernats.StateCleanup
 
 	sourceMsgsAfterSettle  uint64
 	sourceBytesAfterSettle uint64
@@ -1228,9 +1250,18 @@ func natsStorageCycle(
 	passes := 0
 	var totals brokernats.StateCleanup
 	var sampleKey string
+	var (
+		terminalDur, tombstoneDur, combinedDur, idleDur time.Duration
+		terminalPasses, tombstonePasses                 int
+		combinedPasses, idlePasses                      int
+		terminalEnumerationDur, tombstoneEnumerationDur time.Duration
+		combinedEnumerationDur                          time.Duration
+	)
 	for {
 		passes++
+		passStart := time.Now()
 		result, err := env.backend.CleanupInvocationState(cleanupCtx)
+		passDur := time.Since(passStart)
 		if err != nil {
 			cleanupCancel()
 			t.Fatalf("CleanupInvocationState pass %d: %v", passes, err)
@@ -1240,6 +1271,27 @@ func natsStorageCycle(
 		totals.Retained += result.Retained
 		totals.Preserved += result.Preserved
 		totals.Purged += result.Purged
+		totals.EnumerationDuration += result.EnumerationDuration
+		totals.RecordReadDuration += result.RecordReadDuration
+		totals.RecordDeleteDuration += result.RecordDeleteDuration
+		totals.MarkerPurgeDuration += result.MarkerPurgeDuration
+		switch {
+		case result.Deleted > 0 && result.Purged > 0:
+			combinedDur += passDur
+			combinedPasses++
+			combinedEnumerationDur += result.EnumerationDuration
+		case result.Deleted > 0:
+			terminalDur += passDur
+			terminalPasses++
+			terminalEnumerationDur += result.EnumerationDuration
+		case result.Purged > 0:
+			tombstoneDur += passDur
+			tombstonePasses++
+			tombstoneEnumerationDur += result.EnumerationDuration
+		default:
+			idleDur += passDur
+			idlePasses++
+		}
 		if result.Deleted == 0 && result.Purged == 0 {
 			break
 		}
@@ -1249,7 +1301,13 @@ func natsStorageCycle(
 		}
 	}
 	cleanupDur := time.Since(cleanupStart)
+	cleanupLoopOverhead := cleanupDur - terminalDur - tombstoneDur -
+		combinedDur - idleDur
 	cleanupCancel()
+	if terminalPasses+tombstonePasses+combinedPasses+idlePasses != passes {
+		t.Fatalf("cleanup pass classes = %d/%d/%d/%d, want %d total",
+			terminalPasses, tombstonePasses, combinedPasses, idlePasses, passes)
+	}
 	if totals.Deleted != size {
 		t.Fatalf("cleanup deleted %d records, want %d", totals.Deleted, size)
 	}
@@ -1286,18 +1344,34 @@ func natsStorageCycle(
 		publishDur: pubDur, settleDur: settleDur,
 		settleRate: rate(size, settleDur),
 		nats: &natsCycleMetrics{
-			retentionWait:          retentionWait,
-			cleanupDur:             cleanupDur,
-			cleanupPasses:          passes,
-			cleanup:                totals,
-			sourceMsgsAfterSettle:  sourceInfo.State.Msgs,
-			sourceBytesAfterSettle: sourceInfo.State.Bytes,
-			kvBefore:               kvBefore,
-			kvAfterSettle:          kvAfterSettle,
-			kvAfterCleanup:         kvAfterCleanup,
-			sampleHistory:          historyCount,
-			sampleHistoryLastOps:   lastOps,
-			physicalDiskBytes:      -1,
+			retentionWait:                  retentionWait,
+			cleanupDur:                     cleanupDur,
+			cleanupPasses:                  passes,
+			cleanupTerminalDur:             terminalDur,
+			cleanupTerminalPasses:          terminalPasses,
+			cleanupTombstoneDur:            tombstoneDur,
+			cleanupTombstonePasses:         tombstonePasses,
+			cleanupCombinedDur:             combinedDur,
+			cleanupCombinedPasses:          combinedPasses,
+			cleanupIdleDur:                 idleDur,
+			cleanupIdlePasses:              idlePasses,
+			cleanupLoopOverhead:            cleanupLoopOverhead,
+			cleanupEnumerationDur:          totals.EnumerationDuration,
+			cleanupTerminalEnumerationDur:  terminalEnumerationDur,
+			cleanupTombstoneEnumerationDur: tombstoneEnumerationDur,
+			cleanupCombinedEnumerationDur:  combinedEnumerationDur,
+			cleanupRecordReadDur:           totals.RecordReadDuration,
+			cleanupRecordDeleteDur:         totals.RecordDeleteDuration,
+			cleanupMarkerPurgeDur:          totals.MarkerPurgeDuration,
+			cleanup:                        totals,
+			sourceMsgsAfterSettle:          sourceInfo.State.Msgs,
+			sourceBytesAfterSettle:         sourceInfo.State.Bytes,
+			kvBefore:                       kvBefore,
+			kvAfterSettle:                  kvAfterSettle,
+			kvAfterCleanup:                 kvAfterCleanup,
+			sampleHistory:                  historyCount,
+			sampleHistoryLastOps:           lastOps,
+			physicalDiskBytes:              -1,
 		},
 	}
 }
@@ -1580,7 +1654,7 @@ func natsStorageGuard(t *testing.T, uri string) storageGuardResult {
 	wantFirst := brokernats.StateCleanup{
 		Scanned: 4, Deleted: 0, Retained: 1, Preserved: 3,
 	}
-	if firstCleanup != wantFirst {
+	if !cleanupCountsEqual(firstCleanup, wantFirst) {
 		t.Fatalf("cleanup before retention = %+v, want %+v",
 			firstCleanup, wantFirst)
 	}
@@ -1608,7 +1682,7 @@ func natsStorageGuard(t *testing.T, uri string) storageGuardResult {
 	wantSecond := brokernats.StateCleanup{
 		Scanned: 4, Deleted: 1, Retained: 0, Preserved: 3,
 	}
-	if secondCleanup != wantSecond {
+	if !cleanupCountsEqual(secondCleanup, wantSecond) {
 		t.Fatalf("cleanup after retention = %+v, want %+v",
 			secondCleanup, wantSecond)
 	}
@@ -1632,7 +1706,7 @@ func natsStorageGuard(t *testing.T, uri string) storageGuardResult {
 	wantThird := brokernats.StateCleanup{
 		Scanned: 3, Deleted: 0, Retained: 0, Preserved: 3, Purged: 1,
 	}
-	if thirdCleanup != wantThird {
+	if !cleanupCountsEqual(thirdCleanup, wantThird) {
 		t.Fatalf("cleanup marker pass = %+v, want %+v",
 			thirdCleanup, wantThird)
 	}
@@ -1774,9 +1848,14 @@ func renderStorageConcise(
 
 	b.WriteString("\n## NATS workload (medians over cycles)\n\n")
 	b.WriteString("| Events | Cycles | Settle med (msg/s) | Cleanup med (ms, passes) | " +
+		"Terminal med (ms, passes) | Tombstone med (ms, passes) | " +
+		"Combined med (ms, passes) | Idle med (ms, passes) | Loop overhead med (ms) | " +
+		"Enumeration med (ms) | Terminal enum med (ms) | Tombstone enum med (ms) | " +
+		"Combined enum med (ms) | Record read med (ms) | Record delete med (ms) | " +
+		"Marker purge med (ms) | " +
 		"KV live settle→cleanup | Terminal settle | Backing msgs post-cleanup | " +
 		"KV bytes settle→cleanup | Deletion markers last | History | Physical disk | Correctness |\n")
-	b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, res := range results {
 		if res.broker != "nats" {
 			continue
@@ -1784,18 +1863,66 @@ func renderStorageConcise(
 		settleRates := make([]float64, 0, len(res.cycles))
 		cleanupDurs := make([]float64, 0, len(res.cycles))
 		passes := make([]float64, 0, len(res.cycles))
+		terminalDurs := make([]float64, 0, len(res.cycles))
+		terminalPasses := make([]float64, 0, len(res.cycles))
+		tombstoneDurs := make([]float64, 0, len(res.cycles))
+		tombstonePasses := make([]float64, 0, len(res.cycles))
+		combinedDurs := make([]float64, 0, len(res.cycles))
+		combinedPasses := make([]float64, 0, len(res.cycles))
+		idleDurs := make([]float64, 0, len(res.cycles))
+		idlePasses := make([]float64, 0, len(res.cycles))
+		loopOverheads := make([]float64, 0, len(res.cycles))
+		enumerationDurs := make([]float64, 0, len(res.cycles))
+		terminalEnumDurs := make([]float64, 0, len(res.cycles))
+		tombstoneEnumDurs := make([]float64, 0, len(res.cycles))
+		combinedEnumDurs := make([]float64, 0, len(res.cycles))
+		recordReadDurs := make([]float64, 0, len(res.cycles))
+		recordDeleteDurs := make([]float64, 0, len(res.cycles))
+		markerPurgeDurs := make([]float64, 0, len(res.cycles))
 		last := res.cycles[len(res.cycles)-1]
 		for _, cycle := range res.cycles {
 			settleRates = append(settleRates, cycle.settleRate)
 			cleanupDurs = append(cleanupDurs, float64(cycle.nats.cleanupDur))
 			passes = append(passes, float64(cycle.nats.cleanupPasses))
+			terminalDurs = append(terminalDurs, float64(cycle.nats.cleanupTerminalDur))
+			terminalPasses = append(terminalPasses, float64(cycle.nats.cleanupTerminalPasses))
+			tombstoneDurs = append(tombstoneDurs, float64(cycle.nats.cleanupTombstoneDur))
+			tombstonePasses = append(tombstonePasses, float64(cycle.nats.cleanupTombstonePasses))
+			combinedDurs = append(combinedDurs, float64(cycle.nats.cleanupCombinedDur))
+			combinedPasses = append(combinedPasses, float64(cycle.nats.cleanupCombinedPasses))
+			idleDurs = append(idleDurs, float64(cycle.nats.cleanupIdleDur))
+			idlePasses = append(idlePasses, float64(cycle.nats.cleanupIdlePasses))
+			loopOverheads = append(loopOverheads, float64(cycle.nats.cleanupLoopOverhead))
+			enumerationDurs = append(enumerationDurs, float64(cycle.nats.cleanupEnumerationDur))
+			terminalEnumDurs = append(terminalEnumDurs, float64(cycle.nats.cleanupTerminalEnumerationDur))
+			tombstoneEnumDurs = append(tombstoneEnumDurs, float64(cycle.nats.cleanupTombstoneEnumerationDur))
+			combinedEnumDurs = append(combinedEnumDurs, float64(cycle.nats.cleanupCombinedEnumerationDur))
+			recordReadDurs = append(recordReadDurs, float64(cycle.nats.cleanupRecordReadDur))
+			recordDeleteDurs = append(recordDeleteDurs, float64(cycle.nats.cleanupRecordDeleteDur))
+			markerPurgeDurs = append(markerPurgeDurs, float64(cycle.nats.cleanupMarkerPurgeDur))
 		}
 		n := last.nats
 		fmt.Fprintf(&b,
-			"| %d | %d | %.0f | %s / %.0f | %d→%d | %d | %d | %d→%d | %d | %d | n/a | %s |\n",
+			"| %d | %d | %.0f | %s / %.0f | %s / %.0f | %s / %.0f | %s / %.0f | %s / %.0f | %.3f | %s | %s | %s | %s | %s | %s | %s | %d→%d | %d | %d | %d→%d | %d | %d | n/a | %s |\n",
 			res.size, len(res.cycles), median(settleRates),
 			time.Duration(median(cleanupDurs)).Round(time.Millisecond),
 			median(passes),
+			time.Duration(median(terminalDurs)).Round(time.Millisecond),
+			median(terminalPasses),
+			time.Duration(median(tombstoneDurs)).Round(time.Millisecond),
+			median(tombstonePasses),
+			time.Duration(median(combinedDurs)).Round(time.Millisecond),
+			median(combinedPasses),
+			time.Duration(median(idleDurs)).Round(time.Millisecond),
+			median(idlePasses),
+			median(loopOverheads)/float64(time.Millisecond),
+			time.Duration(median(enumerationDurs)).Round(time.Millisecond),
+			time.Duration(median(terminalEnumDurs)).Round(time.Millisecond),
+			time.Duration(median(tombstoneEnumDurs)).Round(time.Millisecond),
+			time.Duration(median(combinedEnumDurs)).Round(time.Millisecond),
+			time.Duration(median(recordReadDurs)).Round(time.Millisecond),
+			time.Duration(median(recordDeleteDurs)).Round(time.Millisecond),
+			time.Duration(median(markerPurgeDurs)).Round(time.Millisecond),
 			n.kvAfterSettle.Live, n.kvAfterCleanup.Live,
 			n.kvAfterSettle.Terminal,
 			n.kvAfterCleanup.BackingMsgs,
@@ -1853,10 +1980,14 @@ func renderStorageSummary(
 	}
 	b.WriteString("\n### NATS\n\n")
 	b.WriteString("| Events | Cycle | Publish (s) | Settle (s) | Retention wait | " +
-		"Cleanup (s, passes) | Deleted/Retained/Preserved/Purged | KV live settle→cleanup | " +
+		"Cleanup (s, passes) | Terminal (s, passes) | Tombstone (s, passes) | " +
+		"Combined (s, passes) | Idle (s, passes) | Loop overhead | " +
+		"Enumeration (s) | Terminal enum (s) | Tombstone enum (s) | " +
+		"Combined enum (s) | Record read (s) | Record delete (s) | Marker purge (s) | " +
+		"Deleted/Retained/Preserved/Purged | KV live settle→cleanup | " +
 		"KV msgs before→after | KV bytes before→after | Source msgs after settle | " +
 		"Sample history | Physical disk |\n")
-	b.WriteString("|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---|\n")
 	for _, res := range results {
 		if res.broker != "nats" {
 			continue
@@ -1868,11 +1999,23 @@ func renderStorageSummary(
 				disk = formatBytes(nm.physicalDiskBytes)
 			}
 			fmt.Fprintf(&b,
-				"| %d | %d | %.2f | %.2f | %s | %s / %d | %d/%d/%d/%d | %d→%d | %d→%d | %d→%d | %d | %d (%s) | %s |\n",
+				"| %d | %d | %.2f | %.2f | %s | %s / %d | %s / %d | %s / %d | %s / %d | %s / %d | %s | %s | %s | %s | %s | %s | %s | %s | %d/%d/%d/%d | %d→%d | %d→%d | %d→%d | %d | %d (%s) | %s |\n",
 				res.size, cycle.cycle,
 				cycle.publishDur.Seconds(), cycle.settleDur.Seconds(),
 				nm.retentionWait.Round(time.Millisecond),
 				nm.cleanupDur.Round(time.Millisecond), nm.cleanupPasses,
+				nm.cleanupTerminalDur.Round(time.Millisecond), nm.cleanupTerminalPasses,
+				nm.cleanupTombstoneDur.Round(time.Millisecond), nm.cleanupTombstonePasses,
+				nm.cleanupCombinedDur.Round(time.Millisecond), nm.cleanupCombinedPasses,
+				nm.cleanupIdleDur.Round(time.Millisecond), nm.cleanupIdlePasses,
+				nm.cleanupLoopOverhead.Round(time.Millisecond),
+				nm.cleanupEnumerationDur.Round(time.Millisecond),
+				nm.cleanupTerminalEnumerationDur.Round(time.Millisecond),
+				nm.cleanupTombstoneEnumerationDur.Round(time.Millisecond),
+				nm.cleanupCombinedEnumerationDur.Round(time.Millisecond),
+				nm.cleanupRecordReadDur.Round(time.Millisecond),
+				nm.cleanupRecordDeleteDur.Round(time.Millisecond),
+				nm.cleanupMarkerPurgeDur.Round(time.Millisecond),
 				nm.cleanup.Deleted, nm.cleanup.Retained, nm.cleanup.Preserved,
 				nm.cleanup.Purged,
 				nm.kvAfterSettle.Live, nm.kvAfterCleanup.Live,
@@ -1882,6 +2025,20 @@ func renderStorageSummary(
 				nm.sampleHistory, nm.sampleHistoryLastOps, disk)
 		}
 	}
+	b.WriteString("\nNATS cleanup timing is reported as total maintenance wall time " +
+		"(Cleanup) partitioned into timed per-pass calls: Terminal passes report " +
+		"Deleted > 0 with Purged == 0, Tombstone passes report Purged > 0 with " +
+		"Deleted == 0, Combined passes report both, and Idle passes report neither. " +
+		"Loop overhead is the residual between Cleanup and the four phase durations. " +
+		"The phase durations and loop overhead sum to total maintenance time. " +
+		"Phase wall times include per-pass store binding/decoding, and component " +
+		"timings include failed/retried attempts and may appear in passes " +
+		"classified by outcome: an Idle pass reports neither Deleted nor Purged, " +
+		"but its operation durations may still include enumeration or " +
+		"preserved-record inspection. Enumeration is all lastRevision/nextRevision " +
+		"time, Terminal/Tombstone/Combined enumeration isolate those pass classes, " +
+		"and Record read/delete and Marker purge report the underlying StateCleanup " +
+		"operation durations.\n")
 	b.WriteString("\nNotes: NATS physical disk is reported as n/a because the " +
 		"server store path is not exposed safely through TEST_NATS_URI; JetStream " +
 		"logical storage is the backing-stream State.Bytes above. Production " +
@@ -1956,6 +2113,10 @@ func logStorageScenario(t *testing.T, res storageScenarioResult) {
 			nm := cycle.nats
 			t.Logf("broker=nats size=%d cycle=%d publish=%.2fs settle=%.2fs "+
 				"retentionWait=%s cleanup=%.2fs passes=%d "+
+				"terminalCleanup=%.2fs/%d tombstoneReclaim=%.2fs/%d "+
+				"combined=%.2fs/%d idle=%.2fs/%d loopOverhead=%.3fs "+
+				"enumeration=%.2fs terminalEnum=%.2fs tombstoneEnum=%.2fs "+
+				"combinedEnum=%.2fs recordRead=%.2fs recordDelete=%.2fs markerPurge=%.2fs "+
 				"scanned=%d deleted=%d retained=%d preserved=%d purged=%d "+
 				"kvLive=%d→%d terminal=%d msgs=%d→%d bytes=%d→%d "+
 				"deleteMarkers=%d history=%d sampleHistory=%d(%s) sourceMsgs=%d",
@@ -1963,6 +2124,18 @@ func logStorageScenario(t *testing.T, res storageScenarioResult) {
 				cycle.publishDur.Seconds(), cycle.settleDur.Seconds(),
 				nm.retentionWait.Round(time.Millisecond),
 				nm.cleanupDur.Seconds(), nm.cleanupPasses,
+				nm.cleanupTerminalDur.Seconds(), nm.cleanupTerminalPasses,
+				nm.cleanupTombstoneDur.Seconds(), nm.cleanupTombstonePasses,
+				nm.cleanupCombinedDur.Seconds(), nm.cleanupCombinedPasses,
+				nm.cleanupIdleDur.Seconds(), nm.cleanupIdlePasses,
+				nm.cleanupLoopOverhead.Seconds(),
+				nm.cleanupEnumerationDur.Seconds(),
+				nm.cleanupTerminalEnumerationDur.Seconds(),
+				nm.cleanupTombstoneEnumerationDur.Seconds(),
+				nm.cleanupCombinedEnumerationDur.Seconds(),
+				nm.cleanupRecordReadDur.Seconds(),
+				nm.cleanupRecordDeleteDur.Seconds(),
+				nm.cleanupMarkerPurgeDur.Seconds(),
 				nm.cleanup.Scanned, nm.cleanup.Deleted,
 				nm.cleanup.Retained, nm.cleanup.Preserved, nm.cleanup.Purged,
 				nm.kvAfterSettle.Live, nm.kvAfterCleanup.Live,
@@ -1975,6 +2148,18 @@ func logStorageScenario(t *testing.T, res storageScenarioResult) {
 				nm.sourceMsgsAfterSettle)
 		}
 	}
+}
+
+func cleanupCountsEqual(got, want brokernats.StateCleanup) bool {
+	got.EnumerationDuration = 0
+	got.RecordReadDuration = 0
+	got.RecordDeleteDuration = 0
+	got.MarkerPurgeDuration = 0
+	want.EnumerationDuration = 0
+	want.RecordReadDuration = 0
+	want.RecordDeleteDuration = 0
+	want.MarkerPurgeDuration = 0
+	return got == want
 }
 
 func logStorageGuard(t *testing.T, guard storageGuardResult) {
