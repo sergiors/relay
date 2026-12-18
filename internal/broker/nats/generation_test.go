@@ -270,6 +270,41 @@ func TestObserveConsumerUsesDurableIdentityAcrossCreationDrift(t *testing.T) {
 	}
 }
 
+func TestValidateConsumerGenerationRejectsReplacementAndMissingInfo(t *testing.T) {
+	identity := settlementTestIdentity(7)
+	valid := jetstream.ConsumerInfo{
+		Stream:  "events",
+		Name:    "relay",
+		Created: testConsumerCreated(),
+	}
+	if err := validateConsumerGeneration(&valid, identity); err != nil {
+		t.Fatalf("validateConsumerGeneration(valid): %v", err)
+	}
+	if err := validateConsumerGeneration(nil, identity); err == nil {
+		t.Fatal("validateConsumerGeneration accepted missing consumer info")
+	}
+	foreignStream := valid
+	foreignStream.Stream = "other"
+	if err := validateConsumerGeneration(&foreignStream, identity); err == nil {
+		t.Fatal("validateConsumerGeneration accepted another stream's consumer")
+	}
+	foreignName := valid
+	foreignName.Name = "other"
+	if err := validateConsumerGeneration(&foreignName, identity); err == nil {
+		t.Fatal("validateConsumerGeneration accepted another consumer's info")
+	}
+	replaced := valid
+	replaced.Config.Metadata = map[string]string{
+		consumerGenerationMetadataKey: strconv.FormatInt(
+			identity.Generation.ConsumerCreatedNanos+1, 10),
+	}
+	if err := validateConsumerGeneration(
+		&replaced, identity,
+	); !errors.Is(err, ErrResourceReplaced) {
+		t.Fatalf("validateConsumerGeneration(replaced) error = %v, want ErrResourceReplaced", err)
+	}
+}
+
 func TestSettleDeliveryRefusesHandleFromAnotherGeneration(t *testing.T) {
 	backend := newGenerationBackend()
 	bindTestGeneration(t, backend)

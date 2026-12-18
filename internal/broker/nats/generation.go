@@ -242,15 +242,25 @@ func (b *Backend) verifyConsumerGeneration(
 		return fmt.Errorf(
 			"nats: consumer %q generation: %w", identity.Consumer, redactedError(err))
 	}
+	// stream.Consumer fetches fresh ConsumerInfo from the server and stores it
+	// on the returned handle. Reading that just-fetched observation avoids a
+	// duplicate CONSUMER.INFO request while preserving the pre-ACK boundary;
+	// never substitute info cached by an earlier bind or acquisition.
 	consumer, err := stream.Consumer(ctx, identity.Consumer)
 	if err != nil {
 		return fmt.Errorf(
 			"nats: consumer %q generation: %w", identity.Consumer, redactedError(err))
 	}
-	info, err := consumer.Info(ctx)
-	if err != nil {
+	return validateConsumerGeneration(consumer.CachedInfo(), identity)
+}
+
+func validateConsumerGeneration(
+	info *jetstream.ConsumerInfo, identity MessageIdentity,
+) error {
+	if info == nil {
 		return fmt.Errorf(
-			"nats: consumer %q generation: %w", identity.Consumer, redactedError(err))
+			"nats: consumer %q generation: consumer lookup returned no info",
+			identity.Consumer)
 	}
 	if info.Stream != identity.Stream || info.Name != identity.Consumer {
 		return fmt.Errorf(
