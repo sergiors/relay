@@ -6,8 +6,8 @@
 // handler attempt, and a post-claim cancellation must leave a recoverable
 // running marker (not a retry or exhaustion) so a later delivery completes the
 // invocation. Everything is observed through the exported Consumer/Invocation
-// state API and an independent Redis view of the real server (REDIS_TEST_ADDR,
-// default localhost:6379).
+// state API and an independent Redis view of the real server (TEST_REDIS_URI,
+// which must be set explicitly).
 package stream_test
 
 import (
@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 )
 
 // invocationStateKey mirrors the invocation-state hash key layout
@@ -40,7 +40,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 	prefix := fmt.Sprintf("cancel-%d", time.Now().UnixNano())
 	streamName, groupName := prefix+"-stream", prefix+"-group"
 
-	envA := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-A"})
+	envA := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-A"})
 	id := envA.xadd(t, `{"cancel":1}`)
 
 	entered := make(chan struct{})
@@ -52,7 +52,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 		// Model the runner's canceled execution: wait for lifecycle cancellation,
 		// then leave the message pending without a retry/exhaustion transition.
 		<-ctx.Done()
-		return stream.ErrInvocationNotEligible
+		return brokerredis.ErrInvocationNotEligible
 	})
 
 	<-entered
@@ -72,7 +72,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 
 	// A fresh consumer in the same group reclaims the now-idle pending message
 	// and completes it.
-	envB := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-B"})
+	envB := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "cancel-B"})
 	acked := make(chan struct{})
 	envB.start(func(ctx context.Context, msgID string, _ map[string]any) error {
 		if msgID != id {
@@ -104,7 +104,7 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 	prefix := fmt.Sprintf("claimcancel-%d", time.Now().UnixNano())
 	streamName, groupName := prefix+"-stream", prefix+"-group"
 
-	envA := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-A"})
+	envA := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-A"})
 	id := envA.xadd(t, `{"cancel":2}`)
 	key := invocationStateKey(streamName, groupName, id)
 
@@ -113,20 +113,20 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if msgID != id {
 			return nil
 		}
-		p, ok := stream.InvocationStateFrom(ctx)
+		p, ok := brokerredis.InvocationStateFrom(ctx)
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
 		started, claim, _, err := p.TryStart("fn/h", 400*time.Millisecond)
 		if err != nil || !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		_ = claim
 		close(claimed)
 		// Post-claim lifecycle cancellation: the runner's disposition is the
 		// not-eligible signal with NO RecordFailure / MarkExhausted.
 		<-ctx.Done()
-		return stream.ErrInvocationNotEligible
+		return brokerredis.ErrInvocationNotEligible
 	})
 
 	<-claimed
@@ -158,7 +158,7 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 	}
 
 	// A fresh consumer reclaims after the deadline: attempt 2 runs and completes.
-	envB := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-B"})
+	envB := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "claimcancel-B"})
 	var (
 		mu       sync.Mutex
 		attempts []int
@@ -168,7 +168,7 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if msgID != id {
 			return nil
 		}
-		p, ok := stream.InvocationStateFrom(ctx)
+		p, ok := brokerredis.InvocationStateFrom(ctx)
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
@@ -179,10 +179,10 @@ func TestIntegrationCancellationAfterClaimKeepsRecoverableMarker(t *testing.T) {
 		if !started {
 			// Still protected by the 400ms running deadline: stay pending and
 			// let a later reclaim retry.
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		if !p.MarkComplete("fn/h", claim) {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		mu.Lock()
 		attempts = append(attempts, claim.Attempt)

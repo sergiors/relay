@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	invstate "relay/internal/invocation"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
-	"relay/internal/stream"
 )
 
 // obsoleteOccurrence is the terminal error returned when a schedule occurrence
@@ -19,7 +19,7 @@ import (
 func obsoleteOccurrence(fnName, scheduleName string) error {
 	return fmt.Errorf(
 		"%w: schedule app %q schedule %q no longer in configuration",
-		stream.ErrInvocationObsolete, fnName, scheduleName,
+		invstate.ErrInvocationObsolete, fnName, scheduleName,
 	)
 }
 
@@ -28,7 +28,7 @@ func obsoleteOccurrence(fnName, scheduleName string) error {
 // obsolete: another replica may already have ADMITTED it (pinning a descriptor
 // and claiming the invocation), and an app-absent replica cannot execute an
 // adopted descriptor — there is no image or executor. The terminal obsolete
-// rejection is therefore RESERVED atomically (stream.InvocationState
+// rejection is therefore RESERVED atomically (invstate.State
 // ReserveScheduleRejection), which refuses it when anything was already admitted:
 //
 //   - reserved / already reserved: the reserved kind is authoritative. An
@@ -52,8 +52,8 @@ func obsoleteOccurrence(fnName, scheduleName string) error {
 // A reservation error means the outcome is unknown: the message is left pending,
 // exactly like an unconfirmed claim, so no rejection is dispositioned on an
 // ambiguous result.
-func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, scheduleName string) error {
-	admission, err := invState.ReserveScheduleRejection(stream.ScheduleRejectionObsolete)
+func (r *Runner) rejectAppAbsent(invState invstate.State, fnName, scheduleName string) error {
+	admission, err := invState.ReserveScheduleRejection(invstate.ScheduleRejectionObsolete)
 	if err != nil {
 		r.log.Warn("Schedule: app absent; rejection reservation failed; leaving pending",
 			"app", fnName,
@@ -61,8 +61,8 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 			"error", err,
 		)
 		return fmt.Errorf("%w: %v: %w: %w",
-			stream.ErrInvocationNotEligible, fnName,
-			stream.ErrInvocationClaimUnconfirmed, err)
+			invstate.ErrInvocationNotEligible, fnName,
+			invstate.ErrInvocationClaimUnconfirmed, err)
 	}
 	if admission.InFlight {
 		// An ACTIVE admission already exists (a pinned descriptor admitted
@@ -73,7 +73,7 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 			"app", fnName,
 			"schedule", scheduleName,
 		)
-		return stream.ErrInvocationNotEligible
+		return invstate.ErrInvocationNotEligible
 	}
 	if len(admission.ExhaustedInvocations) > 0 {
 		// An exhausted marker owns the message (a pinned descriptor whose
@@ -88,10 +88,10 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 			"schedule", scheduleName,
 			"invocations", len(admission.ExhaustedInvocations),
 		)
-		return &stream.HandlerExhaustedError{Invocations: admission.ExhaustedInvocations}
+		return &invstate.HandlerExhaustedError{Invocations: admission.ExhaustedInvocations}
 	}
 	if admission.Rejected {
-		if admission.Rejection == stream.ScheduleRejectionInvalid {
+		if admission.Rejection == invstate.ScheduleRejectionInvalid {
 			// Reserved invalid by an earlier delivery (when the app was still
 			// present): terminal and non-retryable, so dead-letter it.
 			r.log.Warn("Schedule: occurrence previously rejected as invalid; routing to DLQ",
@@ -99,7 +99,7 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 				"schedule", scheduleName,
 			)
 			return fmt.Errorf("%w: schedule app %q schedule %q was rejected as invalid before admission",
-				stream.ErrScheduleInvalid, fnName, scheduleName)
+				invstate.ErrScheduleInvalid, fnName, scheduleName)
 		}
 		r.log.Warn("Schedule: occurrence obsolete; app removed; acknowledging",
 			"app", fnName,
@@ -139,7 +139,7 @@ func (r *Runner) rejectAppAbsent(invState stream.InvocationState, fnName, schedu
 //
 // AT ADMISSION (the first successful claim): the resolved descriptor — schedule
 // name, handler, the CAPPED timeout, and the retry budget — is pinned ATOMICALLY
-// with the claim (stream.InvocationState.TryStartScheduled), so a concurrent
+// with the claim (invstate.State.TryStartScheduled), so a concurrent
 // replica with a different template, or a reload racing the post-slot refresh,
 // can never diverge: exactly one descriptor wins and every other delivery adopts
 // it. Redis is therefore the global first-writer: a reload concurrent with that
@@ -221,7 +221,7 @@ func (r *Runner) invokeHandler(
 	// Invocation state (when present) distinguishes the production stream path
 	// from direct callers/tests: obsolete-removal and descriptor pinning only
 	// apply on the production path. See the availability checks below.
-	invState, hasState := stream.InvocationStateFrom(ctx)
+	invState, hasState := invstate.StateFrom(ctx)
 
 	// Find the app in the current registry. GetByName returns nil only when
 	// the app is ABSENT (removed) — a present but unavailable app
@@ -283,7 +283,7 @@ func (r *Runner) invokeHandler(
 	if releaseSlots == nil {
 		r.log.Warn("Schedule: concurrency slot wait timed out", "app", fnName, "handler", handler)
 		if hasState {
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		return fmt.Errorf("schedule invocation: concurrency slot wait timed out")
 	}
@@ -298,7 +298,7 @@ func (r *Runner) invokeHandler(
 		r.log.Debug("Schedule: warm-container budget saturated; leaving pending",
 			"app", fnName, "handler", handler)
 		if hasState {
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		return fmt.Errorf("schedule invocation: warm-container budget saturated")
 	}
@@ -326,7 +326,7 @@ func (r *Runner) invokeHandler(
 			requestID, pf.fn.Name, desc.Handler, handlerMessageID,
 			1, 1+desc.Retries,
 		))
-		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", stream.InvocationClaim{}, msgID)
+		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", invstate.Claim{}, msgID)
 	}
 
 	// Read the pinned schedule descriptor ONCE (a Redis read, and the
@@ -430,17 +430,17 @@ func (r *Runner) invokeHandler(
 	// template lets us propose nothing, it is terminally rejected: invalid when
 	// the schedule NAME exists but the occurrence can never be a firing of it,
 	// obsolete when the NAME (or the app) is gone. The rejection is RESERVED
-	// atomically at the admission boundary (stream.InvocationState.TryStartScheduled),
+	// atomically at the admission boundary (invstate.State.TryStartScheduled),
 	// which also refuses it if a concurrent replica admitted the occurrence first —
 	// so a rejection can never race a live admission into an ACK/DLQ (F-030). A
 	// pinned descriptor (admitted==true) always proposes, so an admitted
 	// occurrence is never rejected.
-	rejection := stream.ScheduleRejectionNone
+	rejection := invstate.ScheduleRejectionNone
 	if !known {
 		if invalidErr != nil {
-			rejection = stream.ScheduleRejectionInvalid
+			rejection = invstate.ScheduleRejectionInvalid
 		} else {
-			rejection = stream.ScheduleRejectionObsolete
+			rejection = invstate.ScheduleRejectionObsolete
 		}
 	}
 
@@ -463,7 +463,7 @@ func (r *Runner) invokeHandler(
 	if lifecycleCancelled(ctx) {
 		r.log.Debug("Schedule: lifecycle canceled before claim; leaving pending without claiming an attempt",
 			"app", fnName, "handler", desc.Handler)
-		return stream.ErrInvocationNotEligible
+		return invstate.ErrInvocationNotEligible
 	}
 
 	// Atomically pin the descriptor (only when none is pinned) and claim the
@@ -471,7 +471,7 @@ func (r *Runner) invokeHandler(
 	// pinned descriptor is adopted and the admission retried, so the winning
 	// handler/timeout/retries is what executes and no second invocation field is
 	// ever claimed.
-	admission, err := invState.TryStartScheduled(desc, runtime.InvocationProtectionMargin(), rejection, func(d stream.ScheduleDescriptor) string {
+	admission, err := invState.TryStartScheduled(desc, runtime.InvocationProtectionMargin(), rejection, func(d invstate.ScheduleDescriptor) string {
 		return fnName + "/" + d.Handler
 	})
 	if err != nil {
@@ -486,8 +486,8 @@ func (r *Runner) invokeHandler(
 			"error", err,
 		)
 		return fmt.Errorf("%w: %v: %w: %w",
-			stream.ErrInvocationNotEligible, fnName+"/"+desc.Handler,
-			stream.ErrInvocationClaimUnconfirmed, err)
+			invstate.ErrInvocationNotEligible, fnName+"/"+desc.Handler,
+			invstate.ErrInvocationClaimUnconfirmed, err)
 	}
 	if admission.Rejected {
 		// Nothing was ever pinned and none can be: the occurrence was terminally
@@ -508,7 +508,7 @@ func (r *Runner) invokeHandler(
 		// the DLQ reason; on a redelivery it may be nil because the template
 		// changed (or the occurrence was already reserved), so a generic invalid
 		// error is returned instead.
-		if admission.Rejection == stream.ScheduleRejectionInvalid {
+		if admission.Rejection == invstate.ScheduleRejectionInvalid {
 			if invalidErr != nil {
 				r.log.Warn("Schedule: occurrence invalid; routing to DLQ",
 					"app", fnName,
@@ -522,7 +522,7 @@ func (r *Runner) invokeHandler(
 				"schedule", scheduleName,
 			)
 			return fmt.Errorf("%w: schedule app %q schedule %q was rejected as invalid before admission",
-				stream.ErrScheduleInvalid, fnName, scheduleName)
+				invstate.ErrScheduleInvalid, fnName, scheduleName)
 		}
 		r.log.Warn("Schedule: occurrence obsolete; schedule no longer in template; acknowledging",
 			"app", fnName,
@@ -539,7 +539,7 @@ func (r *Runner) invokeHandler(
 			"app", fnName,
 			"schedule", scheduleName,
 		)
-		return stream.ErrInvocationNotEligible
+		return invstate.ErrInvocationNotEligible
 	}
 	if len(admission.ExhaustedInvocations) > 0 {
 		// An exhausted marker owns the message (the schedule NAME was removed but
@@ -552,7 +552,7 @@ func (r *Runner) invokeHandler(
 			"schedule", scheduleName,
 			"invocations", len(admission.ExhaustedInvocations),
 		)
-		return &stream.HandlerExhaustedError{Invocations: admission.ExhaustedInvocations}
+		return &invstate.HandlerExhaustedError{Invocations: admission.ExhaustedInvocations}
 	}
 
 	// The descriptor that owns the message (adopted on a lost race, else our own).
@@ -574,7 +574,7 @@ func (r *Runner) invokeHandler(
 				"handler_attempt", admission.Claim.Attempt,
 				"next_attempt_in", admission.Wait,
 			)
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		// Terminal. Attempt 0 is a complete (or terminal-retained) invocation, so
 		// the message is ACKed. A positive attempt is an exhausted invocation: a
@@ -593,8 +593,8 @@ func (r *Runner) invokeHandler(
 			"handler", handler,
 			"handler_attempt", admission.Claim.Attempt,
 		)
-		return &stream.HandlerExhaustedError{
-			Invocations: []stream.ExhaustedInvocation{{
+		return &invstate.HandlerExhaustedError{
+			Invocations: []invstate.ExhaustedInvocation{{
 				App:      fnName,
 				Handler:  handler,
 				Attempts: admission.Claim.Attempt,
@@ -618,7 +618,7 @@ func (r *Runner) invokeHandler(
 		// A stale completion (the claim was superseded or the marker is already
 		// terminal) is not a handler failure: do NOT ACK a superseded claim's
 		// outcome — leave the message pending so a later delivery resolves it.
-		if errors.Is(err, stream.ErrInvocationNotEligible) {
+		if errors.Is(err, invstate.ErrInvocationNotEligible) {
 			return err
 		}
 		// A create-time warm-budget saturation is BACKPRESSURE, not a handler
@@ -633,15 +633,15 @@ func (r *Runner) invokeHandler(
 				"app", fnName,
 				"handler", handler,
 			)
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		// A failed attempt — resolve extra env, marshal, execution, or timeout
 		// failures all land here. recordFailure decides retry vs exhaustion using
 		// the ADMITTED descriptor's retry budget: a retryable failure schedules a
 		// backoff and returns a plain error (the stream leaves the message pending,
 		// gated by next_attempt_at); an exhausted attempt marks the invocation
-		// terminal and returns a typed *stream.HandlerExhaustedError (which already
-		// wraps stream.ErrInvocationExhausted and carries the exhausted handler
+		// terminal and returns a typed *invstate.HandlerExhaustedError (which already
+		// wraps invstate.ErrInvocationExhausted and carries the exhausted handler
 		// attempt). A schedule has exactly ONE invocation (this one), so the message
 		// is terminal and the stream routes it to the DLQ.
 		outcome, retErr := r.recordFailure(ctx, invState, invocation, admission.Claim, retries, fnName, handler, msgID, err)
@@ -649,7 +649,7 @@ func (r *Runner) invokeHandler(
 			// A stale transition (the claim was superseded, or the marker is
 			// already terminal): do NOT ACK a superseded claim's outcome — leave
 			// the message pending so a later delivery resolves it.
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		return retErr
 	}
@@ -666,8 +666,8 @@ func (r *Runner) invokeHandler(
 // matching — it selects by handler string alone, so no other rule can run. The
 // returned descriptor's Timeout is NOT capped here; the caller caps it (and the
 // capped value is what gets pinned).
-func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string) stream.ScheduleDescriptor {
-	desc := stream.ScheduleDescriptor{
+func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string) invstate.ScheduleDescriptor {
+	desc := invstate.ScheduleDescriptor{
 		Handler: handler,
 		Timeout: app.DefaultTimeout,
 		Retries: app.DefaultRetries,
@@ -765,16 +765,16 @@ func validateOccurrence(tmpl *app.Template, occ schedule.Occurrence) error {
 	}
 	if sch.Location == nil {
 		return fmt.Errorf("%w: app %q schedule %q has no timezone",
-			stream.ErrScheduleInvalid, occ.App, occ.Schedule)
+			invstate.ErrScheduleInvalid, occ.App, occ.Schedule)
 	}
 	firing, err := schedule.IsFiring(sch.Cron, sch.Location, occ.ScheduledAt)
 	if err != nil {
 		return fmt.Errorf("%w: app %q schedule %q has an unparseable cron %q: %v",
-			stream.ErrScheduleInvalid, occ.App, occ.Schedule, sch.Cron, err)
+			invstate.ErrScheduleInvalid, occ.App, occ.Schedule, sch.Cron, err)
 	}
 	if !firing {
 		return fmt.Errorf("%w: app %q schedule %q scheduled_at %s is not a firing of cron %q in %s",
-			stream.ErrScheduleInvalid, occ.App, occ.Schedule,
+			invstate.ErrScheduleInvalid, occ.App, occ.Schedule,
 			occ.ScheduledAt.UTC().Format(time.RFC3339), sch.Cron, sch.Location)
 	}
 	return nil

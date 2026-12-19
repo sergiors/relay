@@ -122,7 +122,7 @@ func openRuntimeManager(
 		// lives on the Docker daemon, which several Relay processes may share, so
 		// the shared state database is the only place a cross-process shared
 		// use / exclusive GC decision can be made. Any Relay processes sharing one
-		// Docker daemon must therefore use the same DATABASE_URL database (see
+		// Docker daemon must therefore use the same DATABASE_URI database (see
 		// README/docs/operations.md).
 		runtime.WithDependencyImageCoordinator(newStateDependencyImageCoordinator(st)),
 		// Do NOT start the warm-container maintenance loop in the

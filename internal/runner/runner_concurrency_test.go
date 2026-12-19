@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -241,7 +241,7 @@ func TestRunnerSlotTimeoutLeavesPending(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the second Handle to error (slot timeout -> not eligible)")
 	}
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("second Handle error = %v, want wrapped ErrInvocationNotEligible", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {

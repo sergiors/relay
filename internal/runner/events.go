@@ -9,9 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"relay/internal/delivery"
+	invstate "relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 )
 
 // invocationOutcome classifies what one delivery round did for a single matched
@@ -121,7 +122,7 @@ func (r *Runner) runInvocation(
 // classification counters (events_received/matched/unmatched_total) are NOT
 // delivery-attempt counters: each logical event is classified exactly once
 // across redeliveries/retries via an atomic claim in the message's
-// invocation-state hash (see stream.InvocationState.ClaimClassification). A
+// invocation-state hash (see invstate.State.ClaimClassification). A
 // handler failure stays in the matched class. Handle does NOT claim
 // exactly-once execution: redeliveries re-run whatever is not yet recorded as
 // complete, and the handlers must stay idempotent.
@@ -136,7 +137,7 @@ func (r *Runner) runInvocation(
 // contract below.
 //
 // Invocation state: when the stream layer injects an InvocationState into ctx
-// (see stream.WithInvocationState), Handle skips any matching invocation whose
+// (see invocation.WithState), Handle skips any matching invocation whose
 // "<app>/<handler>" ID is already recorded as completed on a previous
 // delivery, is protected by an active attempt deadline or a retry backoff (a
 // running or next_attempt_at marker whose persisted deadline has not yet passed
@@ -157,7 +158,7 @@ func (r *Runner) runInvocation(
 // running deadline later elapses. The configured retry budget bounds normal
 // failing executions but does not cap admitted claims across repeated crashes, so
 // the persisted count can exceed 1+retries before any real failure (see
-// internal/stream/doc.go). TryStart itself never exhausts, though: exhaustion is
+// internal/broker/redis/doc.go). TryStart itself never exhausts, though: exhaustion is
 // recorded here only when a later attempt actually runs and fails with the
 // persisted count already at or above 1+retries, so a crash alone cannot DLQ a
 // message.
@@ -188,7 +189,7 @@ func (r *Runner) runInvocation(
 //     unavailability). No handler attempt is claimed and no handler counter is
 //     touched, because no handler ran. A later delivery — once the app is
 //     rebuilt and available again — completes the outstanding invocation.
-//   - a wrapped stream.ErrInvocationExhausted when every invocation in the
+//   - a wrapped invstate.ErrInvocationExhausted when every invocation in the
 //     matched set is terminal (complete or exhausted), at least one of them is
 //     exhausted, and no retryable failure or unavailable match occurred this
 //     delivery. The whole message is terminal, so the stream layer routes it to
@@ -196,7 +197,7 @@ func (r *Runner) runInvocation(
 //     was already marked exhausted by an earlier delivery: the message may still
 //     be pending because its DLQ write (or the post-DLQ XACK) failed, so it must
 //     be re-routed rather than returned nil and ACKed without a DLQ entry.
-//   - a wrapped stream.ErrInvocationNotEligible when no retryable failure
+//   - a wrapped invstate.ErrInvocationNotEligible when no retryable failure
 //     occurred and the message is not all-terminal, but at least one matched
 //     invocation was skipped because it is protected (running or waiting out a
 //     retry backoff) or its concurrency slot timed out. This fires even when
@@ -221,10 +222,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 	// it (e.g. when the runner is driven directly in tests). It is the delivery
 	// attempt used for logging; without invocation state the handler attempt is
 	// unknown, so the delivery attempt is logged instead.
-	deliveryAttempt := stream.DeliveryAttemptFrom(ctx)
+	deliveryAttempt := delivery.AttemptFrom(ctx)
 	// Best-effort invocation state, absent when the stream did not inject it
 	// (direct Handle callers/tests, or invocation tracking disabled).
-	invState, hasState := stream.InvocationStateFrom(ctx)
+	invState, hasState := invstate.StateFrom(ctx)
 
 	// Trackers for the message-level return contract, aggregated only after the
 	// whole rule loop has run (see the Handle doc comment). skippedPending records
@@ -236,7 +237,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 	// the typed metadata of one that exhausted this delivery, or one synthesized
 	// from a terminal-skip of an invocation already marked exhausted on a previous
 	// delivery (so a redelivery after a failed DLQ write re-routes instead of
-	// ACKing). The aggregate returns them all on a *stream.HandlerExhaustedError,
+	// ACKing). The aggregate returns them all on a *invstate.HandlerExhaustedError,
 	// so each exhausted app/handler gets its own DLQ entry with its own
 	// attempt count. anyExhausted records whether any matched invocation is
 	// exhausted (this delivery or a previous one). These are only meaningful when
@@ -250,7 +251,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 	// ErrInvocationNotEligible) so the cause is distinguishable from an ordinary
 	// protected skip.
 	var claimErr error
-	var exhaustedInvocations []stream.ExhaustedInvocation
+	var exhaustedInvocations []invstate.ExhaustedInvocation
 	anyExhausted := false
 	// executed tracks whether any invocation actually executed, for the
 	// no-state (direct caller/test) path, which preserves the old fail-fast
@@ -484,7 +485,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// deliveries count redeliveries, not executions. The no-state path
 				// never calls recordFailure, so it never fabricates an
 				// exhaustion/DLQ attribution either.
-				var claim stream.InvocationClaim
+				var claim invstate.Claim
 				// Reserve the worker-global and per-app concurrency slots
 				// BEFORE TryStart, so a blocked invocation is never counted as an
 				// attempt and does not persist state. reserveSlots acquires the
@@ -601,8 +602,8 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 							"error", startErr,
 						)
 						return outcomePendingSkip, fmt.Errorf("%w: %v: %w: %w",
-							stream.ErrInvocationNotEligible, invocation,
-							stream.ErrInvocationClaimUnconfirmed, startErr)
+							invstate.ErrInvocationNotEligible, invocation,
+							invstate.ErrInvocationClaimUnconfirmed, startErr)
 					}
 					if !started {
 						// The slot is released by the deferred releaseSlots before
@@ -628,7 +629,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 						// acknowledged as complete.
 						if startClaim.Attempt > 0 {
 							anyExhausted = true
-							exhaustedInvocations = append(exhaustedInvocations, stream.ExhaustedInvocation{
+							exhaustedInvocations = append(exhaustedInvocations, invstate.ExhaustedInvocation{
 								App:      pf.fn.Name,
 								Handler:  rule.Handler,
 								Attempts: startClaim.Attempt,
@@ -901,7 +902,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// additionally remembered via its distinguishable error so the
 				// aggregate can surface its cause.
 				skippedPending = true
-				if err != nil && errors.Is(err, stream.ErrInvocationClaimUnconfirmed) && claimErr == nil {
+				if err != nil && errors.Is(err, invstate.ErrInvocationClaimUnconfirmed) && claimErr == nil {
 					claimErr = err
 				}
 			case outcomeRetryable:
@@ -910,13 +911,13 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				}
 			case outcomeExhausted:
 				anyExhausted = true
-				// recordFailure returns a *stream.HandlerExhaustedError carrying
+				// recordFailure returns a *invstate.HandlerExhaustedError carrying
 				// exactly one exhausted invocation; collect it so the aggregate
 				// reports every exhausted app/handler with its own attempt
 				// count. A non-typed error is ignored here (it cannot happen in
 				// production) and the terminal-skip metadata still drives the
 				// aggregate.
-				var typed *stream.HandlerExhaustedError
+				var typed *invstate.HandlerExhaustedError
 				if errors.As(err, &typed) {
 					exhaustedInvocations = append(exhaustedInvocations, typed.Invocations...)
 				}
@@ -959,10 +960,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		//    allMatchedTerminal fails open to false on a read error, keeping the
 		//    message pending rather than DLQ'ing it. The aggregate error carries
 		//    EVERY exhausted invocation's exact app/handler/attempt metadata
-		//    and wraps stream.ErrInvocationExhausted, so the stream layer writes
+		//    and wraps invstate.ErrInvocationExhausted, so the stream layer writes
 		//    one correctly-attributed DLQ entry per exhausted invocation.
 		if anyExhausted && allMatchedTerminal(invState, matched) {
-			return &stream.HandlerExhaustedError{Invocations: dedupeExhausted(exhaustedInvocations)}
+			return &invstate.HandlerExhaustedError{Invocations: dedupeExhausted(exhaustedInvocations)}
 		}
 		// 4. Any matched invocation was protected- or slot-timeout-skipped
 		//    (unresolved) → the message stays pending with NO retry accounting.
@@ -970,7 +971,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		//    call: an unresolved invocation must not be ACKed away. A claim
 		//    failure was already surfaced at step 0.
 		if skippedPending {
-			return stream.ErrInvocationNotEligible
+			return invstate.ErrInvocationNotEligible
 		}
 		// 5. Every matched invocation is complete (or nothing matched) → ACK.
 		return nil
@@ -990,7 +991,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		return nil
 	}
 	if skippedPending {
-		return stream.ErrInvocationNotEligible
+		return invstate.ErrInvocationNotEligible
 	}
 	return nil
 }
@@ -1011,12 +1012,12 @@ func unavailableMatchError(invocations []string) error {
 // invocation should not appear twice in the aggregate, but hand-built
 // templates and legacy aggregates may still carry duplicate metadata; the DLQ
 // contract is one entry per exhausted invocation, so it is collapsed here.
-func dedupeExhausted(invocations []stream.ExhaustedInvocation) []stream.ExhaustedInvocation {
+func dedupeExhausted(invocations []invstate.ExhaustedInvocation) []invstate.ExhaustedInvocation {
 	if len(invocations) < 2 {
 		return invocations
 	}
 	seen := make(map[string]bool, len(invocations))
-	out := make([]stream.ExhaustedInvocation, 0, len(invocations))
+	out := make([]invstate.ExhaustedInvocation, 0, len(invocations))
 	for _, iv := range invocations {
 		inv := iv.Invocation()
 		if seen[inv] {
@@ -1033,7 +1034,7 @@ func dedupeExhausted(invocations []stream.ExhaustedInvocation) []stream.Exhauste
 // failing invocation just exhausted has any runnable invocation left: if none,
 // the message is terminal and must be routed to the DLQ. A read error fails
 // open to false (not terminal), so the message is conservatively left pending.
-func allMatchedTerminal(invState stream.InvocationState, matched []string) bool {
+func allMatchedTerminal(invState invstate.State, matched []string) bool {
 	for _, inv := range matched {
 		if !invState.IsTerminal(inv) {
 			return false

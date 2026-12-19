@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -31,7 +31,7 @@ func TestHandleSkipsCompletedInvocationsOnRedelivery(t *testing.T) {
 	}, testutil.DiscardLogger(), nil)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: alpha succeeds, beta fails. Handle returns an error.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -88,17 +88,17 @@ func TestHandleMultiHandlerFirstFailsSecondSucceeds(t *testing.T) {
 		alwaysMatchFn(t, "beta", b),
 	}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: handler A fails yet handler B still executes and succeeds.
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if err == nil {
 		t.Fatal("expected delivery 1 to return an error (A failed)")
 	}
-	if errors.Is(err, stream.ErrInvocationNotEligible) {
+	if errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("delivery 1 error = %v, want a plain (not not-eligible) error", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("delivery 1 error = %v, want a plain (not exhausted) error", err)
 	}
 	if a.count() != 1 || b.count() != 1 {
@@ -154,7 +154,7 @@ func TestHandleSkippedInvocationsDoNotCountMetrics(t *testing.T) {
 	}, testutil.DiscardLogger(), m)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: alpha succeeds, beta fails.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -209,7 +209,7 @@ func TestHandleMarksStateOnlyAfterSuccess(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "user-events", exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Failure: not marked.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -270,7 +270,7 @@ func TestHandleMultipleAppsIndependentState(t *testing.T) {
 		alwaysMatchFn(t, "Z", z),
 	}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: each independent invocation gets its own attempt — A succeeds
 	// (marked), C and Z each fail (separately). Handle returns the first plain
@@ -360,10 +360,10 @@ func TestHandleRetriesZeroExhaustsAfterOneAttempt(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", 0, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, want ErrInvocationExhausted", err)
 	}
 	if exec.count() != 1 {
@@ -384,12 +384,12 @@ func TestHandleDefaultRetriesFiveAttempts(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", app.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempts 1..4 are retryable (each schedules a backoff); attempt 5 exhausts.
 	for i := 1; i <= 4; i++ {
 		err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-		if err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+		if err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 			t.Fatalf("attempt %d: expected a retryable failure, got %v", i, err)
 		}
 		// Advance past the just-scheduled backoff so the next attempt is eligible.
@@ -400,7 +400,7 @@ func TestHandleDefaultRetriesFiveAttempts(t *testing.T) {
 	}
 	// Attempt 5 exhausts.
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 5 error = %v, want ErrInvocationExhausted", err)
 	}
 	if exec.count() != 5 {
@@ -435,12 +435,12 @@ func TestHandleExhaustedAndOtherCompletesRoutesToDLQ(t *testing.T) {
 		fnWithRetries(t, "beta", 0, beta),
 	}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	// alpha exhausts and beta completes this delivery → all matched terminal →
 	// the message routes to the DLQ.
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, want ErrInvocationExhausted", err)
 	}
 	if !prog.IsTerminal("alpha/index.run") {
@@ -471,16 +471,16 @@ func TestHandleExhaustedOtherProtectedKeepsPending(t *testing.T) {
 	// Mark beta protected by a future retry backoff so it is skipped (not
 	// eligible) this delivery.
 	prog.nextAt["beta/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	// alpha exhausts but beta remains unresolved (protected) → the message must
 	// NOT be DLQ'd and must NOT be ACKed: ErrInvocationNotEligible (protected
 	// skip, nothing else executed) keeps it pending.
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible (beta unresolved)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, must NOT be ErrInvocationExhausted (beta unresolved)", err)
 	}
 	if !prog.IsTerminal("alpha/index.run") {
@@ -509,15 +509,15 @@ func TestHandleSuccessWithProtectedSkipNotEligible(t *testing.T) {
 	// Mark beta protected by a future retry backoff so it is skipped (not
 	// eligible) this delivery.
 	prog.nextAt["beta/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	// alpha succeeded but beta remains unresolved (protected) → the message must
 	// NOT be ACKed: ErrInvocationNotEligible (protected skip) keeps it pending.
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible (beta unresolved)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, must NOT be ErrInvocationExhausted (beta unresolved)", err)
 	}
 	if alpha.count() != 1 {
@@ -543,10 +543,10 @@ func TestHandleNotEligibleWhenProtected(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// Mark the invocation waiting out a retry backoff (future next-attempt).
 	prog.nextAt["user-events/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -561,7 +561,7 @@ func TestHandleRetriesTotalOnlyOnRetryable(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", 1, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempt 1: retryable → function_retries_total increments.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -574,7 +574,7 @@ func TestHandleRetriesTotalOnlyOnRetryable(t *testing.T) {
 	// Attempt 2: exhausts → function_retries_total does NOT increment, but
 	// function_dlq_total does.
 	prog.advance(retryBackoff(1))
-	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 2 error = %v, want ErrInvocationExhausted", err)
 	}
 	fs = m.AppStatsSnapshot()
@@ -606,7 +606,7 @@ func TestHandleRemovedAppDoesNotGateAck(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// Pre-mark alpha waiting out a future retry backoff.
 	prog.nextAt["alpha/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Remove the app from the registry before redelivery.
 	r.Registry().Replace("alpha", nil)
@@ -635,7 +635,7 @@ func TestHandleRemovedRuleDoesNotGateAck(t *testing.T) {
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
 	prog.nextAt["alpha/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Swap to a template with NO matching rules (empty rule set).
 	swapped := NewPrepared(
@@ -675,7 +675,7 @@ func TestHandleRemovedAndCompleteMatchesAck(t *testing.T) {
 	prog := newFakeInvocationState()
 	// B already completed on a previous delivery.
 	prog.done["beta/index.run"] = true
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Remove app alpha before redelivery.
 	r.Registry().Replace("alpha", nil)
@@ -691,7 +691,7 @@ func TestHandleRemovedAndCompleteMatchesAck(t *testing.T) {
 
 // regression #7: A removed; B valid but its invocation is protected by an
 // active retry backoff (TryStart returns started=false, wait>0), so it is NOT
-// eligible. Handle must return stream.ErrInvocationNotEligible (message stays
+// eligible. Handle must return brokerredis.ErrInvocationNotEligible (message stays
 // pending) — NOT an ACK. This pins that a removed (obsolete) A does not
 // force-ACK a message whose B is still unresolved.
 func TestHandleRemovedDoesNotForceAckWhenOtherProtected(t *testing.T) {
@@ -706,17 +706,17 @@ func TestHandleRemovedDoesNotForceAckWhenOtherProtected(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// B waits out a future retry backoff → not eligible this delivery.
 	prog.nextAt["beta/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Remove app alpha before redelivery.
 	r.Registry().Replace("alpha", nil)
 
 	// Only B matches and B is protected → not eligible, message stays pending.
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle = %v, want ErrInvocationNotEligible (B unresolved; removed A must not force an ack)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle = %v, must NOT be ErrInvocationExhausted (B resolved-late would be pending, not DLQ)", err)
 	}
 	if len(prog.exhausted) != 0 {
@@ -736,7 +736,7 @@ func TestHandleRemovedAppNoDLQAccounting(t *testing.T) {
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
 	prog.nextAt["alpha/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	r.Registry().Replace("alpha", nil)
 
@@ -767,15 +767,15 @@ func TestHandleExhaustedTerminalRedeliveryReRoutes(t *testing.T) {
 	// invocation exhausted (retries:0 → attempt 1) but the message stayed in the
 	// PEL because the DLQ write failed.
 	prog.exhausted["beta/index.run"] = 1
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle = %v, want ErrInvocationExhausted (redelivery must re-DLQ, not ACK)", err)
 	}
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 {
 		t.Fatalf("Invocations = %+v, want exactly one exhausted invocation", exhausted.Invocations)
@@ -803,10 +803,10 @@ func TestHandleExhaustedAndCompleteRedeliveryReRoutes(t *testing.T) {
 	prog := newFakeInvocationState()
 	prog.done["alpha/index.run"] = true
 	prog.exhausted["beta/index.run"] = 1
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle = %v, want ErrInvocationExhausted (all terminal, one exhausted)", err)
 	}
 	if alpha.count() != 0 || beta.count() != 0 {
@@ -832,13 +832,13 @@ func TestHandleExhaustedRedeliveryWithProtectedSiblingStaysPending(t *testing.T)
 	prog.exhausted["beta/index.run"] = 1
 	// gamma waits out a future retry backoff → protected, unresolved.
 	prog.nextAt["gamma/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle = %v, want ErrInvocationNotEligible (gamma unresolved)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle = %v, must NOT be ErrInvocationExhausted (gamma unresolved)", err)
 	}
 	if beta.count() != 0 || gamma.count() != 0 {
@@ -847,7 +847,7 @@ func TestHandleExhaustedRedeliveryWithProtectedSiblingStaysPending(t *testing.T)
 }
 
 // TestHandleExhaustionCarriesHandlerAttempts pins that the terminal exhaustion
-// error returned by Handle is a *stream.HandlerExhaustedError carrying the
+// error returned by Handle is a *brokerredis.HandlerExhaustedError carrying the
 // exhausted handler attempt read from the invocation retry state (not the
 // delivery count). With the default retries (4) it takes 5 real handler attempts
 // to exhaust, so the typed error must report 5 regardless of how many deliveries
@@ -856,20 +856,20 @@ func TestHandleExhaustionCarriesHandlerAttempts(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", app.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempts 1..4 are retryable; the 5th exhausts.
 	for i := 1; i <= 4; i++ {
-		if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+		if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 			t.Fatalf("attempt %d: expected a retryable failure, got %v", i, err)
 		}
 		prog.advance(retryBackoff(i))
 	}
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 5 {
 		t.Fatalf("Invocations = %+v, want one with attempts 5 (1+retries)", exhausted.Invocations)
@@ -877,8 +877,8 @@ func TestHandleExhaustionCarriesHandlerAttempts(t *testing.T) {
 	if exhausted.Invocations[0].App != "user-events" || exhausted.Invocations[0].Handler != "index.run" {
 		t.Fatalf("exhausted invocation = %+v, want user-events/index.run", exhausted.Invocations[0])
 	}
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
-		t.Fatalf("err = %v, want it to wrap stream.ErrInvocationExhausted", err)
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
+		t.Fatalf("err = %v, want it to wrap brokerredis.ErrInvocationExhausted", err)
 	}
 	// The reason must name the same attempt count so the DLQ `reason` stays
 	// consistent with `handler_attempts`.
@@ -902,29 +902,29 @@ func TestHandleMultipleExhaustionsCarryPerInvocationMetadata(t *testing.T) {
 		fnWithRetries(t, "gamma", 0, gamma),
 	}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// alpha and gamma (retries:0) exhaust on attempt 1 immediately. beta
 	// (retries:2) is retryable on its first failure, so it does not exhaust yet:
 	// the message must stay pending (plain retryable error) despite alpha/gamma
 	// being exhausted.
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+	if err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("delivery 1 error = %v, want a plain retryable error (beta still retryable)", err)
 	}
 	// Advance past beta's first backoff (attempt 1 → 1m) and fail again: attempt
 	// 2 is still retryable.
 	prog.advance(retryBackoff(1))
-	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("delivery 2 error = %v, want a plain retryable error (beta attempt 2)", err)
 	}
 	// Advance past beta's second backoff (attempt 2 → 2m): attempt 3 exhausts.
 	prog.advance(retryBackoff(2))
 	err = r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	want := map[string]int{
 		"alpha/index.run": 1, // retries:0 → attempt 1
@@ -955,7 +955,7 @@ func TestHandleMultipleExhaustionsCarryPerInvocationMetadata(t *testing.T) {
 // template rejects duplicate event handlers, but this defensive collapse
 // remains for aggregates that still carry duplicates.
 func TestDedupeExhaustedCollapsesSameInvocation(t *testing.T) {
-	in := []stream.ExhaustedInvocation{
+	in := []brokerredis.ExhaustedInvocation{
 		{App: "fn", Handler: "notify", Attempts: 3},
 		{App: "fn", Handler: "notify", Attempts: 3},
 		{App: "fn", Handler: "other", Attempts: 1},
@@ -975,12 +975,12 @@ func TestHandleRetriesZeroExhaustionCarriesAttemptOne(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", 0, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 1 {
 		t.Fatalf("Invocations = %+v, want one with attempts 1 (retries:0)", exhausted.Invocations)

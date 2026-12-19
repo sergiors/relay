@@ -13,7 +13,7 @@
 //     consumers plus fresh arrivals are all eventually processed (no message
 //     lost, no per-message starvation beyond reclaimed head-of-line delay).
 //
-// It requires Redis at REDIS_TEST_ADDR (default localhost:6379), matching the
+// It requires Redis at TEST_REDIS_URI, matching the
 // other stream integration tests.
 package stream_test
 
@@ -27,7 +27,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -41,7 +41,7 @@ import (
 func TestIntegrationExecutionSaturationDeliversToPELThenDrains(t *testing.T) {
 	testutil.RequireRedis(t)
 	const n = 6
-	e := newEnv(t, stream.ConsumerConfig{MaxBufferedEvents: 10, Count: 10})
+	e := newEnv(t, brokerredis.ConsumerConfig{MaxBufferedEvents: 10, Count: 10})
 
 	// Execute at most one handler at a time; block it until release, so execution
 	// is saturated while buffer space remains.
@@ -146,7 +146,7 @@ func seedGhostBacklog(t *testing.T, e *testEnv, n int) {
 func TestIntegrationReclaimDrainsGhostBacklogAheadOfSlowHandler(t *testing.T) {
 	testutil.RequireRedis(t)
 	const n = 7
-	e := newEnv(t, stream.ConsumerConfig{Count: 2})
+	e := newEnv(t, brokerredis.ConsumerConfig{Count: 2})
 	seedGhostBacklog(t, e, n)
 
 	first := make(chan struct{})
@@ -188,7 +188,7 @@ func TestIntegrationReclaimFreshArrivalsAndTwoConsumers(t *testing.T) {
 	prefix := fmt.Sprintf("multi-%d", time.Now().UnixNano())
 	streamName, groupName := prefix+"-stream", prefix+"-group"
 
-	envA := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "multi-A", Count: 2})
+	envA := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "multi-A", Count: 2})
 	const ghost, fresh = 4, 6
 	seedGhostBacklog(t, envA, ghost)
 
@@ -206,7 +206,7 @@ func TestIntegrationReclaimFreshArrivalsAndTwoConsumers(t *testing.T) {
 	}
 	envA.start(handler)
 
-	envB := newEnv(t, stream.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "multi-B", Count: 2})
+	envB := newEnv(t, brokerredis.ConsumerConfig{Stream: streamName, Group: groupName, Consumer: "multi-B", Count: 2})
 	envB.start(handler)
 
 	// Fresh entries arrive while both consumers read and reclaim concurrently.

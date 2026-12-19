@@ -5,16 +5,14 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/redis/go-redis/v9"
-
 	"relay/internal/app"
+
+	broker "relay/internal/broker"
 	"relay/internal/config"
 	"relay/internal/cron"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
-	"relay/internal/schedule"
 	"relay/internal/state"
-	"relay/internal/stream"
 )
 
 // newWorkerScheduler constructs and wires the cron scheduler, then returns it
@@ -39,19 +37,17 @@ func newWorkerScheduler(
 	startupCtx context.Context,
 	logger *slog.Logger,
 	cfg config.Config,
-	client *redis.Client,
+	backend broker.Backend,
 	st *state.State,
 	metricsInstance *metrics.Registry,
-	consumer *stream.Consumer,
+	consumer broker.Consumer,
 	apps []app.App,
 	shutdown *shutdownRegistry,
 ) *cron.Scheduler {
-	// The schedule publisher atomically publishes one stream entry per logical
-	// occurrence cluster-wide (publish-if-new Lua script) into the same stream
-	// the consumer reads, and wires into the scheduler below.
-	publisher := schedule.NewPublisher(
-		client, cfg.RedisStream, logger, metricsInstance,
-	)
+	// The schedule publisher atomically publishes one source entry per logical
+	// occurrence cluster-wide (publish-if-new) into the same source the consumer
+	// reads, and wires into the scheduler below.
+	publisher := backend.NewPublisher(logger, metricsInstance)
 
 	// The cron scheduler maps each app template's schedules into jobs that
 	// publish schedule occurrences through the publisher, seeded from the loaded
@@ -80,7 +76,7 @@ func newWorkerScheduler(
 	// operational either way, and worker readiness deliberately excludes it.
 	wireSchedulerStorage(
 		lifecycle, sched, st,
-		schedulerStorageOpener(cfg.DatabaseURL, logger, metricsInstance),
+		schedulerStorageOpener(cfg.DatabaseURI, logger, metricsInstance),
 	)
 
 	for _, fn := range apps {
@@ -160,7 +156,7 @@ func wireSchedulerStorage(
 // outbox (the PostgreSQL state database) when a nil shared handle was supplied.
 // Current Run never supplies one because its state.Open is fatal; the opener
 // exists so the nil-shared fallback stays a complete, testable seam for an
-// embedding host or a future non-fatal open. dsn is cfg.DatabaseURL; it is a
+// embedding host or a future non-fatal open. dsn is cfg.DatabaseURI; it is a
 // parameter so the retry path is unit-testable without a real database. The
 // opened *state.State is a scheduler-OWNED handle: cron closes it after all
 // scheduler work has stopped, so the shared global handle is never touched. It

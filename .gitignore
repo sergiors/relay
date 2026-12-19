@@ -9,6 +9,7 @@ bin/
 *.out
 coverage.out
 coverage.html
+benchmarks/artifacts/
 
 # Python
 __pycache__/

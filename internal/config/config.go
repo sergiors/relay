@@ -17,7 +17,7 @@ import (
 
 // Config holds the worker's environment-resolved settings, assembled by Load at
 // worker startup. The administrative CLI commands do not build a Config; they
-// resolve only the values they need through the narrow LoadDatabaseURL and
+// resolve only the values they need through the narrow LoadDatabaseURI and
 // LoadSecretsConfig loaders.
 // Most fields map to a single environment variable; the grouped Secrets
 // configuration maps the SECRETS_PROVIDER and INFISICAL_* variables, and the
@@ -26,22 +26,35 @@ import (
 // directly.
 //
 // The required fields name the Redis stream, group, and address the worker
-// consumes, the PostgreSQL state DSN (DATABASE_URL), and the worker's stable
+// consumes, the PostgreSQL state DSN (DATABASE_URI), and the worker's stable
 // node identity (NODE_ID, surfaced as NodeID); the address values (MetricsAddr,
 // GitWebhookAddr) are empty when disabled, so gating on non-empty keeps them
 // opt-in. Secrets selects the worker-wide secret resolver; only the selected
 // provider's settings are populated.
 type Config struct {
+	// Broker selects the event transport (BROKER). It is required: missing or
+	// empty is an error, with no fallback. Both Redis Streams and NATS JetStream
+	// are operational: BROKER=nats validates its NATS_* settings and never
+	// requires Redis settings, while any other value is invalid. The Redis
+	// settings below are read, required, and validated only when Broker is
+	// BrokerRedis.
+	Broker string
+	// RedisURI, RedisStream, and RedisGroup configure the Redis backend and are
+	// required only when Broker is BrokerRedis.
 	RedisURI    string
 	RedisStream string
 	RedisGroup  string
-	// DatabaseURL is the PostgreSQL DSN (DATABASE_URL) of the shared state
+	// NATS is the validated NATS transport surface (the five required NATS_*
+	// settings, see LoadNATSConfig). The worker maps it onto the transport core
+	// when Broker is BrokerNATS; the Redis selection leaves it zero.
+	NATS NATSConfig
+	// DatabaseURI is the PostgreSQL DSN (DATABASE_URI) of the shared state
 	// database. It is REQUIRED: Relay's operator state view, per-node stats
 	// snapshots, and the durable schedule-publication outbox all live in
 	// PostgreSQL, so the worker refuses to start without it. The value carries
 	// credentials and is never logged. It is consumed by internal/state as the
 	// sole connection identity.
-	DatabaseURL string
+	DatabaseURI string
 	// NodeID is the worker's REQUIRED, STABLE node identity, resolved verbatim
 	// from NODE_ID (trimmed) by ParseNodeID. It is the SAME identity used as
 	// the Redis consumer name, the relay.node_id container-ownership label, and
@@ -60,11 +73,11 @@ type Config struct {
 	// configuration.
 	InstanceID string
 	// StreamRetention is the source-stream retention window
-	// (REDIS_STREAM_RETENTION). Unset defaults to DefaultStreamRetention
-	// (24h); an explicitly empty, zero, or negative value disables main-stream
-	// retention (0), and a malformed value logs and disables it. The worker
-	// trims the configured source stream with XTRIM ... ACKED, so entries are
-	// removed only once every consumer group has acknowledged them.
+	// (REDIS_STREAM_RETENTION, Redis backend only). Unset defaults to
+	// DefaultStreamRetention (24h); an explicitly empty, zero, or negative value
+	// disables main-stream retention (0), and a malformed value logs and disables
+	// it. The worker trims the configured source stream with XTRIM ... ACKED, so
+	// entries are removed only once every consumer group has acknowledged them.
 	StreamRetention time.Duration
 	// DLQRetention is the durable dead-letter retention window
 	// (DLQ_RETENTION). Unset defaults to DefaultDLQRetention (7 days); an
@@ -73,19 +86,20 @@ type Config struct {
 	// persistence: the worker deletes DLQ rows older than this window in
 	// bounded batches. It is independent of the source-stream retention above.
 	DLQRetention time.Duration
-	// InvocationRetention is the TERMINAL invocation-state retention window
-	// (REDIS_INVOCATION_RETENTION). Unset defaults to
+	// InvocationRetention is the TERMINAL invocation-state retention window.
+	// Redis reads it from REDIS_INVOCATION_RETENTION; NATS uses the shared 48h
+	// default without reading Redis-specific settings. Unset defaults to
 	// DefaultInvocationRetention (48h); an explicitly empty, zero, or negative
 	// value disables terminal retention (0), and a malformed value logs and
 	// disables it. Unlike StreamRetention/DLQRetention this does not trim a
-	// stream: it is the TTL the stream layer applies to a message's
+	// stream: it is the TTL the Redis stream layer applies to a message's
 	// invocation-state hash ONLY after the message has left the PEL (a
 	// successful XACK on the success/obsolete/DLQ path, or a cleared
-	// missing-payload PEL reference). While the message is recoverable the hash
-	// stays PERSISTENT regardless of this value. When disabled (0) the terminal
-	// marker is still written atomically, so the hash stays persistent and
-	// terminal/stale-transition guards are unchanged — only the expiry is
-	// omitted.
+	// missing-payload PEL reference), and the NATS cleanup window for removing
+	// settled records. While the message is recoverable its state stays durable
+	// regardless of this value. When disabled (0) the terminal marker is still
+	// written atomically, so the state stays persistent and terminal/stale-
+	// transition guards are unchanged — only the expiry is omitted.
 	InvocationRetention time.Duration
 	// StatsRetention is the STALE-OWNER retention window for the per-node
 	// statistics rows (STATS_RETENTION). Unset defaults to
@@ -332,8 +346,8 @@ const (
 	// window applied when REDIS_INVOCATION_RETENTION is UNSET; an explicitly
 	// empty value disables it. It is the TTL applied to a message's
 	// invocation-state hash only after the message has left the PEL. The
-	// internal/stream package cannot import config, so it keeps a mirroring
-	// default (stream.DefaultInvocationRetention), applied when a direct
+	// internal/broker/redis package cannot import config, so it keeps a mirroring
+	// default (brokerredis.DefaultInvocationRetention), applied when a direct
 	// NewConsumer/NewInvocationState caller supplies no explicit window; the
 	// worker always passes config's resolved value (see ConsumerConfig).
 	// Forty-eight hours is the historical terminal-bookkeeping window after
@@ -395,24 +409,33 @@ const (
 // returned for worker startup to propagate. The process boundary — printing the
 // error exactly once and choosing the exit code — stays in cmd/main.go.
 //
-// The required variables — the three REDIS_* values, DATABASE_URL, and NODE_ID
-// — must be non-empty or Load returns an error (see requiredEnv); NODE_ID is
-// additionally validated by ParseNodeID. NodeID is the worker's single
-// stable node identity (the Redis consumer name, the relay.node_id
-// container-ownership label, and the stats node key); there is NO hostname or
-// generated fallback. InstanceID is always a fresh random "instance-<hex>" token
-// unique to this process. The optional variables are read with os.Getenv and
+// The broker is selected first: BROKER is required, so a missing or empty
+// value fails before any backend-specific setting is read. NATS is operational:
+// NATS_URI, NATS_STREAM, NATS_SUBJECT, NATS_CONSUMER, and NATS_KV_BUCKET are
+// all required and have no defaults; the settings are validated and recorded on
+// Config.NATS. Any other BROKER value is invalid. The three
+// REDIS_* values are required only for the Redis backend. DATABASE_URI and
+// NODE_ID are required
+// independently of the broker selection: PostgreSQL backs the operator state
+// view, per-node stats snapshots, and the durable schedule outbox, while NODE_ID
+// is the node's stable identity. NODE_ID is additionally validated by
+// ParseNodeID; there is NO hostname or generated fallback. InstanceID is always
+// a fresh random "instance-<hex>" token unique to this process. The optional
+// variables are read with os.Getenv and
 // stay zero/empty when
 // unset: the metrics, git-webhook, and discovery addresses (METRICS_ADDR,
 // GIT_WEBHOOK_ADDR, DISCOVERY_ADDR) stay "" (no HTTP server), as do the
 // NETWORKS list and the routing host override, preserving their opt-in
 // semantics through the caller's non-empty guards. The retention windows are
 // the exception to
-// the "zero when unset" rule: REDIS_STREAM_RETENTION defaults to
-// DefaultStreamRetention (24h), DLQ_RETENTION to DefaultDLQRetention (7
-// days), REDIS_INVOCATION_RETENTION to DefaultInvocationRetention (48h), and
-// STATS_RETENTION to DefaultStatsRetention (7 days) when
-// UNSET, while an explicitly empty value disables the respective retention (0).
+// the "zero when unset" rule: for the Redis backend REDIS_STREAM_RETENTION
+// defaults to DefaultStreamRetention (24h) and REDIS_INVOCATION_RETENTION to
+// DefaultInvocationRetention (48h), while DLQ_RETENTION defaults to
+// DefaultDLQRetention (7 days) and STATS_RETENTION to DefaultStatsRetention (7
+// days) regardless of backend. The NATS selection keeps the shared 48h
+// invocation default without reading REDIS_INVOCATION_RETENTION and leaves the
+// native JetStream stream window at zero. An explicitly empty value disables the
+// respective retention (0).
 // MAX_CONCURRENT_INVOCATIONS and MAX_CONCURRENT_BUILDS default to 8 and 2, and
 // MAX_BUFFERED_EVENTS to 16 (see ParsePositiveInt); MAX_EVENT_BYTES
 // defaults to 256KiB with a hard ceiling of 1MiB and accepts a human-readable
@@ -438,33 +461,37 @@ const (
 func Load(logger *slog.Logger) (Config, error) {
 	var cfg Config
 
-	uri, err := requiredEnv("REDIS_URI")
+	// Resolve the broker before any backend-specific setting, so each
+	// selection reads only its own backend's requirements.
+	selectedBroker, err := LoadBroker()
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.RedisURI = uri
+	cfg.Broker = selectedBroker
 
-	stream, err := requiredEnv("REDIS_STREAM")
-	if err != nil {
-		return Config{}, err
+	// NATS settings are validated and recorded here, before the shared
+	// settings, so the NATS selection never reads Redis requirements. Unlike
+	// the Redis source-stream window, NATS source retention is native to
+	// JetStream, so StreamRetention stays zero for this selection and the
+	// worker's Redis trimming loop does not run.
+	if cfg.Broker == BrokerNATS {
+		natsConfig, err := LoadNATSConfig()
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.NATS = natsConfig
+		cfg.InvocationRetention = natsConfig.InvocationRetention
 	}
-	cfg.RedisStream = stream
 
-	group, err := requiredEnv("REDIS_GROUP")
+	// The state database DSN is required independently of the broker:
+	// PostgreSQL backs the operator state view, the per-node stats snapshots,
+	// and the durable schedule outbox. A missing value is a startup error naming
+	// the variable, never a silent fallback.
+	databaseURI, err := requiredEnv("DATABASE_URI")
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.RedisGroup = group
-
-	// The state database DSN is required: PostgreSQL backs the operator state
-	// view, the per-node stats snapshots, and the durable schedule outbox. A
-	// missing value is a startup error naming the variable, never a silent
-	// fallback.
-	databaseURL, err := requiredEnv("DATABASE_URL")
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.DatabaseURL = databaseURL
+	cfg.DatabaseURI = databaseURI
 
 	// NODE_ID is REQUIRED: it is the node's single stable identity — the
 	// Redis consumer name, the relay.node_id container-ownership label, and the
@@ -489,13 +516,36 @@ func Load(logger *slog.Logger) (Config, error) {
 	}
 	cfg.InstanceID = instanceID
 
+	// Redis settings are read, required, and validated only for the Redis
+	// backend. NATS never inherits Redis requirements.
+	if cfg.Broker == BrokerRedis {
+		uri, err := requiredEnv("REDIS_URI")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisURI = uri
+
+		stream, err := requiredEnv("REDIS_STREAM")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisStream = stream
+
+		group, err := requiredEnv("REDIS_GROUP")
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.RedisGroup = group
+
+		cfg.StreamRetention = retentionEnv(logger, "REDIS_STREAM_RETENTION", DefaultStreamRetention)
+		cfg.InvocationRetention = retentionEnv(logger, "REDIS_INVOCATION_RETENTION", DefaultInvocationRetention)
+	}
+
 	// Retention windows degrade rather than fail startup: a bad value logs and
 	// disables the respective retention. The unset-vs-empty distinction is
 	// deliberate — UNSET applies the documented default, while an explicitly
 	// empty value keeps the historical opt-out (disabled).
-	cfg.StreamRetention = retentionEnv(logger, "REDIS_STREAM_RETENTION", DefaultStreamRetention)
 	cfg.DLQRetention = retentionEnv(logger, "DLQ_RETENTION", DefaultDLQRetention)
-	cfg.InvocationRetention = retentionEnv(logger, "REDIS_INVOCATION_RETENTION", DefaultInvocationRetention)
 	cfg.StatsRetention = retentionEnv(logger, "STATS_RETENTION", DefaultStatsRetention)
 	cfg.MetricsAddr = getEnv("METRICS_ADDR", "")
 	cfg.GitWebhookAddr = getEnv("GIT_WEBHOOK_ADDR", "")
@@ -629,15 +679,15 @@ func Load(logger *slog.Logger) (Config, error) {
 	return cfg, nil
 }
 
-// LoadDatabaseURL resolves just the state-database DSN from the environment.
+// LoadDatabaseURI resolves just the state-database DSN from the environment.
 // It exists for the administrative commands (`app ls`, `app inspect`, `stats`,
 // `stats reset`) that need PostgreSQL but must work with no REDIS_URI,
 // REDIS_STREAM, REDIS_GROUP, or Docker configured: those commands read/write the
-// operator state view only. A missing DATABASE_URL returns a clear
+// operator state view only. A missing DATABASE_URI returns a clear
 // variable-naming error rather than a zero DSN, so an unconfigured CLI reports
 // the real cause instead of a connection failure.
-func LoadDatabaseURL() (string, error) {
-	return requiredEnv("DATABASE_URL")
+func LoadDatabaseURI() (string, error) {
+	return requiredEnv("DATABASE_URI")
 }
 
 // LoadServicePublication resolves the optional service host-publication settings
@@ -836,7 +886,7 @@ func ParseNetworks(value string) []string {
 	}
 	seen := make(map[string]bool)
 	var out []string
-	for _, part := range strings.Split(value, ",") {
+	for part := range strings.SplitSeq(value, ",") {
 		name := strings.TrimSpace(part)
 		if name == "" || seen[name] {
 			continue

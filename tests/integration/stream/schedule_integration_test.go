@@ -20,8 +20,8 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/schedule"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -81,7 +81,7 @@ func TestIntegrationScheduleRoutedToRunnerAndAcked(t *testing.T) {
 	testutil.RequireRedis(t)
 	rec := withSpanRecorder(t)
 	rr := &scriptedRunner{}
-	e := newEnv(t, stream.ConsumerConfig{ScheduleRunner: rr.Run})
+	e := newEnv(t, brokerredis.ConsumerConfig{ScheduleRunner: rr.Run})
 	o := schOcc()
 
 	id := e.xaddSchedule(t, o)
@@ -121,8 +121,8 @@ func TestIntegrationScheduleRoutedToRunnerAndAcked(t *testing.T) {
 	}
 
 	// The REAL Redis ACK path emits the same span shape the unit tests pin:
-	// one UNSET stream.dispatch child for the runner dispatch and one UNSET
-	// redis.ack child of stream.message for the confirmed source ACK. The ack
+	// one UNSET brokerredis.dispatch child for the runner dispatch and one UNSET
+	// redis.ack child of brokerredis.message for the confirmed source ACK. The ack
 	// span is polled because the PEL removal can be observed a hair before the
 	// ended span reaches the exporter.
 	testutil.WaitFor(t, 2*time.Second, "redis.ack span exported", func() bool {
@@ -136,11 +136,11 @@ func TestIntegrationScheduleRoutedToRunnerAndAcked(t *testing.T) {
 	streamSpan := spanByName(t, rec, "stream.message")
 	dispatch := spanByName(t, rec, "stream.dispatch")
 	if dispatch.Status.Code != codes.Unset {
-		t.Errorf("stream.dispatch status = %v, want UNSET for a successful dispatch",
+		t.Errorf("brokerredis.dispatch status = %v, want UNSET for a successful dispatch",
 			dispatch.Status.Code)
 	}
 	if dispatch.Parent.SpanID() != streamSpan.SpanContext.SpanID() {
-		t.Errorf("dispatch parent = %s, want stream.message %s",
+		t.Errorf("dispatch parent = %s, want brokerredis.message %s",
 			dispatch.Parent.SpanID(), streamSpan.SpanContext.SpanID())
 	}
 	ack := spanByName(t, rec, "redis.ack")
@@ -148,7 +148,7 @@ func TestIntegrationScheduleRoutedToRunnerAndAcked(t *testing.T) {
 		t.Errorf("redis.ack status = %v, want UNSET after a confirmed ACK", ack.Status.Code)
 	}
 	if ack.Parent.SpanID() != streamSpan.SpanContext.SpanID() {
-		t.Errorf("redis.ack parent = %s, want stream.message %s",
+		t.Errorf("redis.ack parent = %s, want brokerredis.message %s",
 			ack.Parent.SpanID(), streamSpan.SpanContext.SpanID())
 	}
 }
@@ -158,7 +158,7 @@ func TestIntegrationScheduleRoutedToRunnerAndAcked(t *testing.T) {
 func TestIntegrationNormalEventUnchangedWithScheduleRunner(t *testing.T) {
 	testutil.RequireRedis(t)
 	rr := &scriptedRunner{}
-	e := newEnv(t, stream.ConsumerConfig{ScheduleRunner: rr.Run})
+	e := newEnv(t, brokerredis.ConsumerConfig{ScheduleRunner: rr.Run})
 	id := e.xadd(t, `{"a":1}`)
 
 	acked := make(chan struct{})
@@ -192,7 +192,7 @@ func TestIntegrationScheduleReclaimRetriesThenAcks(t *testing.T) {
 		_ = n
 		return rr.Run(ctx, msgID, occ, payload)
 	}
-	e := newEnv(t, stream.ConsumerConfig{
+	e := newEnv(t, brokerredis.ConsumerConfig{
 		ScheduleRunner:  runner,
 		MinPendingIdle:  300 * time.Millisecond,
 		ReclaimInterval: 200 * time.Millisecond,
@@ -230,7 +230,7 @@ func TestIntegrationScheduleReclaimRetriesThenAcks(t *testing.T) {
 func TestIntegrationScheduleExhaustionRoutesToDLQ(t *testing.T) {
 	testutil.RequireRedis(t)
 	o := schOcc()
-	e := newEnv(t, stream.ConsumerConfig{
+	e := newEnv(t, brokerredis.ConsumerConfig{
 		ScheduleRunner: func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error {
 			if occ.ID() != o.ID() {
 				return nil
@@ -244,14 +244,14 @@ func TestIntegrationScheduleExhaustionRoutesToDLQ(t *testing.T) {
 			}
 			started, claim, _, _ := p.TryStart(o.App+"/"+o.Handler, time.Hour)
 			if !started {
-				return stream.ErrInvocationNotEligible
+				return brokerredis.ErrInvocationNotEligible
 			}
 			// The production runner marks the invocation exhausted in the
 			// invocation state before returning the typed error, so DLQ claim
 			// validation sees a current exhausted marker.
 			p.MarkExhausted(o.App+"/"+o.Handler, claim)
-			return &stream.HandlerExhaustedError{Invocations: []stream.ExhaustedInvocation{
-				{App: occ.App, Handler: occ.Handler, Attempts: claim.Attempt, Err: stream.ErrInvocationExhausted},
+			return &brokerredis.HandlerExhaustedError{Invocations: []brokerredis.ExhaustedInvocation{
+				{App: occ.App, Handler: occ.Handler, Attempts: claim.Attempt, Err: brokerredis.ErrInvocationExhausted},
 			}}
 		},
 	})
@@ -300,9 +300,9 @@ func TestIntegrationScheduleExhaustionRoutesToDLQ(t *testing.T) {
 func TestIntegrationScheduleNotEligibleLeavesPending(t *testing.T) {
 	testutil.RequireRedis(t)
 	neo := schOcc()
-	env := newEnv(t, stream.ConsumerConfig{
+	env := newEnv(t, brokerredis.ConsumerConfig{
 		ScheduleRunner: func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		},
 		MinPendingIdle:  300 * time.Millisecond,
 		ReclaimInterval: 200 * time.Millisecond,
@@ -331,9 +331,9 @@ func TestIntegrationScheduleNotEligibleLeavesPending(t *testing.T) {
 // obsolete occurrence would be wrong, so the stream acknowledges it instead.
 func TestIntegrationScheduleObsoleteIsAckedNotDLQed(t *testing.T) {
 	testutil.RequireRedis(t)
-	env := newEnv(t, stream.ConsumerConfig{
+	env := newEnv(t, brokerredis.ConsumerConfig{
 		ScheduleRunner: func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error {
-			return fmt.Errorf("%w: removed", stream.ErrInvocationObsolete)
+			return fmt.Errorf("%w: removed", brokerredis.ErrInvocationObsolete)
 		},
 		MinPendingIdle:  300 * time.Millisecond,
 		ReclaimInterval: 200 * time.Millisecond,
@@ -365,7 +365,7 @@ func TestIntegrationScheduleObsoleteIsAckedNotDLQed(t *testing.T) {
 func TestIntegrationInvalidScheduleEnvelopeDLQedNotMatched(t *testing.T) {
 	testutil.RequireRedis(t)
 	rr := &scriptedRunner{}
-	env := newEnv(t, stream.ConsumerConfig{ScheduleRunner: rr.Run})
+	env := newEnv(t, brokerredis.ConsumerConfig{ScheduleRunner: rr.Run})
 	// Marker present, but occurrence_id missing: an invalid claim.
 	id := env.xadd(t, `{"source":"relay.schedule","app":"courses","schedule":"cleanup","handler":"jobs.cleanup.handler","scheduled_at":"2026-07-01T08:00:00Z"}`)
 

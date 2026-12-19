@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -36,7 +36,7 @@ func TestHandleSkipsCompletedInvocation(t *testing.T) {
 	// success.
 	prog := newFakeInvocationState()
 	prog.done["user-events/index.run"] = true
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("handle: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestHandleMarksCompleteOnExecution(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "user-events", exec)}, testutil.DiscardLogger(), nil)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("handle: %v", err)
 	}
@@ -99,13 +99,13 @@ func TestHandleClaimErrorLeavesPendingAndSkipsHandler(t *testing.T) {
 
 	prog := newFakeInvocationState()
 	prog.startErr = errors.New("redis down")
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible (pending, no ACK/DLQ)", err)
 	}
-	if !errors.Is(err, stream.ErrInvocationClaimUnconfirmed) {
+	if !errors.Is(err, brokerredis.ErrInvocationClaimUnconfirmed) {
 		t.Fatalf("handle error = %v, want a distinguishable ErrInvocationClaimUnconfirmed", err)
 	}
 	if exec.count() != 0 {
@@ -176,10 +176,10 @@ func TestHandleTryStartGuardsInFlightInvocation(t *testing.T) {
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
 	prog.running["user-events/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -198,7 +198,7 @@ func TestHandleExecutesAfterDeadlineExpires(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// Mark running with a deadline that has already passed.
 	prog.running["user-events/index.run"] = now.Add(-time.Second)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("handle: %v", err)
@@ -217,7 +217,7 @@ func TestHandleFailureSchedulesRetry(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "user-events", exec)}, testutil.DiscardLogger(), nil)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// First delivery fails: a retry backoff is recorded (the running marker is
 	// replaced by a next_attempt_at marker), not left as a bare running marker.
@@ -238,7 +238,7 @@ func TestHandleFailureSchedulesRetry(t *testing.T) {
 	// the retry backoff, so it is not eligible and Handle returns
 	// ErrInvocationNotEligible.
 	exec.setFail(false)
-	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("second delivery error = %v, want ErrInvocationNotEligible (backoff gating)", err)
 	}
 	if exec.count() != 1 {
@@ -253,7 +253,7 @@ func TestHandleTimeoutSchedulesRetry(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{fnWithTimeout(t, "user-events", 50*time.Millisecond, ctxAwareExecutor{})}, testutil.DiscardLogger(), nil)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if err == nil {
@@ -284,7 +284,7 @@ func TestHandleMarshalErrorSchedulesRetry(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "user-events", exec)}, testutil.DiscardLogger(), m)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// json.Marshal of a map containing a chan value errors ("unsupported type"),
 	// so Handle fails after TryStart has claimed the invocation.

@@ -18,13 +18,13 @@ import (
 	"relay/internal/state"
 )
 
-// TestDatabaseURL returns the PostgreSQL DSN the suites use for the state
-// database, from TEST_DATABASE_URL. The default matches the CI service container
-// (localhost:5432, user/password/database relay) so the suite runs with no extra
-// configuration where such a server exists; set TEST_DATABASE_URL to point at
-// any reachable PostgreSQL.
-func TestDatabaseURL() string {
-	return EnvOr("TEST_DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+// TestDatabaseURI returns the PostgreSQL DSN the suites use for the state
+// database, from TEST_DATABASE_URI. The variable must be set explicitly; there
+// is no default endpoint. E2E fixtures that exercise production openers map the
+// isolated DSN they derive from this URI into DATABASE_URI.
+func TestDatabaseURI(t *testing.T) string {
+	t.Helper()
+	return RequireEnv(t, "TEST_DATABASE_URI")
 }
 
 // RequireStateDatabase fails the test when PostgreSQL is unreachable. It is used
@@ -38,11 +38,11 @@ func TestDatabaseURL() string {
 // carry a password in URL or keyword/value form.
 func RequireStateDatabase(t *testing.T) {
 	t.Helper()
-	dsn := TestDatabaseURL()
+	dsn := TestDatabaseURI(t)
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatalf(
-			"state integration test requires PostgreSQL at %s (from TEST_DATABASE_URL); "+
+			"state integration test requires PostgreSQL at %s (from TEST_DATABASE_URI); "+
 				"check the DSN is valid",
 			databaseEndpoint(dsn),
 		)
@@ -52,8 +52,8 @@ func RequireStateDatabase(t *testing.T) {
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		t.Fatalf(
-			"state integration test requires a reachable PostgreSQL at %s (from TEST_DATABASE_URL); "+
-				"start PostgreSQL and point TEST_DATABASE_URL at it",
+			"state integration test requires a reachable PostgreSQL at %s (from TEST_DATABASE_URI); "+
+				"start PostgreSQL and point TEST_DATABASE_URI at it",
 			databaseEndpoint(dsn),
 		)
 	}
@@ -76,13 +76,13 @@ func RequireStateDatabase(t *testing.T) {
 // a separate ping. Diagnostics are sanitized like RequireStateDatabase's.
 func NewStateDSN(t *testing.T) string {
 	t.Helper()
-	base := TestDatabaseURL()
+	base := TestDatabaseURI(t)
 	schema := uniqueSchemaName()
 
 	admin, err := sql.Open("pgx", base)
 	if err != nil {
 		t.Fatalf(
-			"state integration test requires PostgreSQL at %s (from TEST_DATABASE_URL); "+
+			"state integration test requires PostgreSQL at %s (from TEST_DATABASE_URI); "+
 				"check the DSN is valid",
 			databaseEndpoint(base),
 		)
@@ -92,7 +92,7 @@ func NewStateDSN(t *testing.T) string {
 	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+quoteIdent(schema)); err != nil {
 		_ = admin.Close()
 		t.Fatalf(
-			"state integration test requires a reachable PostgreSQL at %s (from TEST_DATABASE_URL) "+
+			"state integration test requires a reachable PostgreSQL at %s (from TEST_DATABASE_URI) "+
 				"with permission to create a test schema; start PostgreSQL and check the DSN",
 			databaseEndpoint(base),
 		)

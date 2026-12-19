@@ -212,7 +212,7 @@ func gitSync(ctx context.Context, w io.Writer, deps Dependencies) error {
 	}
 	// A configured Git source always participates in coordinated publication.
 	// Open PostgreSQL BEFORE resolving the moving ref or touching /apps so a
-	// missing/unreachable DATABASE_URL fails clearly without side effects.
+	// missing/unreachable DATABASE_URI fails clearly without side effects.
 	st, cleanup, err := deps.OpenState(ctx)
 	if err != nil {
 		return err

@@ -156,7 +156,7 @@ func TestIntegrationEventSuccessAndExhaustionRoutesToDLQ(t *testing.T) {
 // F-002 claim-before-execute window end to end against real Redis. A running
 // marker for attempt 1 with an already-elapsed deadline is exactly the value a
 // confirmed TryStart leaves if the process dies before the handler runs (the
-// TryStart transition itself is pinned by the stream package's
+// TryStart transition itself is pinned by the Redis adapter's
 // TestIntegrationAtomicCrashReclaimAfterDeadline). Once the reclaim observes the
 // elapsed deadline it claims attempt 2, runs the handler exactly once, and — with
 // retries:0 — exhausts. The whole message is terminal, so it routes to the DLQ and

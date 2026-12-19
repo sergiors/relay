@@ -256,7 +256,7 @@ events:
 	// a worker's State pins its node-lock connection and every dependency lease
 	// runs on it (withDependencyCoordConn's owner branch). The two identities
 	// are unique per Manager and per run (different NODE_IDs stay compatible
-	// through the shared TEST_DATABASE_URL database; only re-using the SAME
+	// through the shared TEST_DATABASE_URI database; only re-using the SAME
 	// NodeID concurrently is refused).
 	dsn := testutil.NewStateDSN(t)
 	stA := testutil.OpenState(t, dsn, state.Options{

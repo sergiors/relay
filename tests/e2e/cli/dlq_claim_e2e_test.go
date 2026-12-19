@@ -20,14 +20,14 @@ import (
 )
 
 // integrationReplayDeps wires the full production replay path: the real
-// PostgreSQL DLQ opener (DATABASE_URL), the real socket server, and the real
+// PostgreSQL DLQ opener (DATABASE_URI), the real socket server, and the real
 // runner over a caller-supplied executor. dlqReplayRunnerOn provides the
 // socket/runner wiring; the tests replace the fake opener with the production
 // one.
 func integrationReplayDeps(t *testing.T, dsn string, exec runner.Executor) cli.Dependencies {
 	t.Helper()
 	deps := dlqReplayRunnerOn(t, testDeps(t), exec)
-	t.Setenv("DATABASE_URL", dsn)
+	setProductionDatabaseURI(t, dsn)
 	deps.OpenDLQ = cli.DefaultDependencies().OpenDLQ
 	return deps
 }
@@ -205,9 +205,9 @@ func TestIntegrationDLQReplayRmRefusesEntryWithActiveClaim(t *testing.T) {
 		t.Fatalf("settle seeded delivery: %v", err)
 	}
 
-	// The production opener resolves DATABASE_URL, exactly as the production
+	// The production opener resolves DATABASE_URI, exactly as the production
 	// commands do (rm needs no worker socket).
-	t.Setenv("DATABASE_URL", dsn)
+	setProductionDatabaseURI(t, dsn)
 	deps := testDeps(t)
 	deps.OpenDLQ = cli.DefaultDependencies().OpenDLQ
 

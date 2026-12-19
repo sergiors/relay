@@ -132,7 +132,9 @@ export function run() {
 		)
 		defer cleanupCancel()
 		cleanupImage(manager.cli, cleanupCtx, prepared.Image)
-		cleanupImage(manager.cli, cleanupCtx, prepared.Dependency)
+		// The relay-dep-* dependency image is shared by content fingerprint
+		// across tests and workers; it stays cached under the dependency
+		// lease instead of being removed here.
 		if err := manager.Close(); err != nil {
 			t.Errorf("close manager: %v", err)
 		}
@@ -376,7 +378,9 @@ def run(event, context):
 		)
 		defer cleanupCancel()
 		cleanupImage(manager.cli, cleanupCtx, prepared.Image)
-		cleanupImage(manager.cli, cleanupCtx, prepared.Dependency)
+		// The relay-dep-* dependency image is shared by content fingerprint
+		// across tests and workers; it stays cached under the dependency
+		// lease instead of being removed here.
 		if err := manager.Close(); err != nil {
 			t.Errorf("close manager: %v", err)
 		}

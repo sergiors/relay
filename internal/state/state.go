@@ -395,7 +395,7 @@ type State struct {
 }
 
 // Options configures Open. DSN is the PostgreSQL connection string (the
-// DATABASE_URL value); NodeID is the stable logical node identity used to scope
+// DATABASE_URI value); NodeID is the stable logical node identity used to scope
 // stats rows and Instance is this process incarnation's fencing token. NodeID
 // and Instance are a PAIR: both set for a worker handle (which owns stats rows)
 // or both empty for a CLI/admin handle (which never does); setting exactly one
@@ -451,7 +451,7 @@ var fallbackLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOption
 // running worker.
 func Open(ctx context.Context, opts Options) (*State, error) {
 	if opts.DSN == "" {
-		return nil, fmt.Errorf("open state: no DATABASE_URL configured")
+		return nil, fmt.Errorf("open state: no DATABASE_URI configured")
 	}
 	// NodeID and Instance are a pair: a handle either owns stats rows (both
 	// set) or does not (both empty). A half-configured identity would make
@@ -462,7 +462,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	}
 	db, err := sql.Open("pgx", opts.DSN)
 	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
+		return nil, fmt.Errorf("open state: %w", safeDatabaseError(opts.DSN, err))
 	}
 	st := &State{db: db, log: fallbackLogger, nodeID: opts.NodeID, instance: opts.Instance}
 	if opts.Logger != nil {
@@ -483,7 +483,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("open state: connect to PostgreSQL failed: %w", err)
+		return nil, fmt.Errorf("open state: connect to PostgreSQL failed: %w", safeDatabaseError(opts.DSN, err))
 	}
 
 	if err := st.initSchema(pingCtx); err != nil {

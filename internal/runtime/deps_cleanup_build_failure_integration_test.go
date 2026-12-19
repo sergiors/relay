@@ -164,7 +164,7 @@ events:
 	m.startBuildSessionFn = connectBuildSession
 	// This test prepares and garbage-collects REAL dependency images on the
 	// daemon other tests/processes share, so it uses REAL cross-process
-	// coordination (State-backed, per-test schema on TEST_DATABASE_URL) even
+	// coordination (State-backed, per-test schema on TEST_DATABASE_URI) even
 	// though the client arrives pre-wrapped: the lifecycle helper's in-process
 	// coordinator is for scripted (process-local) daemons only.
 	m.depCoord = stateDepCoordinator{st: testutil.OpenState(t, testutil.NewStateDSN(t))}

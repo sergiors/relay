@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -43,7 +43,7 @@ type startBarrierState struct {
 	release chan struct{}
 }
 
-func (s *startBarrierState) TryStart(invocation string, timeout time.Duration) (bool, stream.InvocationClaim, time.Duration, error) {
+func (s *startBarrierState) TryStart(invocation string, timeout time.Duration) (bool, brokerredis.InvocationClaim, time.Duration, error) {
 	close(s.entered)
 	<-s.release
 	return s.fakeInvocationState.TryStart(invocation, timeout)
@@ -120,10 +120,10 @@ func TestRunnerPreClaimCancellationSkipsClaim(t *testing.T) {
 	prog := newFakeInvocationState()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // canceled BEFORE admission
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle under a canceled lifecycle = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := exec.count(); got != 0 {
@@ -159,7 +159,7 @@ func TestRunnerPreClaimCancellationWhileSlotBlocked(t *testing.T) {
 	base, cancel := context.WithCancel(context.Background())
 	watch := &doneObservingContext{Context: base, entered: make(chan struct{})}
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(watch, prog)
+	ctx := brokerredis.WithInvocationState(watch, prog)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- r.Handle(ctx, "second", map[string]any{"status": "ok"}) }()
@@ -175,7 +175,7 @@ func TestRunnerPreClaimCancellationWhileSlotBlocked(t *testing.T) {
 	cancel()
 	select {
 	case err := <-errCh:
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("blocked Handle after cancel = %v, want ErrInvocationNotEligible", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -210,7 +210,7 @@ func TestRunnerWarmAdmissionCancellationLeavesPending(t *testing.T) {
 
 	prog := newFakeInvocationState()
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- r.Handle(ctx, "m-1", map[string]any{"status": "ok"}) }()
@@ -219,7 +219,7 @@ func TestRunnerWarmAdmissionCancellationLeavesPending(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("Handle under warm-admission cancellation = %v, want ErrInvocationNotEligible", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -251,7 +251,7 @@ func TestRunnerCancellationAtTryStartPreservesClaim(t *testing.T) {
 		release:             make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- r.Handle(ctx, "m-1", map[string]any{"status": "ok"}) }()
@@ -265,7 +265,7 @@ func TestRunnerCancellationAtTryStartPreservesClaim(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("Handle = %v, want ErrInvocationNotEligible", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -311,7 +311,7 @@ func TestRunnerCancellationDuringExecuteNoRetryOrExhaustionTransition(t *testing
 
 	prog := newFakeInvocationState()
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- r.Handle(ctx, "m-1", map[string]any{"status": "ok"}) }()
@@ -320,7 +320,7 @@ func TestRunnerCancellationDuringExecuteNoRetryOrExhaustionTransition(t *testing
 
 	select {
 	case err := <-errCh:
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("Handle = %v, want ErrInvocationNotEligible", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -361,10 +361,10 @@ func TestRunnerSchedulePreClaimCancellationSkipsClaim(t *testing.T) {
 	prog := newFakeInvocationState()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("InvokeHandler under a canceled lifecycle = %v, want ErrInvocationNotEligible", err)
 	}
 	if got := exec.count(); got != 0 {
@@ -394,7 +394,7 @@ func TestRunnerScheduleCancellationDuringExecuteNoRetryOrExhaustionTransition(t 
 
 	prog := newFakeInvocationState()
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = stream.WithInvocationState(ctx, prog)
+	ctx = brokerredis.WithInvocationState(ctx, prog)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -405,7 +405,7 @@ func TestRunnerScheduleCancellationDuringExecuteNoRetryOrExhaustionTransition(t 
 
 	select {
 	case err := <-errCh:
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("InvokeHandler = %v, want ErrInvocationNotEligible", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -451,13 +451,13 @@ func TestRunnerRealTimeoutStillCharges(t *testing.T) {
 	r.SetMaxConcurrentInvocations(1)
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
 	if err == nil {
 		t.Fatal("Handle on a timed-out handler = nil, want a retryable error")
 	}
-	if errors.Is(err, stream.ErrInvocationNotEligible) {
+	if errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle = %v, want a recorded retry (not a protected skip)", err)
 	}
 	prog.mu.Lock()

@@ -18,7 +18,7 @@ import (
 // surface in user-facing help: the command surface explains operator behavior,
 // not Relay's storage or coordination internals.
 var implementationDetailPhrases = []string{
-	"PostgreSQL", "DATABASE_URL", "branch-tip", "publication", "materialization",
+	"PostgreSQL", "DATABASE_URI", "branch-tip", "publication", "materialization",
 }
 
 // assertNoImplementationDetails fails when a help output leaks any

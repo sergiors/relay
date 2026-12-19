@@ -776,7 +776,7 @@ func TestSchedulerBarrierGatesRedisTeardownOnEarlyStartupFailure(t *testing.T) {
 		return nil
 	}
 	redisStep := shutdownStep{
-		name:    shutdownStepRedis,
+		name:    shutdownStepBroker,
 		timeout: time.Second,
 		run:     func(context.Context) error { close(redisClosed); return nil },
 	}
@@ -869,7 +869,7 @@ func TestSchedulerBarrierStepHoldsRedisTeardownUntilCallbackJoins(t *testing.T) 
 		return nil
 	}
 	redisStep := shutdownStep{
-		name:    shutdownStepRedis,
+		name:    shutdownStepBroker,
 		timeout: time.Second,
 		run: func(context.Context) error {
 			close(redisClosed)
@@ -941,7 +941,7 @@ func TestSchedulerBarrierStepStrictUnderAggregateExpiry(t *testing.T) {
 
 	reg := &shutdownRegistry{budget: 50 * time.Millisecond}
 	reg.register(shutdownStep{
-		name:    shutdownStepRedis,
+		name:    shutdownStepBroker,
 		timeout: 2 * time.Second,
 		run: func(context.Context) error {
 			close(redisClosed)

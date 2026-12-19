@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -552,7 +552,7 @@ func schedFnRetries(t *testing.T, name string, executor Executor, scheduleTimeou
 // fakeInvocationState is an in-memory InvocationState for runner tests,
 // avoiding a Redis dependency. It records which invocations have completed,
 // which are protected by an active running deadline or a retry backoff, and
-// which are exhausted, mirroring the real stream.invocationState semantics
+// which are exhausted, mirroring the real brokerredis.invocationState semantics
 // (TryStart/RecordFailure/MarkComplete/MarkExhausted/IsTerminal) including the
 // per-claim (attempt + token) compare-and-set identity.
 type fakeInvocationState struct {
@@ -582,12 +582,12 @@ type fakeInvocationState struct {
 	// or nil when none is pinned. It models the reserved scheduleField: it is
 	// written once, atomically with the first successful schedule admission, and
 	// is never changed while the message is recoverable.
-	scheduleDesc *stream.ScheduleDescriptor
+	scheduleDesc *brokerredis.ScheduleDescriptor
 	// rejection models the reserved scheduleRejectionField: a terminal
 	// pre-admission rejection (invalid or obsolete) recorded by the rejection
 	// boundary. A non-none value makes the message un-admittable, exactly like the
 	// real reservation.
-	rejection stream.ScheduleRejection
+	rejection brokerredis.ScheduleRejection
 	now       func() time.Time
 	// failures records the backoff passed to RecordFailure, for tests to assert
 	// the retry schedule.
@@ -633,7 +633,7 @@ func (p *fakeInvocationState) IsComplete(invocation string) bool {
 	return p.done[invocation]
 }
 
-func (p *fakeInvocationState) MarkComplete(invocation string, claim stream.InvocationClaim) bool {
+func (p *fakeInvocationState) MarkComplete(invocation string, claim brokerredis.InvocationClaim) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// Exhaustion is terminal and is never downgraded by a completion.
@@ -661,23 +661,23 @@ func (p *fakeInvocationState) MarkComplete(invocation string, claim stream.Invoc
 // generates a fresh claim token on a winning claim so a later stale attempt can
 // be refused by the token CAS. A configured startErr models an ambiguous claim
 // (Redis/transport error): the call reports the error and claims nothing.
-func (p *fakeInvocationState) TryStart(invocation string, timeout time.Duration) (started bool, claim stream.InvocationClaim, wait time.Duration, err error) {
+func (p *fakeInvocationState) TryStart(invocation string, timeout time.Duration) (started bool, claim brokerredis.InvocationClaim, wait time.Duration, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.startErr != nil {
-		return false, stream.InvocationClaim{}, 0, p.startErr
+		return false, brokerredis.InvocationClaim{}, 0, p.startErr
 	}
 	if p.done[invocation] {
-		return false, stream.InvocationClaim{}, 0, nil
+		return false, brokerredis.InvocationClaim{}, 0, nil
 	}
 	if n, ok := p.exhausted[invocation]; ok {
-		return false, stream.InvocationClaim{Attempt: n}, 0, nil
+		return false, brokerredis.InvocationClaim{Attempt: n}, 0, nil
 	}
 	if dl, ok := p.running[invocation]; ok && p.now().Before(dl) {
-		return false, stream.InvocationClaim{Attempt: p.attempts[invocation]}, dl.Sub(p.now()), nil
+		return false, brokerredis.InvocationClaim{Attempt: p.attempts[invocation]}, dl.Sub(p.now()), nil
 	}
 	if dl, ok := p.nextAt[invocation]; ok && p.now().Before(dl) {
-		return false, stream.InvocationClaim{Attempt: p.attempts[invocation]}, dl.Sub(p.now()), nil
+		return false, brokerredis.InvocationClaim{Attempt: p.attempts[invocation]}, dl.Sub(p.now()), nil
 	}
 	attempt := p.attempts[invocation] + 1
 	p.attempts[invocation] = attempt
@@ -685,16 +685,16 @@ func (p *fakeInvocationState) TryStart(invocation string, timeout time.Duration)
 	token := fmt.Sprintf("tok-%d", p.tokenSeq)
 	p.claimTokens[invocation] = token
 	p.running[invocation] = p.now().Add(timeout)
-	return true, stream.InvocationClaim{Attempt: attempt, Token: token}, 0, nil
+	return true, brokerredis.InvocationClaim{Attempt: attempt, Token: token}, 0, nil
 }
 
 // ScheduleDescriptor returns the pinned schedule admission descriptor, or
 // ok=false when none is pinned, mirroring the reserved scheduleField read.
-func (p *fakeInvocationState) ScheduleDescriptor() (stream.ScheduleDescriptor, bool) {
+func (p *fakeInvocationState) ScheduleDescriptor() (brokerredis.ScheduleDescriptor, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.scheduleDesc == nil {
-		return stream.ScheduleDescriptor{}, false
+		return brokerredis.ScheduleDescriptor{}, false
 	}
 	return *p.scheduleDesc, true
 }
@@ -709,20 +709,20 @@ func (p *fakeInvocationState) ScheduleDescriptor() (stream.ScheduleDescriptor, b
 // mirrors the real handle's bounded adoption loop, including the conflict/adopt
 // path, so runner tests exercise the same single-winner semantics.
 func (p *fakeInvocationState) TryStartScheduled(
-	desc stream.ScheduleDescriptor,
+	desc brokerredis.ScheduleDescriptor,
 	protectionMargin time.Duration,
-	rejection stream.ScheduleRejection,
-	invocationFor func(stream.ScheduleDescriptor) string,
-) (stream.ScheduleAdmission, error) {
+	rejection brokerredis.ScheduleRejection,
+	invocationFor func(brokerredis.ScheduleDescriptor) string,
+) (brokerredis.ScheduleAdmission, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.startErr != nil {
-		return stream.ScheduleAdmission{}, p.startErr
+		return brokerredis.ScheduleAdmission{}, p.startErr
 	}
-	if rejection != stream.ScheduleRejectionNone {
+	if rejection != brokerredis.ScheduleRejectionNone {
 		// Rejection path.
-		if p.rejection != stream.ScheduleRejectionNone {
-			return stream.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
+		if p.rejection != brokerredis.ScheduleRejectionNone {
+			return brokerredis.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
 		}
 		if p.scheduleDesc == nil {
 			// A no-descriptor invocation marker: an admitted invocation always
@@ -732,15 +732,15 @@ func (p *fakeInvocationState) TryStartScheduled(
 				return adm, nil
 			}
 			p.rejection = rejection
-			return stream.ScheduleAdmission{Rejected: true, Rejection: rejection}, nil
+			return brokerredis.ScheduleAdmission{Rejected: true, Rejection: rejection}, nil
 		}
 		// Admission-first: a descriptor is already pinned, so the rejection is
 		// refused and the pinned descriptor adopted.
 		desc = *p.scheduleDesc
 	}
 	// A reservation (from any earlier delivery) makes the message un-admittable.
-	if p.rejection != stream.ScheduleRejectionNone {
-		return stream.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
+	if p.rejection != brokerredis.ScheduleRejectionNone {
+		return brokerredis.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
 	}
 	if p.scheduleDesc != nil && desc != *p.scheduleDesc {
 		// A descriptor is pinned by an earlier delivery: it always wins. Adopt it.
@@ -749,16 +749,16 @@ func (p *fakeInvocationState) TryStartScheduled(
 	invocation := invocationFor(desc)
 	// Reuse the TryStart marker semantics (complete/exhausted/protected/eligible).
 	if p.done[invocation] {
-		return stream.ScheduleAdmission{Claim: stream.InvocationClaim{}, Descriptor: desc}, nil
+		return brokerredis.ScheduleAdmission{Claim: brokerredis.InvocationClaim{}, Descriptor: desc}, nil
 	}
 	if n, ok := p.exhausted[invocation]; ok {
-		return stream.ScheduleAdmission{Claim: stream.InvocationClaim{Attempt: n}, Descriptor: desc}, nil
+		return brokerredis.ScheduleAdmission{Claim: brokerredis.InvocationClaim{Attempt: n}, Descriptor: desc}, nil
 	}
 	if dl, ok := p.running[invocation]; ok && p.now().Before(dl) {
-		return stream.ScheduleAdmission{Claim: stream.InvocationClaim{Attempt: p.attempts[invocation]}, Wait: dl.Sub(p.now()), Descriptor: desc}, nil
+		return brokerredis.ScheduleAdmission{Claim: brokerredis.InvocationClaim{Attempt: p.attempts[invocation]}, Wait: dl.Sub(p.now()), Descriptor: desc}, nil
 	}
 	if dl, ok := p.nextAt[invocation]; ok && p.now().Before(dl) {
-		return stream.ScheduleAdmission{Claim: stream.InvocationClaim{Attempt: p.attempts[invocation]}, Wait: dl.Sub(p.now()), Descriptor: desc}, nil
+		return brokerredis.ScheduleAdmission{Claim: brokerredis.InvocationClaim{Attempt: p.attempts[invocation]}, Wait: dl.Sub(p.now()), Descriptor: desc}, nil
 	}
 	// Eligible: pin (first admission) and claim.
 	if p.scheduleDesc == nil {
@@ -771,9 +771,9 @@ func (p *fakeInvocationState) TryStartScheduled(
 	token := fmt.Sprintf("tok-%d", p.tokenSeq)
 	p.claimTokens[invocation] = token
 	p.running[invocation] = p.now().Add(desc.Timeout + protectionMargin)
-	return stream.ScheduleAdmission{
+	return brokerredis.ScheduleAdmission{
 		Started:    true,
-		Claim:      stream.InvocationClaim{Attempt: attempt, Token: token},
+		Claim:      brokerredis.InvocationClaim{Attempt: attempt, Token: token},
 		Descriptor: desc,
 	}, nil
 }
@@ -786,14 +786,14 @@ func (p *fakeInvocationState) TryStartScheduled(
 // delivery, ExhaustedInvocations for a legacy exhausted marker (DLQ then ACK),
 // and a zero admission for a legacy "ok" marker (ACK). It never claims or starts
 // an invocation.
-func (p *fakeInvocationState) ReserveScheduleRejection(kind stream.ScheduleRejection) (stream.ScheduleAdmission, error) {
+func (p *fakeInvocationState) ReserveScheduleRejection(kind brokerredis.ScheduleRejection) (brokerredis.ScheduleAdmission, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.startErr != nil {
-		return stream.ScheduleAdmission{}, p.startErr
+		return brokerredis.ScheduleAdmission{}, p.startErr
 	}
-	if p.rejection != stream.ScheduleRejectionNone {
-		return stream.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
+	if p.rejection != brokerredis.ScheduleRejectionNone {
+		return brokerredis.ScheduleAdmission{Rejected: true, Rejection: p.rejection}, nil
 	}
 	// Classify any invocation marker first, whether or not a descriptor is pinned:
 	// a pinned descriptor can accompany a terminal marker (a current-version
@@ -804,10 +804,10 @@ func (p *fakeInvocationState) ReserveScheduleRejection(kind stream.ScheduleRejec
 	if p.scheduleDesc != nil {
 		// A pinned descriptor with no marker: another delivery admitted the
 		// occurrence and its attempt is not terminal. Keep pending.
-		return stream.ScheduleAdmission{InFlight: true}, nil
+		return brokerredis.ScheduleAdmission{InFlight: true}, nil
 	}
 	p.rejection = kind
-	return stream.ScheduleAdmission{Rejected: true, Rejection: kind}, nil
+	return brokerredis.ScheduleAdmission{Rejected: true, Rejection: kind}, nil
 }
 
 // markerAdmission classifies the fake's no-descriptor invocation markers exactly
@@ -815,9 +815,9 @@ func (p *fakeInvocationState) ReserveScheduleRejection(kind stream.ScheduleRejec
 // the message pending; otherwise a legacy exhausted marker is reported as the
 // still-owed ExhaustedInvocations (sorted for determinism); otherwise a legacy
 // "ok" marker is a zero admission (ACK). ok=false means no marker exists.
-func (p *fakeInvocationState) markerAdmission() (stream.ScheduleAdmission, bool) {
+func (p *fakeInvocationState) markerAdmission() (brokerredis.ScheduleAdmission, bool) {
 	if len(p.running) > 0 || len(p.nextAt) > 0 {
-		return stream.ScheduleAdmission{InFlight: true}, true
+		return brokerredis.ScheduleAdmission{InFlight: true}, true
 	}
 	if len(p.exhausted) > 0 {
 		invocations := make([]string, 0, len(p.exhausted))
@@ -825,24 +825,24 @@ func (p *fakeInvocationState) markerAdmission() (stream.ScheduleAdmission, bool)
 			invocations = append(invocations, inv)
 		}
 		sort.Strings(invocations)
-		ex := make([]stream.ExhaustedInvocation, 0, len(invocations))
+		ex := make([]brokerredis.ExhaustedInvocation, 0, len(invocations))
 		for _, inv := range invocations {
 			app, handler, ok := strings.Cut(inv, "/")
 			if !ok || app == "" || handler == "" {
 				continue
 			}
-			ex = append(ex, stream.ExhaustedInvocation{App: app, Handler: handler, Attempts: p.exhausted[inv]})
+			ex = append(ex, brokerredis.ExhaustedInvocation{App: app, Handler: handler, Attempts: p.exhausted[inv]})
 		}
 		if len(ex) > 0 {
-			return stream.ScheduleAdmission{ExhaustedInvocations: ex}, true
+			return brokerredis.ScheduleAdmission{ExhaustedInvocations: ex}, true
 		}
 		// An unattributable exhausted marker: never DLQ it; keep pending.
-		return stream.ScheduleAdmission{InFlight: true}, true
+		return brokerredis.ScheduleAdmission{InFlight: true}, true
 	}
 	if len(p.done) > 0 {
-		return stream.ScheduleAdmission{}, true
+		return brokerredis.ScheduleAdmission{}, true
 	}
-	return stream.ScheduleAdmission{}, false
+	return brokerredis.ScheduleAdmission{}, false
 }
 
 // RecordFailure records the retry backoff for a failed attempt, gating the
@@ -850,7 +850,7 @@ func (p *fakeInvocationState) markerAdmission() (stream.ScheduleAdmission, bool)
 // guard mirroring the real store: a terminal invocation (complete/exhausted) or
 // a stale owner (a token other than the one currently owning the active marker)
 // is a no-op returning false.
-func (p *fakeInvocationState) RecordFailure(invocation string, claim stream.InvocationClaim, backoff time.Duration) bool {
+func (p *fakeInvocationState) RecordFailure(invocation string, claim brokerredis.InvocationClaim, backoff time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// Terminal invocations are never re-opened by a stale failure.
@@ -872,7 +872,7 @@ func (p *fakeInvocationState) RecordFailure(invocation string, claim stream.Invo
 // MarkExhausted records that the invocation's attempts are exhausted, CASed on
 // the claim identity. It returns false when the claim is stale or the marker is
 // already terminal.
-func (p *fakeInvocationState) MarkExhausted(invocation string, claim stream.InvocationClaim) bool {
+func (p *fakeInvocationState) MarkExhausted(invocation string, claim brokerredis.InvocationClaim) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.done[invocation] || p.exhausted[invocation] > 0 {
@@ -951,7 +951,7 @@ type eventEnv struct {
 	pg       *state.State
 	ctx      context.Context
 	cancel   func()
-	c        *stream.Consumer
+	c        *brokerredis.Consumer
 	done     chan struct{}
 	errCh    chan error
 }
@@ -990,7 +990,7 @@ func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry
 	if decorate != nil {
 		dlqStore = decorate(pg)
 	}
-	c := stream.NewConsumer(stream.ConsumerConfig{
+	c := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:            cli,
 		Stream:            streamName,
 		Group:             groupName,
@@ -1063,7 +1063,7 @@ func runningValue(deadline time.Time, attempt int) string {
 		":" + strconv.Itoa(attempt) + ":" + strings.Repeat("a", 32)
 }
 
-func (e *eventEnv) start(handler stream.Handler) {
+func (e *eventEnv) start(handler brokerredis.Handler) {
 	e.t.Helper()
 	e.done = make(chan struct{})
 	e.errCh = make(chan error, 1)

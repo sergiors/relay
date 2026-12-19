@@ -12,8 +12,8 @@
 //
 // This file is excluded from the default suite by the integration build tag.
 // Running it (`go test -tags=integration ./...`) REQUIRES a reachable Docker
-// daemon, Redis at REDIS_TEST_ADDR (default localhost:6379), and PostgreSQL at
-// TEST_DATABASE_URL; a missing dependency fails the test rather than skipping
+// daemon, Redis at TEST_REDIS_URI, and PostgreSQL at
+// TEST_DATABASE_URI; a missing dependency fails the test rather than skipping
 // it.
 package worker
 
@@ -33,8 +33,8 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -53,7 +53,7 @@ func TestIntegrationOwnershipLossMidHandler(t *testing.T) {
 	testutil.RequireRedis(t)
 	dcli := testutil.RequireDocker(t)
 
-	redisURI := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
+	redisURI := testutil.TestRedisURI(t)
 	prefix := fmt.Sprintf("ownership-itest-%d", time.Now().UnixNano())
 	streamName := prefix + "-stream"
 	groupName := prefix + "-group"
@@ -283,7 +283,7 @@ export async function slow(event, context) {
 
 	var bCalls atomic.Int64
 	bCtx, bCancel := context.WithCancel(context.Background())
-	bConsumer := stream.NewConsumer(stream.ConsumerConfig{
+	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:   env.client,
 		Stream:   streamName,
 		Group:    groupName,

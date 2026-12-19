@@ -2,7 +2,7 @@
 
 // This file proves the node ownership monitor against a real PostgreSQL
 // server. It is excluded from the default suite by the integration build tag and
-// REQUIRES a reachable PostgreSQL at TEST_DATABASE_URL (the CI service
+// REQUIRES a reachable PostgreSQL at TEST_DATABASE_URI (the CI service
 // container). A missing dependency FAILS rather than skips, matching the
 // Redis/Docker integration convention.
 package worker

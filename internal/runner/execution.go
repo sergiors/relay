@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	invstate "relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 )
 
 // warmAdmitterResolver returns the runner's resolved warm-budget admitter, or
@@ -195,9 +195,9 @@ func (r *Runner) invokeOnce(
 	payload []byte,
 	timeout time.Duration,
 	lease *runtime.ImageLease,
-	invState stream.InvocationState,
+	invState invstate.State,
 	invocation string,
-	claim stream.InvocationClaim,
+	claim invstate.Claim,
 	msgID string,
 ) error {
 	// The claimed attempt has begun: the caller claimed it via TryStart (or is a
@@ -283,7 +283,7 @@ func (r *Runner) invokeOnce(
 	// the message pending rather than ACK a superseded claim's outcome.
 	if invState != nil {
 		if !invState.MarkComplete(invocation, claim) {
-			return fmt.Errorf("%w: completion superseded for %v", stream.ErrInvocationNotEligible, invocation)
+			return fmt.Errorf("%w: completion superseded for %v", invstate.ErrInvocationNotEligible, invocation)
 		}
 	}
 	r.recordHandlerSuccess(pf.fn.Name, handler, elapsed)
@@ -388,7 +388,7 @@ func (r *Runner) recordHandlerFailure(fnName, handler string, duration time.Dura
 // invocation can exhaust while others still run without short-circuiting them.
 //
 // The retryable error is returned plain. The exhausted error is a
-// *stream.HandlerExhaustedError carrying the exhausted handler attempt, so the
+// *invstate.HandlerExhaustedError carrying the exhausted handler attempt, so the
 // stream layer can attribute the DLQ entry's handler_attempts from the handler
 // retry state rather than the message delivery count. Its message names the
 // same attempt count, keeping the DLQ `reason` consistent with
@@ -408,9 +408,9 @@ func (r *Runner) recordHandlerFailure(fnName, handler string, duration time.Dura
 // counters even though no retry/exhaustion transition is issued.
 func (r *Runner) recordFailure(
 	ctx context.Context,
-	invState stream.InvocationState,
+	invState invstate.State,
 	invocation string,
-	claim stream.InvocationClaim,
+	claim invstate.Claim,
 	retries int,
 	fnName, handler, msgID string,
 	origErr error,
@@ -473,8 +473,8 @@ func (r *Runner) recordFailure(
 			"handler_attempt", handlerAttempt,
 			"handler_attempts_total", maxAttempts,
 		)
-		return outcomeExhausted, &stream.HandlerExhaustedError{
-			Invocations: []stream.ExhaustedInvocation{{
+		return outcomeExhausted, &invstate.HandlerExhaustedError{
+			Invocations: []invstate.ExhaustedInvocation{{
 				App:      fnName,
 				Handler:  handler,
 				Attempts: handlerAttempt,

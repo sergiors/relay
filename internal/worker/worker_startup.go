@@ -191,7 +191,7 @@ func loadStartupAppsChecked(
 		loaderSpan.SetStatus(codes.Error, err.Error())
 		loaderSpan.End()
 		// The worker cannot run without its app set. The deferred cleanup
-		// releases the Redis client and stops the servers; the error is returned
+		// releases the broker backend and stops the servers; the error is returned
 		// for the CLI boundary to print and exit on.
 		return startupAppSet{}, fmt.Errorf("load apps failed: %w", err)
 	}

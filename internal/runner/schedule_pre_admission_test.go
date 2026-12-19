@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -113,7 +113,7 @@ func TestInvokeHandlerPreAdmissionRefreshUsesReloadedSchedule(t *testing.T) {
 		holdGlobalSlot(r)
 
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(t.Context(), prog)
+		ctx := brokerredis.WithInvocationState(t.Context(), prog)
 
 		done := make(chan error, 1)
 		go func() {
@@ -175,7 +175,7 @@ func TestInvokeHandlerPreAdmissionRefreshAppRemovedObsolete(t *testing.T) {
 		holdGlobalSlot(r)
 
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(t.Context(), prog)
+		ctx := brokerredis.WithInvocationState(t.Context(), prog)
 
 		done := make(chan error, 1)
 		go func() {
@@ -188,10 +188,10 @@ func TestInvokeHandlerPreAdmissionRefreshAppRemovedObsolete(t *testing.T) {
 		releaseGlobalSlot(r)
 
 		err := <-done
-		if !errors.Is(err, stream.ErrInvocationObsolete) {
+		if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 			t.Fatalf("err = %v, want wrapped ErrInvocationObsolete", err)
 		}
-		if prog.rejection != stream.ScheduleRejectionObsolete {
+		if prog.rejection != brokerredis.ScheduleRejectionObsolete {
 			t.Fatalf("reserved rejection = %v, want obsolete (the post-slot refresh must reserve, not just ACK)", prog.rejection)
 		}
 		if got := exec.callCount(); got != 0 {
@@ -225,7 +225,7 @@ func TestInvokeHandlerPreAdmissionRefreshScheduleRemovedObsolete(t *testing.T) {
 		holdGlobalSlot(r)
 
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(t.Context(), prog)
+		ctx := brokerredis.WithInvocationState(t.Context(), prog)
 
 		done := make(chan error, 1)
 		go func() {
@@ -241,7 +241,7 @@ func TestInvokeHandlerPreAdmissionRefreshScheduleRemovedObsolete(t *testing.T) {
 		releaseGlobalSlot(r)
 
 		err := <-done
-		if !errors.Is(err, stream.ErrInvocationObsolete) {
+		if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 			t.Fatalf("err = %v, want wrapped ErrInvocationObsolete", err)
 		}
 		if got := exec.callCount(); got != 0 {

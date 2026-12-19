@@ -2,7 +2,7 @@
 
 // Real-runner schedule aggregates, end to end through the exported
 // ScheduleRunner wiring (newScheduleEventEnv wires r.InvokeOccurrence exactly
-// as the worker does — the stream package cannot import runner, which is why
+// as the worker does — the Redis adapter cannot import runner, which is why
 // these aggregates live in this suite): the invocation-state lifecycle across a
 // failing attempt and its reclaim, per-occurrence state isolation, and the
 // unavailable-app pending contract. Occurrences travel in the publisher's

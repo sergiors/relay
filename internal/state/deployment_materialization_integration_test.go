@@ -447,7 +447,7 @@ func TestCommitDeploymentMaterializationOrderedAgainstSupersedingAcquire(t *test
 
 	// Independent monitor: the state pool's connections may be held by the
 	// blocked commit and the open supersession transaction while polling.
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}
@@ -614,7 +614,7 @@ func TestCommitDeploymentMaterializationCancelledDuringLockWaitWritesNothing(t *
 	ctx := context.Background()
 	pinDeploymentClock(t, st, deployProgressBase)
 
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -34,10 +34,10 @@ func TestHandleExecutorPanicTreatedAsFailedAttempt(t *testing.T) {
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", 0, panicExecutor{})}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, want ErrInvocationExhausted", err)
 	}
 	if !strings.Contains(err.Error(), "executor panic") {
@@ -68,11 +68,11 @@ func TestHandleExecutorPanicTreatedAsFailedAttempt(t *testing.T) {
 func TestHandleExecutorPanicSchedulesRetry(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", app.DefaultRetries, panicExecutor{})}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempt 1: panics → retryable, records a 1m backoff.
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+	if err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 1 error = %v, want a plain (retryable) error", err)
 	}
 	if len(prog.failures) != 1 || prog.failures[0] != time.Minute {
@@ -85,7 +85,7 @@ func TestHandleExecutorPanicSchedulesRetry(t *testing.T) {
 	// Advance past the 1m backoff; attempt 2 panics → 2m backoff.
 	prog.advance(retryBackoff(1))
 	err = r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+	if err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 2 error = %v, want a plain (retryable) error", err)
 	}
 	if len(prog.failures) != 2 || prog.failures[1] != 2*time.Minute {
@@ -100,7 +100,7 @@ func TestHandlePanicLogsStack(t *testing.T) {
 	logger, buf := bufferLogger()
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", 0, panicExecutor{})}, logger, nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
 		t.Fatal("expected Handle to return an error for the panicking execution")

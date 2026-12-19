@@ -53,7 +53,7 @@ const (
 	// relay_events_received_total == relay_events_matched_total +
 	// relay_events_unmatched_total. Each logical event is classified exactly
 	// once across redeliveries and retries (see
-	// stream.InvocationState.ClaimClassification), so redelivering the same
+	// invocation.State.ClaimClassification), so redelivering the same
 	// message does not increment them again. Schedule occurrences bypass event
 	// matching entirely and are deliberately NOT classified here (they have
 	// their own schedule counters); malformed messages never reach the runner

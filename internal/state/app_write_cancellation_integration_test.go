@@ -51,7 +51,7 @@ func TestStatusTransitionCanceledWhileWaitingForAppLock(t *testing.T) {
 	// monitor is an independent connection: the state handle's pool may be
 	// fully occupied by the blocked write while the test inspects
 	// pg_stat_activity.
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}

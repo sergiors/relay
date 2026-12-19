@@ -8,14 +8,115 @@ invalid startup settings cause `relay start` to fail. See
 
 | Variable       | Purpose                                                                                                                              |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
-| `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
-| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
-| `DATABASE_URL` | PostgreSQL state database. Required at worker startup.                                                                               |
+| `BROKER`       | Event broker selection (`redis` or `nats`). Required; there is no default or fallback. Case-insensitive.                             |
+| `DATABASE_URI` | PostgreSQL state database. Required at worker startup regardless of `BROKER`.                                                        |
 | `NODE_ID`      | Stable node identity, unique among concurrent workers and reused across restarts. Up to 128 ASCII letters, digits, `.`, `_`, or `-`. |
 
 The Redis consumer name uses `NODE_ID`; there is no generated or hostname
 fallback. See [Operations](operations.md#node-identity-loss).
+
+## Broker
+
+Relay operates two event brokers: Redis Streams and NATS JetStream. `BROKER` is
+required and selects the backend; a missing or empty value fails startup before
+any backend-specific setting is read. `BROKER=redis` uses Redis Streams and
+`BROKER=nats` validates its `NATS_*` settings without reading Redis settings;
+the worker creates missing application resources during supported initial
+provisioning. Any other value is invalid. There is no default or fallback
+backend.
+
+| Variable | Default | Purpose and accepted values |
+| -------- | ------- | --------------------------- |
+| `BROKER` | —       | Required event broker. `redis` and `nats` are operational; missing, empty, or other values are invalid. Case-insensitive. |
+
+With `BROKER=redis`, these settings are required:
+
+| Variable       | Purpose                                                                                                                              |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
+| `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
+| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
+
+With `BROKER=nats`, these settings are all required and have no defaults:
+
+| Variable          | Purpose |
+| ----------------- | ------- |
+| `NATS_URI`        | NATS server endpoint, including credentials when required. |
+| `NATS_STREAM`     | JetStream stream name. |
+| `NATS_SUBJECT`    | Concrete event publication and consumer-filter subject. |
+| `NATS_CONSUMER`   | Shared durable pull-consumer identity. |
+| `NATS_KV_BUCKET`  | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
+
+A NATS worker therefore also requires `DATABASE_URI` and `NODE_ID`. Relay
+creates missing stream and durable consumer resources using the configured
+names. It creates a missing key-value bucket only when the same startup freshly
+creates the source stream. If the stream already exists but the bucket is
+missing, startup fails closed because the missing state could reflect data loss;
+the reverse, a surviving bucket beside a missing stream, also fails closed.
+Existing resources are only bound: Relay never updates or reconfigures them, and
+startup fails closed if they are incompatible.
+
+Existing streams must cover `NATS_SUBJECT`, use WorkQueue or Limits
+retention, use file storage, use `DiscardNew`, disallow age and per-message TTL
+expiration and roll-up headers, and provide a duplicate window at least as
+large as Relay's 14-day schedule publication guarantee. Finite message and byte
+limits are accepted; with `DiscardNew`, capacity rejects new publications rather
+than evicting recoverable messages. A finite per-subject limit additionally
+requires `DiscardNewPerSubject`; without it the server evicts the oldest message
+for that subject even under `DiscardNew`. WorkQueue is preferred because it
+removes a message on acknowledgment. With Limits retention, acknowledged
+messages stay in the stream until it is purged or expanded, so finite capacity
+eventually rejects new publications and a recreated consumer replays retained
+messages. Interest retention is rejected because a message can be removed
+whenever no durable consumer is interested, including before or between
+consumer bindings. Age expiration, per-message TTLs, roll-up headers, or a
+discard policy that evicts stored messages are rejected because they could
+remove unresolved work and let settlement recovery advance past a delivery
+without its acknowledgment. Existing durable consumers must use
+explicit ACKs, unlimited delivery, the exact `NATS_SUBJECT` filter, and
+deliver-all policy; there is no minimum `MaxAckPending` or `AckWait`. Relay
+discovers and logs effective resource settings at startup and never changes
+existing resources. New resources use file storage to survive server restarts,
+WorkQueue retention so acknowledged messages are removed, `DiscardNew` to avoid
+evicting pending work, unlimited capacity and age, and a 14-day duplicate
+window. The longer window preserves Relay's schedule publication guarantee
+instead of JetStream's short native default. Consumers use explicit ACKs,
+unlimited delivery, and deliver-all.
+
+An existing key-value bucket must use file storage, have no TTL, and have
+unlimited bucket/backing-stream message and byte limits. Its configured name
+must match, and per-key history must be positive and match the backing stream's
+per-subject message limit. A bucket Relay creates inherits the source stream's
+replica count. Relay does not modify existing buckets. Settled invocation
+records whose confirmed settlement is older than 48 hours are deleted;
+pending invocation state never expires. See
+[development](development.md#nats-service) for cleanup and bucket lifecycle.
+
+If the stream exists but the state bucket is missing, Relay cannot determine
+whether durable invocation state was lost, so it fails closed rather than
+creating a fresh bucket. A bucket still being created by a peer for a stream
+that was created moments ago is awaited for a bounded grace first. Conversely,
+if the stream is missing but the bucket exists, the source stream may have been
+lost while durable state survived, so Relay fails closed instead of creating a
+stream beside that state. Fresh automatic setup is therefore allowed only when
+both the stream and bucket are missing. Relay cannot prove in that case that no
+previous state was lost; treat a missing stream or bucket as a possible
+state-loss incident and investigate before allowing processing to resume.
+See [development](development.md#nats-service) for local service targets.
+
+Redis connection and retention settings (`REDIS_URI`, `REDIS_STREAM`,
+`REDIS_GROUP`, `REDIS_STREAM_RETENTION`, and `REDIS_INVOCATION_RETENTION`) are
+read, required, and validated only for the Redis backend. NATS settings are read
+only for the NATS selection; its invocation-state cleanup uses the shared 48-hour
+default and never reads Redis retention settings. `DATABASE_URI` and `NODE_ID`
+are required independently of `BROKER` for every operational backend.
+
+All Relay nodes in one deployment must use the same broker and compatible
+broker namespace settings. With Redis, nodes must share the same stream and
+consumer group. Relay does not validate broker configuration across nodes at
+runtime; inconsistent settings can split event processing. Changing brokers or
+namespaces does not migrate pending deliveries or persisted broker state, and
+Relay provides no cross-broker failover.
 
 ## Optional
 
@@ -80,8 +181,12 @@ syntax such as `90s` or `1h30m`; retention settings do not accept a `d` suffix.
 number of seconds (for example `0.05`), not a Go duration string.
 
 Read-only admin commands need only the settings required for that command. For
-example, `relay dlq` needs `DATABASE_URL`, while `relay health` asks the running
+example, `relay dlq` needs `DATABASE_URI`, while `relay health` asks the running
 worker and does not initialize Redis or Docker clients in the CLI process.
+
+App templates may define their own environment variables and secret references,
+including a `DATABASE_URL` key. Those are application configuration passed to
+handlers; they are unrelated to Relay's own `DATABASE_URI` connection setting.
 
 ### Concurrency and backpressure
 

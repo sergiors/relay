@@ -37,7 +37,7 @@ func (s *contentionRetrySink) Write(p []byte) (int, error) {
 
 // dsnWithApplicationName returns dsn with application_name set, handling both
 // URL and keyword/value DSN forms the way testWithSearchPath does, so a
-// non-URL TEST_DATABASE_URL is never corrupted by a blindly appended suffix.
+// non-URL TEST_DATABASE_URI is never corrupted by a blindly appended suffix.
 func dsnWithApplicationName(dsn, appName string) string {
 	if strings.HasPrefix(dsn, "postgres://") ||
 		strings.HasPrefix(dsn, "postgresql://") {
