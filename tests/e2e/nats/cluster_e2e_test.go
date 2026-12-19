@@ -157,6 +157,239 @@ func waitClusterLeaderChange(
 	return ""
 }
 
+// clusterStreamLeaderReady reports whether native stream cluster
+// state shows a leader naming a live cluster server with every
+// listed peer synchronized: the stream reports leader plus two
+// peers for R3, and each peer must be current, online, and
+// lag-free. The observation describes the last seen state for
+// timeout diagnostics.
+func clusterStreamLeaderReady(
+	cluster *natscluster.Cluster, info *jetstream.StreamInfo,
+) (string, bool, string) {
+	if info == nil || info.Cluster == nil {
+		return "", false, "stream info has no cluster state"
+	}
+	leader := streamInfoLeader(info)
+	peers := infoClusterReplicas(info)
+	observation := fmt.Sprintf("leader=%q replicas=%d peers=%d",
+		leader, info.Config.Replicas, len(peers))
+	if leader == "" {
+		return "", false, observation
+	}
+	if _, ok := cluster.IndexOfName(leader); !ok {
+		return "", false, observation + ": leader names no cluster server"
+	}
+	if info.Config.Replicas != 3 || len(peers) != 2 {
+		return "", false, observation
+	}
+	for _, peer := range peers {
+		observation += fmt.Sprintf(" peer=%s current=%v offline=%v lag=%d",
+			peer.Name, peer.Current, peer.Offline, peer.Lag)
+		if !peer.Current || peer.Offline || peer.Lag != 0 {
+			return "", false, observation
+		}
+	}
+	return leader, true, observation
+}
+
+// waitClusterStreamLeaderReady polls fresh admin connections until
+// the same stream leader satisfies clusterStreamLeaderReady on two
+// consecutive polls. Worker readiness alone does not prove the
+// stream assignment has re-elected a leader with synchronized
+// peers, and the post-recovery publish that follows is
+// single-shot, so it must wait for this rather than race the
+// election. Unlike waitClusterLeaderChange, the original leader
+// may legitimately resume leadership after restarting.
+func waitClusterStreamLeaderReady(
+	t *testing.T, cluster *natscluster.Cluster, stream string,
+) string {
+	t.Helper()
+	deadline := time.Now().Add(clusterE2ETimeout)
+	last := "no observation"
+	stableLeader := ""
+	for time.Now().Before(deadline) {
+		ea, err := connectE2EAdmin(cluster.URI())
+		if err != nil {
+			last = fmt.Sprintf("connect: %v", err)
+			stableLeader = ""
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), operationTimeout)
+		resource, streamErr := ea.admin.js.Stream(ctx, stream)
+		var info *jetstream.StreamInfo
+		var infoErr error
+		if streamErr == nil {
+			info, infoErr = resource.Info(ctx)
+		}
+		cancel()
+		ea.close()
+		if streamErr != nil || infoErr != nil {
+			last = fmt.Sprintf("stream info: streamErr=%v infoErr=%v",
+				streamErr, infoErr)
+			stableLeader = ""
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		leader, ready, observation := clusterStreamLeaderReady(cluster, info)
+		last = observation
+		if !ready {
+			stableLeader = ""
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		if leader == stableLeader {
+			return leader
+		}
+		stableLeader = leader
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("stream %s leader did not become ready with synced "+
+		"R3 peers within %s; last observation: %s",
+		stream, clusterE2ETimeout, last)
+	return ""
+}
+
+// waitQuorumRecoveryCallbacks waits for the confirmed followup
+// callback while tolerating any number of callbacks for the
+// unconfirmed quorum-loss probe. The probe is at-least-once: if
+// it was persisted, it may be delivered and redelivered like any
+// other message, so exactly-once is not asserted for it. The
+// probe routes to its own handler.probe handler, so its
+// callback tag and invocation identity can never be mistaken
+// for the baseline's or the followup's. Any callback that is
+// neither the followup nor the probe fails the test. It returns
+// how many probe callbacks arrived before the followup.
+func waitQuorumRecoveryCallbacks(
+	t *testing.T, gate *gatedCallback,
+	probeEmail, followupEmail string,
+	timeout time.Duration, diag procDiagContext, workers ...*actualWorker,
+) int {
+	t.Helper()
+	probe := callback{tag: "probe", email: probeEmail}
+	followup := callback{tag: "followup", email: followupEmail}
+	probeObserved := 0
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case got := <-gate.entered:
+			switch got {
+			case followup:
+				return probeObserved
+			case probe:
+				probeObserved++
+			default:
+				t.Fatalf("gated callback = (%q, %q), want "+
+					"followup %q optionally preceded by "+
+					"probe callbacks %q; counts %v",
+					got.tag, got.email, followupEmail,
+					probeEmail, gate.countsSnapshot())
+			}
+		case <-ticker.C:
+			for _, p := range workers {
+				if err, finished := p.result(); finished {
+					t.Fatalf("worker %s exited while waiting "+
+						"for followup callback: %v\n%s",
+						p.nodeID, err,
+						tailString(p.logs.String(), 8192))
+				}
+			}
+		case <-timer.C:
+			for _, p := range workers {
+				t.Logf("worker %s (pid %d) log tail:\n%s",
+					p.nodeID, p.cmd.Process.Pid,
+					tailString(p.logs.String(), 8192))
+			}
+			t.Fatalf("no followup gated callback for %s within "+
+				"%s; counts %v; diagnostics:\n%s",
+				followupEmail, timeout, gate.countsSnapshot(),
+				diag.snapshot())
+		}
+	}
+}
+
+// drainQuorumRecoveryCallbacks consumes every probe callback
+// queued right now and returns the running probe-callback total.
+// Any other queued callback fails the test. It is a non-blocking
+// snapshot only: the probe may execute or redeliver after the
+// followup settled, so callers reconcile counts afterwards
+// rather than treating this drain as final.
+func drainQuorumRecoveryCallbacks(
+	t *testing.T, gate *gatedCallback,
+	probeEmail string, probeObserved int,
+) int {
+	t.Helper()
+	probe := callback{tag: "probe", email: probeEmail}
+	for {
+		select {
+		case got := <-gate.entered:
+			if got != probe {
+				t.Fatalf("unexpected gated callback after "+
+					"settlement: (%q, %q); counts %v",
+					got.tag, got.email, gate.countsSnapshot())
+			}
+			probeObserved++
+		default:
+			return probeObserved
+		}
+	}
+}
+
+// requireQuorumRecoveryCounts reconciles handler counts with the
+// probe callbacks actually observed. Baseline and followup must
+// each execute exactly once: the baseline already settled and
+// acked to zero before quorum loss, and the followup's callback
+// was consumed with server-confirmed AckEvidence, so neither can
+// be redelivered. Probe executions are at-least-once: the gate
+// counts an execution before enqueueing its callback, so the
+// probe count can lead the observed total by an in-flight entry
+// and this polls briefly until they reconcile. Callbacks arriving
+// while this runs are drained and counted by the same loop; a
+// probe execution after this returns (still pending in its
+// redelivery window) is outside this scenario's assertions,
+// which end here rather than requiring the ambiguous event to
+// disappear or asserting that no event ever arrives afterwards.
+// It returns the reconciled probe-callback total, including any
+// callback first observed by this reconciliation, so callers can
+// settlement-check the probe delivery afterwards based on the
+// final count rather than a stale pre-reconciliation one.
+func requireQuorumRecoveryCounts(
+	t *testing.T, gate *gatedCallback,
+	probeEmail string, probeObserved int, diag procDiagContext,
+) int {
+	t.Helper()
+	deadline := time.Now().Add(operationTimeout)
+	for {
+		probeObserved = drainQuorumRecoveryCallbacks(
+			t, gate, probeEmail, probeObserved)
+		counts := gate.countsSnapshot()
+		if counts["baseline"] != 1 || counts["followup"] != 1 {
+			t.Fatalf("handler executions = counts %v, want "+
+				"baseline=1 followup=1; probeCallbacksObserved=%d\n%s",
+				counts, probeObserved, diag.snapshot())
+		}
+		if counts["probe"] == probeObserved {
+			return probeObserved
+		}
+		if counts["probe"] < probeObserved {
+			t.Fatalf("callback counts %v inconsistent with %d "+
+				"observed probe callbacks; diagnostics:\n%s",
+				counts, probeObserved, diag.snapshot())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("callback counts did not reconcile within "+
+				"%s: counts %v probeCallbacksObserved=%d; "+
+				"diagnostics:\n%s",
+				operationTimeout, counts, probeObserved,
+				diag.snapshot())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func clusterTestApp(t *testing.T, gate *gatedCallback) string {
 	t.Helper()
 	return writeTemplateApp(t, fmt.Sprintf(`runtime: nodejs24.x
@@ -164,6 +397,7 @@ env:
   CALLBACK_BASELINE: %q
   CALLBACK_FIRST: %q
   CALLBACK_FOLLOWUP: %q
+  CALLBACK_PROBE: %q
 events:
   - handler: handler.baseline
     timeout: 2m
@@ -183,7 +417,13 @@ events:
     pattern:
       recordType: [INSERT]
       tableName: [followups]
-`, gate.url+"/baseline", gate.url+"/first", gate.url+"/followup"),
+  - handler: handler.probe
+    timeout: 2m
+    retries: 3
+    pattern:
+      recordType: [INSERT]
+      tableName: [ambiguous]
+`, gate.url+"/baseline", gate.url+"/first", gate.url+"/followup", gate.url+"/probe"),
 		map[string]string{"handler.js": `async function call(url, event) {
   const response = await fetch(url, {
     method: "POST",
@@ -195,6 +435,7 @@ events:
 export async function baseline(event) { await call(process.env.CALLBACK_BASELINE, event); }
 export async function first(event) { await call(process.env.CALLBACK_FIRST, event); }
 export async function followup(event) { await call(process.env.CALLBACK_FOLLOWUP, event); }
+export async function probe(event) { await call(process.env.CALLBACK_PROBE, event); }
 `})
 }
 
@@ -372,7 +613,10 @@ func TestWorkerNATSClusteredLeaderLossRecovery(t *testing.T) {
 // then the worker process stays alive but reports not-ready and a
 // publication cannot be confirmed. When both servers return, then
 // the generation is unchanged, the worker becomes ready again, and
-// a new event executes and settles.
+// a new event executes and settles. The unconfirmed probe routes
+// to its own handler.probe handler, so if it was nevertheless
+// persisted, its optional post-recovery delivery cannot be
+// mistaken for the baseline or the confirmed followup event.
 func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 	requireWorkerPaths(t)
 	requireClusterE2EControl(t)
@@ -396,6 +640,7 @@ func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 	appName := clusterTestApp(t, gate)
 	baselineID := appName + "/handler.baseline"
 	followupID := appName + "/handler.followup"
+	probeID := appName + "/handler.probe"
 	p := startActualWorkerWithEnv(t, res, dsn,
 		uniqueName(t, "e2e_cluster_quorum_worker"),
 		map[string]string{"NATS_URI": cluster.URI()})
@@ -448,7 +693,14 @@ func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 	// A publication cannot be confirmed without quorum. Probe
 	// through a fresh connection to the surviving member, so the
 	// failure is quorum loss rather than a dead pre-loss connection
-	// to a stopped seed.
+	// to a stopped seed. An error proves only that the publish is
+	// unconfirmed: it may still have been persisted and delivered
+	// after recovery, so this scenario tolerates its optional
+	// at-least-once delivery below. The probe routes to its own
+	// handler.probe handler (ambiguous table) to keep its
+	// callback tag and invocation identity distinct from the
+	// baseline and the confirmed followup.
+	probeEmail := "ambiguous@example.com"
 	survivor, err := connectE2EAdmin(cluster.ServerURI(remainingIndex))
 	if err != nil {
 		t.Fatalf("connect to surviving cluster member %d: %v", remainingIndex, err)
@@ -457,7 +709,7 @@ func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 	pubCtx, pubCancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer pubCancel()
 	if _, err := survivor.admin.js.Publish(pubCtx, res.subject,
-		[]byte(`{"recordType":"INSERT","tableName":"followups","newImage":{"email":"blocked@example.com"}}`)); err == nil {
+		[]byte(fmt.Sprintf(`{"recordType":"INSERT","tableName":"ambiguous","newImage":{"email":%q}}`, probeEmail))); err == nil {
 		t.Fatal("publication during quorum loss was confirmed, want failure")
 	}
 
@@ -482,6 +734,10 @@ func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 		t.Fatalf("rebind invocation-state bucket after recovery: %v", err)
 	}
 	res.kv = freshKV
+	// The stream assignment must have re-elected a leader with
+	// synchronized R3 peers before the single-shot publish below;
+	// worker readiness alone does not prove that.
+	waitClusterStreamLeaderReady(t, cluster, res.stream)
 	if got, _ := restartGeneration(t, fresh.admin, res); got != generationBefore {
 		t.Fatalf("resource generation after quorum recovery = %s, want %s",
 			got, generationBefore)
@@ -490,19 +746,52 @@ func TestWorkerNATSClusteredQuorumLossAndRecovery(t *testing.T) {
 	followupEmail := fmt.Sprintf("cluster-recovered-%d@example.com", time.Now().UnixNano())
 	publishPayload(t, fresh.admin, res.subject, fmt.Sprintf(
 		`{"recordType":"INSERT","tableName":"followups","newImage":{"email":%q}}`, followupEmail))
-	waitGatedEntry(t, gate, "followup", followupEmail, settleTimeout, diagFollowup, p)
+	probeObserved := waitQuorumRecoveryCallbacks(t, gate,
+		probeEmail, followupEmail, settleTimeout, diagFollowup, p)
 	followupDoc := waitForProcInvocationSettlement(t, freshKV, followupID, "recovered handler settlement", diagFollowup)
 	if !followupDoc.SettlementAuthorized || len(followupDoc.AckEvidence) == 0 {
 		t.Fatalf("recovered delivery settled without durable evidence: authorized=%v ackEvidenceBytes=%d",
 			followupDoc.SettlementAuthorized, len(followupDoc.AckEvidence))
 	}
-	testutil.WaitFor(t, operationTimeout, "the recovered delivery acknowledgment", func() bool {
-		return ackPending(t, fresh.admin, res) == 0
-	})
-	requireWorkerAliveReady(t, p)
-	if counts := gate.countsSnapshot(); counts["baseline"] != 1 || counts["followup"] != 1 {
-		t.Fatalf("handler executions = counts %v, want baseline=1 followup=1", counts)
+	// The followup AckEvidence is server-confirmed, so that
+	// delivery is no longer ack-pending. Only three events were
+	// ever published here: the baseline, acked to zero before
+	// quorum loss; the confirmed followup, now evidenced; and
+	// the unconfirmed probe. At most one delivery can therefore
+	// remain outstanding, and if one does it can only be the
+	// probe, possibly still inside its DefaultAckWait (30s)
+	// redelivery window. Requiring aggregate zero would wait
+	// out that ambiguous event rather than prove recovery, so
+	// require at most one pending instead.
+	testutil.WaitFor(t, operationTimeout, "at most one ack-pending "+
+		"delivery after the evidenced followup acknowledgment "+
+		"(zero, or the ambiguous probe in its redelivery window)",
+		func() bool {
+			return ackPending(t, fresh.admin, res) <= 1
+		})
+	// Reconcile first and settlement-check second, based on the
+	// reconciled total: the reconciliation may be the first to
+	// observe a probe callback that arrived after the followup,
+	// and every callback it observes must get the evidence
+	// check below. Probe executions after reconciliation belong
+	// to the same single probe delivery, whose record the
+	// evidence wait covers if it executes before the evidence
+	// lands; executions after the scenario ends are outside its
+	// assertions (at-least-once, no exactly-once for the probe).
+	probeObserved = requireQuorumRecoveryCounts(t, gate, probeEmail, probeObserved, diagFollowup)
+	// If any probe callback was observed by reconciliation, the
+	// probe was persisted and delivered, so like any delivery
+	// it must terminate with settlement evidence on its unique
+	// invocation (a redelivery inside its AckWait window may be
+	// the attempt that finally acks). If none was observed, the
+	// probe either was not persisted or is still the one
+	// allowed pending delivery above; both are legitimate, so
+	// do not wait for it to disappear.
+	if probeObserved > 0 {
+		diagProbe := procDiagContext{adm: fresh.admin, res: res, kv: freshKV, invocationID: probeID, workers: []*actualWorker{p}}
+		waitForProcInvocationSettlement(t, freshKV, probeID, "ambiguous probe handler settlement", diagProbe)
 	}
+	requireWorkerAliveReady(t, p)
 }
 
 // TestWorkerNATSClusteredTerminalFailureAndSchedule proves terminal
