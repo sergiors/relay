@@ -26,15 +26,34 @@
 // revisions or other keys; deletion markers alone do not imply physical
 // reclaim.
 //
-// Connectivity for the delivery benchmark comes only from TEST_REDIS_URI,
-// TEST_NATS_URI, and TEST_DATABASE_URI; the storage benchmark needs only
-// TEST_REDIS_URI and TEST_NATS_URI and uses no database. There is no other
+// The runtime benchmark (`make benchmark-runtime`) measures the actual Relay
+// binary worker and real Node 24 and Python 3.14 application containers against
+// both brokers. It provisions test-owned /apps apps, stream/consumer/KV
+// resources, and isolated PostgreSQL schemas per broker/scenario/size, leaves
+// default worker settings in place, and reports one excluded warm-up plus three
+// measured runs per cell; build, pull, preparation, and warm-container cold
+// starts happen before measured windows. The fixed matrix covers minimal Python and Node,
+// explicit ~100ms simulated Python work, three sequential matching Node
+// handlers, and a two-worker minimal Python scaling case at 1k events, plus 10k
+// events for minimal Python and Node. It reports medians and individual runs for
+// publish, execution/callback, settle, and total durations, events/s,
+// invocation/s, settled events/s, per-event latency p50/p95/p99, handler
+// duration, Relay and broker CPU/memory, app-container resources, failed
+// invocations, unresolved deliveries, and confirmed source settlement. It
+// requires Linux root with /apps and /run/relay, Docker, and the three TEST_*
+// endpoints; use make ci-local-benchmark-runtime in the scoped CI container.
+//
+// Connectivity for the delivery and runtime benchmarks comes only from
+// TEST_REDIS_URI, TEST_NATS_URI, and TEST_DATABASE_URI; the storage benchmark
+// needs only TEST_REDIS_URI and TEST_NATS_URI and uses no database. The runtime
+// benchmark also requires the scoped runner's Docker daemon. There is no other
 // environment input except the optional BENCHMARK_DETAIL switch, no default
-// endpoint, and no default target runs either benchmark.
+// endpoint, and no default target runs any benchmark.
 //
 // Every broker resource is a test-owned unique stream, group, durable
-// consumer, or key-value bucket (and, for the delivery benchmark, an isolated
-// PostgreSQL schema); scenario cleanup removes exactly those resources and
-// never touches configured services, shared volumes, or images, and no data
-// is purged or resources recreated outside them.
+// consumer, or key-value bucket (and, for the delivery and runtime benchmarks,
+// an isolated PostgreSQL schema and test-owned app/worker resources); scenario
+// cleanup removes exactly those resources and never touches configured
+// services, shared volumes, or pre-existing images, and no data is purged or
+// resources recreated outside them.
 package benchmarks

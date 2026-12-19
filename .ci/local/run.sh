@@ -118,6 +118,20 @@ run_e2e_nats_cluster() {
     TEST_NATS_CLUSTER=1 go test -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
 }
 
+# The real-worker runtime benchmark uses Relay's fixed /apps and /run/relay
+# paths and the nested dockerd (DOCKER_HOST), exactly like the real-worker NATS
+# E2E. It runs as root inside this disposable CI container; Compose supplies the
+# Redis, NATS, and PostgreSQL TEST_* URIs.
+run_benchmark_runtime() {
+    start_docker
+    ensure_go_cache_ownership
+    export HOME=/root
+    export GOCACHE=/tmp/relay-benchmark-gocache
+    go vet -tags=benchmark ./benchmarks
+    mkdir -p /apps /run/relay
+    make benchmark-runtime
+}
+
 run_python() {
     (
         cd packages/python
@@ -163,6 +177,9 @@ case "${1:-all}" in
     e2e-nats-cluster)
         run_e2e_nats_cluster
         ;;
+    benchmark-runtime)
+        run_benchmark_runtime
+        ;;
     python)
         run_python
         ;;
@@ -186,7 +203,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|nats-cluster-test|e2e-nats|e2e-nats-cluster|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|nats-cluster-test|e2e-nats|e2e-nats-cluster|benchmark-runtime|python|node|all|full]"
         exit 2
         ;;
 esac

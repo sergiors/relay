@@ -3,7 +3,8 @@
 	test-e2e test-e2e-nats test-e2e-nats-cluster \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
-	benchmark-broker benchmark-storage \
+	benchmark-broker benchmark-storage benchmark-runtime \
+	ci-local-benchmark-runtime \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
 	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
@@ -149,6 +150,18 @@ benchmark-storage:
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 90m -count=1 -tags=benchmark -run '^TestStorageLifecycleBenchmark$$' ./benchmarks
 
+# Opt-in real-worker runtime benchmark. It builds the Relay binary once,
+# provisions real Node 24 and Python 3.14 app containers, and runs identical
+# scenarios against Redis Streams and NATS JetStream. It requires root with
+# Relay's fixed /apps and /run/relay paths plus Docker and explicit TEST_*
+# endpoints; use ci-local-benchmark-runtime in the scoped CI runner.
+benchmark-runtime:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_REDIS_URI, TEST_NATS_URI, and TEST_DATABASE_URI must be set explicitly" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 120m -count=1 -tags=benchmark -run '^TestRuntimeBenchmark$$' ./benchmarks
+
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
 	$(MAKE) test-e2e-incontainer E2E_RACE_FLAG=-race
@@ -179,6 +192,12 @@ ci-local-integration:
 ci-local-e2e:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e
+
+# Runs the opt-in real-worker runtime benchmark inside the scoped CI container
+# against its nested Docker daemon, starting Redis, NATS, and PostgreSQL.
+ci-local-benchmark-runtime: ci-local-nats
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci benchmark-runtime
 
 ci-local-python:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci python
