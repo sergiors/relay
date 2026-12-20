@@ -22,12 +22,12 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
-// hasGroup reports whether the named consumer group exists on the stream.
+// hasGroup reports whether the named consumer group exists on the brokerredis.
 func hasGroup(t *testing.T, cli *redis.Client, streamName, group string) bool {
 	t.Helper()
 	groups, err := cli.XInfoGroups(context.Background(), streamName).Result()
@@ -90,7 +90,7 @@ func groupGenerationToken(t *testing.T, cli *redis.Client, streamName, group str
 func TestIntegrationXGroupDestroyRecreatedFromZeroProcessingResumes(t *testing.T) {
 	testutil.RequireRedis(t)
 	m := metrics.New()
-	e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+	e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 
 	var mu sync.Mutex
 	executed := map[string]int{}
@@ -113,7 +113,7 @@ func TestIntegrationXGroupDestroyRecreatedFromZeroProcessingResumes(t *testing.T
 			return err
 		}
 		if !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		mu.Lock()
 		executed[msgID]++
@@ -203,10 +203,10 @@ func TestIntegrationConcurrentConsumersRecoverGroupLossWithoutDuplicateClaim(t *
 	prefix := fmt.Sprintf("grploss-%d", time.Now().UnixNano())
 	streamName, group := prefix+"-stream", prefix+"-group"
 	mA, mB := metrics.New(), metrics.New()
-	envA := newEnv(t, stream.ConsumerConfig{
+	envA := newEnv(t, brokerredis.ConsumerConfig{
 		Stream: streamName, Group: group, Consumer: prefix + "-A", Metrics: mA,
 	})
-	envB := newEnv(t, stream.ConsumerConfig{
+	envB := newEnv(t, brokerredis.ConsumerConfig{
 		Stream: streamName, Group: group, Consumer: prefix + "-B", Metrics: mB,
 	})
 
@@ -224,7 +224,7 @@ func TestIntegrationConcurrentConsumersRecoverGroupLossWithoutDuplicateClaim(t *
 			return err
 		}
 		if !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		runs.Add(1)
 		if !p.MarkComplete("fn/h", claim) {
@@ -285,7 +285,7 @@ func TestIntegrationConcurrentConsumersRecoverGroupLossWithoutDuplicateClaim(t *
 func TestIntegrationStreamKeyDeletionRecreatedProcessingResumes(t *testing.T) {
 	testutil.RequireRedis(t)
 	m := metrics.New()
-	e := newEnv(t, stream.ConsumerConfig{Metrics: m})
+	e := newEnv(t, brokerredis.ConsumerConfig{Metrics: m})
 
 	var mu sync.Mutex
 	runs := map[string]int{}
@@ -302,7 +302,7 @@ func TestIntegrationStreamKeyDeletionRecreatedProcessingResumes(t *testing.T) {
 			return err
 		}
 		if !started {
-			return stream.ErrInvocationNotEligible
+			return brokerredis.ErrInvocationNotEligible
 		}
 		mu.Lock()
 		runs[msgID]++
@@ -316,7 +316,7 @@ func TestIntegrationStreamKeyDeletionRecreatedProcessingResumes(t *testing.T) {
 		return runs[msgID]
 	}
 
-	// Given a running consumer that processed one event from a real stream.
+	// Given a running consumer that processed one event from a real brokerredis.
 	first := e.xadd(t, `{"a":1}`)
 	testutil.WaitFor(t, 8*time.Second, "first event processed", func() bool {
 		return count(first) == 1

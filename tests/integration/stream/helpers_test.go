@@ -1,11 +1,11 @@
 //go:build integration
 
 // Test fixtures for the black-box stream integration suite: the consumer
-// harness (a real stream.Consumer on a unique stream/group with the production
+// harness (a real brokerredis.Consumer on a unique stream/group with the production
 // PostgreSQL DLQ store on a fresh per-test schema), the Debezium/trace/polling
 // helpers, and the bounded key cleanup. Everything here drives exported
 // production API only; the private Lua scripts and store internals stay with
-// the package-local tests in internal/stream.
+// the package-local tests in internal/brokerredis.
 package stream_test
 
 import (
@@ -22,11 +22,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
-	"relay/internal/config"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/observability/tracing"
 	"relay/internal/schedule"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -57,7 +56,7 @@ func (s *failSaveDLQStore) allow() { s.ok.Store(true) }
 type testEnv struct {
 	t        *testing.T
 	client   *redis.Client
-	consumer *stream.Consumer
+	consumer *brokerredis.Consumer
 	stream   string
 	group    string
 	// dlqStore carries the consumer's DLQ store (the real PostgreSQL state
@@ -74,11 +73,10 @@ type testEnv struct {
 // handler via start. The Redis client is created here (not taken from
 // testutil.RequireRedis) because the harness owns a multi-phase cleanup that
 // may need an independent connection to interrupt a blocked consumer call.
-func newEnv(t *testing.T, cfg stream.ConsumerConfig) *testEnv {
+func newEnv(t *testing.T, cfg brokerredis.ConsumerConfig) *testEnv {
 	t.Helper()
 
-	addr := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
-	redisOpts, _ := config.RedisOptions(addr)
+	redisOpts := testutil.RequireRedisOptions(t)
 	cli := redis.NewClient(redisOpts)
 	ctx, cancel := context.WithCancel(context.Background())
 	prefix := fmt.Sprintf("itest-%d", time.Now().UnixNano())
@@ -132,7 +130,7 @@ func newEnv(t *testing.T, cfg stream.ConsumerConfig) *testEnv {
 	if cfg.ReclaimInterval == 0 {
 		cfg.ReclaimInterval = 200 * time.Millisecond
 	}
-	c := stream.NewConsumer(cfg)
+	c := brokerredis.NewConsumer(cfg)
 	if err := c.EnsureGroup(ctx); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
@@ -171,7 +169,7 @@ func newEnv(t *testing.T, cfg stream.ConsumerConfig) *testEnv {
 	return env
 }
 
-func (e *testEnv) start(handler stream.Handler) {
+func (e *testEnv) start(handler brokerredis.Handler) {
 	e.done = make(chan struct{})
 	e.errCh = make(chan error, 1)
 	go func() {
@@ -348,9 +346,9 @@ func cleanupEnvRedisKeys(ctx context.Context, cli *redis.Client, streamName, gro
 // can return an error instead of aborting the test goroutine. testutil.WaitFor
 // still times out if no handler ever claims the message, so a missing state
 // does not silently pass.
-func invocationStateFromCtx(t *testing.T, ctx context.Context) (stream.InvocationState, bool) {
+func invocationStateFromCtx(t *testing.T, ctx context.Context) (brokerredis.InvocationState, bool) {
 	t.Helper()
-	p, ok := stream.InvocationStateFrom(ctx)
+	p, ok := brokerredis.InvocationStateFrom(ctx)
 	if !ok {
 		t.Errorf("no invocation state in ctx")
 	}

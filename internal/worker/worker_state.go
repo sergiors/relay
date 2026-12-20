@@ -33,7 +33,7 @@ func openWorkerState(
 ) (*state.State, error) {
 	stateSpanCtx, stateSpan := tracing.Start(startupCtx, "state.initialize")
 	st, err := state.Open(stateSpanCtx, state.Options{
-		DSN:             cfg.DatabaseURL,
+		DSN:             cfg.DatabaseURI,
 		NodeID:          cfg.NodeID,
 		Instance:        cfg.InstanceID,
 		Logger:          logger,

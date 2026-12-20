@@ -4,7 +4,7 @@
 //
 // Scheduled execution flows through:
 //
-//	gocron -> cron -> schedule.Publisher -> Redis stream -> consumer -> runner
+//	gocron -> cron -> broker/redis publisher -> Redis stream -> consumer -> runner
 //
 // Every worker evaluates the same schedules locally. Publication is
 // deduplicated atomically by logical occurrence, so only one stream entry is

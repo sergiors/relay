@@ -76,7 +76,7 @@ func publishEndpoint(
 
 // openDiscoveryFixture claims this test's node lease against an isolated
 // schema database (testutil fails — never skips — when PostgreSQL at
-// TEST_DATABASE_URL is unreachable).
+// TEST_DATABASE_URI is unreachable).
 func openDiscoveryFixture(t *testing.T) (*state.State, state.NodeLease) {
 	t.Helper()
 	testutil.RequireStateDatabase(t)

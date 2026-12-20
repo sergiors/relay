@@ -9,7 +9,7 @@
 // rejection is what frees the buffer slot, and the concurrency_waits barrier
 // proving each wait already returned depends on the zero wait too — that
 // mechanism cannot be driven through the exported seams, so it stays here.
-// Requires Redis at REDIS_TEST_ADDR (default localhost:6379). The exported-
+// Requires Redis at TEST_REDIS_URI. The exported-
 // seam companion (delivered-while-saturated, pre-claim invariant, and drain
 // after capacity frees) lives in tests/integration/runner.
 package runner

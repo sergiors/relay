@@ -47,11 +47,11 @@ func listenDesired(t *testing.T, st *State) *DeploymentDesiredListener {
 // database path can be rewritten.
 func newNotificationTestDSN(t *testing.T) string {
 	t.Helper()
-	base := testDatabaseURL()
+	base := testDatabaseURI(t)
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
 		t.Fatalf("notification integration tests need a postgres:// URL in " +
-			"TEST_DATABASE_URL to isolate NOTIFY channels; got a non-URL DSN")
+			"TEST_DATABASE_URI to isolate NOTIFY channels; got a non-URL DSN")
 	}
 	database := "relayn_" + randHex(t)
 	admin, err := sql.Open("pgx", base)
@@ -63,7 +63,7 @@ func newNotificationTestDSN(t *testing.T) string {
 	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+database); err != nil {
 		_ = admin.Close()
 		t.Fatalf("notification integration test needs permission to CREATE DATABASE "+
-			"on the server at %s (from TEST_DATABASE_URL): %v", testDatabaseEndpoint(), err)
+			"on the server at %s (from TEST_DATABASE_URI): %v", testDatabaseEndpoint(t), err)
 	}
 	t.Cleanup(func() {
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)

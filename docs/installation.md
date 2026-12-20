@@ -27,12 +27,15 @@ syntax, `up` may create missing host paths as empty files or directories, so
 check the sources explicitly before starting.
 
 Create `.env` beside `compose.prod.yaml`. Compose requires `RELAY_IMAGE`,
-`NODE_ID`, `SERVICE_BIND_ADDR`, `ACME_EMAIL`, `TEMPO_VERSION`,
+`BROKER`, `NODE_ID`, `SERVICE_BIND_ADDR`, `ACME_EMAIL`, `TEMPO_VERSION`,
 `OTEL_VERSION`, `ALLOY_VERSION`, `GRAFANA_VERSION`, `GRAFANA_DOMAIN`,
 `GRAFANA_ADMIN_USER`, and `GRAFANA_ADMIN_PASSWORD`. `SERVICE_ADVERTISE_ADDR`
 is optional and defaults to `SERVICE_BIND_ADDR` when empty. The same file must
-configure Relay's external dependencies with `REDIS_URI`, `REDIS_STREAM`,
-`REDIS_GROUP`, and `DATABASE_URL`. Choose values appropriate to your
+set `BROKER` to `redis` or `nats` and configure that broker's settings together
+with `DATABASE_URI`: Redis requires `REDIS_URI`, `REDIS_STREAM`, and
+`REDIS_GROUP`, while NATS requires `NATS_URI`, `NATS_STREAM`, `NATS_SUBJECT`,
+`NATS_CONSUMER`, and `NATS_KV_BUCKET`.
+There is no default broker. Choose values appropriate to your
 deployment; do not use development credentials or an untested Relay image.
 
 `NODE_ID` must be unique among concurrent nodes, stable across restarts,

@@ -33,10 +33,10 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/dlq"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -50,7 +50,7 @@ type discoveryLossEnv struct {
 	dlqStore dlq.Store
 	ctx      context.Context
 	cancel   func()
-	c        *stream.Consumer
+	c        *brokerredis.Consumer
 	done     chan struct{}
 }
 
@@ -68,7 +68,7 @@ func newDiscoveryLossEnv(t *testing.T) *discoveryLossEnv {
 	// The durable DLQ store: fresh per-test PostgreSQL schema, exactly the
 	// production wiring (the stream consumer commits DLQ rows there).
 	pg := testutil.NewState(t)
-	c := stream.NewConsumer(stream.ConsumerConfig{
+	c := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:          cli,
 		Stream:          streamName,
 		Group:           groupName,
@@ -97,7 +97,7 @@ func newDiscoveryLossEnv(t *testing.T) *discoveryLossEnv {
 	return e
 }
 
-func (e *discoveryLossEnv) start(handler stream.Handler) {
+func (e *discoveryLossEnv) start(handler brokerredis.Handler) {
 	e.t.Helper()
 	e.done = make(chan struct{})
 	go func() {
@@ -188,7 +188,7 @@ func (e *discoveryLossEnv) hasDLQFor(id string) bool {
 
 // invocationKey returns the invocation-state hash key for a message. The
 // stream/group names are controlled here (lowercase ASCII with dashes), so the
-// stream package's percent-encoding is the identity and the key can be computed
+// consumer key grammar's percent-encoding is the identity and the key can be computed
 // directly.
 func (e *discoveryLossEnv) invocationKey(id string) string {
 	return "relay:invocation:" + e.stream + ":" + e.group + ":" + id

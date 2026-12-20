@@ -40,7 +40,7 @@ func deployHelpSubcommands(t *testing.T, help string) []string {
 // rollback, pin, and unpin — no publish entry and no alias wording (bare
 // `relay deploy` is a namespace, not a status alias) — each subcommand
 // explains itself in user terms — and no deploy help text leaks implementation
-// details (PostgreSQL/DATABASE_URL, internal CAS, branch-tip, publication, or
+// details (PostgreSQL/DATABASE_URI, internal CAS, branch-tip, publication, or
 // materialization wording).
 func TestDeployHelpListsOnlyPublicSubcommands(t *testing.T) {
 	help := make(map[string]string)

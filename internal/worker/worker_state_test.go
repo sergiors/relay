@@ -28,7 +28,7 @@ func TestOpenWorkerStateCancellationCarriesStartupSentinel(t *testing.T) {
 		ctx,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 		config.Config{
-			DatabaseURL: "postgres://relay:relay@127.0.0.1:1/relay?sslmode=disable",
+			DatabaseURI: "postgres://relay:relay@127.0.0.1:1/relay?sslmode=disable",
 			NodeID:      "worker-canceled",
 			InstanceID:  "instance-canceled",
 		},

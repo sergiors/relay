@@ -126,7 +126,7 @@ func TestRecordDeploymentAppProgressOrderedAgainstSupersedingAcquire(t *testing.
 
 	// Independent monitor: the state pool's connections may be held by the
 	// blocked write and the open supersession transaction while polling.
-	monitor, err := sql.Open("pgx", testDatabaseURL())
+	monitor, err := sql.Open("pgx", testDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("open activity monitor: %v", err)
 	}

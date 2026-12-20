@@ -228,10 +228,10 @@ func quotedList(names []string) string {
 }
 
 // MaxTimeout is the upper bound on any rule's handler timeout. It is the same
-// value as stream.MaxRuleTimeout (kept in sync; app is a leaf package and
-// stream may import it, not the reverse). It bounds the handler's own wall
-// time; Relay's bounded infrastructure preparation and container teardown are
-// separate internal windows, so an invocation's persisted claim-protection
+// value as broker/redis.MaxRuleTimeout (kept in sync; app is a leaf package and
+// the Redis adapter may import it, not the reverse). It bounds the handler's own
+// wall time; Relay's bounded infrastructure preparation and container teardown
+// are separate internal windows, so an invocation's persisted claim-protection
 // horizon can exceed this cap by that fixed allowance.
 const MaxTimeout = 15 * time.Minute
 

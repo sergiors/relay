@@ -92,11 +92,11 @@ func newTestExecutionNetwork(t *testing.T) string {
 // execution containers it may have started.
 //
 // The manager is constructed with an explicit State-backed dependency-image
-// coordinator over a fresh schema on TEST_DATABASE_URL, mirroring production
+// coordinator over a fresh schema on TEST_DATABASE_URI, mirroring production
 // wiring: real integration tests share one Docker daemon with other tests,
 // other packages, and possibly a live worker, so their dep-bearing Prepare and
 // dependency GC must coordinate through the SAME database those processes use.
-// A Postgres at TEST_DATABASE_URL is therefore required like the state
+// A Postgres at TEST_DATABASE_URI is therefore required like the state
 // integration suite; a missing database fails here rather than silently
 // running an uncoordinated manager.
 //
@@ -677,7 +677,7 @@ func imageExistsInDaemon(cli *client.Client, ctx context.Context, ref string) bo
 
 // mPrepare builds an app via a fresh Manager wired to a discard logger and an
 // explicit State-backed dependency-image coordinator (per-test schema on
-// TEST_DATABASE_URL), so dep-bearing prepares coordinate like production.
+// TEST_DATABASE_URI), so dep-bearing prepares coordinate like production.
 func mPrepare(ctx context.Context, t *testing.T, fn app.App) (*Prepared, error) {
 	t.Helper()
 	m, err := newCoordinatedRealManager(t, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
@@ -690,7 +690,7 @@ func mPrepare(ctx context.Context, t *testing.T, fn app.App) (*Prepared, error) 
 
 // newCoordinatedRealManager constructs a real-daemon Manager with the
 // State-backed dependency-image coordinator over its own schema on the shared
-// TEST_DATABASE_URL database, plus the supplied options. It mirrors production
+// TEST_DATABASE_URI database, plus the supplied options. It mirrors production
 // wiring (the worker always injects the State-backed coordinator). The test
 // binary must have a reachable Postgres, exactly like the state integration
 // suite: a missing database fails rather than skipping.
@@ -885,7 +885,9 @@ func depTagSet(ctx context.Context, cli *client.Client) map[string]bool {
 // an ownership claim: another test or worker may have concurrently built and
 // tagged a layer since the snapshot. Its result must never be used to delete
 // images; shared content-addressed layers are intentionally retained.
-func newDepTagsSince(ctx context.Context, cli *client.Client, before map[string]bool) []string {
+func newDepTagsSince(
+	ctx context.Context, cli *client.Client, before map[string]bool,
+) []string {
 	var out []string
 	for _, d := range depTags(ctx, cli) {
 		if !before[d] {

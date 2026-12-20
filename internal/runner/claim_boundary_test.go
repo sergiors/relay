@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -48,7 +48,7 @@ import (
 // saturation path (TestRunnerWarmBudgetCreateSaturationLeavesPendingWithoutCharge)
 // confirms a claim through the real Handle flow and then abandons execution
 // without running the handler. The store transition that TryStart performs is
-// pinned separately in internal/stream
+// pinned separately in internal/broker/redis
 // (TestInvocationTryStartNeverExhaustsAcrossRepeatedElapsedClaims,
 // TestIntegrationAtomicTryStartAttemptOnce,
 // TestIntegrationAtomicCrashReclaimAfterDeadline).
@@ -75,9 +75,9 @@ func claimAfterCrash(t *testing.T, prog *fakeInvocationState, invocation string,
 // admitAfterCrash is claimAfterCrash for the schedule path: it pins the admitted
 // descriptor and claims attempt 1 atomically through TryStartScheduled (the same
 // call InvokeHandler makes), producing the post-admission crash state.
-func admitAfterCrash(t *testing.T, prog *fakeInvocationState, desc stream.ScheduleDescriptor) {
+func admitAfterCrash(t *testing.T, prog *fakeInvocationState, desc brokerredis.ScheduleDescriptor) {
 	t.Helper()
-	admission, err := prog.TryStartScheduled(desc, 0, stream.ScheduleRejectionNone, func(d stream.ScheduleDescriptor) string {
+	admission, err := prog.TryStartScheduled(desc, 0, brokerredis.ScheduleRejectionNone, func(d brokerredis.ScheduleDescriptor) string {
 		return "fn/" + d.Handler
 	})
 	if err != nil {
@@ -99,7 +99,7 @@ func TestHandleClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 		return ok, ok
 	}}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "fn", exec)}, testutil.DiscardLogger(), nil)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("Handle: %v", err)
@@ -134,12 +134,12 @@ func TestHandleCrashAfterClaimSkipsUntilDeadlineThenExecutes(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// A real confirmed claim, then no transition: the crash-after-claim state.
 	claimAfterCrash(t, prog, "fn/index.run", time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Redelivery within the crash window: protected, handler not called, attempt
 	// unchanged, no failure/retry/exhaustion accounting.
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("redelivery within the crash window = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -184,10 +184,10 @@ func TestHandlePostCrashFailureExhaustsWithInflatedAttemptCount(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// A real confirmed claim of attempt 1, then no transition: the crash state.
 	claimAfterCrash(t, prog, "fn/index.run", time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// The protected redelivery does not execute.
-	if err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("redelivery within the crash window = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -198,9 +198,9 @@ func TestHandlePostCrashFailureExhaustsWithInflatedAttemptCount(t *testing.T) {
 	// attempt 2 exhausts even though the handler ran only once.
 	prog.advance(2 * time.Hour)
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("post-crash failure = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("post-crash failure = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 2 {
 		t.Fatalf("exhausted invocations = %+v, want one with attempts 2", exhausted.Invocations)
@@ -222,10 +222,10 @@ func TestHandlePreClaimCapacityRejectionDoesNotSpendAttempt(t *testing.T) {
 	exec := &warmAdmitterExecutor{admitErr: errors.New("warm budget saturated")}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", app.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle under pre-claim saturation = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.calls != 0 {
@@ -262,7 +262,7 @@ func TestInvokeHandlerClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 		return ok, ok
 	}}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v", err)
@@ -291,12 +291,12 @@ func TestInvokeHandlerCrashAfterClaimWindowSpendsAttempt(t *testing.T) {
 	prog.setClock(func() time.Time { return now })
 	// A real atomic schedule admission (descriptor pinned + attempt 1 claimed),
 	// then no transition: the crash-after-admission state.
-	admitAfterCrash(t, prog, stream.ScheduleDescriptor{
+	admitAfterCrash(t, prog, brokerredis.ScheduleDescriptor{
 		Schedule: "sched", Handler: "index.run", Timeout: time.Second, Retries: app.DefaultRetries,
 	})
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
-	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("redelivery within the crash window = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -350,7 +350,7 @@ func (e *interruptThenFailExecutor) Execute(ctx context.Context, prepared *runti
 //
 // Only the final delivery actually executes: with retries:0 (maxAttempts 1) the
 // already-inflated persisted count makes that one real failure exhaust, so the
-// typed *stream.HandlerExhaustedError (the DLQ driver) reports attempts=4. This
+// typed *brokerredis.HandlerExhaustedError (the DLQ driver) reports attempts=4. This
 // is the point of the semantics: the crashes did not dead-letter — they raised
 // the attempt count until a real failing execution did.
 func TestHandleRepeatedUnexecutedClaimsAdvanceAttemptUntilRealFailureExhausts(t *testing.T) {
@@ -362,11 +362,11 @@ func TestHandleRepeatedUnexecutedClaimsAdvanceAttemptUntilRealFailureExhausts(t 
 	prog := newFakeInvocationState()
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	for i := 1; i <= interruptions; i++ {
 		err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("interrupted delivery %d = %v, want ErrInvocationNotEligible (message pending)", i, err)
 		}
 		if got := prog.attempts["fn/index.run"]; got != i {
@@ -389,9 +389,9 @@ func TestHandleRepeatedUnexecutedClaimsAdvanceAttemptUntilRealFailureExhausts(t 
 	// The first delivery to actually run the handler fails; retries:0 => the
 	// persisted attempt (4) is past the budget, so this real failure exhausts.
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("first real attempt after interruptions = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("first real attempt after interruptions = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if exec.count() != 1 {
 		t.Fatalf("handler executions = %d, want 1 (only the final attempt ran user code)", exec.count())

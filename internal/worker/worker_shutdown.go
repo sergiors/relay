@@ -74,7 +74,7 @@ const (
 	shutdownStepManager          = "manager"
 	shutdownStepState            = "state"
 	shutdownStepTracing          = "tracing"
-	shutdownStepRedis            = "redis"
+	shutdownStepBroker           = "broker"
 )
 
 // shutdownStepOrder is the single source of truth for graceful-shutdown
@@ -109,7 +109,7 @@ const (
 //   - BEST-EFFORT CLEANUP (everything else): bounded, logged on timeout or
 //     failure, and never joined past its bound. Cleanup:
 //     socket, service-cleanup, stats-flush, metrics, webhook, discovery,
-//     manager, state, tracing, redis.
+//     manager, state, tracing, broker.
 //
 // Only barrier steps gate shared-dependency teardown. A cleanup step that
 // ignores its context is surfaced as a timeout and left running by design; none
@@ -134,7 +134,7 @@ var shutdownStepOrder = []string{
 	shutdownStepManager,
 	shutdownStepState,
 	shutdownStepTracing,
-	shutdownStepRedis,
+	shutdownStepBroker,
 }
 
 // shutdownStep is one teardown action. run receives a fresh context derived

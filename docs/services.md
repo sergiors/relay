@@ -379,7 +379,6 @@ External image services use the image as supplied and are checked for updates at
 most once per hour per app and image reference. A changed image is adopted
 during reconciliation. Relay never removes external images.
 
-
 ## Routing provider
 
 Routing is provided by an external proxy. Relay publishes the effective routes

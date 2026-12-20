@@ -55,7 +55,7 @@ func TestShutdownRegistryRunsInExplicitOrderAndNeverStopsOnError(t *testing.T) {
 	// Register in a deliberately scrambled order, with Redis first (as Run does
 	// when the client is acquired first). The explicit order must win.
 	reg := &shutdownRegistry{}
-	reg.register(simple(shutdownStepRedis))
+	reg.register(simple(shutdownStepBroker))
 	reg.register(failing(shutdownStepManager, "manager boom"))
 	reg.register(simple(shutdownStepSocket))
 	reg.register(failing(shutdownStepScheduler, "scheduler boom"))
@@ -76,7 +76,7 @@ func TestShutdownRegistryRunsInExplicitOrderAndNeverStopsOnError(t *testing.T) {
 		shutdownStepSocket, shutdownStepScheduler, shutdownStepHousekeeping,
 		shutdownStepServicesJoin, shutdownStepServiceCleanup, shutdownStepStatsFlush,
 		shutdownStepMetrics, shutdownStepWebhook, shutdownStepManager,
-		shutdownStepState, shutdownStepTracing, shutdownStepRedis,
+		shutdownStepState, shutdownStepTracing, shutdownStepBroker,
 	}
 	if len(order) != len(want) {
 		t.Fatalf("ran %v, want %v", order, want)
@@ -207,14 +207,14 @@ func TestShutdownRegistryZeroTimeoutStillBounded(t *testing.T) {
 	reg.register(record(shutdownStepSocket, 0))              // no per-step cap
 	reg.register(record(shutdownStepManager, 0))             // no per-step cap
 	reg.register(record(shutdownStepState, 0))               // no per-step cap
-	reg.register(record(shutdownStepRedis, 0))               // no per-step cap
+	reg.register(record(shutdownStepBroker, 0))              // no per-step cap
 	reg.register(record(shutdownStepScheduler, time.Second)) // explicit 1s cap
 
 	before := time.Now()
 	reg.run(slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	for _, name := range []string{
-		shutdownStepSocket, shutdownStepManager, shutdownStepState, shutdownStepRedis,
+		shutdownStepSocket, shutdownStepManager, shutdownStepState, shutdownStepBroker,
 	} {
 		obs, ok := seen[name]
 		if !ok {
@@ -287,7 +287,7 @@ func TestShutdownRegistryOrderingInvariants(t *testing.T) {
 	var order []string
 	reg := &shutdownRegistry{}
 	for _, name := range []string{
-		shutdownStepRedis, shutdownStepState, shutdownStepStatsFlush,
+		shutdownStepBroker, shutdownStepState, shutdownStepStatsFlush,
 		shutdownStepManager, shutdownStepServiceCleanup, shutdownStepServicesJoin,
 		shutdownStepReconciler, shutdownStepLoops, shutdownStepTracing,
 	} {
@@ -332,8 +332,8 @@ func TestShutdownRegistryOrderingInvariants(t *testing.T) {
 		t.Errorf("tracing (%d) must follow state (%d): %v",
 			index(shutdownStepTracing), index(shutdownStepState), order)
 	}
-	if last := order[len(order)-1]; last != shutdownStepRedis {
-		t.Errorf("last step = %q, want %q (Redis released last): %v", last, shutdownStepRedis, order)
+	if last := order[len(order)-1]; last != shutdownStepBroker {
+		t.Errorf("last step = %q, want %q (broker released last): %v", last, shutdownStepBroker, order)
 	}
 }
 
@@ -556,24 +556,106 @@ func TestShutdownRegistryPanickingStepContinues(t *testing.T) {
 // TestRunInvalidRedisDSNReturnsError proves the worker's pre-resource failure is
 // RETURNED, not os.Exit'd: config.Load succeeds once the required env vars are
 // set, the DSN parse fails, and Run returns an error naming it. Run returns
-// before any resource (Redis client, manager, servers) is created, so the test
+// before any resource (broker backend, manager, servers) is created, so the test
 // needs no Docker or Redis.
 func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
+	t.Setenv("BROKER", "redis")
 	t.Setenv("REDIS_URI", "redis://%zz")
 	t.Setenv("REDIS_STREAM", "test-stream")
 	t.Setenv("REDIS_GROUP", "test-group")
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 
 	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err == nil {
 		t.Fatal("Run returned nil for an invalid REDIS_URI; want an error")
 	}
-	if !strings.Contains(err.Error(), "redis config invalid") {
-		t.Fatalf("error = %q, want it to name the invalid redis config", err)
+	if !strings.Contains(err.Error(), "broker config invalid") {
+		t.Fatalf("error = %q, want it to name the invalid broker config", err)
 	}
 	// A failure before the ready-to-consume boundary must carry the startup
 	// phase, which the process boundary reads to report "Worker startup failed".
+	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
+		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
+			phase, ok, RunPhaseStartup)
+	}
+}
+
+// TestRunNATSRequiresSharedConfiguration proves the operational NATS selection
+// keeps DATABASE_URI and NODE_ID as startup requirements before any broker
+// client is constructed: the failure is a returned configuration error, not the
+// removed not-implemented gate, and no Redis setting is required.
+func TestRunNATSRequiresSharedConfiguration(t *testing.T) {
+	t.Setenv("BROKER", "nats")
+	t.Setenv("NATS_URI", "nats://127.0.0.1:4222")
+	t.Setenv("NATS_STREAM", "events")
+	t.Setenv("NATS_SUBJECT", "events")
+	t.Setenv("NATS_CONSUMER", "relay")
+	t.Setenv("NATS_KV_BUCKET", "relay_state")
+	t.Setenv("REDIS_URI", "")
+	t.Setenv("REDIS_STREAM", "")
+	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("DATABASE_URI", "")
+	t.Setenv("NODE_ID", "")
+
+	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("Run returned nil for BROKER=nats without shared configuration; want an error")
+	}
+	if !strings.Contains(err.Error(), "DATABASE_URI") {
+		t.Fatalf("error = %q, want it to name DATABASE_URI", err)
+	}
+	if strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("error = %q, want the operational config path, not the removed gate", err)
+	}
+	for _, variable := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP"} {
+		if strings.Contains(err.Error(), variable) {
+			t.Fatalf("error = %q, must not require %s for BROKER=nats", err, variable)
+		}
+	}
+	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
+		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
+			phase, ok, RunPhaseStartup)
+	}
+}
+
+// TestRunNATSSelectsOperationalBroker proves a complete NATS selection reaches
+// broker construction through the worker's normal composition: with no Redis
+// settings at all, Run resolves the NATS surface and fails at the connection
+// attempt (an unreachable local endpoint), reported as a returned startup error
+// rather than a not-implemented gate. It needs no Docker or state resource
+// because the broker opens before the manager and PostgreSQL.
+func TestRunNATSSelectsOperationalBroker(t *testing.T) {
+	t.Setenv("BROKER", "nats")
+	t.Setenv("NATS_URI", "nats://127.0.0.1:1")
+	t.Setenv("NATS_STREAM", "events")
+	t.Setenv("NATS_SUBJECT", "events")
+	t.Setenv("NATS_CONSUMER", "relay")
+	t.Setenv("NATS_KV_BUCKET", "relay_state")
+	t.Setenv("REDIS_URI", "")
+	t.Setenv("REDIS_STREAM", "")
+	t.Setenv("REDIS_GROUP", "")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("NODE_ID", "nats-worker")
+
+	err := Run(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		t.Fatal("Run returned nil for an unreachable BROKER=nats endpoint; want an error")
+	}
+	if !strings.Contains(err.Error(), "broker config invalid") {
+		t.Fatalf("error = %q, want it to name the broker configuration", err)
+	}
+	if !strings.Contains(err.Error(), "nats: connect") {
+		t.Fatalf("error = %q, want the NATS connection attempt", err)
+	}
+	if strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("error = %q, want the operational config path, not the removed gate", err)
+	}
+	for _, variable := range []string{"REDIS_URI", "REDIS_STREAM", "REDIS_GROUP"} {
+		if strings.Contains(err.Error(), variable) {
+			t.Fatalf("error = %q, must not require %s for BROKER=nats", err, variable)
+		}
+	}
 	if phase, ok := RunPhaseOf(err); !ok || phase != RunPhaseStartup {
 		t.Fatalf("RunPhaseOf(startup failure) = (%q, %v), want (%q, true)",
 			phase, ok, RunPhaseStartup)
@@ -585,14 +667,15 @@ func TestRunInvalidRedisDSNReturnsError(t *testing.T) {
 // Run begins is an already-starting shutdown, so Run reports a graceful nil
 // BEFORE loading configuration or acquiring Redis, PostgreSQL, or Docker
 // resources. The environment is seeded with the exact values
-// TestRunInvalidRedisDSNReturnsError proves make this path fail with "redis
+// TestRunInvalidRedisDSNReturnsError proves make this path fail with "broker
 // config invalid", so a nil result can only come from the pre-cancelled
 // short-circuit running first.
 func TestRunPreCancelledContextReturnsGracefulNilBeforeConfig(t *testing.T) {
+	t.Setenv("BROKER", "redis")
 	t.Setenv("REDIS_URI", "redis://%zz")
 	t.Setenv("REDIS_STREAM", "test-stream")
 	t.Setenv("REDIS_GROUP", "test-group")
-	t.Setenv("DATABASE_URL", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URI", "postgres://relay:relay@localhost:5432/relay?sslmode=disable")
 	t.Setenv("NODE_ID", "test-worker")
 
 	ctx, cancel := context.WithCancel(context.Background())

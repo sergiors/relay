@@ -1,7 +1,7 @@
 //go:build integration
 
 // Focused F-03 regression coverage for the atomic retention skip against a
-// REAL Redis server, using the production trimmer (stream.AckedTrimmer, the
+// REAL Redis server, using the production trimmer (brokerredis.AckedTrimmer, the
 // single Lua script that verifies the Relay group and trims in one step):
 //
 //   - while the configured Relay group is absent, retention SKIPS the tick
@@ -11,7 +11,7 @@
 //     present, trimming resumes.
 //
 // Excluded from the default suite by the integration build tag; REQUIRES Redis
-// at REDIS_TEST_ADDR (default localhost:6379) with XTRIM ACKED support
+// at TEST_REDIS_URI with XTRIM ACKED support
 // (Redis 8.2+), failing rather than skipping.
 package worker
 
@@ -24,7 +24,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -74,7 +74,7 @@ func TestIntegrationRetentionSkipsWhileRelayGroupAbsentAndResumes(t *testing.T) 
 	if err := cli.XGroupCreate(ctx, streamName, otherGroup, "$").Err(); err != nil {
 		t.Fatalf("xgroup create other: %v", err)
 	}
-	trimmer := stream.NewAckedTrimmer(cli, relayGroup)
+	trimmer := brokerredis.NewAckedTrimmer(cli, relayGroup)
 
 	// When the Relay group is absent, the tick is skipped atomically: reported
 	// as a group-absent skip (never a capability rejection that would disable

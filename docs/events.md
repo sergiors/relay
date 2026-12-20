@@ -124,16 +124,16 @@ equality, and nested maps match object fields:
 pattern:
   newImage:
     status: [COMPLETED, VERIFIED]
-    certificate: [{exists: false}]
-    completed_at: [{gt: "now()-5m"}]
+    certificate: [{ exists: false }]
+    completed_at: [{ gt: "now()-5m" }]
 ```
 
 Supported operators:
 
-| Operator | Meaning |
-| --- | --- |
-| `prefix`, `suffix` | String prefix or suffix |
-| `exists` | Whether the field is present; `null` counts as present |
+| Operator                 | Meaning                                                       |
+| ------------------------ | ------------------------------------------------------------- |
+| `prefix`, `suffix`       | String prefix or suffix                                       |
+| `exists`                 | Whether the field is present; `null` counts as present        |
 | `gt`, `gte`, `lt`, `lte` | Numeric comparison or comparison with a `now()`-relative time |
 
 Temporal operands use `now()` or `now()±duration`, such as `now()-5m`. The
