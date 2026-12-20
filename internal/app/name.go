@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // maxNameLen caps app-name length. It is deliberately chosen to satisfy a
@@ -20,17 +21,16 @@ const maxNameLen = 63
 // from directory names.
 var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
-// secretNamePattern restricts the characters a secret name may contain. It is
-// deliberately the same shape as an app name (lowercase letters, digits,
-// '.', '_', '-', no leading '.', no trailing '.') so a secret reference is
-// always a safe, single path component: it can never contain a path separator,
-// an absolute path, or "..", which is what lets the local store resolve it to a
-// file under the secrets directory without any escaping risk. The rule is
-// duplicated in internal/secrets (which cannot import this leaf package); the
-// two are pinned equivalent by a cross-check test in the secrets package.
+// secretNamePattern restricts the characters one secret-name segment may
+// contain. It is deliberately the same shape as an app name (lowercase
+// letters, digits, '.', '_', '-', no leading '.', no trailing '.') so a
+// segment is a safe single path component that can never contain a path
+// separator, an absolute path, or "..". The rule is duplicated in
+// internal/secrets (which cannot import this leaf package); the two are
+// pinned equivalent by a cross-check test in the secrets package.
 var secretNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
-// ValidSecretName reports whether name is a legal secret reference, returning
+// ValidSecretName reports whether name is a legal flat secret name, returning
 // nil when it is and a descriptive error otherwise. It rejects empty names,
 // names over maxNameLen characters, names containing path separators or "..",
 // and names ending in '.'. The value is never included in the error.
@@ -46,6 +46,21 @@ func ValidSecretName(name string) error {
 	}
 	if name[len(name)-1] == '.' {
 		return fmt.Errorf("invalid secret name %q: must not end with '.'", name)
+	}
+	return nil
+}
+
+// ValidSecretReference reports whether ref is a legal hierarchical secret
+// reference: one or more ValidSecretName segments joined by '/'. Each segment
+// is capped at maxNameLen independently, so the complete reference may be
+// longer. Empty segments and "."/".." segments are rejected; the reference is
+// never normalized, trimmed, or repaired. The value is never included in the
+// error.
+func ValidSecretReference(ref string) error {
+	for segment := range strings.SplitSeq(ref, "/") {
+		if err := ValidSecretName(segment); err != nil {
+			return fmt.Errorf("invalid secret reference %q: %w", ref, err)
+		}
 	}
 	return nil
 }

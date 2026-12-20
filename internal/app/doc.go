@@ -75,13 +75,13 @@
 //   - `env` maps an env-var name to a literal string value, injected into every
 //     execution container at runtime. Values are literal — never masked, never
 //     treated as secret-looking. Empty values are allowed (flag-like variables).
-//   - `secrets` maps an env-var name to a secret reference name (a SecretRef).
-//     The reference is resolved to a value immediately before each execution by
-//     the runner; the value never lives in this package, in the image, or in the
+//   - `secrets` maps an env-var name to a secret reference (a SecretRef). The
+//     reference is resolved to a value immediately before each execution by the
+//     runner; the value never lives in this package, in the image, or in the
 //     fingerprint. A variable may not be defined in both `env` and `secrets`.
 //   - Env-var names must match [A-Za-z_][A-Za-z0-9_]*; secret references must
-//     be valid secret names (see ValidSecretName). All validation errors are
-//     value-free.
+//     be valid secret references (see ValidSecretReference): one or more
+//     secret-name segments joined by '/'. All validation errors are value-free.
 //
 // Schedules:
 //   - `schedules` (optional) is a list of cron-triggered handlers. Each entry

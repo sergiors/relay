@@ -274,8 +274,8 @@ func renderAppEnv(out *output, env map[string]string) {
 	out.flush(tw)
 }
 
-// renderAppSecrets renders secret reference names only; resolved values must
-// never be exposed.
+// renderAppSecrets renders secret references only; resolved values must never
+// be exposed.
 func renderAppSecrets(out *output, secrets map[string]string) {
 	tw := out.table(3)
 	for _, k := range sortedKeys(secrets) {

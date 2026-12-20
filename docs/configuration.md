@@ -149,14 +149,16 @@ Relay provides no cross-broker failover.
 | `INFISICAL_SITE_URL`                    | `https://app.infisical.com`                               | Infisical HTTPS origin; used only with `SECRETS_PROVIDER=infisical`.                            |
 | `INFISICAL_PROJECT_ID`                  | Required with Infisical                                   | Infisical project; required only with `SECRETS_PROVIDER=infisical`.                             |
 | `INFISICAL_ENVIRONMENT`                 | Required with Infisical                                   | Infisical environment; required only with `SECRETS_PROVIDER=infisical`.                         |
-| `INFISICAL_SECRET_PATH`                 | `/`                                                       | Secret path; used only with Infisical and must begin with `/`.                                  |
+| `INFISICAL_SECRET_PATH`                 | `/`                                                       | Base folder for Infisical secret references; used only with Infisical and must begin with `/`.  |
 | `INFISICAL_CLIENT_ID`                   | Required with Infisical                                   | Universal Auth Machine Identity client ID.                                                      |
 | `INFISICAL_CLIENT_SECRET`               | Required with Infisical                                   | Universal Auth client secret.                                                                   |
 
 Set `INFISICAL_SITE_URL` to the self-hosted HTTPS origin when applicable. Other
 Infisical settings are ignored with the local provider. When Infisical is
 selected, missing required values or an invalid HTTPS URL fail startup; Relay
-never falls back to local files.
+never falls back to local files. `INFISICAL_SECRET_PATH` is the base folder for
+template references; a hierarchical reference such as `services/api-token`
+resolves under it.
 
 With a configured Git source, Relay deploys apps from Git; otherwise, it uses
 the local `/apps` directory. See [Git-managed apps](operations.md#git-managed-apps).

@@ -168,7 +168,7 @@ type Row struct {
 // UpdatedAt, and the derived HandlerCount — are part of that snapshot.
 //
 // Env holds env-var names only (each value is RedactedEnvValue); literal env
-// values are never persisted. Secrets holds secret reference names only, never
+// values are never persisted. Secrets holds secret references only, never
 // resolved values.
 //
 // Generation model: Image/Fingerprint/PreparedAt describe the last USABLE
@@ -1844,6 +1844,7 @@ func (st *State) ActiveImages() map[string]string {
 			st.log.Warn("State: scan active image failed", "error", err)
 			return out
 		}
+
 		detail, err := unmarshalApp(data.String)
 		if err != nil {
 			st.log.Warn("State: read app payload failed", "app", name, "error", err)
@@ -1853,6 +1854,7 @@ func (st *State) ActiveImages() map[string]string {
 			out[name] = detail.Image
 		}
 	}
+
 	return out
 }
 
@@ -1895,6 +1897,7 @@ func (st *State) RecordServiceFailure(
 		} else {
 			detail.Status = StatusUnavailable
 		}
+
 		status = detail.Status
 		wrote, err = updateAppIfCurrentTx(ctx, tx, detail, fencingToken, now)
 		return err
@@ -1904,9 +1907,11 @@ func (st *State) RecordServiceFailure(
 		st.logAppWriteFailure("State: record service failure failed", err, "app", name)
 		return false, err
 	}
+
 	if wrote {
 		st.notifyStatus(name, status)
 	}
+
 	return wrote, nil
 }
 

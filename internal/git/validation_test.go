@@ -139,6 +139,10 @@ func TestValidationParitySetSourceWriteLoad(t *testing.T) {
 		{name: "dot path", repository: "git@github.com:a/r.git", ref: "main", path: "."},
 		{name: "invalid secret ref", repository: "git@github.com:a/r.git", ref: "main", secretRef: "GH_secret"},
 		{name: "slash secret ref", repository: "git@github.com:a/r.git", ref: "main", secretRef: "a/b"},
+		// Folder-qualified references are valid app-template secret refs
+		// (for the Infisical provider), but the Git webhook reference stays
+		// flat on every path.
+		{name: "folder secret ref", repository: "git@github.com:a/r.git", ref: "main", secretRef: "team/gh_secret"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -198,6 +202,7 @@ func TestSyncFromConfigRejectsInvalidConfigBeforeOps(t *testing.T) {
 		{Repository: "git@github.com:a/r.git", Ref: "has space"},
 		{Repository: "git@github.com:a/r.git", Ref: "main", Path: "../x"},
 		{Repository: "git@github.com:a/r.git", Ref: "main", WebhookSecretRef: "GH_secret"},
+		{Repository: "git@github.com:a/r.git", Ref: "main", WebhookSecretRef: "team/gh_secret"},
 	} {
 		t.Run(cfg.Repository+"/"+cfg.Ref+"/"+cfg.Path+"/"+cfg.WebhookSecretRef, func(t *testing.T) {
 			dir := t.TempDir()

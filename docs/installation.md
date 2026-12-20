@@ -78,11 +78,12 @@ changing the networks.
 
 To use Infisical for template secret references:
 
-1. In Infisical, select the project, environment, and secret path Relay should
-   read. Create a Machine Identity, enable Universal Auth, and issue its client
-   ID and client secret.
+1. In Infisical, select the project, environment, and base secret path Relay
+   should read. Create a Machine Identity, enable Universal Auth, and issue its
+   client ID and client secret.
 2. Grant that identity read-only access limited to the required project,
-   environment, and path. It does not need write access.
+   environment, base path, and any folders templates reference. It does not
+   need write access.
 3. Provide the settings below to the Relay service. Keep the client secret in a
    protected deployment environment or secret manager; do not commit it in
    Compose files or `.env` files.
@@ -111,14 +112,18 @@ Supply the interpolated values through the deployment environment or its secret
 manager. Compose passes the client secret to the Relay process; protect access
 to the process environment and rendered Compose configuration.
 
-Templates keep the same provider-neutral syntax. The reference is resolved
-from the configured Infisical project, environment, and path:
+Templates keep the same provider-neutral syntax. Each reference is resolved
+from the configured Infisical project, environment, and path. A reference may
+name a secret in the base folder or in a nested folder: the final segment is
+the secret key and any preceding segments extend `INFISICAL_SECRET_PATH`.
 
 ```yaml
 runtime: nodejs24.x
 
 secrets:
-  API_TOKEN: api-token
+  DATABASE_URI: database-uri
+  TYPESENSE_DSN: services/typesense-dsn
+  API_TOKEN: services/external/api-token
 
 events:
   - handler: handler.handler
@@ -126,9 +131,11 @@ events:
       recordType: [INSERT]
 ```
 
-`relay secret ls` lists names from the selected provider; with Infisical active,
-it lists names from the configured Infisical scope without displaying values.
-`relay secret set` and `relay secret rm` manage local files under
+Grant the Machine Identity read-only access to the configured base path and
+every folder a template references. `relay secret ls` lists names from the
+selected provider; with Infisical active, it lists names from the configured
+Infisical scope only (not recursively) without displaying values.
+`relay secret set` and `relay secret rm` manage flat local files under
 `/var/lib/relay/secrets` only, and fail when Infisical is selected. Manage
 Infisical secrets in Infisical.
 

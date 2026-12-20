@@ -22,12 +22,14 @@ type fakeProvider struct {
 	vals  map[string]string
 	err   error
 	calls int
+	seen  []string
 }
 
 func (p *fakeProvider) Resolve(ctx context.Context, name string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls++
+	p.seen = append(p.seen, name)
 	if p.err != nil {
 		return "", p.err
 	}
@@ -42,6 +44,14 @@ func (p *fakeProvider) count() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.calls
+}
+
+// resolvedNames returns every reference the provider was asked to resolve,
+// in call order, verbatim.
+func (p *fakeProvider) resolvedNames() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.seen...)
 }
 
 // TestHandleInjectsEnvAndResolvedSecrets verifies the runner resolves template
@@ -69,6 +79,32 @@ func TestHandleInjectsEnvAndResolvedSecrets(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("extraEnv[%d] = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+// TestHandleForwardsFolderSecretRefVerbatim pins that the runner forwards a
+// folder-qualified template reference to the provider unchanged — folder
+// segments included — rather than resolving only the leaf name. Folder
+// interpretation belongs to the provider (Infisical); the runner is a
+// pass-through.
+func TestHandleForwardsFolderSecretRefVerbatim(t *testing.T) {
+	exec := &captureExecutor{}
+	const ref = "team/app/database-url"
+	prov := &fakeProvider{vals: map[string]string{ref: "postgres://secret"}}
+	r := NewWithMetrics([]*PreparedApp{
+		fnWithEnv(t, "user-events", exec, nil,
+			map[string]app.SecretRef{"DATABASE_URL": ref}),
+	}, testutil.DiscardLogger(), nil)
+	r.SetSecretProvider(prov)
+
+	if err := r.Handle(context.Background(), "1757-0", map[string]any{"status": "ok"}); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	if got := exec.gotEnv(); len(got) != 1 || got[0] != "DATABASE_URL=postgres://secret" {
+		t.Fatalf("extraEnv = %v, want [DATABASE_URL=postgres://secret]", got)
+	}
+	if seen := prov.resolvedNames(); len(seen) != 1 || seen[0] != ref {
+		t.Fatalf("provider saw %v, want exactly [%q] verbatim", seen, ref)
 	}
 }
 

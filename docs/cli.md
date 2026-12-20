@@ -169,12 +169,14 @@ docker compose exec -T relay relay secret set API_KEY - < value.txt
 ```
 
 `secret ls` lists names from the single active provider: local files by default,
-or Infisical when configured. It does not display secret values. `secret set` and
-`secret rm` operate only on local files under `/var/lib/relay/secrets` and fail
-when Infisical is active. Manage Infisical secrets in Infisical. Relay uses only
-one provider at a time and does not fall back between providers. Secret values
-are never accepted as positional arguments or printed. See
-[Installation](installation.md#infisical-provider) for Infisical deployment
+or the configured Infisical scope (not recursive) when configured. It does not
+display secret values. `secret set` and `secret rm` operate only on flat local
+files under `/var/lib/relay/secrets` and fail when Infisical is active.
+Hierarchical references (for example `services/api-token`) are resolved only by
+the Infisical provider, not by these local commands. Manage Infisical secrets in
+Infisical. Relay uses only one provider at a time and does not fall back between
+providers. Secret values are never accepted as positional arguments or printed.
+See [Installation](installation.md#infisical-provider) for Infisical deployment
 guidance and [Configuration](configuration.md) for provider settings.
 
 ## relay git

@@ -313,10 +313,18 @@ func TestSecretRmHelp(t *testing.T) {
 // a runtime error (exit class 1) before any value is read. The message flows
 // into the returned error; cmd/main.go prints it and exits 1.
 func TestSecretSetInvalidName(t *testing.T) {
-	deps, _, _ := newSecretDeps(t)
-	_, _, err := runSecretCLI(t, deps, "value\n", "secret", "set", "../etc", "-")
-	if err == nil || !strings.Contains(err.Error(), "invalid secret name") {
-		t.Fatalf("returned error missing invalid-name message: %v", err)
+	for _, name := range []string{"../etc", "team/token"} {
+		// A folder-qualified name is a valid template/Infisical secret
+		// reference, but `secret set` writes local flat files only, so it
+		// is rejected here before any value is read.
+		deps, _, dir := newSecretDeps(t)
+		_, _, err := runSecretCLI(t, deps, "value\n", "secret", "set", name, "-")
+		if err == nil || !strings.Contains(err.Error(), "invalid secret name") {
+			t.Fatalf("secret set %q: returned error %v, missing invalid-name message", name, err)
+		}
+		if _, serr := os.Stat(dir); !os.IsNotExist(serr) {
+			t.Fatalf("secret set %q: store dir was touched: %v", name, serr)
+		}
 	}
 }
 

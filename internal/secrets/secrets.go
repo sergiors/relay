@@ -1,19 +1,20 @@
 // Package secrets resolves secret references to values at execution time.
 //
 // A secret is a named value stored outside the app's template and image.
-// Templates reference secrets by name (see internal/app.SecretRef); this
-// package turns that reference into the value the runner injects into an
-// execution container's environment, immediately before the container is
-// created. Resolved values are never persisted, never logged, never baked into
-// images, and never stored in the state database.
+// Templates reference secrets (see internal/app.SecretRef); this package turns
+// that reference into the value the runner injects into an execution
+// container's environment, immediately before the container is created.
+// Resolved values are never persisted, never logged, never baked into images,
+// and never stored in the state database.
 //
-// The Provider interface is the single seam between the runner and whatever
-// stores secrets. LocalProvider reads secrets from a directory on disk (one
-// file per secret, named by the secret reference). InfisicalProvider resolves
-// the same references from an Infisical project using Universal Auth, with a
-// per-instance TTL cache and typed failures. The interface stays deliberately
-// tiny so providers are interchangeable without changing templates or the
-// runner.
+// A reference may be flat ("api-token") or hierarchical
+// ("services/external/api-token"). LocalProvider keeps the flat local store
+// (one file per secret name) and rejects hierarchical references.
+// InfisicalProvider resolves the same references from an Infisical project
+// using Universal Auth, treating preceding segments as folders relative to its
+// configured base path, with a per-instance TTL cache and typed failures. The
+// Provider interface stays deliberately tiny so providers are interchangeable
+// without changing templates or the runner.
 package secrets
 
 import "context"

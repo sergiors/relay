@@ -290,9 +290,11 @@ Example: `REPORT RequestId: abc Duration: 12.34 ms Memory Used: 45 MiB Container
 
 ## Secrets
 
-The default `local` provider reads files under `/var/lib/relay/secrets`. The
-optional Infisical provider uses Universal Auth with a Machine Identity and
-resolves the same provider-neutral secret references used by app templates. See
+The default `local` provider reads files under `/var/lib/relay/secrets` and
+accepts flat names only. The optional Infisical provider uses Universal Auth
+with a Machine Identity and resolves the same provider-neutral secret references
+used by app templates, including hierarchical references whose leading segments
+select folders under `INFISICAL_SECRET_PATH`. See
 [Installation](installation.md#infisical-provider) for setup and
 [Configuration](configuration.md) for its environment variables.
 
@@ -307,19 +309,20 @@ healthy existing container when replacement cannot resolve its environment.
 Workers may observe a rotation at different times within that cache window.
 
 Use one shared Machine Identity for the Relay workers, with read-only access
-limited to the required Infisical project, environment, and secret path. Do not
-grant write or broader project access. Supply its credentials only to Relay;
-Relay does not put them in app environments, images, state, or logs. Resolved
-values are not stored in PostgreSQL, images, or Relay logs, and
-`relay app inspect` shows references only. See
-[Apps](apps.md#environment-and-secrets) for workload-specific exposure,
-including service environment variables.
+limited to the required Infisical project, environment, base path, and every
+folder a template references. Do not grant write or broader project access.
+Supply its credentials only to Relay; Relay does not put them in app
+environments, images, state, or logs. Resolved values are not stored in
+PostgreSQL, images, or Relay logs, and `relay app inspect` shows references
+only. See [Apps](apps.md#environment-and-secrets) for workload-specific
+exposure, including service environment variables.
 
 `relay secret ls` lists names from the single active provider: local files by
-default, or Infisical when configured. It does not display secret values.
-`relay secret set` and `relay secret rm` operate only on local files and fail
-when Infisical is active; manage Infisical secrets in Infisical. Relay uses one
-provider at a time and does not fall back between local files and Infisical.
+default, or the configured Infisical scope (not recursive) when configured. It
+does not display secret values. `relay secret set` and `relay secret rm` operate
+only on flat local files and fail when Infisical is active; manage Infisical
+secrets in Infisical. Relay uses one provider at a time and does not fall back
+between local files and Infisical.
 Anyone with Docker daemon access can inspect container environments and mounted
 data. Treat Docker access as access to Relay's secrets.
 

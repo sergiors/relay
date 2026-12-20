@@ -263,13 +263,14 @@ var supportedRuntimes = map[string]bool{
 	"nodejs26.x": true,
 }
 
-// SecretRef is a reference to a secret by name. It is a distinct type from a
-// plain string so a secret reference can never be confused with a literal env
-// value: the two maps (Env and Secrets) are structurally different, and the
-// compiler enforces it. String() returns the reference name.
+// SecretRef is a reference to a secret. It is a distinct type from a plain
+// string so a secret reference can never be confused with a literal env value:
+// the two maps (Env and Secrets) are structurally different, and the compiler
+// enforces it. A reference may be flat or hierarchical; String() returns it
+// verbatim.
 type SecretRef string
 
-// String returns the secret reference name.
+// String returns the secret reference verbatim.
 func (s SecretRef) String() string { return string(s) }
 
 // EnvVar is one literal environment variable: the env-var name and its literal
@@ -302,10 +303,10 @@ type Template struct {
 	// Env maps an env-var name to a literal string value, injected into every
 	// execution container at runtime. It is never baked into the image.
 	Env map[string]string
-	// Secrets maps an env-var name to a secret reference name, resolved to a
-	// value immediately before each execution and injected into the container
-	// at runtime. The reference name (never the resolved value) is part of the
-	// app's configuration; the value lives outside template.yaml.
+	// Secrets maps an env-var name to a secret reference, resolved to a value
+	// immediately before each execution and injected into the container at
+	// runtime. The reference (never the resolved value) is part of the app's
+	// configuration; the value lives outside template.yaml.
 	Secrets map[string]SecretRef
 	// Schedules lists the app's cron-triggered handlers. It is nil when
 	// the template defines no `schedules` key. Each Schedule carries its
@@ -1157,7 +1158,7 @@ var reservedEnvVarNames = map[string]bool{"RELAY_HANDLER": true}
 //   - env keys must be valid env-var names; values are literal strings (empty
 //     values are allowed — flag-like variables are legitimate).
 //   - secrets keys must be valid env-var names; the reference (the value) must
-//     be a valid secret name and non-empty.
+//     be a valid, non-empty secret reference (see ValidSecretReference).
 //   - a variable may not be defined in both env and secrets.
 //   - Relay-reserved variable names (RELAY_HANDLER) may not be set.
 //
@@ -1185,7 +1186,7 @@ func parseEnvSecrets(t *Template, env, secrets map[string]string) error {
 			if reservedEnvVarNames[name] {
 				return fmt.Errorf("secret variable %q is reserved by Relay", name)
 			}
-			if err := ValidSecretName(ref); err != nil {
+			if err := ValidSecretReference(ref); err != nil {
 				return fmt.Errorf("secret reference for %q: %w", name, err)
 			}
 			t.Secrets[name] = SecretRef(ref)

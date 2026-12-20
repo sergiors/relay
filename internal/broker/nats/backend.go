@@ -114,7 +114,9 @@ func (b *Backend) ensureGroup(ctx context.Context) error {
 		b.log.Error("NATS stream initialization failed", "reason", redactedError(err))
 		return err
 	}
-	b.log.Info("NATS stream initialized", streamLogAttrs(b.config.Stream, streamInfo, streamCreated)...)
+	b.log.Info(
+		"NATS stream initialized", streamLogAttrs(
+			b.config.Stream, streamInfo, streamCreated)...)
 	// Provision the bucket before the consumer so an interrupted first startup
 	// leaves the durable pair complete. A stream without its bucket cannot be
 	// recovered automatically on the next start.
@@ -123,7 +125,8 @@ func (b *Backend) ensureGroup(ctx context.Context) error {
 		streamCreatedAt: streamInfo.Created,
 		streamReplicas:  streamInfo.Config.Replicas,
 	}); err != nil {
-		b.log.Error("NATS invocation-state bucket unavailable", "reason", redactedError(err))
+		b.log.Error(
+			"NATS invocation-state bucket unavailable", "reason", redactedError(err))
 		return err
 	}
 	_, consumerInfo, consumerCreated, err := b.ensureConsumer(ctx, stream)
@@ -131,7 +134,9 @@ func (b *Backend) ensureGroup(ctx context.Context) error {
 		b.log.Error("NATS consumer initialization failed", "reason", redactedError(err))
 		return err
 	}
-	b.log.Info("NATS consumer initialized", consumerLogAttrs(b.config.Consumer, consumerInfo, consumerCreated)...)
+	b.log.Info(
+		"NATS consumer initialized", consumerLogAttrs(
+			b.config.Consumer, consumerInfo, consumerCreated)...)
 	return nil
 }
 
