@@ -2,6 +2,56 @@
 set -eu
 
 docker_started=0
+docker_pid=
+
+diagnose_docker() {
+    printf '%s\n' 'Nested Docker diagnostics (test command failed):'
+    printf '%s\n' '--- docker info ---'
+    timeout 5 docker info 2>&1 | head -n 40 || true
+    printf '%s\n' '--- docker system df ---'
+    timeout 5 docker system df --verbose 2>&1 | head -n 80 || true
+    printf '%s\n' '--- BuildKit cache usage ---'
+    timeout 5 docker buildx du 2>&1 | head -n 60 || true
+    printf '%s\n' '--- relevant containers ---'
+    timeout 5 docker ps -a --no-trunc 2>&1 | head -n 60 || true
+    printf '%s\n' '--- relevant images ---'
+    timeout 5 docker images --no-trunc 2>&1 | head -n 60 || true
+    printf '%s\n' '--- dockerd log (last 80 lines) ---'
+    tail -n 80 /var/log/dockerd.log 2>&1 || true
+}
+
+shutdown_docker() {
+    [ "$docker_started" -eq 1 ] || return 0
+
+    kill "$docker_pid" 2>/dev/null || true
+    attempt=0
+    while kill -0 "$docker_pid" 2>/dev/null; do
+        process_stat=$(cat "/proc/$docker_pid/stat" 2>/dev/null || true)
+        process_state=${process_stat##*) }
+        process_state=${process_state%% *}
+        [ "$process_state" = Z ] && break
+        attempt=$((attempt + 1))
+        if [ "$attempt" -ge 10 ]; then
+            kill -KILL "$docker_pid" 2>/dev/null || true
+            break
+        fi
+        sleep 1
+    done
+    wait "$docker_pid" 2>/dev/null || true
+    docker_started=0
+}
+
+on_exit() {
+    exit_status=$?
+    trap - 0
+    if [ "$exit_status" -ne 0 ] && [ "$docker_started" -eq 1 ]; then
+        diagnose_docker || true
+    fi
+    shutdown_docker || true
+    exit "$exit_status"
+}
+
+trap 'on_exit' 0
 
 start_docker() {
     if [ "$docker_started" -eq 1 ]; then
@@ -11,7 +61,6 @@ start_docker() {
     /usr/local/bin/dockerd-entrypoint.sh dockerd > /var/log/dockerd.log 2>&1 &
     docker_pid=$!
     docker_started=1
-    trap 'kill "$docker_pid" 2>/dev/null || true' EXIT
 
     attempt=0
     until docker info >/dev/null 2>&1; do
@@ -134,6 +183,7 @@ run_benchmark_runtime() {
 
 run_python() {
     (
+        trap - 0
         cd packages/python
         uv sync --locked --extra tracing
         uv run --extra tracing mypy
@@ -144,6 +194,7 @@ run_python() {
 
 run_node() {
     (
+        trap - 0
         export npm_config_store_dir=/home/ci/.local/share/pnpm/store
         cd packages/node
         pnpm install --frozen-lockfile

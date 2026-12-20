@@ -135,12 +135,14 @@ and the runner share a network without sharing state across worktrees.
 NATS JetStream is an operational broker selection (`BROKER=nats`). A worker
 configuration requires `NATS_URI`, `NATS_STREAM`, `NATS_SUBJECT`,
 `NATS_CONSUMER`, and `NATS_KV_BUCKET` (no defaults), plus `DATABASE_URI` and
-`NODE_ID`. The worker does not read Redis settings. It creates missing stream,
-durable consumer, and key-value bucket resources, but only binds existing
-resources and never modifies them.
-Incompatible existing resources fail startup. NATS exists as an optional Compose-managed
-service plus opt-in integration and real-worker E2E suites; no default test
-target starts it.
+`NODE_ID`. The worker does not read Redis settings. Startup provisions missing
+streams and durable consumers without modifying existing resources. It creates
+the KV bucket only when that same startup creates the source stream; an existing
+stream with a missing bucket, or a missing stream with an existing bucket, fails
+closed. See [configuration](configuration.md) and
+[operations](operations.md) for requirements and behavior. NATS exists as an
+optional Compose-managed service plus opt-in integration and real-worker E2E
+suites; no default test target starts it.
 
 ```sh
 make ci-local-nats        # start the JetStream-enabled service and wait for readiness

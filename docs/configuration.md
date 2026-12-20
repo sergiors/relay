@@ -25,27 +25,27 @@ the worker creates missing application resources during supported initial
 provisioning. Any other value is invalid. There is no default or fallback
 backend.
 
-| Variable | Default | Purpose and accepted values |
-| -------- | ------- | --------------------------- |
+| Variable | Default | Purpose and accepted values                                                                                               |
+| -------- | ------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `BROKER` | —       | Required event broker. `redis` and `nats` are operational; missing, empty, or other values are invalid. Case-insensitive. |
 
 With `BROKER=redis`, these settings are required:
 
-| Variable       | Purpose                                                                                                                              |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                                                           |
-| `REDIS_STREAM` | Stream Relay consumes.                                                                                                               |
-| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages.                                 |
+| Variable       | Purpose                                                                                              |
+| -------------- | ---------------------------------------------------------------------------------------------------- |
+| `REDIS_URI`    | Redis address (`host:port`, `redis://…`, or `rediss://…`).                                           |
+| `REDIS_STREAM` | Stream Relay consumes.                                                                               |
+| `REDIS_GROUP`  | Consumer group. A new group starts at the beginning of the stream, so it can read existing messages. |
 
 With `BROKER=nats`, these settings are all required and have no defaults:
 
-| Variable          | Purpose |
-| ----------------- | ------- |
-| `NATS_URI`        | NATS server endpoint, including credentials when required. |
-| `NATS_STREAM`     | JetStream stream name. |
-| `NATS_SUBJECT`    | Concrete event publication and consumer-filter subject. |
-| `NATS_CONSUMER`   | Shared durable pull-consumer identity. |
-| `NATS_KV_BUCKET`  | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
+| Variable         | Purpose                                                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `NATS_URI`       | NATS server endpoint, including credentials when required.                                                                |
+| `NATS_STREAM`    | JetStream stream name.                                                                                                    |
+| `NATS_SUBJECT`   | Concrete event publication and consumer-filter subject.                                                                   |
+| `NATS_CONSUMER`  | Shared durable pull-consumer identity.                                                                                    |
+| `NATS_KV_BUCKET` | JetStream key-value bucket for durable invocation state. An existing bucket must meet Relay's compatibility requirements. |
 
 A NATS worker therefore also requires `DATABASE_URI` and `NODE_ID`. Relay
 creates missing stream and durable consumer resources using the configured
@@ -120,38 +120,38 @@ Relay provides no cross-broker failover.
 
 ## Optional
 
-| Variable                      | Default                                                   | Purpose and accepted values                                                                     |
-| ----------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `LOG_LEVEL`                   | `INFO`                                                    | `DEBUG`, `INFO`, `WARN`, or `ERROR`, case-insensitive; `WARNING` is not accepted.               |
-| `MAX_CONCURRENT_INVOCATIONS`  | `8`                                                       | Positive integer; maximum concurrently executing invocations per worker.                        |
-| `MAX_CONCURRENT_BUILDS`       | `2`                                                       | Positive integer; concurrent image builds per worker.                                           |
-| `MAX_WARM_CONTAINERS`         | `8`                                                       | Positive integer; worker-wide cap on pooled execution containers.                               |
-| `MAX_BUFFERED_EVENTS`         | `16`                                                      | Positive integer; maximum messages held locally by one worker.                                  |
-| `MAX_EVENT_BYTES`             | `256KiB`                                                  | Raw Redis `value` size limit; accepts binary sizes up to `1MiB`.                                |
-| `WARM_CONTAINER_IDLE_TIMEOUT` | `5m`                                                      | Positive Go duration.                                                                           |
-| `RUNTIME_SHUTDOWN_GRACE_PERIOD` | `30s`                                                   | Positive Go duration of at least `1s`; idle execution-container cleanup window at shutdown.     |
-| `HOT_RELOAD`                  | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.          |
-| `PYTHON_ZUVLOOP`              | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                                  |
-| `PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` | `0.1`                                          | Finite positive seconds; zuvloop slow-callback threshold for eligible handlers.                |
-| `PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME`  | `false`                                        | Boolean; include thread CPU time on zuvloop slow-callback spans.                               |
-| `METRICS_ADDR`                | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                                  |
-| `GIT_WEBHOOK_ADDR`            | unset                                                     | Listen address for the optional GitHub webhook. Requires a configured webhook secret.           |
-| `DISCOVERY_ADDR`              | unset                                                     | Listen address for the read-only discovery API (Traefik HTTP provider). Empty disables it.      |
-| `NETWORKS`                    | unset                                                     | Optional comma-separated existing, operator-managed Docker networks for app connectivity.       |
-| `REDIS_STREAM_RETENTION`      | `24h`                                                     | Age window for trimming acknowledged stream entries; see below.                                 |
-| `DLQ_RETENTION`               | `168h`                                                    | Age window for settled PostgreSQL DLQ rows; see below.                                          |
-| `REDIS_INVOCATION_RETENTION`  | `48h`                                                     | Retention for terminal invocation state after ACK.                                              |
-| `STATS_RETENTION`             | `168h`                                                    | Retention for stale node statistics.                                                            |
-| `ROUTING_HOST_OVERRIDE`       | unset                                                     | With `HOT_RELOAD`, replaces routed hosts' registrable domain; unset/blank keeps declared hosts. |
-| `SERVICE_BIND_ADDR`           | unset                                                     | Static host IP routed services publish their port on; unset keeps them internal-only.           |
-| `SERVICE_ADVERTISE_ADDR`      | `SERVICE_BIND_ADDR` when unset, empty, or whitespace-only | Static IP advertised as the backend address; defaults to bind.                                  |
-| `SECRETS_PROVIDER`            | `local`                                                   | `local` or `infisical`; selects the worker-wide secret provider.                                |
-| `INFISICAL_SITE_URL`          | `https://app.infisical.com`                               | Infisical HTTPS origin; used only with `SECRETS_PROVIDER=infisical`.                            |
-| `INFISICAL_PROJECT_ID`        | Required with Infisical                                   | Infisical project; required only with `SECRETS_PROVIDER=infisical`.                             |
-| `INFISICAL_ENVIRONMENT`       | Required with Infisical                                   | Infisical environment; required only with `SECRETS_PROVIDER=infisical`.                         |
-| `INFISICAL_SECRET_PATH`       | `/`                                                       | Secret path; used only with Infisical and must begin with `/`.                                  |
-| `INFISICAL_CLIENT_ID`         | Required with Infisical                                   | Universal Auth Machine Identity client ID.                                                      |
-| `INFISICAL_CLIENT_SECRET`     | Required with Infisical                                   | Universal Auth client secret.                                                                   |
+| Variable                                | Default                                                   | Purpose and accepted values                                                                     |
+| --------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `LOG_LEVEL`                             | `INFO`                                                    | `DEBUG`, `INFO`, `WARN`, or `ERROR`, case-insensitive; `WARNING` is not accepted.               |
+| `MAX_CONCURRENT_INVOCATIONS`            | `8`                                                       | Positive integer; maximum concurrently executing invocations per worker.                        |
+| `MAX_CONCURRENT_BUILDS`                 | `2`                                                       | Positive integer; concurrent image builds per worker.                                           |
+| `MAX_WARM_CONTAINERS`                   | `8`                                                       | Positive integer; worker-wide cap on pooled execution containers.                               |
+| `MAX_BUFFERED_EVENTS`                   | `16`                                                      | Positive integer; maximum messages held locally by one worker.                                  |
+| `MAX_EVENT_BYTES`                       | `256KiB`                                                  | Raw Redis `value` size limit; accepts binary sizes up to `1MiB`.                                |
+| `WARM_CONTAINER_IDLE_TIMEOUT`           | `5m`                                                      | Positive Go duration.                                                                           |
+| `RUNTIME_SHUTDOWN_GRACE_PERIOD`         | `30s`                                                     | Positive Go duration of at least `1s`; idle execution-container cleanup window at shutdown.     |
+| `HOT_RELOAD`                            | `false`                                                   | Boolean; mount live source for supported runtimes instead of baking it into the image.          |
+| `PYTHON_ZUVLOOP`                        | `false`                                                   | Boolean; use `zuvloop` for Python event and schedule handlers.                                  |
+| `PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION` | `0.1`                                                     | Finite positive seconds; zuvloop slow-callback threshold for eligible handlers.                 |
+| `PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME` | `false`                                                   | Boolean; include thread CPU time on zuvloop slow-callback spans.                                |
+| `METRICS_ADDR`                          | unset                                                     | Listen address for Prometheus metrics; empty disables metrics.                                  |
+| `GIT_WEBHOOK_ADDR`                      | unset                                                     | Listen address for the optional GitHub webhook. Requires a configured webhook secret.           |
+| `DISCOVERY_ADDR`                        | unset                                                     | Listen address for the read-only discovery API (Traefik HTTP provider). Empty disables it.      |
+| `NETWORKS`                              | unset                                                     | Optional comma-separated existing, operator-managed Docker networks for app connectivity.       |
+| `REDIS_STREAM_RETENTION`                | `24h`                                                     | Age window for trimming acknowledged stream entries; see below.                                 |
+| `DLQ_RETENTION`                         | `168h`                                                    | Age window for settled PostgreSQL DLQ rows; see below.                                          |
+| `REDIS_INVOCATION_RETENTION`            | `48h`                                                     | Retention for terminal invocation state after ACK.                                              |
+| `STATS_RETENTION`                       | `168h`                                                    | Retention for stale node statistics.                                                            |
+| `ROUTING_HOST_OVERRIDE`                 | unset                                                     | With `HOT_RELOAD`, replaces routed hosts' registrable domain; unset/blank keeps declared hosts. |
+| `SERVICE_BIND_ADDR`                     | unset                                                     | Static host IP routed services publish their port on; unset keeps them internal-only.           |
+| `SERVICE_ADVERTISE_ADDR`                | `SERVICE_BIND_ADDR` when unset, empty, or whitespace-only | Static IP advertised as the backend address; defaults to bind.                                  |
+| `SECRETS_PROVIDER`                      | `local`                                                   | `local` or `infisical`; selects the worker-wide secret provider.                                |
+| `INFISICAL_SITE_URL`                    | `https://app.infisical.com`                               | Infisical HTTPS origin; used only with `SECRETS_PROVIDER=infisical`.                            |
+| `INFISICAL_PROJECT_ID`                  | Required with Infisical                                   | Infisical project; required only with `SECRETS_PROVIDER=infisical`.                             |
+| `INFISICAL_ENVIRONMENT`                 | Required with Infisical                                   | Infisical environment; required only with `SECRETS_PROVIDER=infisical`.                         |
+| `INFISICAL_SECRET_PATH`                 | `/`                                                       | Secret path; used only with Infisical and must begin with `/`.                                  |
+| `INFISICAL_CLIENT_ID`                   | Required with Infisical                                   | Universal Auth Machine Identity client ID.                                                      |
+| `INFISICAL_CLIENT_SECRET`               | Required with Infisical                                   | Universal Auth client secret.                                                                   |
 
 Set `INFISICAL_SITE_URL` to the self-hosted HTTPS origin when applicable. Other
 Infisical settings are ignored with the local provider. When Infisical is
