@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"strings"
 
@@ -17,91 +18,12 @@ type GroupCreator interface {
 // EnsureGroupScript creates the group if absent and writes its opaque
 // generation token atomically. It is exported so adapter tests can pin the
 // command ordering of the authoritative script.
-const EnsureGroupScript = `
-local streamKind = redis.call('TYPE', KEYS[1])['ok']
-if streamKind ~= 'none' and streamKind ~= 'stream' then
-  return redis.error_reply('consumer group creation: stream key is not a stream')
-end
+//
+//go:embed lua/ensure_group.lua
+var EnsureGroupScript string
 
-local groupExists = false
-if streamKind == 'stream' then
-  local groups = redis.pcall('XINFO', 'GROUPS', KEYS[1])
-  if type(groups) ~= 'table' then
-    return redis.error_reply('consumer group creation: group lookup failed')
-  end
-  if groups.err then
-    return redis.error_reply(groups.err)
-  end
-  for _, group in ipairs(groups) do
-    for i = 1, #group, 2 do
-      if group[i] == 'name' and group[i + 1] == ARGV[1] then
-        groupExists = true
-        break
-      end
-    end
-    if groupExists then break end
-  end
-end
-
-if groupExists then
-  local token = redis.call('GET', KEYS[2])
-  if not token then
-    redis.call('SET', KEYS[2], ARGV[2], 'NX')
-    token = redis.call('GET', KEYS[2])
-  end
-  return 'existing:' .. token
-end
-
--- Rotate before creating the group. Lua scripts serialize commands but do not
--- roll back earlier writes when a later command returns a runtime error.
-local previousToken = redis.call('GET', KEYS[2])
-redis.call('SET', KEYS[2], ARGV[2])
-local result = redis.pcall('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
-if type(result) == 'table' and result.err then
-  if string.find(result.err, 'BUSYGROUP', 1, true) then
-    if previousToken then redis.call('SET', KEYS[2], previousToken) end
-    local token = redis.call('GET', KEYS[2])
-    return 'existing:' .. token
-  end
-  return redis.error_reply(result.err)
-end
-
-return 'created:' .. ARGV[2]
-`
-
-const repairGroupGenerationScript = `
-local groups = redis.pcall('XINFO', 'GROUPS', KEYS[1])
-if type(groups) ~= 'table' then
-  return redis.error_reply('group generation: group lookup failed')
-end
-if groups.err then
-  if string.find(groups.err, 'no such key', 1, true) then
-    return redis.error_reply('NOGROUP no such stream or consumer group')
-  end
-  return redis.error_reply(groups.err)
-end
-
-local found = false
-for _, group in ipairs(groups) do
-  for i = 1, #group, 2 do
-    if group[i] == 'name' and group[i + 1] == ARGV[1] then
-      found = true
-      break
-    end
-  end
-  if found then break end
-end
-if not found then
-  return redis.error_reply('NOGROUP no such stream or consumer group')
-end
-
-local token = redis.call('GET', KEYS[2])
-if not token then
-  redis.call('SET', KEYS[2], ARGV[2], 'NX')
-  token = redis.call('GET', KEYS[2])
-end
-return token
-`
+//go:embed lua/repair_group_generation.lua
+var repairGroupGenerationScript string
 
 // GroupCreation reports what an ensure-group call observed. It lets the
 // consumer-group recovery metric distinguish a group this process actually

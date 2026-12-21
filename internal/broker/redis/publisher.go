@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"log/slog"
 	"time"
@@ -47,6 +48,9 @@ func dedupKey(o schedule.Occurrence) string {
 	return "relay:" + o.ID()
 }
 
+//go:embed lua/publish.lua
+var publishLua string
+
 // publishScript is the atomic publish-if-new Lua script. The dedup EXISTS/SET and
 // the XADD run in one atomic (single-threaded) step so a concurrent EVAL cannot
 // observe a half-state, and no window exists where a dedup key is present without
@@ -66,26 +70,7 @@ func dedupKey(o schedule.Occurrence) string {
 // ARGV[3] = envelope JSON (`value`), ARGV[4..6] = traceparent, tracestate,
 // baggage (empty string = absent).
 // Returns 1 = published, 0 = duplicate, or an error if the XADD failed.
-var publishScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  return 0
-end
-redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
-local fields = {'value', ARGV[3]}
-local traceKeys = {'traceparent', 'tracestate', 'baggage'}
-for i = 1, 3 do
-  if ARGV[3 + i] ~= nil and ARGV[3 + i] ~= '' then
-    fields[#fields + 1] = traceKeys[i]
-    fields[#fields + 1] = ARGV[3 + i]
-  end
-end
-local ok, err = pcall(redis.call, 'XADD', KEYS[2], '*', unpack(fields))
-if not ok then
-  redis.call('DEL', KEYS[1])
-  return redis.error_reply(err)
-end
-return 1
-`)
+var publishScript = redis.NewScript(publishLua)
 
 // SchedulePublisher publishes schedule occurrences to the Relay event stream,
 // deduplicating each logical occurrence cluster-wide with an atomic

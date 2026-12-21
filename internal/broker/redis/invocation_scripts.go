@@ -1,6 +1,8 @@
 package redis
 
 import (
+	_ "embed"
+
 	"github.com/redis/go-redis/v9"
 )
 
@@ -28,38 +30,42 @@ import (
 // compare of canonical non-negative decimal integers (lt_uint), which is exact
 // for any magnitude. Attempt numbers are tiny and may be converted with tonumber;
 // claim tokens are opaque hex strings and are NEVER converted.
-const luaInvocationHelpers = `
-local function lt_uint(a, b)
-  -- Both a, b are canonical non-negative decimal strings (no leading zeros):
-  -- fewer digits => smaller; equal length => lexicographic compare. A
-  -- non-canonical deadline is rejected by parse_active below, so this stays
-  -- exact.
-  if #a ~= #b then return #a < #b end
-  return a < b
-end
+//
+//go:embed lua/invocation_helpers.lua
+var luaInvocationHelpers string
 
-local function parse_active(v, prefix)
-  -- "prefix:<deadline_ms>:<attempt>:<token>" -> deadline, attempt, token.
-  -- The deadline must be canonical ([1-9]%d*): Unix-ms is always positive with
-  -- no leading zeros, so a leading-zero value is corrupt and is treated as
-  -- eligible rather than compared inexactly.
-  local rest = string.match(v, '^'..prefix..':(.*)$')
-  if not rest then return nil end
-  local dl, a, tok = string.match(rest, '^([1-9]%d*):(%d+):([0-9a-f]+)$')
-  if not dl then return nil end
-  if tonumber(a) < 1 then return nil end
-  return dl, a, tok
-end
+//go:embed lua/try_start.lua
+var tryStartLua string
 
-local function parse_exhausted(v)
-  -- "exhausted:<attempt>:<token>" -> attempt, token.
-  local body = string.match(v, '^exhausted:(.*)$')
-  if not body then return nil end
-  local a, tok = string.match(body, '^([1-9]%d*):([0-9a-f]+)$')
-  if not a then return nil end
-  return a, tok
-end
-`
+//go:embed lua/try_start_scheduled.lua
+var tryStartScheduledLua string
+
+//go:embed lua/reserve_schedule_rejection.lua
+var reserveScheduleRejectionLua string
+
+//go:embed lua/finish_failure.lua
+var finishFailureLua string
+
+//go:embed lua/mark_complete.lua
+var markCompleteLua string
+
+//go:embed lua/mark_exhausted.lua
+var markExhaustedLua string
+
+//go:embed lua/claim_classification.lua
+var claimClassificationLua string
+
+//go:embed lua/record_trace.lua
+var recordTraceLua string
+
+//go:embed lua/make_recoverable.lua
+var makeRecoverableLua string
+
+//go:embed lua/retain_terminal.lua
+var retainTerminalLua string
+
+//go:embed lua/ack_and_retain_terminal.lua
+var ackAndRetainTerminalLua string
 
 var (
 	// tryStartScript atomically claims an invocation for a new attempt when
@@ -80,40 +86,7 @@ var (
 	//
 	// A winning claim PERSISTs the key: while the message is recoverable its
 	// state must never expire (a legacy TTL is removed in the same atomic step).
-	tryStartScript = redis.NewScript(luaInvocationHelpers + `
-if redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then
-  -- Terminal-retained (its message already left the PEL): never re-open it.
-  return {0, 0, '0'}
-end
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-local now = ARGV[2]
-if v then
-  if v == 'ok' then
-    return {0, 0, '0'}
-  end
-  local ea = parse_exhausted(v)
-  if ea then
-    return {0, tonumber(ea), '0'}
-  end
-  local dl, a = parse_active(v, 'running')
-  if not dl then dl, a = parse_active(v, 'next_attempt_at') end
-  if dl then
-    -- Protected strictly while now < deadline (exact integer-ms compare).
-    if lt_uint(now, dl) then
-      return {0, tonumber(a), dl}
-    end
-    -- Deadline reached (now >= deadline): eligible. Carry the attempt forward.
-    local na = tonumber(a) + 1
-    redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':'..na..':'..ARGV[4])
-    redis.call('PERSIST', KEYS[1])
-    return {1, na, '0'}
-  end
-end
--- Absent/unparseable: a fresh claim starts at attempt 1.
-redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':1:'..ARGV[4])
-redis.call('PERSIST', KEYS[1])
-return {1, 1, '0'}
-`)
+	tryStartScript = redis.NewScript(luaInvocationHelpers + tryStartLua)
 
 	// tryStartScheduledScript atomically performs the SCHEDULE admission: it pins
 	// the caller's ScheduleDescriptor (if none is pinned yet) and claims the
@@ -160,78 +133,7 @@ return {1, 1, '0'}
 	// budget, and handler timeout. A caller that only knows the pinned descriptor
 	// by adopting it re-enters with it, which terminates because the pinned
 	// descriptor is immutable while the message is recoverable.
-	tryStartScheduledScript = redis.NewScript(luaInvocationHelpers + `
-local function claim(v, now)
-  -- Shared eligibility/claim decision over the caller's invocation field value.
-  -- Returns one of:
-  --   {'started', attempt}
-  --   {'protected', attempt, deadline}
-  --   {'terminal', attempt}
-  --   {'eligible', attempt}   (absent/unparseable: fresh claim at attempt 1)
-  if v then
-    if v == 'ok' then return {'terminal', 0} end
-    local ea = parse_exhausted(v)
-    if ea then return {'terminal', tonumber(ea)} end
-    local dl, a = parse_active(v, 'running')
-    if not dl then dl, a = parse_active(v, 'next_attempt_at') end
-    if dl then
-      if lt_uint(now, dl) then return {'protected', tonumber(a), dl} end
-      return {'eligible', tonumber(a)}
-    end
-  end
-  return {'eligible', 0}
-end
-
-if redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then
-  -- Terminal-retained (its message already left the PEL): never re-open it.
-  return {2, 0, '0', redis.call('HGET', KEYS[1], ARGV[6]) or ''}
-end
-
-local rejected = redis.call('HGET', KEYS[1], ARGV[8])
-if rejected then
-  -- A terminal pre-admission rejection was reserved by an earlier delivery (or a
-  -- concurrent replica) BEFORE any admission: the occurrence can never be
-  -- admitted, so no proposal may pin or claim it. The reserved kind is returned
-  -- so the caller dispositions the occurrence exactly as the first delivery
-  -- decided, even if the current template has since changed.
-  return {5, 0, '0', '', rejected}
-end
-
-local pinned = redis.call('HGET', KEYS[1], ARGV[6])
-local proposed = ARGV[7]
-
-if pinned then
-  -- A descriptor is already pinned by an earlier delivery. Only a caller that
-  -- supplies EXACTLY that descriptor may claim; anyone else (no descriptor, or a
-  -- different proposal) adopts it and retries, so an admitted occurrence is never
-  -- cancelled and never re-admitted under another handler.
-  if proposed == '' or proposed ~= pinned then
-    return {3, 0, '0', pinned}
-  end
-elseif proposed == '' then
-  -- No descriptor pinned and the caller has none to propose: the occurrence was
-  -- never admitted and its schedule is gone — obsolete. Deliberately NO write:
-  -- the caller reserves the rejection separately, atomically with the check for
-  -- a concurrent admission (see reserveScheduleRejectionScript).
-  return {4, 0, '0', ''}
-end
-
-local decision = claim(redis.call('HGET', KEYS[1], ARGV[1]), ARGV[2])
-if decision[1] == 'protected' then
-  return {1, decision[2], decision[3], pinned or proposed}
-end
-if decision[1] == 'terminal' then
-  return {2, decision[2], '0', pinned or proposed}
-end
--- Eligible: pin the descriptor (only if absent) and claim, atomically.
-if not pinned then
-  redis.call('HSET', KEYS[1], ARGV[6], proposed)
-end
-local na = tonumber(decision[2]) + 1
-redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':'..na..':'..ARGV[4])
-redis.call('PERSIST', KEYS[1])
-return {0, na, '0', pinned or proposed}
-`)
+	tryStartScheduledScript = redis.NewScript(luaInvocationHelpers + tryStartScheduledLua)
 
 	// reserveScheduleRejectionScript atomically reserves a TERMINAL pre-admission
 	// rejection (invalid or obsolete) for a schedule occurrence, but only when the
@@ -302,83 +204,7 @@ return {0, na, '0', pinned or proposed}
 	//
 	// For 'exhausted' (code 2 or 4) the reply continues with repeated
 	// {invocation, attempt} pairs for every exhausted marker still owed a DLQ.
-	reserveScheduleRejectionScript = redis.NewScript(luaInvocationHelpers + `
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then
-  return {0, ''}
-end
-local existing = redis.call('HGET', KEYS[1], ARGV[2])
-if existing then
-  return {1, existing}
-end
--- Classify every invocation marker present (if any), with a fixed precedence:
--- an ACTIVE marker (running/backoff) WINS and keeps the message pending;
--- otherwise a terminal exhausted marker reports each "<app>/<handler>" + attempt
--- still owed a DLQ entry; otherwise a terminal "ok" reports a completion ACK.
--- This runs whether or not a descriptor is pinned, because a pinned descriptor
--- can accompany a terminal marker (a current-version delivery pinned + claimed,
--- then completed/exhausted but crashed before its ACK/DLQ): a rejection must
--- never overwrite that disposition.
-local all = redis.call('HGETALL', KEYS[1])
-local active = false
-local complete = false
-local exhausted = {}
-for i = 1, #all, 2 do
-  local v = all[i+1]
-  if v == 'ok' then
-    complete = true
-  else
-    local dl = parse_active(v, 'running')
-    if not dl then dl = parse_active(v, 'next_attempt_at') end
-    if dl then
-      active = true
-    else
-      local a = parse_exhausted(v)
-      if a then
-        exhausted[#exhausted+1] = all[i]
-        exhausted[#exhausted+1] = a
-      end
-    end
-  end
-end
-local function marker_payload()
-  local out = {}
-  if active then
-    out[1] = 'active'
-    return out
-  end
-  if #exhausted > 0 then
-    out[1] = 'exhausted'
-    for j = 1, #exhausted do out[#out+1] = exhausted[j] end
-    return out
-  end
-  if complete then
-    out[1] = 'complete'
-    return out
-  end
-  out[1] = 'none'
-  return out
-end
-local pinned = redis.call('HGET', KEYS[1], ARGV[3])
-if pinned then
-  -- A descriptor is pinned: return it for adoption PLUS the marker
-  -- classification, so TryStartScheduled still adopts the descriptor while a
-  -- reserve-only (app-absent) caller can complete a terminal disposition.
-  local reply = {2, pinned}
-  local payload = marker_payload()
-  for j = 1, #payload do reply[#reply+1] = payload[j] end
-  return reply
-end
-local payload = marker_payload()
-if payload[1] ~= 'none' then
-  -- No descriptor, but an admitted marker exists: report its disposition.
-  local reply = {4}
-  for j = 1, #payload do reply[#reply+1] = payload[j] end
-  return reply
-end
-redis.call('HSET', KEYS[1], ARGV[2], ARGV[4])
-redis.call('PERSIST', KEYS[1])
-return {3, ARGV[4]}
-`)
+	reserveScheduleRejectionScript = redis.NewScript(luaInvocationHelpers + reserveScheduleRejectionLua)
 
 	// finishFailureScript atomically records a failed attempt's retry backoff,
 	// but only when the current ACTIVE marker is STILL owned by the caller's
@@ -396,18 +222,7 @@ return {3, ARGV[4]}
 	//
 	// A recorded failure keeps the key PERSISTENT (removing any legacy TTL): the
 	// message is still recoverable and its retry accounting must survive.
-	finishFailureScript = redis.NewScript(luaInvocationHelpers + `
-if redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then return 0 end
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-if not v then return 0 end
-local dl, a, tok = parse_active(v, 'running')
-if not dl then dl, a, tok = parse_active(v, 'next_attempt_at') end
-if not dl then return 0 end
-if a ~= ARGV[2] or tok ~= ARGV[3] then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], 'next_attempt_at:'..ARGV[4]..':'..a..':'..tok)
-redis.call('PERSIST', KEYS[1])
-return 1
-`)
+	finishFailureScript = redis.NewScript(luaInvocationHelpers + finishFailureLua)
 
 	// markCompleteScript atomically records success, but only when the current
 	// ACTIVE marker is owned by the caller's exact claim (attempt + token).
@@ -424,19 +239,7 @@ return 1
 	// keeps the key PERSISTENT (no TTL): retention is applied only after the
 	// successful XACK, by ackAndRetainTerminal (the ACK and the retention share
 	// one atomic script).
-	markCompleteScript = redis.NewScript(luaInvocationHelpers + `
-if redis.call('HEXISTS', KEYS[1], ARGV[4]) == 1 then return 0 end
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-if v == 'ok' then return 1 end
-if not v then return 0 end
-local dl, a, tok = parse_active(v, 'running')
-if not dl then dl, a, tok = parse_active(v, 'next_attempt_at') end
-if not dl then return 0 end
-if a ~= ARGV[2] or tok ~= ARGV[3] then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], 'ok')
-redis.call('PERSIST', KEYS[1])
-return 1
-`)
+	markCompleteScript = redis.NewScript(luaInvocationHelpers + markCompleteLua)
 
 	// markExhaustedScript atomically writes the terminal exhausted marker, but
 	// only when the current ACTIVE marker is owned by the caller's exact claim
@@ -453,18 +256,7 @@ return 1
 	// The exhaustion marker is written while the message is still recoverable
 	// (the DLQ entry may not be persisted and the XACK may not have run), so it
 	// keeps the key PERSISTENT: a redelivery must still observe the exhaustion.
-	markExhaustedScript = redis.NewScript(luaInvocationHelpers + `
-if redis.call('HEXISTS', KEYS[1], ARGV[4]) == 1 then return 0 end
-local v = redis.call('HGET', KEYS[1], ARGV[1])
-if not v then return 0 end
-local dl, a, tok = parse_active(v, 'running')
-if not dl then dl, a, tok = parse_active(v, 'next_attempt_at') end
-if not dl then return 0 end
-if a ~= ARGV[2] or tok ~= ARGV[3] then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], 'exhausted:'..a..':'..tok)
-redis.call('PERSIST', KEYS[1])
-return 1
-`)
+	markExhaustedScript = redis.NewScript(luaInvocationHelpers + markExhaustedLua)
 
 	// claimClassificationScript atomically claims the one-time event
 	// classification with HSETNX and, only when it actually wrote the field,
@@ -473,18 +265,7 @@ return 1
 	//
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = classification field, ARGV[2] = terminal marker field.
-	claimClassificationScript = redis.NewScript(`
-if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then
-  -- Terminal-retained: classification has already been settled; report the
-  -- claim as already taken so a stale caller never counts the event again.
-  return 0
-end
-local set = redis.call('HSETNX', KEYS[1], ARGV[1], '1')
-if set == 1 then
-  redis.call('PERSIST', KEYS[1])
-end
-return set
-`)
+	claimClassificationScript = redis.NewScript(claimClassificationLua)
 
 	// recordTraceScript atomically persists the compact trace lineage sibling
 	// field and clears any legacy TTL in the same step. A terminal-retained hash
@@ -493,12 +274,7 @@ return set
 	//
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = trace field, ARGV[2] = lineage, ARGV[3] = terminal marker field.
-	recordTraceScript = redis.NewScript(`
-if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-redis.call('PERSIST', KEYS[1])
-return 1
-`)
+	recordTraceScript = redis.NewScript(recordTraceLua)
 
 	// makeRecoverableScript clears any TTL from an existing recoverable hash.
 	// For a terminal hash, it only clears the TTL when the exact message is
@@ -512,24 +288,7 @@ return 1
 	// ARGV[1] = group, ARGV[2] = message ID, ARGV[3] = terminal marker field.
 	// Returns 1 when the key is now persistent, 0 when it is terminal-retained
 	// without a matching PEL entry or absent.
-	makeRecoverableScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1 then
-  local pending = redis.pcall('XPENDING', KEYS[2], ARGV[1], ARGV[2], ARGV[2], 1)
-  if type(pending) ~= 'table' then return redis.error_reply('makeRecoverable: pending lookup failed') end
-  if pending.err then
-    if string.find(pending.err, 'NOGROUP', 1, true) or string.find(pending.err, 'no such key', 1, true) then
-      return 0
-    end
-    return redis.error_reply('makeRecoverable: pending lookup failed')
-  end
-  if #pending == 0 or type(pending[1]) ~= 'table' or pending[1][1] ~= ARGV[2] then return 0 end
-  redis.call('PERSIST', KEYS[1])
-  return 1
-end
-redis.call('PERSIST', KEYS[1])
-return 1
-`)
+	makeRecoverableScript = redis.NewScript(makeRecoverableLua)
 
 	// retainTerminalScript switches a message's invocation-state hash to TERMINAL
 	// retention: it writes the reserved terminal marker and applies the retention
@@ -559,18 +318,7 @@ return 1
 	// ARGV[1] = terminal marker field, ARGV[2] = retention TTL ms (>0) or
 	// disabled (<=0).
 	// Returns 1 when the hash is now terminal-retained, 0 when it does not exist.
-	retainTerminalScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1 then return 1 end
-redis.call('HSET', KEYS[1], ARGV[1], '1')
-local ttl = tonumber(ARGV[2])
-if ttl == nil or ttl <= 0 then
-  redis.call('PERSIST', KEYS[1])
-else
-  redis.call('PEXPIRE', KEYS[1], ttl)
-end
-return 1
-`)
+	retainTerminalScript = redis.NewScript(retainTerminalLua)
 
 	// ackAndRetainTerminalScript atomically acknowledges a message AND switches
 	// its invocation-state hash to terminal retention in ONE script, so the
@@ -627,223 +375,5 @@ return 1
 	// Returns {status, removed, retained}: status 0 settled, 1 unread, 2 foreign
 	// owner, 3 unknown, 4 stale generation; removed 1 when XACK removed a pending
 	// entry; retained 1 when the hash carries terminal state.
-	ackAndRetainTerminalScript = redis.NewScript(`
-local function parse_id(s)
-  if type(s) ~= 'string' then return nil end
-  local ms, seq = string.match(s, '^(%d+)%-(%d+)$')
-  if not ms then return nil end
-  return ms, seq
-end
-
-local function cmp_uint(a, b)
-  if #a ~= #b then
-    if #a < #b then return -1 end
-    return 1
-  end
-  if a == b then return 0 end
-  if a < b then return -1 end
-  return 1
-end
-
--- Component-exact comparison of two canonical "<ms>-<seq>" stream IDs.
-local function cmp_id(a, b)
-  local am, as = parse_id(a)
-  local bm, bs = parse_id(b)
-  if not am or not bm then return nil end
-  local c = cmp_uint(am, bm)
-  if c ~= 0 then return c end
-  return cmp_uint(as, bs)
-end
-
-local function contains(s, needle)
-  if type(s) ~= 'string' then return false end
-  return string.find(s, needle, 1, true) ~= nil
-end
-
--- A missing stream/group is the only condition that authorizes recovery. Other
--- command errors (WRONGTYPE, ACL, protocol, transport-in-script) stay generic:
--- treating them as NOGROUP would recreate a group that was never lost.
-local function missing_group(errstr)
-  return contains(errstr, 'NOGROUP') or contains(errstr, 'no such key')
-end
-
-local NOGROUP_ERR = 'NOGROUP no such stream or consumer group'
-local LOOKUP_ERR = 'ackAndRetainTerminal: group lookup failed'
-local MALFORMED_ERR = 'ackAndRetainTerminal: malformed group reply'
-local PENDING_ERR = 'ackAndRetainTerminal: pending lookup failed'
-local SOURCE_ERR = 'ackAndRetainTerminal: source lookup failed'
-local ID_ERR = 'ackAndRetainTerminal: unparseable stream id'
-
-local ttl = tonumber(ARGV[4])
-if ttl == nil then ttl = 0 end
-
--- A same-name consumer can own both an old and replayed PEL entry after another
--- process recreates the group, so check the shared generation before any write.
-local currentGeneration = redis.call('GET', KEYS[3])
-if not currentGeneration or currentGeneration ~= ARGV[8] then
-  return {4, 0, 0}
-end
-
-local kt = redis.call('TYPE', KEYS[1])
-local kind = kt['ok']
-if kind ~= 'none' and kind ~= 'hash' then
-  return redis.error_reply('ackAndRetainTerminal: invocation-state key is not a hash')
-end
-
-local streamKind = redis.call('TYPE', KEYS[2])['ok']
-if streamKind == 'none' then
-  return redis.error_reply(NOGROUP_ERR)
-end
-if streamKind ~= 'stream' then
-  return redis.error_reply('ackAndRetainTerminal: stream key is not a stream')
-end
-
-local groups = redis.pcall('XINFO', 'GROUPS', KEYS[2])
-if type(groups) ~= 'table' then
-  return redis.error_reply(LOOKUP_ERR)
-end
-if groups.err then
-  if missing_group(groups.err) then return redis.error_reply(NOGROUP_ERR) end
-  return redis.error_reply(LOOKUP_ERR)
-end
-local lastDelivered = nil
-for _, g in ipairs(groups) do
-  if type(g) ~= 'table' then return redis.error_reply(MALFORMED_ERR) end
-  local name = nil
-  local ldid = nil
-  for i = 1, #g, 2 do
-    if g[i] == 'name' then name = g[i+1] end
-    if g[i] == 'last-delivered-id' then ldid = g[i+1] end
-  end
-  if name == ARGV[1] then
-    lastDelivered = ldid
-    break
-  end
-end
-if lastDelivered == nil then
-  return redis.error_reply(NOGROUP_ERR)
-end
-if type(lastDelivered) ~= 'string' then
-  return redis.error_reply(MALFORMED_ERR)
-end
-
-local pending = redis.pcall('XPENDING', KEYS[2], ARGV[1], ARGV[2], ARGV[2], 1)
-if type(pending) ~= 'table' then
-  return redis.error_reply(PENDING_ERR)
-end
-if pending.err then
-  if missing_group(pending.err) then return redis.error_reply(NOGROUP_ERR) end
-  return redis.error_reply(PENDING_ERR)
-end
-
-local status = 0
-local pendingOwner = nil
-if #pending > 0 then
-  local entry = pending[1]
-  if type(entry) ~= 'table' or type(entry[1]) ~= 'string' or type(entry[2]) ~= 'string' then
-    return redis.error_reply(PENDING_ERR)
-  end
-  if entry[1] ~= ARGV[2] then
-    return redis.error_reply(PENDING_ERR)
-  end
-  pendingOwner = entry[2]
-  if ARGV[5] ~= '' and pendingOwner ~= ARGV[5] then
-    status = 2
-  end
-else
-  local c = cmp_id(lastDelivered, ARGV[2])
-  if c == nil then
-    return redis.error_reply(ID_ERR)
-  end
-  local entries = redis.pcall('XRANGE', KEYS[2], ARGV[2], ARGV[2])
-  if type(entries) ~= 'table' then
-    return redis.error_reply(SOURCE_ERR)
-  end
-  if entries.err then
-    if missing_group(entries.err) then return redis.error_reply(NOGROUP_ERR) end
-    return redis.error_reply(SOURCE_ERR)
-  end
-  if #entries > 0 then
-    if c < 0 then
-      status = 1
-    end
-  else
-    local hasReceipt = false
-    if kind == 'hash' then
-      hasReceipt = redis.call('HGET', KEYS[1], ARGV[6]) == '1'
-    end
-    if not hasReceipt then
-      status = 3
-    end
-  end
-end
-
-if status ~= 0 then
-  return {status, 0, 0}
-end
-
-local hasHash = kind == 'hash'
-local alreadyTerminal = false
-if hasHash then
-  alreadyTerminal = redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1
-end
-
-local removed = 0
-local trackReceipt = ARGV[7] == '1'
-local hasReceipt = false
-if hasHash then
-  hasReceipt = redis.call('HGET', KEYS[1], ARGV[6]) == '1'
-end
-local writeReceipt = trackReceipt or (hasHash and alreadyTerminal and not hasReceipt)
-if pendingOwner ~= nil then
-  if hasHash then
-    if not alreadyTerminal then redis.call('HSET', KEYS[1], ARGV[3], '1') end
-    -- A terminal hash may arrive here with an old retention TTL from a prior
-    -- ACK. It is live in the PEL again, so make it persistent before XACK too.
-    redis.call('PERSIST', KEYS[1])
-  end
-  removed = redis.call('XACK', KEYS[2], ARGV[1], ARGV[2])
-
-  if removed == 1 then
-    if hasHash then
-      redis.call('HSET', KEYS[1], ARGV[3], '1')
-      if writeReceipt then redis.call('HSET', KEYS[1], ARGV[6], '1') end
-    elseif writeReceipt then
-      redis.call('HSET', KEYS[1], ARGV[3], '1', ARGV[6], '1')
-      hasHash = true
-    end
-    if hasHash then
-      if ttl > 0 then
-        redis.call('PEXPIRE', KEYS[1], ttl)
-      else
-        redis.call('PERSIST', KEYS[1])
-      end
-    end
-  end
-else
-  if not hasHash and writeReceipt then
-    redis.call('HSET', KEYS[1], ARGV[3], '1', ARGV[6], '1')
-    hasHash = true
-  elseif hasHash then
-    if not alreadyTerminal then
-      redis.call('HSET', KEYS[1], ARGV[3], '1')
-      redis.call('PERSIST', KEYS[1])
-    end
-    if writeReceipt and not hasReceipt then
-      redis.call('HSET', KEYS[1], ARGV[6], '1')
-    end
-  end
-  if hasHash then
-    if ttl > 0 then
-      if redis.call('PTTL', KEYS[1]) < 0 then
-        redis.call('PEXPIRE', KEYS[1], ttl)
-      end
-    else
-      redis.call('PERSIST', KEYS[1])
-    end
-  end
-end
-
-return {0, removed, hasHash and 1 or 0}
-`)
+	ackAndRetainTerminalScript = redis.NewScript(ackAndRetainTerminalLua)
 )
