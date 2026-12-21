@@ -1,10 +1,14 @@
 # Events
 
-Relay reads messages from the configured Redis Stream. Put the JSON object in
-`value`; unrelated fields do not affect envelope decoding or event matching.
-`format=raw` is optional and forces a message to be treated as a raw event.
-Trace context fields (`traceparent`, `tracestate`, and `baggage`) are used for
-distributed tracing when tracing is enabled.
+Publish events to the broker selected by `BROKER`:
+
+- **Redis Streams:** Put the payload in the stream entry's `value` field.
+- **NATS JetStream:** Publish the payload directly as the message body on
+  `NATS_SUBJECT`, without a `value` wrapper.
+
+To force raw event decoding, set the Redis field or NATS header `format` to
+`raw`. Trace context (`traceparent`, `tracestate`, and `baggage`) uses Redis
+fields or NATS headers when tracing is enabled.
 
 Decoded external events are matched against app rules. Every matching handler
 runs as a one-shot function. A rule may target a workflow instead; see
@@ -16,11 +20,15 @@ matching. See [Schedules](schedules.md).
 
 ### Raw JSON
 
-An ordinary JSON object in `value` is delivered to matching rules without
-normalization. For example:
+An ordinary JSON object is delivered to matching rules without normalization.
+For example, publish the same event with the CLI for your broker:
 
 ```sh
 redis-cli XADD events '*' value '{"type":"course.completed","studentId":"123"}'
+```
+
+```sh
+nats pub "$NATS_SUBJECT" '{"type":"course.completed","studentId":"123"}'
 ```
 
 Use `format=raw` when an object intentionally resembles a Debezium or schedule
@@ -30,13 +38,13 @@ envelope:
 redis-cli XADD events '*' format raw value '{"source":"custom","op":"c"}'
 ```
 
-The value must be a JSON object. Missing or non-string `value` fields,
-non-string or unknown `format` markers, invalid JSON, and invalid recognized
-envelopes are sent to the DLQ without running a handler.
+Invalid JSON, invalid recognized envelopes, and unknown `format` markers are
+sent to the DLQ without running a handler. On Redis this also applies to a
+missing or non-string `value` or a non-string `format`.
 
 ### Debezium CDC
 
-Use Debezium Server's Redis sink in `extended` format:
+For Debezium Server's Redis sink, use `extended` format:
 `debezium.sink.redis.message.format=extended`. Relay reads the change from
 `value`; compact format is not supported. MongoDB and PostgreSQL records may use
 schema-enabled or schemaless JSON.
@@ -92,7 +100,7 @@ to MongoDB-specific normalization. Values too large for a safe numeric
 conversion remain exact, but numeric matching operators may not match those
 values.
 
-A Debezium tombstone is acknowledged without execution when `value` is exactly
+A Debezium tombstone is acknowledged without execution when the payload is exactly
 the default null-value sentinel `default`. `format=raw` takes precedence, and
 custom null-value sentinels are not recognized.
 
@@ -141,16 +149,16 @@ equality, and nested maps match object fields:
 pattern:
   newImage:
     status: [COMPLETED, VERIFIED]
-    certificate: [{exists: false}]
-    completed_at: [{gt: "now()-5m"}]
+    certificate: [{ exists: false }]
+    completed_at: [{ gt: "now()-5m" }]
 ```
 
 Supported operators:
 
-| Operator | Meaning |
-| --- | --- |
-| `prefix`, `suffix` | String prefix or suffix |
-| `exists` | Whether the field is present; `null` counts as present |
+| Operator                 | Meaning                                                       |
+| ------------------------ | ------------------------------------------------------------- |
+| `prefix`, `suffix`       | String prefix or suffix                                       |
+| `exists`                 | Whether the field is present; `null` counts as present        |
 | `gt`, `gte`, `lt`, `lte` | Numeric comparison or comparison with a `now()`-relative time |
 
 Temporal operands use `now()` or `now()±duration`, such as `now()-5m`. The
@@ -188,32 +196,38 @@ only after normal consumption succeeds. See
 [Operations](operations.md#redis-recovery-and-reliability) for the operational
 details.
 
+JetStream uses a durable consumer to redeliver unacknowledged messages. If a
+running worker detects that its stream or durable consumer was replaced, it
+stops consuming and must be restarted. See
+[NATS recovery and limitations](operations.md#nats-recovery-and-limitations).
+
 `retries` is the number of additional attempts (default `4`, maximum `100`).
 Backoff is fixed at 1m, 2m, 5m, then 10m for later retries. Events remain
 pending while an app is unavailable, a handler is running or in backoff, or
 execution capacity is unavailable. Capacity rejections do not consume a retry.
-Pending messages are reclaimed for recovery after about one minute; reclaim is a
-recovery backstop, not the retry timer. See [Configuration](configuration.md)
+Redis reclaims pending messages for recovery after about one minute; JetStream
+redelivers after the consumer's acknowledgment window. Neither mechanism
+shortens handler backoff. See [Configuration](configuration.md)
 for concurrency and buffer limits.
 
 ## Size limit
 
-`MAX_EVENT_BYTES` (default `256KiB`, maximum `1MiB`) limits the raw `value` size.
+`MAX_EVENT_BYTES` (default `256KiB`, maximum `1MiB`) limits the Redis `value`
+or NATS message body.
 Oversized messages are dead-lettered before decoding or execution, with a bounded
 diagnostic summary instead of the full payload. The setting limits the message
-body after Redis has delivered it; it does not limit Redis entry overhead. See
+body after broker delivery; it does not limit transport overhead. See
 [Configuration](configuration.md#event-size-limit).
 
 ## Dead-letter queue
 
 Relay stores dead letters durably in PostgreSQL before acknowledging their
 source message. A row is written per exhausted invocation. Malformed and
-oversized messages cannot be replayed. Rows remain unsettled until Redis proves
-the source delivery is settled; a source that is still pending, unread after a
-group recreation, or unknown (its entry is gone with no proof it was delivered)
-keeps the row. Only settled rows can be removed or expired.
+oversized messages cannot be replayed. Relay keeps rows unsettled until it
+confirms the acknowledgment or verifies settlement with the source broker.
+A missing message alone is not proof. Only settled rows can be removed or expired.
 
-Inspection preserves the original Redis `value`. Replay uses the logical handler
+For replayable rows, inspection preserves the original payload. Replay uses the logical handler
 input: normalized Debezium event, unchanged raw event, or schedule handler
 payload. Replay is also at least once; keep handlers idempotent. See
 [CLI](cli.md#relay-dlq) for inspection, replay, and

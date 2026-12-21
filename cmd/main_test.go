@@ -284,12 +284,12 @@ func TestRunCommand_AdminFailureStaysOnStderr(t *testing.T) {
 	var stderr, logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 
-	code := runCommand(func() error { return errors.New("database: DATABASE_URL is required") }, &stderr, logger)
+	code := runCommand(func() error { return errors.New("database: DATABASE_URI is required") }, &stderr, logger)
 
 	if code != 1 {
 		t.Fatalf("runCommand returned %d, want 1", code)
 	}
-	if got, want := stderr.String(), "database: DATABASE_URL is required\n"; got != want {
+	if got, want := stderr.String(), "database: DATABASE_URI is required\n"; got != want {
 		t.Fatalf("stderr = %q, want %q", got, want)
 	}
 	if got := logs.String(); got != "" {

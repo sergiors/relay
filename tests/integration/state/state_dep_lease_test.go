@@ -12,7 +12,7 @@
 // future production drift adjusts only the call sites in this file.
 //
 // Like the rest of the state integration suite, these tests require a reachable
-// PostgreSQL at TEST_DATABASE_URL and FAIL rather than skip without one
+// PostgreSQL at TEST_DATABASE_URI and FAIL rather than skip without one
 // (NewStateDSN creates the per-test schema as the availability check).
 package state_test
 
@@ -360,7 +360,7 @@ func TestIntegrationDependencyLeaseBackendLossDetected(t *testing.T) {
 	// holds this lease's advisory ShareLock. The row MUST exist — the key
 	// mapping mirrors the production hash, and its absence is an immediate
 	// fixture bug, not a wait.
-	db, err := sql.Open("pgx", testutil.TestDatabaseURL())
+	db, err := sql.Open("pgx", testutil.TestDatabaseURI(t))
 	if err != nil {
 		t.Fatalf("admin open: %v", err)
 	}

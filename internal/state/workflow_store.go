@@ -14,25 +14,19 @@ import (
 
 // workflowExecutionColumns is the complete execution projection. JSONB
 // definition/metadata are rendered to text so their decoded Go values keep the
-// existing app.Workflow JSON contract; input/payload are TEXT and are scanned
-// byte-for-byte. Definition, input, metadata, payload, and created_at are
-// immutable after insertion (payload starts as the normalized input; the store
-// does not mutate it yet), which is why updateWorkflowExecutionTx does not
-// write them.
+// existing app.Workflow JSON contract; input is TEXT and is scanned
+// byte-for-byte. Definition, input, metadata, and created_at are immutable after
+// insertion, which is why updateWorkflowExecutionTx does not write them.
 const workflowExecutionColumns = `id, app_name, workflow_name, definition::text,
 	trigger_kind, trigger_identity, trigger_name, input,
-	metadata::text, payload, activity, terminal_reason, publication_state,
-	publication_generation, publication_token, publication_owner,
-	publication_instance, publication_lease_until, published_at, eligible_at,
-	deadline, current_step, current_step_kind, current_step_seq,
-	step_entry_count, redrive_generation, history_seq, claim_token, claim_owner,
-	claim_instance, claim_lease_until, last_error, created_at, updated_at,
-	started_at, finished_at`
+	metadata::text, activity, terminal_reason, eligible_at, deadline,
+	current_step, current_step_kind, current_step_seq, step_entry_count,
+	redrive_generation, history_seq, claim_token, claim_owner, claim_instance,
+	claim_lease_until, last_error, created_at, updated_at, started_at,
+	finished_at`
 
 const workflowExecutionSummaryColumns = `id, app_name, workflow_name,
 	trigger_kind, trigger_identity, trigger_name, activity, terminal_reason,
-	publication_state, publication_generation, publication_token,
-	publication_owner, publication_instance, publication_lease_until, published_at,
 	eligible_at, deadline, current_step, current_step_kind, current_step_seq,
 	step_entry_count, redrive_generation, history_seq, claim_token, claim_owner,
 	claim_instance, claim_lease_until, last_error, created_at, updated_at,
@@ -330,18 +324,6 @@ func setWorkflowActivity(exec *WorkflowExecution, activity WorkflowExecutionActi
 	exec.Status = activity.publicStatus()
 }
 
-// scheduleWorkflowPublication arms a new readiness epoch. It clears the prior
-// publisher lease but retains PublishedAt as the last confirmed publication
-// time. A delivery from an older epoch carries a lower generation and cannot
-// claim or confirm this work.
-func scheduleWorkflowPublication(exec *WorkflowExecution) {
-	exec.Publication.Generation++
-	exec.Publication.State = WorkflowPublicationPending
-	exec.Publication.LeaseUntil = time.Time{}
-	exec.Publication.Owner = ""
-	exec.Publication.Instance = ""
-}
-
 // setWorkflowTerminal records a terminal activity and its structured reason in
 // one place, advances the fencing token, and clears the claim. Callers set
 // LastError separately because it carries human detail.
@@ -366,40 +348,26 @@ func updateWorkflowExecutionTx(ctx context.Context, tx *sql.Tx, exec WorkflowExe
 		UPDATE workflow_executions SET
 			activity = $2,
 			terminal_reason = $3,
-			publication_state = $4,
-			publication_generation = $5,
-			publication_token = $6,
-			publication_owner = $7,
-			publication_instance = $8,
-			publication_lease_until = $9,
-			published_at = $10,
-			eligible_at = $11,
-			deadline = $12,
-			current_step = $13,
-			current_step_kind = $14,
-			current_step_seq = $15,
-			step_entry_count = $16,
-			redrive_generation = $17,
-			history_seq = $18,
-			claim_token = $19,
-			claim_owner = $20,
-			claim_instance = $21,
-			claim_lease_until = $22,
-			last_error = $23,
-			updated_at = $24,
-			started_at = $25,
-			finished_at = $26
+			eligible_at = $4,
+			deadline = $5,
+			current_step = $6,
+			current_step_kind = $7,
+			current_step_seq = $8,
+			step_entry_count = $9,
+			redrive_generation = $10,
+			history_seq = $11,
+			claim_token = $12,
+			claim_owner = $13,
+			claim_instance = $14,
+			claim_lease_until = $15,
+			last_error = $16,
+			updated_at = $17,
+			started_at = $18,
+			finished_at = $19
 		WHERE id = $1`,
 		exec.ID,
 		string(exec.Activity),
 		string(exec.TerminalReason),
-		string(exec.Publication.State),
-		exec.Publication.Generation,
-		exec.Publication.Token,
-		exec.Publication.Owner,
-		exec.Publication.Instance,
-		nullableWorkflowTime(exec.Publication.LeaseUntil),
-		nullableWorkflowTime(exec.Publication.PublishedAt),
 		exec.EligibleAt.UTC(),
 		exec.Deadline.UTC(),
 		exec.CurrentStep,
@@ -504,42 +472,37 @@ func (st *State) CreateWorkflowExecution(
 		}
 		deadline := now.Add(in.Definition.Timeout)
 		exec := WorkflowExecution{
-			ID:          id,
-			App:         strings.TrimSpace(in.App),
-			Workflow:    strings.TrimSpace(in.Workflow),
-			Definition:  in.Definition,
-			Trigger:     in.Trigger,
-			Input:       input,
-			Metadata:    json.RawMessage(metadata),
-			Payload:     input,
-			Status:      WorkflowActivityPending.publicStatus(),
-			Activity:    WorkflowActivityPending,
-			Publication: WorkflowPublication{State: WorkflowPublicationUnpublished},
-			EligibleAt:  now,
-			Deadline:    deadline,
-			CreatedAt:   now,
-			UpdatedAt:   now,
+			ID:         id,
+			App:        strings.TrimSpace(in.App),
+			Workflow:   strings.TrimSpace(in.Workflow),
+			Definition: in.Definition,
+			Trigger:    in.Trigger,
+			Input:      input,
+			Metadata:   json.RawMessage(metadata),
+			Payload:    input,
+			Status:     WorkflowActivityPending.publicStatus(),
+			Activity:   WorkflowActivityPending,
+			EligibleAt: now,
+			Deadline:   deadline,
+			CreatedAt:  now,
+			UpdatedAt:  now,
 		}
 		res, err := tx.ExecContext(ctx, `
 			INSERT INTO workflow_executions
 				(id, app_name, workflow_name, definition,
 				 trigger_kind, trigger_identity, trigger_name, input, metadata,
-				 payload, activity, terminal_reason, publication_state,
-				 publication_generation, publication_token, publication_owner,
-				 publication_instance, publication_lease_until, published_at,
-				 eligible_at, deadline, current_step, current_step_kind,
-				 current_step_seq, step_entry_count, redrive_generation,
-				 history_seq, claim_token, claim_owner, claim_instance,
-				 claim_lease_until, last_error, created_at, updated_at,
-				 started_at, finished_at)
+				 activity, terminal_reason, eligible_at, deadline,
+				 current_step, current_step_kind, current_step_seq,
+				 step_entry_count, redrive_generation, history_seq, claim_token,
+				 claim_owner, claim_instance, claim_lease_until, last_error,
+				 created_at, updated_at, started_at, finished_at)
 			VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9::jsonb,
-				$10, 'pending', '', 'unpublished', 0, 0, '', '', NULL,
-				NULL, $11, $12, '', '', 0, 0, 0, 0, 0, '', '', NULL, '', $11,
-				$11, NULL, NULL)
+				'pending', '', $10, $11, '', '', 0, 0, 0, 0, 0, '', '', NULL,
+				'', $10, $10, NULL, NULL)
 			ON CONFLICT (app_name, trigger_kind, trigger_identity) DO NOTHING`,
 			exec.ID, exec.App, exec.Workflow, definition,
 			string(exec.Trigger.Kind), exec.Trigger.Identity, exec.Trigger.Name,
-			input, metadata, input, now, deadline)
+			input, metadata, now, deadline)
 		if err != nil {
 			return fmt.Errorf("create workflow execution %s: %w", exec.ID, err)
 		}
@@ -633,7 +596,6 @@ func (st *State) MarkWorkflowExecutionReady(
 			return err
 		}
 		setWorkflowActivity(&exec, WorkflowActivityReady)
-		scheduleWorkflowPublication(&exec)
 		exec.UpdatedAt = now
 		if err := updateWorkflowExecutionTx(ctx, tx, exec); err != nil {
 			return err
@@ -644,12 +606,14 @@ func (st *State) MarkWorkflowExecutionReady(
 	return result, err
 }
 
-// ClaimWorkflowExecutions leases up to Limit due executions. A running
-// execution whose lease expired is reclaimable; its in-flight task attempt is
-// abandoned and its step occurrence is returned to retrying so the new claimant
-// can start a fresh physical attempt. Each claim advances the fencing token.
-// A positive PublicationGeneration fences the claim to that readiness epoch, so
-// a stale delivery cannot claim a later retry or successor step.
+// ClaimWorkflowExecutions leases up to Limit due executions. Due work is any
+// ready, waiting, or retrying execution whose eligibility instant has arrived,
+// plus a running execution whose lease expired. PostgreSQL row locks with SKIP
+// LOCKED partition concurrent claimants, and the execution row is the single
+// claim boundary: no broker delivery generation participates in the decision.
+// A reclaimed running execution has its in-flight task attempt abandoned and
+// its step occurrence returned to retrying so the new claimant can start a
+// fresh physical attempt. Each claim advances the fencing token.
 func (st *State) ClaimWorkflowExecutions(
 	ctx context.Context,
 	req WorkflowClaimRequest,
@@ -668,45 +632,25 @@ func (st *State) ClaimWorkflowExecutions(
 			return err
 		}
 		leaseUntil := now.Add(WorkflowClaimLease)
-		query := `
-			SELECT id FROM workflow_executions
+		rows, err := tx.QueryContext(ctx, `
+			SELECT `+workflowExecutionColumns+`
+			FROM workflow_executions
 			WHERE activity IN ('ready','waiting','retrying','running')
-			  AND publication_state = 'published'
-			  AND publication_generation = $3
 			  AND eligible_at <= $1
 			  AND deadline > $1
 			  AND (claim_lease_until IS NULL OR claim_lease_until <= $1)
 			ORDER BY eligible_at, id
 			LIMIT $2
-			FOR UPDATE SKIP LOCKED`
-		rows, err := tx.QueryContext(ctx, query, now, limit,
-			req.PublicationGeneration)
+			FOR UPDATE SKIP LOCKED`, now, limit)
 		if err != nil {
 			return fmt.Errorf("claim workflow executions: select: %w", err)
 		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("claim workflow executions: scan: %w", err)
-			}
-			ids = append(ids, id)
+		claimed, err := scanWorkflowExecutions(rows)
+		if err != nil {
+			return fmt.Errorf("claim workflow executions: %w", err)
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("claim workflow executions: rows: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("claim workflow executions: close: %w", err)
-		}
-
-		out = make([]WorkflowExecution, 0, len(ids))
-		for _, id := range ids {
-			exec, err := st.lockWorkflowExecutionTx(ctx, tx, id)
-			if err != nil {
-				return err
-			}
+		out = make([]WorkflowExecution, 0, len(claimed))
+		for _, exec := range claimed {
 			if _, err := st.recoverWorkflowClaimTx(ctx, tx, &exec, now); err != nil {
 				return err
 			}
@@ -740,196 +684,6 @@ func (st *State) ClaimWorkflowExecutions(
 		return nil, err
 	}
 	return out, nil
-}
-
-// ClaimWorkflowPublications leases work that still needs a broker wake-up
-// message. It covers initial readiness, a released claim, wait expiry, and a
-// scheduled retry, and is independent of task claim/activity authority. A
-// waiting/retrying row is published only once it is eligible, so the message
-// wakes a claimant at the right instant.
-func (st *State) ClaimWorkflowPublications(
-	ctx context.Context,
-	req WorkflowPublicationRequest,
-) ([]WorkflowPublicationClaim, error) {
-	if strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Instance) == "" {
-		return nil, fmt.Errorf("claim workflow publications: owner and instance are required")
-	}
-	if req.Limit <= 0 {
-		return nil, fmt.Errorf("claim workflow publications: limit must be positive")
-	}
-	limit := req.Limit
-	if limit > MaxWorkflowListLimit {
-		limit = MaxWorkflowListLimit
-	}
-	var out []WorkflowPublicationClaim
-	err := st.workflowTx(ctx, func(tx *sql.Tx) error {
-		now, err := st.workflowNowTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		leaseUntil := now.Add(WorkflowPublicationLease)
-		rows, err := tx.QueryContext(ctx, `
-			SELECT id FROM workflow_executions
-			WHERE activity IN ('ready','waiting','retrying')
-			  AND publication_state IN ('pending','publishing')
-			  AND (publication_lease_until IS NULL OR publication_lease_until <= $1)
-			  AND eligible_at <= $1
-			  AND deadline > $1
-			ORDER BY eligible_at, id
-			LIMIT $2
-			FOR UPDATE SKIP LOCKED`, now, limit)
-		if err != nil {
-			return fmt.Errorf("claim workflow publications: select: %w", err)
-		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("claim workflow publications: scan: %w", err)
-			}
-			ids = append(ids, id)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("claim workflow publications: rows: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("claim workflow publications: close: %w", err)
-		}
-		out = make([]WorkflowPublicationClaim, 0, len(ids))
-		for _, id := range ids {
-			exec, err := st.lockWorkflowExecutionTx(ctx, tx, id)
-			if err != nil {
-				return err
-			}
-			exec.Publication.Token++
-			exec.Publication.State = WorkflowPublicationPublishing
-			exec.Publication.Owner = req.Owner
-			exec.Publication.Instance = req.Instance
-			exec.Publication.LeaseUntil = leaseUntil
-			exec.UpdatedAt = now
-			if err := appendWorkflowHistoryTx(ctx, tx, &exec,
-				WorkflowHistoryPublicationClaimed, exec.CurrentStepSequence,
-				exec.CurrentStep, exec.CurrentStepKind, 0,
-				string(WorkflowPublicationPublishing), "",
-				workflowHistoryDetails(map[string]any{
-					"generation":  exec.Publication.Generation,
-					"owner":       req.Owner,
-					"instance":    req.Instance,
-					"lease_until": leaseUntil.UTC().Format(time.RFC3339Nano),
-				}), now); err != nil {
-				return err
-			}
-			if err := updateWorkflowExecutionTx(ctx, tx, exec); err != nil {
-				return err
-			}
-			out = append(out, WorkflowPublicationClaim{
-				ExecutionID: exec.ID,
-				Generation:  exec.Publication.Generation,
-				Token:       exec.Publication.Token,
-				Owner:       req.Owner,
-				Instance:    req.Instance,
-				LeaseUntil:  leaseUntil,
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// RecordWorkflowPublication records a fenced publication outcome. Confirmed
-// publication is terminal for publication; retry returns the row to pending. A
-// repeat confirmation with the same token returns the committed row as a
-// readback. A fresh outcome requires the publishing state and a live lease at
-// the database clock after the row lock.
-func (st *State) RecordWorkflowPublication(
-	ctx context.Context,
-	claim WorkflowPublicationClaim,
-	outcome WorkflowPublicationOutcome,
-) (WorkflowExecution, error) {
-	if outcome != WorkflowPublicationConfirmed && outcome != WorkflowPublicationRetry {
-		return WorkflowExecution{}, fmt.Errorf(
-			"record workflow publication: invalid outcome %q", outcome)
-	}
-	if strings.TrimSpace(claim.ExecutionID) == "" ||
-		claim.Generation <= 0 || claim.Token <= 0 {
-		return WorkflowExecution{}, fmt.Errorf(
-			"record workflow publication: execution, generation, and token are required")
-	}
-	var result WorkflowExecution
-	err := st.workflowTx(ctx, func(tx *sql.Tx) error {
-		exec, err := st.lockWorkflowExecutionTx(ctx, tx, claim.ExecutionID)
-		if err != nil {
-			return err
-		}
-		if exec.Publication.Generation != claim.Generation ||
-			exec.Publication.Token != claim.Token {
-			return ErrWorkflowFence
-		}
-		if outcome == WorkflowPublicationConfirmed &&
-			exec.Publication.State == WorkflowPublicationPublished {
-			result = exec
-			return nil
-		}
-		now, err := st.workflowNowTx(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if exec.Publication.State != WorkflowPublicationPublishing {
-			return ErrWorkflowFence
-		}
-		if exec.Publication.LeaseUntil.IsZero() ||
-			!now.Before(exec.Publication.LeaseUntil) {
-			return &WorkflowClaimExpiredError{
-				ExecutionID: exec.ID,
-				ClaimToken:  claim.Token,
-				LeaseUntil:  exec.Publication.LeaseUntil,
-				Now:         now,
-			}
-		}
-		exec.UpdatedAt = now
-		switch outcome {
-		case WorkflowPublicationConfirmed:
-			exec.Publication.State = WorkflowPublicationPublished
-			exec.Publication.PublishedAt = now
-			exec.Publication.LeaseUntil = time.Time{}
-			exec.Publication.Owner = ""
-			exec.Publication.Instance = ""
-			if err := appendWorkflowHistoryTx(ctx, tx, &exec,
-				WorkflowHistoryExecutionPublished, exec.CurrentStepSequence,
-				exec.CurrentStep, exec.CurrentStepKind, 0,
-				string(WorkflowExecutionRunning), "",
-				workflowHistoryDetails(map[string]any{
-					"published_at": now.UTC().Format(time.RFC3339Nano),
-				}), now); err != nil {
-				return err
-			}
-		case WorkflowPublicationRetry:
-			exec.Publication.State = WorkflowPublicationPending
-			exec.Publication.LeaseUntil = time.Time{}
-			exec.Publication.Owner = ""
-			exec.Publication.Instance = ""
-			if err := appendWorkflowHistoryTx(ctx, tx, &exec,
-				WorkflowHistoryPublicationRetry, exec.CurrentStepSequence,
-				exec.CurrentStep, exec.CurrentStepKind, 0,
-				string(WorkflowExecutionRunning), "",
-				workflowHistoryDetails(map[string]any{
-					"retry_at": now.UTC().Format(time.RFC3339Nano),
-				}), now); err != nil {
-				return err
-			}
-		}
-		if err := updateWorkflowExecutionTx(ctx, tx, exec); err != nil {
-			return err
-		}
-		result = exec
-		return nil
-	})
-	return result, err
 }
 
 // recoverWorkflowClaimTx repairs an in-flight attempt left by an expired lease.
@@ -1065,7 +819,6 @@ func (st *State) ReleaseWorkflowClaim(
 		}
 		setWorkflowActivity(&exec, WorkflowActivityReady)
 		exec.EligibleAt = now
-		scheduleWorkflowPublication(&exec)
 		exec.Claim.LeaseUntil = time.Time{}
 		exec.Claim.Owner = ""
 		exec.Claim.Instance = ""
@@ -1101,7 +854,8 @@ func (st *State) ExpireWorkflowDeadlines(
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id FROM workflow_executions
+			SELECT `+workflowExecutionColumns+`
+			FROM workflow_executions
 			WHERE activity IN ('pending','ready','running','waiting','retrying')
 			  AND deadline <= $1
 			ORDER BY deadline, id
@@ -1110,30 +864,11 @@ func (st *State) ExpireWorkflowDeadlines(
 		if err != nil {
 			return fmt.Errorf("expire workflow deadlines: select: %w", err)
 		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("expire workflow deadlines: scan: %w", err)
-			}
-			ids = append(ids, id)
+		overdue, err := scanWorkflowExecutions(rows)
+		if err != nil {
+			return fmt.Errorf("expire workflow deadlines: %w", err)
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("expire workflow deadlines: rows: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("expire workflow deadlines: close: %w", err)
-		}
-		for _, id := range ids {
-			exec, err := st.lockWorkflowExecutionTx(ctx, tx, id)
-			if err != nil {
-				return err
-			}
-			if exec.Activity.terminal() {
-				continue
-			}
+		for _, exec := range overdue {
 			if err := st.expireWorkflowExecutionDeadlineTx(ctx, tx, &exec, now); err != nil {
 				return err
 			}

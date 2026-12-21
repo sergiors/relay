@@ -33,9 +33,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -102,6 +104,116 @@ func normalizeLayerPath(name string) string {
 	return p
 }
 
+// imageFailureDetailLimit bounds every diagnostic list so a daemon with many
+// images or labels cannot flood the failure output.
+const imageFailureDetailLimit = 8
+
+// imageSaveFailureDetails describes the image state behind a failed ImageSave.
+// It is best-effort and diagnostic only: the save error stays authoritative.
+// When the exact ref cannot be inspected, it lists surviving Relay dependency
+// images so a deleted tag is distinguishable from an unresponsive image store.
+func imageSaveFailureDetails(
+	ctx context.Context, cli *client.Client, ref string,
+) string {
+	// The save may have failed because the test context expired; give the
+	// diagnostics their own bounded context so they can still report state.
+	diagCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx), 5*time.Second,
+	)
+	defer cancel()
+
+	var details strings.Builder
+	fmt.Fprintf(&details, "\n  requested ref: %s", ref)
+
+	insp, inspectErr := cli.ImageInspect(diagCtx, ref)
+	if inspectErr != nil {
+		fmt.Fprintf(&details, "\n  image inspect error: %v", inspectErr)
+		appendDependencyCandidates(&details, diagCtx, cli)
+		return details.String()
+	}
+
+	fmt.Fprintf(&details, "\n  image ID: %s", insp.ID)
+	fmt.Fprintf(&details, "\n  repo tags: %s", boundedStrings(insp.RepoTags))
+	var labels map[string]string
+	if insp.Config != nil {
+		labels = insp.Config.Labels
+	}
+	fmt.Fprintf(&details, "\n  labels: %s", boundedLabels(labels))
+	return details.String()
+}
+
+// appendDependencyCandidates adds a bounded, label-scoped snapshot of the
+// Relay dependency images still present on the daemon.
+func appendDependencyCandidates(
+	details *strings.Builder, ctx context.Context, cli *client.Client,
+) {
+	filters := make(client.Filters).
+		Add("label", labelType+"="+ImageTypeDependency)
+	list, err := cli.ImageList(ctx, client.ImageListOptions{Filters: filters})
+	if err != nil {
+		fmt.Fprintf(details, "\n  dependency candidate list error: %v", err)
+		return
+	}
+
+	var candidates []string
+	for _, img := range list.Items {
+		candidates = append(candidates, fmt.Sprintf(
+			"id=%s tags=%s labels=%s",
+			img.ID, boundedStrings(img.RepoTags), boundedLabels(img.Labels),
+		))
+	}
+	slices.Sort(candidates)
+	fmt.Fprintf(details, "\n  dependency candidates: %s",
+		boundedStrings(candidates))
+}
+
+// boundedStrings renders at most imageFailureDetailLimit values.
+func boundedStrings(values []string) string {
+	if len(values) == 0 {
+		return "(none)"
+	}
+	shown := values
+	omitted := 0
+	if len(shown) > imageFailureDetailLimit {
+		omitted = len(shown) - imageFailureDetailLimit
+		shown = shown[:imageFailureDetailLimit]
+	}
+	parts := make([]string, 0, len(shown)+1)
+	for _, value := range shown {
+		parts = append(parts, truncateName(value))
+	}
+	if omitted > 0 {
+		parts = append(parts, fmt.Sprintf("...%d more", omitted))
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// boundedLabels renders sorted image labels, capped like boundedStrings.
+func boundedLabels(labels map[string]string) string {
+	if len(labels) == 0 {
+		return "(none)"
+	}
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	shown := keys
+	omitted := 0
+	if len(shown) > imageFailureDetailLimit {
+		omitted = len(shown) - imageFailureDetailLimit
+		shown = shown[:imageFailureDetailLimit]
+	}
+	parts := make([]string, 0, len(shown)+1)
+	for _, key := range shown {
+		parts = append(parts, fmt.Sprintf("%s=%q", key, truncateName(labels[key])))
+	}
+	if omitted > 0 {
+		parts = append(parts, fmt.Sprintf("...%d more", omitted))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
 // imageLayerEntries saves ref through the daemon and walks EVERY committed
 // layer's tar, returning every entry plus the image config's Env. Unlike
 // saveImageLayers it applies no path-prefix filter, so cache-mount targets
@@ -113,7 +225,8 @@ func imageLayerEntries(
 
 	archive, err := cli.ImageSave(ctx, []string{ref})
 	if err != nil {
-		t.Fatalf("save image %s: %v", ref, err)
+		t.Fatalf("save image %s: %v%s", ref, err,
+			imageSaveFailureDetails(ctx, cli, ref))
 	}
 	defer archive.Close()
 

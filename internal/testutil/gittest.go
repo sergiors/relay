@@ -11,7 +11,7 @@
 // production SSH-only path uses.
 //
 // Alongside the git fixtures it holds the small helpers that packages used to
-// duplicate: EnvOr, RequireRedis, RequireDocker, DiscardLogger, SyncBuffer,
+// duplicate: RequireRedis, RequireDocker, DiscardLogger, SyncBuffer,
 // FreeAddr, FreePort, and WaitFor.
 package testutil
 

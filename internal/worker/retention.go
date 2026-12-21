@@ -9,18 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
-	streampkg "relay/internal/stream"
+	broker "relay/internal/broker"
 )
-
-// trimModeAcked is the XTRIM trim-reference mode Relay requires. Unlike the
-// Redis default (KEEPREF), ACKED evicts an entry ONLY when every consumer group
-// on the stream has read and acknowledged it. Entries still pending in Relay's
-// own group — or in ANY other group on the same stream, including a group that
-// has not read them yet — are therefore never trimmed out from under a
-// consumer. This is what makes retention safe on a shared stream.
-const trimModeAcked = "ACKED"
 
 // errRetentionGroupAbsent marks a tick skipped because the Relay consumer group
 // (or the stream itself) is not present. Retention must not recreate it; the
@@ -36,14 +26,13 @@ var errRetentionGroupAbsent = errors.New("retention: relay consumer group is abs
 // and never retried; it terminates the retention loop after a loud log.
 var errTrimModeUnsupported = errors.New("redis XTRIM does not support the ACKED trim mode")
 
-// streamTrimmer is the narrow seam the retention loop needs from Redis: a
-// single approximate MINID trim carrying an explicit trim-reference mode.
-// *redis.Client satisfies it, and stream.AckedTrimmer is the production
-// implementation that also verifies the Relay group in the same script; a test
-// stub can implement it with a canned *redis.IntCmd, so unit tests never need a
-// real Redis.
+// streamTrimmer is the narrow seam the retention loop needs: one ACKED
+// approximate-MINID trim. The Redis backend's AckedTrimmer is the production
+// implementation that verifies the Relay group in the same atomic script; a
+// test stub can implement it with a canned result, so unit tests never need a
+// real backend.
 type streamTrimmer interface {
-	XTrimMinIDApproxMode(ctx context.Context, key string, minID string, limit int64, mode string) *redis.IntCmd
+	TrimAcked(ctx context.Context, stream, cutoffID string) (int64, error)
 }
 
 // retentionTickInterval derives the tick cadence from the retention window
@@ -82,14 +71,11 @@ func retentionCutoffID(now time.Time) string {
 	return strconv.FormatInt(now.UnixMilli(), 10) + "-0"
 }
 
-// trimStream issues a single approximate MINID trim against the stream in ACKED
-// mode. It is a thin typed wrapper over the trimmer seam
-// (XTRIM <stream> MINID ~ <minID> ACKED, LIMIT omitted because limit==0) so the
-// retention loop never touches raw commands. The production trimmer is
-// stream.AckedTrimmer, which checks the Relay consumer group and trims in one
-// atomic script; a missing group yields stream.ErrRetentionGroupAbsent and no
-// trim. It returns the number of entries removed (approximate under the "~"
-// rule).
+// trimStream issues a single approximate MINID trim against the source in ACKED
+// mode. The production trimmer is the Redis backend's AckedTrimmer, which checks
+// the Relay consumer group and trims in one atomic script; a missing group
+// yields broker.ErrRetentionGroupAbsent and no trim. It returns the number of
+// entries removed (approximate under the "~" rule).
 //
 // Boundedness: the operation is bounded by the 30s per-call context the loop
 // supplies, not by an effort LIMIT. LIMIT is deliberately omitted: a finite
@@ -108,7 +94,7 @@ func retentionCutoffID(now time.Time) string {
 // staleness is bounded by the tick cadence plus one node of entries, not by a
 // single-entry guarantee.
 func trimStream(ctx context.Context, client streamTrimmer, stream, cutoffID string) (int64, error) {
-	return client.XTrimMinIDApproxMode(ctx, stream, cutoffID, 0, trimModeAcked).Result()
+	return client.TrimAcked(ctx, stream, cutoffID)
 }
 
 // isUnsupportedTrimMode reports whether err is Redis rejecting the ACKED mode
@@ -155,7 +141,7 @@ func retentionTick(
 	cutoffID := retentionCutoffID(now().Add(-retention))
 	n, err := trimStream(ctx, client, stream, cutoffID)
 	if err != nil {
-		if errors.Is(err, streampkg.ErrRetentionGroupAbsent) {
+		if errors.Is(err, broker.ErrRetentionGroupAbsent) {
 			return errRetentionGroupAbsent
 		}
 		if isUnsupportedTrimMode(err) {
@@ -164,7 +150,7 @@ func retentionTick(
 		logger.Warn("Retention: trim failed; will retry next tick", "stream", stream, "error", err)
 		return nil
 	}
-	logger.Debug("Retention: trimmed stream", "stream", stream, "cutoff", cutoffID, "mode", trimModeAcked, "removed", n)
+	logger.Debug("Retention: trimmed stream", "stream", stream, "cutoff", cutoffID, "removed", n)
 	return nil
 }
 
@@ -214,7 +200,7 @@ func retentionLoop(
 	logger *slog.Logger,
 ) {
 	interval := retentionTickInterval(retention)
-	logger.Info("Retention: starting", "stream", stream, "window", retention, "tick", interval, "mode", trimModeAcked)
+	logger.Info("Retention: starting", "stream", stream, "window", retention, "tick", interval)
 
 	// groupAbsent tracks the skip transition so a missing Relay group is logged
 	// once when it is first observed and once when trimming resumes, not on

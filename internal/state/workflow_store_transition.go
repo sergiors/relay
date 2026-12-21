@@ -21,7 +21,7 @@ import (
 // BeginWorkflowExecution enters the definition's start step and allocates its
 // first step occurrence. It must be called exactly once per execution, after
 // the first claim. A task/switch start continues under that claim; a wait start
-// parks the execution and surrenders the claim for its timed publication; a
+// parks the execution and surrenders the claim for its timed wake; a
 // succeed/fail start terminalizes immediately.
 func (st *State) BeginWorkflowExecution(
 	ctx context.Context,
@@ -176,7 +176,6 @@ func (st *State) activateWorkflowStepTx(
 		}
 		setWorkflowActivity(exec, WorkflowActivityWaiting)
 		exec.EligibleAt = waitUntil
-		scheduleWorkflowPublication(exec)
 		exec.Claim.LeaseUntil = time.Time{}
 		exec.Claim.Owner = ""
 		exec.Claim.Instance = ""
@@ -781,7 +780,6 @@ func (st *State) FailWorkflowTaskAttempt(
 			occ.LastError = message
 			setWorkflowActivity(&exec, WorkflowActivityRetrying)
 			exec.EligibleAt = retryAt
-			scheduleWorkflowPublication(&exec)
 			exec.Claim.LeaseUntil = time.Time{}
 			exec.Claim.Owner = ""
 			exec.Claim.Instance = ""
@@ -973,8 +971,8 @@ func workflowTerminalReplayTx(
 // TransitionWorkflowStep completes the current step and either enters Next or
 // terminalizes the execution. It is atomic: the occurrence completion, next
 // occurrence, execution status, and history events commit together. Entering a
-// task or switch step surrenders the current claim and arms a new publication
-// epoch; a wait parks the execution for its timed wake. A replay of the same
+// task or switch step surrenders the current claim for the next due boundary;
+// a wait parks the execution for its timed wake. A replay of the same
 // committed transition returns the current execution; a different decision on
 // an already-advanced occurrence is rejected. A nil error means the decision is
 // durably committed, whether this call wrote it or read back an identical
@@ -1102,14 +1100,13 @@ func (st *State) TransitionWorkflowStep(
 				return err
 			}
 			// A claim covers one step boundary. Entering new runnable work
-			// surrenders the current claim and arms a fresh publication epoch; the
-			// successor is claimed only after that message is published. A wait
-			// step already parked the execution and armed its timed wake.
+			// surrenders the current claim so the successor is claimed from the
+			// due boundary. A wait step already parked the execution for its timed
+			// wake.
 			if nextStep.Kind == app.WorkflowStepTask ||
 				nextStep.Kind == app.WorkflowStepSwitch {
 				setWorkflowActivity(&exec, WorkflowActivityReady)
 				exec.EligibleAt = now
-				scheduleWorkflowPublication(&exec)
 				exec.Claim.LeaseUntil = time.Time{}
 				exec.Claim.Owner = ""
 				exec.Claim.Instance = ""

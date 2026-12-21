@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/retry"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -67,14 +67,14 @@ func TestHandleStaleClaimCompletionSupersededLeavesPending(t *testing.T) {
 	prog := newFakeInvocationState()
 	exec := &supersedingExecutor{prog: prog, invocation: "fn/index.run"}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "fn", exec)}, testutil.DiscardLogger(), m)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// when the handler succeeds after the supersession
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
 
 	// then the stale completion is refused: the message stays pending
 	assertSupersedingClaim(t, exec)
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle = %v, want ErrInvocationNotEligible (never ACK a superseded claim)", err)
 	}
 	if exec.calls != 1 {
@@ -117,17 +117,17 @@ func TestHandleStaleClaimRetryTransitionSupersededChargesNoRetry(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{
 		fnWithRetries(t, "fn", retry.DefaultRetries, exec),
 	}, testutil.DiscardLogger(), m)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// when the attempt fails after the supersession
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
 
 	// then no retry transition is issued and the message stays pending
 	assertSupersedingClaim(t, exec)
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle = %v, want ErrInvocationNotEligible (retry refused for a stale claim)", err)
 	}
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if errors.As(err, &exhausted) {
 		t.Fatalf("Handle = %+v, want no exhaustion from a refused retry", err)
 	}
@@ -173,17 +173,17 @@ func TestHandleStaleClaimExhaustionSupersededNeverDeadLetters(t *testing.T) {
 		prog: prog, invocation: "fn/index.run", execErr: errors.New("handler failed"),
 	}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", 0, exec)}, testutil.DiscardLogger(), m)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// when the attempt fails after the supersession
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
 
 	// then the terminal marker is refused: pending, never dead-lettered
 	assertSupersedingClaim(t, exec)
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("Handle = %v, want ErrInvocationNotEligible (exhaustion refused)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("Handle = %v, a stale claim must never DLQ-route the message", err)
 	}
 	if len(prog.exhausted) != 0 || prog.IsTerminal("fn/index.run") {
@@ -226,14 +226,14 @@ func TestInvokeHandlerStaleClaimCompletionSupersededLeavesPending(t *testing.T) 
 	prog := newFakeInvocationState()
 	exec := &supersedingExecutor{prog: prog, invocation: "fn/index.run"}
 	r := NewWithMetrics([]*PreparedApp{schedFn(t, "fn", exec, time.Second)}, testutil.DiscardLogger(), m)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// when the handler succeeds after the supersession
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
 
 	// then the stale completion is refused and the occurrence stays pending
 	assertSupersedingClaim(t, exec)
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("InvokeHandler = %v, want ErrInvocationNotEligible (superseded claim)", err)
 	}
 	if !strings.Contains(err.Error(), "completion superseded") {

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -94,7 +94,7 @@ events:
 
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	event := map[string]any{"status": "INSERT", "type": "user"}
 
 	// Delivery 1: both patterns match, so both named invocations dispatch the
@@ -104,7 +104,7 @@ events:
 	if err == nil {
 		t.Fatal("delivery 1 must not ACK while one named rule is unresolved")
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("delivery 1 = %v, want a retryable failure (not a DLQ route)", err)
 	}
 	if exec.count() != 2 {
@@ -187,7 +187,7 @@ events:
 
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	event := map[string]any{"status": "INSERT", "type": "user"}
 
 	// Delivery 1: the explicitly named rule (declared first) fails while the
@@ -234,9 +234,9 @@ events:
     pattern: {type: [user]}
 `, exec)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	err := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil).Handle(ctx, "named-3", map[string]any{"type": "user"})
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
 		t.Fatalf("Handle error = %v, want exhaustion", err)
 	}
@@ -305,16 +305,16 @@ workflows:
 
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	event := map[string]any{"type": "shared"}
 
 	for delivery := 1; delivery <= 2; delivery++ {
 		err := r.Handle(ctx, "flow-1", event)
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("delivery %d: handle = %v, want ErrInvocationNotEligible (pending, no ACK)",
 				delivery, err)
 		}
-		if errors.Is(err, stream.ErrInvocationExhausted) {
+		if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 			t.Fatalf("delivery %d: handle = %v, must not DLQ a workflow destination", delivery, err)
 		}
 	}

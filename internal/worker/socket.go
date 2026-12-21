@@ -319,19 +319,24 @@ type ServiceEndpointsResult struct {
 // matching event handlers
 // synchronously (App is required and Event carries the operator-supplied
 // JSON event object); cmdReplayDLQ re-executes one DLQ entry's exact
-// app/handler (App and Handler are required, Event carries the
-// replayed payload, Trace optionally carries the entry's compact lineage, and
-// SourceMessageID optionally carries the original source delivery ID); cmdReady
+// app/handler (App and Handler are required, InvocationKey optionally carries
+// the persisted per-message invocation identity key for named rules sharing a
+// handler, Event carries the replayed payload, Trace optionally carries the
+// entry's compact lineage, and SourceMessageID optionally carries the original
+// source delivery ID); cmdReady
 // asks whether the worker is ready to consume. A frame carries
 // exactly one command, and an absent or unknown command is malformed.
 //
-// Trace and SourceMessageID are control-path metadata, not part of Event. The
-// lineage links the replay operation to its origin, while the source ID is
-// exposed as handler context metadata without making the replay a broker delivery.
+// Trace, SourceMessageID, and InvocationKey are control-path metadata, not part
+// of Event. The lineage links the replay operation to its origin, the source ID
+// is exposed as handler context metadata without making the replay a broker
+// delivery, and the invocation key addresses the exact named rule that
+// exhausted.
 type socketRequest struct {
 	Command         string          `json:"command,omitempty"`
 	App             string          `json:"app,omitempty"`
 	Handler         string          `json:"handler,omitempty"`
+	InvocationKey   string          `json:"invocation_key,omitempty"`
 	Event           json.RawMessage `json:"event,omitempty"`
 	Trace           string          `json:"trace,omitempty"`
 	SourceMessageID string          `json:"source_message_id,omitempty"`

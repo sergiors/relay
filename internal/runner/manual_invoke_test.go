@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -284,7 +284,7 @@ events:
 `, exec)}, testutil.DiscardLogger())
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	invoked, _, err := r.InvokeApp(ctx, "fn", map[string]any{"event_name": "INSERT"})
 	if err != nil {

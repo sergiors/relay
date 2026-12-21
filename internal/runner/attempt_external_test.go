@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runner"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -41,7 +41,7 @@ func (e *externalExecutor) Execute(
 // unclaimedBrokerState embeds a nil InvocationState. ExecuteAttempt must never
 // call into the broker state carried on ctx: an external caller can only make a
 // state-free attempt. Any promoted method call would panic.
-type unclaimedBrokerState struct{ stream.InvocationState }
+type unclaimedBrokerState struct{ brokerredis.InvocationState }
 
 // TestExecuteAttemptExternalReuseIsStateFree pins the exported execution reuse
 // boundary. A package outside runner can acquire an admitted app and its image
@@ -69,7 +69,7 @@ func TestExecuteAttemptExternalReuseIsStateFree(t *testing.T) {
 		t.Fatal("Reserve failed")
 	}
 	defer admission.Release()
-	ctx := stream.WithInvocationState(admission.Context(), unclaimedBrokerState{})
+	ctx := brokerredis.WithInvocationState(admission.Context(), unclaimedBrokerState{})
 	res := r.ExecuteAttempt(ctx, runner.AttemptRequest{
 		App:     acquired,
 		Handler: "index.run",
@@ -113,7 +113,7 @@ func TestExecuteAttemptExternalReuseIsStateFree(t *testing.T) {
 	}
 	defer failedAdmission.Release()
 	failed := r.ExecuteAttempt(
-		stream.WithInvocationState(failedAdmission.Context(), unclaimedBrokerState{}),
+		brokerredis.WithInvocationState(failedAdmission.Context(), unclaimedBrokerState{}),
 		runner.AttemptRequest{App: acquired, Handler: "index.run"},
 	)
 	if failed.Outcome != runner.AttemptAmbiguous || failed.Err == nil {

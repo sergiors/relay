@@ -168,7 +168,7 @@ type Row struct {
 // UpdatedAt, and the derived HandlerCount — are part of that snapshot.
 //
 // Env holds env-var names only (each value is RedactedEnvValue); literal env
-// values are never persisted. Secrets holds secret reference names only, never
+// values are never persisted. Secrets holds secret references only, never
 // resolved values.
 //
 // Generation model: Image/Fingerprint/PreparedAt describe the last USABLE
@@ -395,7 +395,7 @@ type State struct {
 }
 
 // Options configures Open. DSN is the PostgreSQL connection string (the
-// DATABASE_URL value); NodeID is the stable logical node identity used to scope
+// DATABASE_URI value); NodeID is the stable logical node identity used to scope
 // stats rows and Instance is this process incarnation's fencing token. NodeID
 // and Instance are a PAIR: both set for a worker handle (which owns stats rows)
 // or both empty for a CLI/admin handle (which never does); setting exactly one
@@ -451,7 +451,7 @@ var fallbackLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOption
 // running worker.
 func Open(ctx context.Context, opts Options) (*State, error) {
 	if opts.DSN == "" {
-		return nil, fmt.Errorf("open state: no DATABASE_URL configured")
+		return nil, fmt.Errorf("open state: no DATABASE_URI configured")
 	}
 	// NodeID and Instance are a pair: a handle either owns stats rows (both
 	// set) or does not (both empty). A half-configured identity would make
@@ -462,7 +462,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	}
 	db, err := sql.Open("pgx", opts.DSN)
 	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
+		return nil, fmt.Errorf("open state: %w", safeDatabaseError(opts.DSN, err))
 	}
 	st := &State{db: db, log: fallbackLogger, nodeID: opts.NodeID, instance: opts.Instance}
 	if opts.Logger != nil {
@@ -483,7 +483,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("open state: connect to PostgreSQL failed: %w", err)
+		return nil, fmt.Errorf("open state: connect to PostgreSQL failed: %w", safeDatabaseError(opts.DSN, err))
 	}
 
 	if err := st.initSchema(pingCtx); err != nil {
@@ -928,17 +928,16 @@ func (st *State) initSchema(ctx context.Context) error {
 
 		// Workflow DDL follows in load-bearing order: workflow_executions
 		// precedes the child tables that reference it, and each table precedes
-		// its indexes. input, payload, and task results are TEXT so exact valid
-		// JSON survives byte-for-byte; definition, metadata, and history details
-		// are JSONB.
+		// its indexes. input and task results are TEXT so exact valid JSON
+		// survives byte-for-byte; definition, metadata, and history details are
+		// JSONB.
 
 		// workflow_executions is the durable root. Trigger deduplication is UNIQUE
 		// (app_name, trigger_kind, trigger_identity) on the caller's complete
 		// canonical identity; trigger_name is diagnostics only. Mutations match
 		// (id, claim_token), so a superseded claimant cannot advance a reclaimed
-		// execution. CHECKs keep terminal finish/reason, lease, publication, and
-		// eligibility states consistent so due/next scans never observe
-		// impossible rows.
+		// execution. CHECKs keep terminal finish/reason, lease, and eligibility
+		// states consistent so due/next scans never observe impossible rows.
 		`CREATE TABLE IF NOT EXISTS workflow_executions (
 			id TEXT PRIMARY KEY,
 			app_name TEXT NOT NULL,
@@ -949,22 +948,12 @@ func (st *State) initSchema(ctx context.Context) error {
 			trigger_name TEXT NOT NULL DEFAULT '',
 			input TEXT NOT NULL,
 			metadata JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
-			payload TEXT NOT NULL DEFAULT 'null',
 			activity TEXT NOT NULL CHECK (activity IN (
 				'pending','ready','running','waiting','retrying',
 				'succeeded','failed','cancelled','timed_out')),
 			terminal_reason TEXT NOT NULL DEFAULT '' CHECK (terminal_reason IN (
 				'','succeeded','task_failure','fail_step','cancelled',
 				'deadline_exceeded','step_entry_limit')),
-			publication_state TEXT NOT NULL DEFAULT 'unpublished' CHECK (
-				publication_state IN ('unpublished','pending','publishing','published')),
-			publication_generation BIGINT NOT NULL DEFAULT 0
-				CHECK (publication_generation >= 0),
-			publication_token BIGINT NOT NULL DEFAULT 0 CHECK (publication_token >= 0),
-			publication_owner TEXT NOT NULL DEFAULT '',
-			publication_instance TEXT NOT NULL DEFAULT '',
-			publication_lease_until TIMESTAMPTZ,
-			published_at TIMESTAMPTZ,
 			eligible_at TIMESTAMPTZ NOT NULL,
 			deadline TIMESTAMPTZ NOT NULL,
 			current_step TEXT NOT NULL DEFAULT '',
@@ -1000,24 +989,14 @@ func (st *State) initSchema(ctx context.Context) error {
 			CHECK (eligible_at >= created_at),
 			CHECK (deadline > created_at),
 			CHECK ((activity = 'running') = (claim_lease_until IS NOT NULL)),
-			CHECK ((publication_state = 'publishing')
-				= (publication_lease_until IS NOT NULL)),
-			CHECK (publication_state <> 'published' OR published_at IS NOT NULL),
-			CHECK (publication_state = 'unpublished' OR publication_generation > 0),
-			CHECK (publication_state <> 'unpublished'
-				OR activity IN ('pending','succeeded','failed','cancelled','timed_out')),
-			CHECK (publication_state <> 'published' OR activity <> 'pending'),
-			CHECK (publication_state NOT IN ('pending','publishing')
-				OR activity <> 'running'),
 			CHECK ((current_step = '') = (current_step_kind = ''))
 		)`,
-		// Task claim and due scans order published eligible work by due time;
-		// the publication scan uses the same order, so its partial index matches
-		// that ORDER BY rather than the lease column.
+		// Task claim, due scans, and wake-up discovery order active work by due
+		// time; this partial index matches that ORDER BY rather than the lease
+		// column.
 		`CREATE INDEX IF NOT EXISTS workflow_executions_claimable
 			ON workflow_executions (eligible_at, id)
-			WHERE activity IN ('ready','waiting','retrying','running')
-			  AND publication_state = 'published'`,
+			WHERE activity IN ('ready','waiting','retrying','running')`,
 		// Operator inspection pages one app/workflow in creation order.
 		`CREATE INDEX IF NOT EXISTS workflow_executions_inspect
 			ON workflow_executions (app_name, workflow_name, created_at, id)`,
@@ -1025,26 +1004,14 @@ func (st *State) initSchema(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS workflow_executions_terminal
 			ON workflow_executions (finished_at, id)
 			WHERE activity IN ('succeeded','failed','cancelled','timed_out')`,
-		// Wake-up discovery bounds eligibility, lease, and deadline scans;
-		// NextWorkflowActivityAt evaluates the exact next-instant expression.
+		// Wake-up discovery bounds due eligibility, lease, and deadline scans;
+		// NextWorkflowActivityAt evaluates each branch in index order.
 		`CREATE INDEX IF NOT EXISTS workflow_executions_deadline
 			ON workflow_executions (deadline)
 			WHERE activity IN ('pending','ready','running','waiting','retrying')`,
 		`CREATE INDEX IF NOT EXISTS workflow_executions_lease
 			ON workflow_executions (claim_lease_until)
 			WHERE activity = 'running'`,
-		`CREATE INDEX IF NOT EXISTS workflow_executions_publication
-			ON workflow_executions (eligible_at, id)
-			WHERE activity IN ('ready','waiting','retrying')
-			  AND publication_state IN ('pending','publishing')`,
-		// Expression index for the minimum publication-due instant, so the
-		// publication branch stops after one entry.
-		`CREATE INDEX IF NOT EXISTS workflow_executions_publication_due
-			ON workflow_executions
-				((GREATEST(eligible_at,
-					COALESCE(publication_lease_until, eligible_at))))
-			WHERE activity IN ('ready','waiting','retrying')
-			  AND publication_state IN ('pending','publishing')`,
 		// workflow_step_occurrences records every step entry. sequence is the
 		// execution's shared history event that created the occurrence.
 		// attempt_count counts started physical invocations, including abandoned
@@ -1122,7 +1089,6 @@ func (st *State) initSchema(ctx context.Context) error {
 			sequence BIGINT NOT NULL CHECK (sequence > 0),
 			event TEXT NOT NULL CHECK (event IN (
 				'execution_created','execution_ready','execution_claimed',
-				'execution_published','publication_claimed','publication_retry',
 				'execution_released','claim_lease_recovered',
 				'step_entered','wait_started','step_completed','step_failed',
 				'attempt_started','attempt_succeeded','attempt_failed',
@@ -2063,6 +2029,7 @@ func (st *State) ActiveImages() map[string]string {
 			st.log.Warn("State: scan active image failed", "error", err)
 			return out
 		}
+
 		detail, err := unmarshalApp(data.String)
 		if err != nil {
 			st.log.Warn("State: read app payload failed", "app", name, "error", err)
@@ -2072,6 +2039,7 @@ func (st *State) ActiveImages() map[string]string {
 			out[name] = detail.Image
 		}
 	}
+
 	return out
 }
 
@@ -2114,6 +2082,7 @@ func (st *State) RecordServiceFailure(
 		} else {
 			detail.Status = StatusUnavailable
 		}
+
 		status = detail.Status
 		wrote, err = updateAppIfCurrentTx(ctx, tx, detail, fencingToken, now)
 		return err
@@ -2123,9 +2092,11 @@ func (st *State) RecordServiceFailure(
 		st.logAppWriteFailure("State: record service failure failed", err, "app", name)
 		return false, err
 	}
+
 	if wrote {
 		st.notifyStatus(name, status)
 	}
+
 	return wrote, nil
 }
 

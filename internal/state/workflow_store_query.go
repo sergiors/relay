@@ -123,25 +123,20 @@ func workflowListLimit(limit int) int {
 }
 
 // NextWorkflowActivityAt returns the earliest instant at which any non-terminal
-// execution needs timer attention: publication of newly eligible work (including
-// a wait/retry wake), a running lease's expiry, or the absolute deadline.
-// Work whose wake message is already published is left to that message, and a
-// healthy published backlog does not contribute an instant: a timer must not
-// spin on claimable rows. Each candidate is an indexed ORDER BY ... LIMIT 1
-// branch, so the query reads at most one row per index. ok=false means no
-// non-terminal executions exist. It does not poll, notify, claim, or mutate.
+// execution needs timer attention: the due instant of ready/waiting/retrying
+// work, a running lease's expiry, or the absolute deadline. Each candidate is an
+// indexed ORDER BY ... LIMIT 1 branch, so the query reads at most one row per
+// index. ok=false means no non-terminal executions exist. It does not poll,
+// notify, claim, or mutate.
 func (st *State) NextWorkflowActivityAt(ctx context.Context) (time.Time, bool, error) {
 	var next sql.NullTime
 	if err := st.db.QueryRowContext(ctx, `
 		SELECT MIN(candidate.at)
 		FROM (
-			(SELECT GREATEST(eligible_at,
-					COALESCE(publication_lease_until, eligible_at)) AS at
+			(SELECT eligible_at AS at
 			 FROM workflow_executions
 			 WHERE activity IN ('ready','waiting','retrying')
-			   AND publication_state IN ('pending','publishing')
-			 ORDER BY GREATEST(eligible_at,
-					COALESCE(publication_lease_until, eligible_at))
+			 ORDER BY eligible_at
 			 LIMIT 1)
 			UNION ALL
 			(SELECT claim_lease_until AS at
@@ -188,7 +183,6 @@ func (st *State) ListDueWorkflowExecutions(
 			"list due workflow executions: cursor requires both eligible_at and id")
 	}
 	where := `activity IN ('ready','waiting','retrying','running')
-		  AND publication_state = 'published'
 		  AND eligible_at <= now.at
 		  AND deadline > now.at
 		  AND (claim_lease_until IS NULL OR claim_lease_until <= now.at)`
@@ -371,27 +365,43 @@ type workflowRowScanner interface {
 	Scan(dest ...any) error
 }
 
+func scanWorkflowExecutions(rows *sql.Rows) ([]WorkflowExecution, error) {
+	var out []WorkflowExecution
+	for rows.Next() {
+		exec, err := scanWorkflowExecution(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out = append(out, exec)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func scanWorkflowExecution(row workflowRowScanner) (WorkflowExecution, error) {
 	var (
 		exec                                       WorkflowExecution
 		definition                                 string
 		triggerKind, triggerIdentity, triggerName  string
-		input, metadata, payload                   string
+		input, metadata                            string
 		activity, terminalReason                   string
-		pubState, pubOwner, pubInstance            string
 		currentStep, currentKind                   string
 		claimOwner, claimInstance, lastError       string
 		eligibleAt, deadline, createdAt, updatedAt time.Time
-		pubLease, publishedAt                      sql.NullTime
 		claimLeaseUntil, startedAt, finishedAt     sql.NullTime
 	)
 	if err := row.Scan(
 		&exec.ID, &exec.App, &exec.Workflow, &definition,
 		&triggerKind, &triggerIdentity, &triggerName,
-		&input, &metadata, &payload, &activity, &terminalReason,
-		&pubState, &exec.Publication.Generation, &exec.Publication.Token,
-		&pubOwner, &pubInstance, &pubLease,
-		&publishedAt, &eligibleAt, &deadline,
+		&input, &metadata, &activity, &terminalReason,
+		&eligibleAt, &deadline,
 		&currentStep, &currentKind, &exec.CurrentStepSequence,
 		&exec.StepEntryCount, &exec.RedriveGeneration, &exec.HistorySequence,
 		&exec.Claim.Token,
@@ -410,20 +420,11 @@ func scanWorkflowExecution(row workflowRowScanner) (WorkflowExecution, error) {
 		Name:     triggerName,
 	}
 	exec.Input = input
+	exec.Payload = input
 	exec.Metadata = json.RawMessage(metadata)
-	exec.Payload = payload
 	exec.Activity = WorkflowExecutionActivity(activity)
 	exec.Status = exec.Activity.publicStatus()
 	exec.TerminalReason = WorkflowTerminalReason(terminalReason)
-	exec.Publication = WorkflowPublication{
-		State:       WorkflowPublicationState(pubState),
-		Generation:  exec.Publication.Generation,
-		Token:       exec.Publication.Token,
-		Owner:       pubOwner,
-		Instance:    pubInstance,
-		LeaseUntil:  nullableWorkflowTimeValue(pubLease),
-		PublishedAt: nullableWorkflowTimeValue(publishedAt),
-	}
 	exec.EligibleAt = eligibleAt.UTC()
 	exec.Deadline = deadline.UTC()
 	exec.CurrentStep = currentStep
@@ -445,18 +446,14 @@ func scanWorkflowExecutionSummary(row workflowRowScanner) (WorkflowExecutionSumm
 		triggerKind, triggerIdentity, triggerName  string
 		activity, terminalReason                   string
 		currentStep, currentKind                   string
-		pubState, pubOwner, pubInstance            string
 		claimOwner, claimInstance, lastError       string
 		eligibleAt, deadline, createdAt, updatedAt time.Time
-		pubLease, publishedAt                      sql.NullTime
 		claimLeaseUntil, startedAt, finishedAt     sql.NullTime
 	)
 	if err := row.Scan(
 		&summary.ID, &summary.App, &summary.Workflow, &triggerKind,
 		&triggerIdentity, &triggerName, &activity, &terminalReason,
-		&pubState, &summary.Publication.Generation, &summary.Publication.Token,
-		&pubOwner, &pubInstance, &pubLease,
-		&publishedAt, &eligibleAt, &deadline,
+		&eligibleAt, &deadline,
 		&currentStep, &currentKind, &summary.CurrentStepSequence,
 		&summary.StepEntryCount, &summary.RedriveGeneration,
 		&summary.HistorySequence, &summary.Claim.Token,
@@ -473,15 +470,6 @@ func scanWorkflowExecutionSummary(row workflowRowScanner) (WorkflowExecutionSumm
 	summary.Activity = WorkflowExecutionActivity(activity)
 	summary.Status = summary.Activity.publicStatus()
 	summary.TerminalReason = WorkflowTerminalReason(terminalReason)
-	summary.Publication = WorkflowPublication{
-		State:       WorkflowPublicationState(pubState),
-		Generation:  summary.Publication.Generation,
-		Token:       summary.Publication.Token,
-		Owner:       pubOwner,
-		Instance:    pubInstance,
-		LeaseUntil:  nullableWorkflowTimeValue(pubLease),
-		PublishedAt: nullableWorkflowTimeValue(publishedAt),
-	}
 	summary.EligibleAt = eligibleAt.UTC()
 	summary.Deadline = deadline.UTC()
 	summary.CurrentStep = currentStep

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -242,7 +242,7 @@ func TestRunnerSlotTimeoutLeavesPending(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the second Handle to error (slot timeout -> not eligible)")
 	}
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("second Handle error = %v, want wrapped ErrInvocationNotEligible", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
@@ -350,7 +350,7 @@ func TestHandlePerAppSlotTimeoutReleasesGlobalSlot(t *testing.T) {
 
 	// Then it stays pending without executing, and its global-slot acquisition
 	// is released: the still-held execution is the only in-flight reservation.
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("second Handle = %v, want ErrInvocationNotEligible (per-app slot timeout)", err)
 	}
 	if got := holding.callCount(); got != 1 {

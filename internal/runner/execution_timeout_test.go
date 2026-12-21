@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -74,7 +74,7 @@ func TestClaimProtectionHorizonOutlivesHandlerTimeout(t *testing.T) {
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	exec := &blockingInvokeExecutor{
 		entered: make(chan struct{}, 1),
@@ -107,7 +107,7 @@ func TestClaimProtectionHorizonOutlivesHandlerTimeout(t *testing.T) {
 	// remain protected, because the invocation may still be preparing its
 	// container (or executing). It must not execute again.
 	prog.advance(handlerTimeout + time.Second)
-	if err := r.Handle(ctx, "m-1", event); !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if err := r.Handle(ctx, "m-1", event); !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("redelivery inside the horizon = %v, want ErrInvocationNotEligible", err)
 	}
 	if calls := exec.calls.Load(); calls != 1 {
@@ -207,7 +207,7 @@ func TestHandleBoundsSecretResolutionByInvocationPreparation(t *testing.T) {
 		r.SetSecretProvider(prov)
 		r.secretWait = 20 * time.Millisecond
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(context.Background(), prog)
+		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		err := r.Handle(ctx, eventMessage, map[string]any{"status": "ok"})
 		if err == nil {
@@ -251,7 +251,7 @@ func TestHandleBoundsSecretResolutionByInvocationPreparation(t *testing.T) {
 		r.secretWait = time.Minute
 		prog := newFakeInvocationState()
 		deliveryCtx, cancelDelivery := context.WithCancel(
-			stream.WithInvocationState(context.Background(), prog))
+			brokerredis.WithInvocationState(context.Background(), prog))
 		defer cancelDelivery()
 
 		done := make(chan error, 1)
@@ -269,7 +269,7 @@ func TestHandleBoundsSecretResolutionByInvocationPreparation(t *testing.T) {
 			t.Fatal("Handle did not return after the delivery was canceled")
 		}
 
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("Handle = %v, want ErrInvocationNotEligible (message stays pending)", err)
 		}
 		if prov.calls.Load() != 1 {
@@ -304,7 +304,7 @@ func TestHandleBoundsSecretResolutionByInvocationPreparation(t *testing.T) {
 		// observe the wall scope's deadline, not a fresh post-resolution one.
 		r.secretWait = time.Hour
 		prog := newFakeInvocationState()
-		ctx := stream.WithInvocationState(context.Background(), prog)
+		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		done := make(chan error, 1)
 		go func() { done <- r.Handle(ctx, eventMessage, map[string]any{"status": "ok"}) }()

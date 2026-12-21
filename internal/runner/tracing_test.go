@@ -17,9 +17,9 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/tracing"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -243,7 +243,7 @@ func TestHandleRetrySpanIsDistinctAndLinksToPreviousAttempt(t *testing.T) {
 	exec := &retryFlipExecutor{}
 	r := New([]*PreparedApp{fnWithRetries(t, "demo", 1, exec)}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempt 1 fails (retryable).
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err == nil {
@@ -310,7 +310,7 @@ func TestHandleRetryLinksToPersistedLineageAfterRestart(t *testing.T) {
 	prog := newFakeInvocationState()
 	prog.RecordTrace("demo/index.run", tracing.SpanContextToString(prev))
 
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestHandleMalformedPersistedLineageIgnoresIt(t *testing.T) {
 	prog := newFakeInvocationState()
 	prog.RecordTrace("demo/index.run", "not-a-traceparent")
 
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestHandleFanOutRetryLinksOnlyOwnLineage(t *testing.T) {
 		fnWithRetries(t, "beta", 1, b),
 	}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: alpha fails, beta succeeds. Both persist their own lineage.
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err == nil {
@@ -429,7 +429,7 @@ func TestHandleTracingDisabledPersistsNoLineage(t *testing.T) {
 	exec := &countingExecutor{}
 	r := New([]*PreparedApp{alwaysMatchFn(t, "demo", exec)}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err != nil {
 		t.Fatalf("Handle: %v", err)
@@ -592,7 +592,7 @@ func TestInvokeHandlerScheduleRetryLinksItsOwnLineage(t *testing.T) {
 	exec := &retryFlipExecutor{}
 	r := New([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, 1)}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1 fails (retryable), leaving the schedule message pending.
 	if err := r.InvokeHandler(ctx, "m-1", "fn", "sched", "index.run", []byte(`{}`)); err == nil {
@@ -634,7 +634,7 @@ func TestInvokeHandlerScheduleRetryLinksItsOwnLineage(t *testing.T) {
 
 // TestHandleRetriesShareUpstreamTraceAndLink proves the full retry semantics
 // with an upstream delivery trace: when the delivery context already carries a
-// trace (as a stream.message span does across redeliveries), each attempt's
+// trace (as a brokerredis.message span does across redeliveries), each attempt's
 // function.invoke is a CHILD of that same upstream trace (so all attempts of one
 // logical delivery belong to the original trace), yet each attempt has a
 // DISTINCT span id and links to the previous attempt's span.
@@ -644,12 +644,12 @@ func TestHandleRetriesShareUpstreamTraceAndLink(t *testing.T) {
 	r := New([]*PreparedApp{fnWithRetries(t, "demo", 1, exec)}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
 
-	// One stable upstream delivery span stands in for the stream.message span
+	// One stable upstream delivery span stands in for the brokerredis.message span
 	// that a redelivery would re-create under the same trace.
 	upstreamCtx, upstream := tracing.Start(context.Background(), "stream.message")
 	defer upstream.End()
 	upstreamTraceID := upstream.SpanContext().TraceID()
-	ctx := stream.WithInvocationState(upstreamCtx, prog)
+	ctx := brokerredis.WithInvocationState(upstreamCtx, prog)
 
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err == nil {
 		t.Fatal("attempt 1 unexpectedly succeeded")
@@ -700,7 +700,7 @@ func TestHandleRetrySpanCarriesHandlerAttempt(t *testing.T) {
 	exec := &retryFlipExecutor{}
 	r := New([]*PreparedApp{fnWithRetries(t, "demo", 1, exec)}, testutil.DiscardLogger())
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "m-1", map[string]any{"event_name": "X"}); err == nil {
 		t.Fatal("attempt 1 unexpectedly succeeded")

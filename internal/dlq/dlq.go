@@ -4,10 +4,13 @@
 // invocation (or one placeholder entry for a source delivery that never reached
 // a handler). The source is identified by an opaque logical delivery identity —
 // source, source group, and source message ID — plus the invocation identity
-// ("<app>/<handler>"). The entry ID is derived from exactly those inputs, never
-// from a broker-assigned dead-letter ID, so writing the same exhaustion again
-// (after a crash, an ambiguous transaction, or a failed source acknowledgement)
-// is idempotent by primary key.
+// (the full per-message invocation key: "<app>/<rule-identity>" for named event
+// rules, or "<app>/<handler>" for unnamed rules and schedules). The entry ID is
+// derived from exactly those inputs, never from a broker-assigned dead-letter
+// ID, so writing the same exhaustion again (after a crash, an ambiguous
+// transaction, or a failed source acknowledgement) is idempotent by primary key.
+// The invocation key is persisted with the entry so settlement and replay keep
+// distinct named rules separate even when they share one handler.
 //
 // The package deliberately knows nothing about Redis: the processing layer
 // validates a claim against its broker state before calling a Store, and the
@@ -118,6 +121,14 @@ type Entry struct {
 	// NoHandler for a message that never reached a handler.
 	App     string
 	Handler string
+	// InvocationKey is the full per-message invocation identity key the
+	// exhausted invocation was tracked under (for example
+	// "<app>/event:handler:<len>:<name>" for a named event rule, or
+	// "<app>/<handler>" for an unnamed rule or schedule). It is persisted with
+	// the entry so settlement validates and replay addresses the exact rule
+	// even when several named rules share one handler. Empty falls back to
+	// App + "/" + Handler for legacy persisted entries.
+	InvocationKey string
 	// Deliveries is the source delivery count (diagnostic only).
 	Deliveries int64
 	// HandlerAttempts is the handler execution attempt that exhausted the
@@ -142,6 +153,16 @@ type Entry struct {
 func (e Entry) Replayable() bool {
 	return e.App != "" && e.App != NoHandler &&
 		e.Handler != "" && e.Handler != NoHandler
+}
+
+// Invocation returns the entry's full invocation identity key: InvocationKey
+// when recorded, otherwise the historical App + "/" + Handler pair. A
+// placeholder has no real invocation and should be detected before calling it.
+func (e Entry) Invocation() string {
+	if e.InvocationKey != "" {
+		return e.InvocationKey
+	}
+	return e.App + "/" + e.Handler
 }
 
 // ReplayClaim is the fenced, time-bounded admission granted for one manual

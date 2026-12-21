@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/retry"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -55,7 +55,7 @@ func TestInvokeHandlerTryStartWritesRunningBeforeExecution(t *testing.T) {
 		return ok, ok
 	}}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v", err)
@@ -82,7 +82,7 @@ func TestInvokeHandlerSuccessMarksComplete(t *testing.T) {
 	exec := &countingExecutor{}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v", err)
@@ -105,16 +105,16 @@ func TestInvokeHandlerFailureRecordsRetryBackoff(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
 	if err == nil {
 		t.Fatal("expected InvokeHandler to fail")
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("err = %v, must NOT be ErrInvocationExhausted", err)
 	}
-	if errors.Is(err, stream.ErrInvocationNotEligible) {
+	if errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("err = %v, must NOT be ErrInvocationNotEligible", err)
 	}
 	if len(prog.failures) != 1 {
@@ -133,16 +133,16 @@ func TestInvokeHandlerFailureRecordsRetryBackoff(t *testing.T) {
 
 // TestInvokeHandlerExhaustedAfterRetries verifies that a failure at attempt >=
 // 1+retries marks the invocation exhausted and returns an error wrapping
-// stream.ErrInvocationExhausted (the stream routes the schedule message to the
+// brokerredis.ErrInvocationExhausted (the stream routes the schedule message to the
 // DLQ).
 func TestInvokeHandlerExhaustedAfterRetries(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, 0)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("err = %v, want ErrInvocationExhausted", err)
 	}
 	if !prog.IsTerminal("fn/index.run") {
@@ -164,7 +164,7 @@ func TestInvokeHandlerSkipsCompletedOnRedelivery(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	prog.done["fn/index.run"] = true
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v (want nil so the stream ACKs)", err)
@@ -176,7 +176,7 @@ func TestInvokeHandlerSkipsCompletedOnRedelivery(t *testing.T) {
 
 // TestInvokeHandlerProtectedRunningNotEligible verifies that when TryStart
 // reports a protected invocation (wait > 0), the executor is not called and the
-// returned error wraps stream.ErrInvocationNotEligible (the stream leaves the
+// returned error wraps brokerredis.ErrInvocationNotEligible (the stream leaves the
 // message pending).
 func TestInvokeHandlerProtectedRunningNotEligible(t *testing.T) {
 	exec := &countingExecutor{}
@@ -187,10 +187,10 @@ func TestInvokeHandlerProtectedRunningNotEligible(t *testing.T) {
 	// Mark the invocation protected by a future retry backoff so TryStart reports
 	// not started with wait > 0.
 	prog.nextAt["fn/index.run"] = now.Add(time.Hour)
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("err = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -219,9 +219,9 @@ func TestInvokeHandlerSlotTimeoutLeavesPending(t *testing.T) {
 	holding.waitEntered()
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("err = %v, want ErrInvocationNotEligible (slot timeout)", err)
 	}
 	// No state written: no attempts started, no marks, no failures.
@@ -240,20 +240,20 @@ func TestInvokeHandlerSlotTimeoutLeavesPending(t *testing.T) {
 // (state-carrying) path, an occurrence for an app NO LONGER in the registry
 // RESERVES a terminal OBSOLETE rejection (so a concurrent admission by another
 // replica cannot be raced into an ACK/DLQ) and returns a wrapped
-// stream.ErrInvocationObsolete — the stream ACKs the message instead of retrying
+// brokerredis.ErrInvocationObsolete — the stream ACKs the message instead of retrying
 // it forever or dead-lettering it. No handler attempt is claimed and no
 // descriptor is pinned.
 func TestInvokeHandlerObsoleteAppRemoved(t *testing.T) {
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	// Registry WITHOUT the app: NewWithMetrics with an empty set.
 	r := NewWithMetrics(nil, testutil.DiscardLogger(), nil)
 
 	err := r.InvokeHandler(ctx, "1-0", "ghost", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationObsolete) {
+	if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 		t.Fatalf("err = %v, want wrapped ErrInvocationObsolete", err)
 	}
-	if prog.rejection != stream.ScheduleRejectionObsolete {
+	if prog.rejection != brokerredis.ScheduleRejectionObsolete {
 		t.Fatalf("reserved rejection = %v, want obsolete (the rejection must be reserved before the ACK)", prog.rejection)
 	}
 	if len(prog.attempts) != 0 || len(prog.marks) != 0 || len(prog.failures) != 0 || len(prog.exhausted) != 0 {
@@ -265,7 +265,7 @@ func TestInvokeHandlerObsoleteAppRemoved(t *testing.T) {
 // TestInvokeHandlerObsoleteScheduleRemoved verifies that on the production path,
 // an occurrence whose app is present and available but whose SCHEDULE NAME
 // is no longer in the current template's Schedules is obsolete: returns wrapped
-// stream.ErrInvocationObsolete, no TryStart, and the executor is never called.
+// brokerredis.ErrInvocationObsolete, no TryStart, and the executor is never called.
 func TestInvokeHandlerObsoleteScheduleRemoved(t *testing.T) {
 	exec := &countingExecutor{}
 	// Build a prepared app whose template has NO schedule entries at all.
@@ -282,10 +282,10 @@ func TestInvokeHandlerObsoleteScheduleRemoved(t *testing.T) {
 	)
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationObsolete) {
+	if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 		t.Fatalf("err = %v, want wrapped ErrInvocationObsolete", err)
 	}
 	if len(prog.attempts) != 0 {
@@ -318,7 +318,7 @@ func TestInvokeHandlerHandlerChangeRunsCurrentHandler(t *testing.T) {
 	)
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// The occurrence records the OLD handler under the SAME schedule name.
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "cleanup", "jobs.old", []byte(`{}`)); err != nil {
@@ -354,7 +354,7 @@ func TestInvokeHandlerRemovingOneSharedHandlerScheduleDoesNotObsoleteAnother(t *
 	)
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "a", "jobs.shared", []byte(`{}`)); err != nil {
 		t.Fatalf("surviving schedule must run: %v", err)
@@ -366,9 +366,9 @@ func TestInvokeHandlerRemovingOneSharedHandlerScheduleDoesNotObsoleteAnother(t *
 	// The removed name "b" is obsolete, even though its handler still exists under
 	// name "a".
 	prog2 := newFakeInvocationState()
-	ctx2 := stream.WithInvocationState(context.Background(), prog2)
+	ctx2 := brokerredis.WithInvocationState(context.Background(), prog2)
 	err := r.InvokeHandler(ctx2, "1-1", "fn", "b", "jobs.shared", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationObsolete) {
+	if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 		t.Fatalf("err = %v, want ErrInvocationObsolete for the removed schedule name", err)
 	}
 }
@@ -384,16 +384,16 @@ func TestInvokeHandlerUnavailableAppStillRetryable(t *testing.T) {
 		[]*PreparedApp{NewUnavailable(app.App{Name: "broken", Template: &app.Template{Runtime: "nodejs24.x"}})},
 		testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "broken", "sched", "index.run", []byte(`{}`))
 	if err == nil {
 		t.Fatal("expected InvokeHandler to fail for an unavailable function")
 	}
-	if errors.Is(err, stream.ErrInvocationObsolete) {
+	if errors.Is(err, brokerredis.ErrInvocationObsolete) {
 		t.Fatalf("err = %v, must NOT be ErrInvocationObsolete (function still configured, just unavailable)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationNotEligible) || errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationNotEligible) || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("err = %v, must NOT be NotEligible/Exhausted (unavailable is a plain retryable error)", err)
 	}
 	if len(prog.attempts) != 0 || len(prog.marks) != 0 || len(prog.failures) != 0 {
@@ -411,13 +411,13 @@ func TestInvokeHandlerClaimErrorLeavesPendingAndSkipsHandler(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	prog.startErr = errors.New("redis down")
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("err = %v, want ErrInvocationNotEligible (pending, no ACK/DLQ)", err)
 	}
-	if !errors.Is(err, stream.ErrInvocationClaimUnconfirmed) {
+	if !errors.Is(err, brokerredis.ErrInvocationClaimUnconfirmed) {
 		t.Fatalf("err = %v, want a distinguishable ErrInvocationClaimUnconfirmed", err)
 	}
 	if exec.count() != 0 {
@@ -449,7 +449,7 @@ func TestInvokeHandlerWithoutStateStillExecutes(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected no-state failure to return an error")
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) || errors.Is(err, stream.ErrInvocationNotEligible) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) || errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("no-state failure err = %v, want plain", err)
 	}
 }
@@ -461,9 +461,9 @@ func TestInvokeHandlerWithoutStateStillExecutes(t *testing.T) {
 func TestInvokeHandlerRespectsScheduleRetries(t *testing.T) {
 	// retries: 0 → a single failure exhausts immediately.
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	r0 := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", &countingExecutor{fail: true}, app.DefaultTimeout, 0)}, testutil.DiscardLogger(), nil)
-	if err := r0.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r0.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("retries:0 err = %v, want ErrInvocationExhausted", err)
 	}
 	if len(prog.failures) != 0 || !prog.IsTerminal("fn/index.run") {
@@ -472,9 +472,9 @@ func TestInvokeHandlerRespectsScheduleRetries(t *testing.T) {
 
 	// retries: 4 → a single failure is retryable (recorded backoff), not terminal.
 	prog2 := newFakeInvocationState()
-	ctx2 := stream.WithInvocationState(context.Background(), prog2)
+	ctx2 := brokerredis.WithInvocationState(context.Background(), prog2)
 	r4 := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", &countingExecutor{fail: true}, app.DefaultTimeout, 4)}, testutil.DiscardLogger(), nil)
-	if err := r4.InvokeHandler(ctx2, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err == nil || errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r4.InvokeHandler(ctx2, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("retries:4 first-failure err = %v, want plain retryable", err)
 	}
 	if len(prog2.failures) != 1 || prog2.IsTerminal("fn/index.run") {
@@ -483,7 +483,7 @@ func TestInvokeHandlerRespectsScheduleRetries(t *testing.T) {
 }
 
 // TestInvokeHandlerExhaustionCarriesHandlerAttempts pins that the schedule path's
-// terminal exhaustion error is a *stream.HandlerExhaustedError carrying the
+// terminal exhaustion error is a *brokerredis.HandlerExhaustedError carrying the
 // exhausted handler attempt, so the stream can attribute the DLQ
 // handler_attempts from the handler retry state. With retries:0 the single failed
 // attempt exhausts and the typed error reports attempt 1.
@@ -491,12 +491,12 @@ func TestInvokeHandlerExhaustionCarriesHandlerAttempts(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, 0)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 1 {
 		t.Fatalf("Invocations = %+v, want one with attempts 1 (retries:0 → exhaustion on attempt 1)", exhausted.Invocations)
@@ -504,27 +504,27 @@ func TestInvokeHandlerExhaustionCarriesHandlerAttempts(t *testing.T) {
 	if exhausted.Invocations[0].App != "fn" || exhausted.Invocations[0].Handler != "index.run" {
 		t.Fatalf("exhausted invocation = %+v, want fn/index.run", exhausted.Invocations[0])
 	}
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
-		t.Fatalf("err = %v, want it to wrap stream.ErrInvocationExhausted", err)
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
+		t.Fatalf("err = %v, want it to wrap brokerredis.ErrInvocationExhausted", err)
 	}
 }
 
 // TestInvokeHandlerTerminalSkipCarriesExhaustedAttempts pins the redelivery
 // terminal-skip path: when the invocation already carries an exhausted marker
 // (exhausted:5), a redelivery must not re-run it and must return a typed
-// *stream.HandlerExhaustedError reporting the persisted exhausted attempt count
+// *brokerredis.HandlerExhaustedError reporting the persisted exhausted attempt count
 // (5), read back from TryStart.
 func TestInvokeHandlerTerminalSkipCarriesExhaustedAttempts(t *testing.T) {
 	exec := &countingExecutor{}
 	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, 0)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	prog.exhausted["fn/index.run"] = 5
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`))
-	var exhausted *stream.HandlerExhaustedError
+	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
-		t.Fatalf("err = %v (%T), want *stream.HandlerExhaustedError", err, err)
+		t.Fatalf("err = %v (%T), want *brokerredis.HandlerExhaustedError", err, err)
 	}
 	if len(exhausted.Invocations) != 1 || exhausted.Invocations[0].Attempts != 5 {
 		t.Fatalf("Invocations = %+v, want one with attempts 5 (persisted exhausted attempt)", exhausted.Invocations)

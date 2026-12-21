@@ -193,19 +193,27 @@ func (st *State) OwnerAppStats() []AppStats {
 		var name string
 		var data sql.NullString
 		var updatedAt time.Time
+
 		if err := rows.Scan(&name, &data, &updatedAt); err != nil {
 			st.log.Warn("State: scan app stats failed", "error", err)
 			return out
 		}
+
 		appStats, err := unmarshalAppStats(data)
 		if err != nil {
 			st.log.Warn("State: read app stats failed", "app", name, "error", err)
 			continue
 		}
+
 		appStats.App = name
 		appStats.UpdatedAt = timestampString(updatedAt)
 		out = append(out, appStats)
 	}
+
+	if err := rows.Err(); err != nil {
+		st.log.Warn("State: iterate app stats failed", "error", err)
+	}
+
 	return out
 }
 
@@ -273,24 +281,37 @@ func (st *State) AllAppStats() []AppStats {
 			st.log.Warn("State: scan app stats failed", "error", err)
 			return nil
 		}
+
 		fs, err := unmarshalAppStats(data)
 		if err != nil {
 			st.log.Warn("State: read app stats failed", "app", name, "error", err)
 			continue
 		}
+
 		fs.UpdatedAt = timestampString(updatedAt)
 		merged := byApp[name]
+
 		mergeAppStatsInto(&merged, fs)
+
 		merged.App = name
 		byApp[name] = merged
 	}
+
+	if err := rows.Err(); err != nil {
+		st.log.Warn("State: iterate app stats failed", "error", err)
+		return nil
+	}
+
 	if len(byApp) == 0 {
 		return nil
 	}
+
 	out := make([]AppStats, 0, len(byApp))
 	for _, fs := range byApp {
 		out = append(out, fs)
 	}
+
 	sortAppStats(out)
+
 	return out
 }

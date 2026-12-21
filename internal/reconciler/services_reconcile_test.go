@@ -1056,6 +1056,36 @@ func TestBuildEnvOrdering(t *testing.T) {
 	}
 }
 
+// TestBuildEnvForwardsFolderSecretRefVerbatim pins that service env building
+// forwards a folder-qualified template reference to the resolver unchanged —
+// folder segments included. Folder interpretation belongs to the provider
+// (Infisical); the reconciler is a pass-through, exactly like the runner.
+func TestBuildEnvForwardsFolderSecretRefVerbatim(t *testing.T) {
+	const ref = "team/api-token"
+	tmpl := &app.Template{
+		Runtime: "nodejs24.x",
+		Secrets: map[string]app.SecretRef{"SECRET": ref},
+	}
+	provider := &fakeSecretResolver{values: map[string]string{ref: "s3cr3t"}}
+
+	env, err := BuildEnv(context.Background(), tmpl, 3000, nil, provider)
+	if err != nil {
+		t.Fatalf("build env: %v", err)
+	}
+	found := false
+	for _, kv := range env {
+		if kv == "SECRET=s3cr3t" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("env = %v, want SECRET resolved from the folder reference", env)
+	}
+	if seen := provider.resolvedNames(); len(seen) != 1 || seen[0] != ref {
+		t.Fatalf("resolver saw %v, want exactly [%q] verbatim", seen, ref)
+	}
+}
+
 func TestBuildEnvMissingProviderErrors(t *testing.T) {
 	tmpl := &app.Template{
 		Runtime: "nodejs24.x",
@@ -1248,16 +1278,26 @@ func TestReconcileImageSourceEnvChangeReplaces(t *testing.T) {
 type fakeSecretResolver struct {
 	mu     sync.Mutex
 	values map[string]string
+	seen   []string
 }
 
 func (f *fakeSecretResolver) Resolve(_ context.Context, name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.seen = append(f.seen, name)
 	v, ok := f.values[name]
 	if !ok {
 		return "", fmt.Errorf("secret %q not found", name)
 	}
 	return v, nil
+}
+
+// resolvedNames returns every reference this resolver was asked for, in call
+// order, verbatim.
+func (f *fakeSecretResolver) resolvedNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.seen...)
 }
 
 // A template that removed its services (desired = empty) converges any leftover

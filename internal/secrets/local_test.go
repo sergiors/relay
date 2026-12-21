@@ -44,6 +44,41 @@ func TestLocalResolveTraversalRejected(t *testing.T) {
 	}
 }
 
+// Folder-qualified references are a template/Infisical concept only: every
+// local operation keeps the flat rule and rejects them before touching the
+// filesystem, so `secret set team/token` can never create a nested path (or
+// a directory) in the store.
+func TestLocalRejectsFolderRefOnEveryOperation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const ref = "team/token"
+
+	if _, err := s.Resolve(ctx, ref); err == nil {
+		t.Error("Resolve(folder ref) = nil, want error")
+	}
+	if err := s.Set(ctx, ref, "v"); err == nil {
+		t.Error("Set(folder ref) = nil, want error")
+	}
+	if err := s.Delete(ctx, ref); err == nil {
+		t.Error("Delete(folder ref) = nil, want error")
+	}
+	if ok, err := s.Stat(ctx, ref); err == nil || ok {
+		t.Errorf("Stat(folder ref) = (%t, %v), want (false, error)", ok, err)
+	}
+	if _, err := os.Stat(s.Dir()); !os.IsNotExist(err) {
+		t.Fatalf("store dir touched by rejected folder operations: stat err = %v", err)
+	}
+
+	// The flat name remains valid through the provider seam.
+	p, err := NewLocalProvider(s.Dir())
+	if err != nil {
+		t.Fatalf("new provider: %v", err)
+	}
+	if _, err := p.Resolve(ctx, ref); err == nil {
+		t.Error("provider Resolve(folder ref) = nil, want error")
+	}
+}
+
 // Set writes a file with mode 0600 and creates the directory with mode 0700.
 func TestLocalSetAtomicAndPerms(t *testing.T) {
 	s := newTestStore(t)

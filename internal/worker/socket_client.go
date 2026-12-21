@@ -421,6 +421,8 @@ func readLimitedLine(reader *bufio.Reader, limit int) ([]byte, error) {
 // of event) so the worker's replay operation can link back to the original failed
 // invocation; it is never part of the event payload. sourceMessageID is optional
 // provenance from the DLQ entry and is exposed only as handler context metadata.
+// An optional invocationKey (at most one) addresses the exact named rule that
+// exhausted when several named rules share one handler.
 //
 // ctx bounds the CLI side (a cancelled ctx, e.g. Ctrl-C, closes the connection
 // so the command aborts promptly). A missing/unresponsive worker, or a worker
@@ -431,7 +433,11 @@ func readLimitedLine(reader *bufio.Reader, limit int) ([]byte, error) {
 // worker's unknown-app / app-unavailable / handler-not-found / handler-failure
 // answers report ErrInvokeFailed with the worker's message, so the CLI surfaces
 // the real cause (including a failed handler's reason) rather than masking it.
-func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, trace, sourceMessageID string) error {
+func ReplayDLQ(
+	ctx context.Context, path, name, handler string, event []byte,
+	trace, sourceMessageID string, invocationKey ...string,
+) error {
+	key := firstInvocationKey(invocationKey)
 	dialer := net.Dialer{Timeout: runtimeStateDialTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -440,7 +446,16 @@ func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, tr
 		return fmt.Errorf("%w: %w: %v", ErrInvokeUnavailable, ErrInvokeNotStarted, err)
 	}
 	defer conn.Close()
-	return replayDLQConn(ctx, conn, name, handler, event, trace, sourceMessageID)
+	return replayDLQConn(ctx, conn, name, handler, event, trace, sourceMessageID, key)
+}
+
+func firstInvocationKey(keys []string) string {
+	for _, key := range keys {
+		if key != "" {
+			return key
+		}
+	}
+	return ""
 }
 
 // replayDLQConn performs one replay exchange over an established connection. It
@@ -453,8 +468,9 @@ func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, tr
 // classification so a caller holding a replay lease retains it until expiry.
 func replayDLQConn(
 	ctx context.Context, conn net.Conn, name, handler string, event []byte,
-	trace, sourceMessageID string,
+	trace, sourceMessageID string, invocationKey ...string,
 ) error {
+	key := firstInvocationKey(invocationKey)
 	// A replay can spend its bounded pre-claim admission waits and then run a
 	// handler up to the rule timeout, which can exceed the short query deadline,
 	// so the client deadline mirrors the worker-side invocation bound plus the
@@ -469,6 +485,7 @@ func replayDLQConn(
 		Command:         cmdReplayDLQ,
 		App:             name,
 		Handler:         handler,
+		InvocationKey:   key,
 		Event:           event,
 		Trace:           trace,
 		SourceMessageID: sourceMessageID,

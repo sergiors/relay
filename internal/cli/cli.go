@@ -28,7 +28,7 @@ import (
 
 // OpenDLQStore resolves and opens the durable DLQ store for one `relay dlq`
 // command, returning the store and a cleanup func. The DLQ is persisted in
-// PostgreSQL, so this opener needs DATABASE_URL but never starts or contacts the
+// PostgreSQL, so this opener needs DATABASE_URI but never starts or contacts the
 // worker process; it deliberately reuses the same state opener semantics as the
 // other administrative commands. It is an app seam so the command tree never
 // reads environment variables or constructs clients itself, and tests (or an
@@ -47,9 +47,9 @@ type StartRun func(ctx context.Context, logger *slog.Logger) error
 
 // OpenState opens the state database for the administrative commands (`app`,
 // `stats`, `git sync`, and `deploy`). It is a lazy seam: it is called only by
-// commands that need the database, so other commands work with no DATABASE_URL
+// commands that need the database, so other commands work with no DATABASE_URI
 // configured. It returns the handle and a cleanup func. Production wires
-// openPostgresState (config.LoadDatabaseURL + state.Open); tests (or an embedding
+// openPostgresState (config.LoadDatabaseURI + state.Open); tests (or an embedding
 // host) inject an isolated handle.
 type OpenState func(ctx context.Context) (*state.State, func(), error)
 
@@ -177,7 +177,7 @@ type Dependencies struct {
 	Start StartRun
 	// OpenDLQ opens the PostgreSQL DLQ store for the `relay dlq` commands. It is
 	// called lazily, only by those commands, so every other command works with no
-	// DATABASE_URL configured. Production: openPostgresDLQStore.
+	// DATABASE_URI configured. Production: openPostgresDLQStore.
 	OpenDLQ OpenDLQStore
 }
 
@@ -207,13 +207,13 @@ func DefaultDependencies() Dependencies {
 }
 
 // openPostgresState is the production OpenState: it resolves the state DSN from
-// DATABASE_URL (without requiring any REDIS_* configuration, so the admin
+// DATABASE_URI (without requiring any REDIS_* configuration, so the admin
 // commands work against a database-only environment) and opens a bounded
-// PostgreSQL handle. A missing DATABASE_URL or an unreachable database is a
+// PostgreSQL handle. A missing DATABASE_URI or an unreachable database is a
 // clear error the command returns; the CLI's read/render paths never panic on a
 // missing database.
 func openPostgresState(ctx context.Context) (*state.State, func(), error) {
-	dsn, err := config.LoadDatabaseURL()
+	dsn, err := config.LoadDatabaseURI()
 	if err != nil {
 		return nil, nil, fmt.Errorf("database: %w", err)
 	}

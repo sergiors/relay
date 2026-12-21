@@ -7,7 +7,7 @@
 //
 // It is excluded from the default suite by the integration build tag, so
 // running it (`go test -tags=integration ./internal/worker/`) REQUIRES a
-// reachable Docker daemon (client.FromEnv) and PostgreSQL at TEST_DATABASE_URL;
+// reachable Docker daemon (client.FromEnv) and PostgreSQL at TEST_DATABASE_URI;
 // a missing dependency fails the affected test rather than skipping it.
 //
 // Redis is deliberately NOT required: these scenarios never touch the event

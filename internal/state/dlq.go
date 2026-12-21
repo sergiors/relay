@@ -30,6 +30,7 @@ type persistedDLQEntry struct {
 	Consumer        []byte `json:"consumer"`
 	App             string `json:"app"`
 	Handler         string `json:"handler"`
+	InvocationKey   string `json:"invocation_key,omitempty"`
 	Event           []byte `json:"event"`
 	ReplayPayload   []byte `json:"replay_payload,omitempty"`
 	Reason          []byte `json:"reason"`
@@ -49,6 +50,7 @@ func marshalDLQData(entry dlq.Entry) (string, error) {
 		Consumer:        []byte(entry.Consumer),
 		App:             entry.App,
 		Handler:         entry.Handler,
+		InvocationKey:   entry.InvocationKey,
 		Event:           []byte(entry.Event),
 		ReplayPayload:   entry.ReplayPayload,
 		Reason:          []byte(entry.Reason),
@@ -79,6 +81,7 @@ func unmarshalDLQData(id, text string) (dlq.Entry, error) {
 		Reason:          string(payload.Reason),
 		App:             payload.App,
 		Handler:         payload.Handler,
+		InvocationKey:   payload.InvocationKey,
 		Deliveries:      payload.Deliveries,
 		HandlerAttempts: payload.HandlerAttempts,
 		Trace:           payload.Trace,

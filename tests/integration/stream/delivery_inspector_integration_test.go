@@ -10,7 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"relay/internal/stream"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/testutil"
 )
 
@@ -29,12 +29,12 @@ func TestIntegrationDeliveryInspectorPendingSemantics(t *testing.T) {
 	ctx := context.Background()
 	streamName := fmt.Sprintf("itest-inspector-%d", time.Now().UnixNano())
 	group := "inspector-group"
-	if err := stream.EnsureGroup(ctx, cli, streamName, group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, cli, streamName, group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 	t.Cleanup(func() { cleanupEnvRedisKeys(ctx, cli, streamName, group) })
 
-	inspector := stream.NewDeliveryInspector(cli)
+	inspector := brokerredis.NewDeliveryInspector(cli)
 	add := func() string {
 		res, err := cli.XAdd(ctx, &redis.XAddArgs{Stream: streamName, Values: map[string]any{"value": `{"a":1}`}}).Result()
 		if err != nil {

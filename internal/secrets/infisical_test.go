@@ -358,6 +358,116 @@ func TestInfisicalResolveSendsUniversalAuthAndConfiguredParameters(t *testing.T)
 	}
 }
 
+// TestInfisicalResolveFolderRefSendsExactPathAndParams pins how a
+// folder-qualified reference maps onto the Infisical read: the folder
+// segments extend the configured secretPath, the leaf segment is the secret
+// name in the request path, and every other parameter stays exactly as the
+// flat read sends it. A flat reference leaves the configured path untouched
+// (covered by TestInfisicalResolveSendsUniversalAuthAndConfiguredParameters).
+func TestInfisicalResolveFolderRefSendsExactPathAndParams(t *testing.T) {
+	tests := []struct {
+		name           string
+		secretPath     string // configured INFISICAL_SECRET_PATH ("" = fixture)
+		ref            string
+		wantLeaf       string
+		wantSecretPath string
+	}{
+		{
+			"nested folder extends the configured path",
+			"", "team/app/database-url", "database-url",
+			infisicalTestSecretPath + "/team/app",
+		},
+		{
+			"single folder extends the configured path",
+			"", "team/database-url", "database-url",
+			infisicalTestSecretPath + "/team",
+		},
+		{
+			"root configured path gains the folder without a double slash",
+			"/", "team/database-url", "database-url", "/team",
+		},
+		{
+			"trailing slash on the configured path is not doubled",
+			infisicalTestSecretPath + "/", "team/database-url",
+			"database-url", infisicalTestSecretPath + "/team",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFakeInfisical(t, nil, nil)
+			var mutate []func(*InfisicalOptions)
+			if tt.secretPath != "" {
+				mutate = append(mutate, func(o *InfisicalOptions) {
+					o.SecretPath = tt.secretPath
+				})
+			}
+			p := newInfisicalTestProvider(t, fake, mutate...)
+
+			got := mustResolve(t, p, tt.ref)
+			if got != infisicalTestValue {
+				t.Fatalf("resolved = %q, want %q", got, infisicalTestValue)
+			}
+
+			reads := fake.requests.secretCalls()
+			if len(reads) != 1 {
+				t.Fatalf("secret reads = %d, want 1", len(reads))
+			}
+			read := reads[0]
+			if read.method != http.MethodGet {
+				t.Fatalf("secret read method = %s, want GET", read.method)
+			}
+			if want := infisicalSecretPrefix + tt.wantLeaf; read.path != want {
+				t.Fatalf("secret read path = %q, want %q (leaf only, no folder)", read.path, want)
+			}
+			if read.auth != "Bearer "+infisicalTestToken {
+				t.Fatalf("Authorization = %q, want the issued bearer token", read.auth)
+			}
+			wantQuery := url.Values{
+				"projectId":              {infisicalTestProject},
+				"environment":            {infisicalTestEnvironment},
+				"secretPath":             {tt.wantSecretPath},
+				"type":                   {"shared"},
+				"viewSecretValue":        {"true"},
+				"expandSecretReferences": {"true"},
+				"includeImports":         {"true"},
+			}
+			for key, want := range wantQuery {
+				if got := read.query.Get(key); got != want[0] {
+					t.Errorf("query %s = %q, want %q", key, got, want[0])
+				}
+			}
+			if len(read.query) != len(wantQuery) {
+				t.Errorf("query keys = %v, want exactly %v", read.query, wantQuery)
+			}
+		})
+	}
+}
+
+// TestInfisicalResolveFolderRefNotFoundNamesFullRef pins that a folder
+// reference miss is reported with the full reference (folder included), so
+// an operator can find the secret in Infisical, while still unwrapping to
+// ErrNotFound/os.ErrNotExist.
+func TestInfisicalResolveFolderRefNotFoundNamesFullRef(t *testing.T) {
+	fake := newFakeInfisical(t, nil, func(w http.ResponseWriter, _ recordedSecretRead) {
+		writeInfisicalJSON(w, http.StatusNotFound,
+			map[string]any{"message": "no such secret"})
+	})
+	p := newInfisicalTestProvider(t, fake)
+
+	_, err := p.Resolve(context.Background(), "team/app/missing-secret")
+	if !errors.Is(err, ErrNotFound) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("error = %v, want it to unwrap to ErrNotFound/os.ErrNotExist", err)
+	}
+	if !strings.Contains(err.Error(), "team/app/missing-secret") {
+		t.Fatalf("error = %v, want it to name the full folder reference", err)
+	}
+	reads := fake.requests.secretCalls()
+	if len(reads) != 1 ||
+		reads[0].query.Get("secretPath") != infisicalTestSecretPath+"/team/app" {
+		t.Fatalf("reads = %+v, want one read at the folder-extended path", reads)
+	}
+}
+
 // TestNewInfisicalProviderValidatesOptions pins the construction-time
 // configuration contract: every required setting is checked, the site URL must
 // be a credential-free absolute https URL whose raw input is never echoed
@@ -512,20 +622,39 @@ func TestNewInfisicalProviderDefaults(t *testing.T) {
 	}
 }
 
-// TestInfisicalResolveRejectsInvalidNameWithoutNetwork pins that the shared
-// name validator runs before any network traffic, so a traversal-shaped name
-// can never become a request path segment.
+// TestInfisicalResolveRejectsInvalidNameWithoutNetwork pins that reference
+// validation runs before any network traffic — not even a login — so a
+// traversal-shaped name, an empty segment, or an over-length segment can
+// never become a request path segment or secretPath. Folder-qualified
+// references are accepted here; only malformed shapes are rejected.
 func TestInfisicalResolveRejectsInvalidNameWithoutNetwork(t *testing.T) {
 	fake := newFakeInfisical(t, nil, nil)
 	p := newInfisicalTestProvider(t, fake)
 
-	for _, name := range []string{"", "../etc", "/abs", "a/b", "UPPER", "trail."} {
+	invalid := []string{
+		"", "../etc", "/abs", "UPPER", "trail.",
+		"/team/db", "team/db/", "team//db", "team/./db", "team/../db",
+		"../db", "Team/db", "team/DB", "team./db", "team/db.", "-team/db",
+		"team/-db", "team\\db", "team/db name",
+		// URL-encoded traversal is never decoded into acceptance, and
+		// whitespace is never trimmed into acceptance.
+		"%2e%2e/db", "team/%2e%2e", "%2e%2e",
+		" team/db", "team/db ", "team/ db",
+		// Per-segment length cap, in either position.
+		strings.Repeat("a", 64) + "/db",
+		"team/" + strings.Repeat("b", 64),
+		strings.Repeat("a", 64),
+	}
+	for _, name := range invalid {
 		if _, err := p.Resolve(context.Background(), name); err == nil {
 			t.Errorf("Resolve(%q) = nil, want error", name)
 		}
 	}
 	if logins, reads := fake.requests.counts(); logins != 0 || reads != 0 {
 		t.Fatalf("requests = (%d logins, %d reads), want none before validation", logins, reads)
+	}
+	if lists := fake.requests.listCalls(); len(lists) != 0 {
+		t.Fatalf("list requests = %d, want none before validation", len(lists))
 	}
 }
 
@@ -698,6 +827,70 @@ func TestInfisicalResolveReauthenticatesAfterRejectedToken(t *testing.T) {
 	}
 	if logins, reads := fake.requests.counts(); logins != 2 || reads != 2 {
 		t.Fatalf("requests = (%d logins, %d reads), want (2, 2): one re-auth", logins, reads)
+	}
+}
+
+// TestInfisicalFolderRefReauthenticatesWithExactFolderAndKey pins that the
+// one-shot re-authentication retry for a nested folder reference repeats the
+// IDENTICAL folder-extended read — same leaf key in the path, same
+// folder-extended secretPath and parameters — on the second attempt, rather
+// than dropping the folder or re-deriving a different location.
+func TestInfisicalFolderRefReauthenticatesWithExactFolderAndKey(t *testing.T) {
+	var mu sync.Mutex
+	logins := 0
+	fake := newFakeInfisical(t,
+		func(w http.ResponseWriter, _ recordedLogin) {
+			mu.Lock()
+			logins++
+			n := logins
+			mu.Unlock()
+			writeInfisicalJSON(w, http.StatusOK, map[string]any{
+				"accessToken": fmt.Sprintf("token-%d", n),
+				"expiresIn":   900,
+			})
+		},
+		func(w http.ResponseWriter, r recordedSecretRead) {
+			if r.auth == "Bearer token-1" {
+				writeInfisicalJSON(w, http.StatusUnauthorized,
+					map[string]any{"message": "access token expired"})
+				return
+			}
+			writeInfisicalJSON(w, http.StatusOK, map[string]any{
+				"secret": map[string]string{"secretValue": "post-reauth-folder-value"},
+			})
+		},
+	)
+	p := newInfisicalTestProvider(t, fake)
+
+	got := mustResolve(t, p, "team/app/api-token")
+	if got != "post-reauth-folder-value" {
+		t.Fatalf("resolved = %q, want the post-reauth value", got)
+	}
+	if logins, reads := fake.requests.counts(); logins != 2 || reads != 2 {
+		t.Fatalf("requests = (%d logins, %d reads), want (2, 2): one re-auth", logins, reads)
+	}
+
+	wantQuery := url.Values{
+		"projectId":              {infisicalTestProject},
+		"environment":            {infisicalTestEnvironment},
+		"secretPath":             {infisicalTestSecretPath + "/team/app"},
+		"type":                   {"shared"},
+		"viewSecretValue":        {"true"},
+		"expandSecretReferences": {"true"},
+		"includeImports":         {"true"},
+	}
+	for i, read := range fake.requests.secretCalls() {
+		if want := infisicalSecretPrefix + "api-token"; read.path != want {
+			t.Errorf("attempt %d path = %q, want %q (leaf key on both attempts)", i+1, read.path, want)
+		}
+		for key, want := range wantQuery {
+			if got := read.query.Get(key); got != want[0] {
+				t.Errorf("attempt %d query %s = %q, want %q", i+1, key, got, want[0])
+			}
+		}
+		if len(read.query) != len(wantQuery) {
+			t.Errorf("attempt %d query keys = %v, want exactly %v", i+1, read.query, wantQuery)
+		}
 	}
 }
 
@@ -1358,6 +1551,224 @@ func TestInfisicalResolveWaiterRetriesWhenLeaderContextEnds(t *testing.T) {
 
 	if logins, reads := fake.requests.counts(); logins != 1 || reads != 2 {
 		t.Fatalf("requests = (%d logins, %d reads), want (1, 2): one retry, no storm", logins, reads)
+	}
+}
+
+// TestInfisicalResolveCachesFolderRefsSeparately pins that the cache key is
+// the full reference, not the leaf name: the same leaf under different
+// folders (and at the configured root) resolves to distinct upstream values
+// fetched once each, and every entry is then served from cache.
+func TestInfisicalResolveCachesFolderRefsSeparately(t *testing.T) {
+	fake := newFakeInfisical(t, nil, func(w http.ResponseWriter, r recordedSecretRead) {
+		leaf := strings.TrimPrefix(r.path, infisicalSecretPrefix)
+		writeInfisicalJSON(w, http.StatusOK, map[string]any{
+			"secret": map[string]string{
+				"secretValue": "value:" + r.query.Get("secretPath") + "/" + leaf,
+			},
+		})
+	})
+	p := newInfisicalTestProvider(t, fake)
+
+	want := map[string]string{
+		"team/token":  "value:" + infisicalTestSecretPath + "/team/token",
+		"other/token": "value:" + infisicalTestSecretPath + "/other/token",
+		"token":       "value:" + infisicalTestSecretPath + "/token",
+	}
+	for ref, wantValue := range want {
+		if got := mustResolve(t, p, ref); got != wantValue {
+			t.Fatalf("Resolve(%q) = %q, want %q", ref, got, wantValue)
+		}
+	}
+	if logins, reads := fake.requests.counts(); logins != 1 || reads != 3 {
+		t.Fatalf("requests = (%d logins, %d reads), want (1, 3): one fetch per folder reference", logins, reads)
+	}
+	reads := fake.requests.secretCalls()
+	gotPaths := map[string]bool{}
+	for _, read := range reads {
+		gotPaths[read.query.Get("secretPath")] = true
+	}
+	for _, wantPath := range []string{
+		infisicalTestSecretPath + "/team",
+		infisicalTestSecretPath + "/other",
+		infisicalTestSecretPath,
+	} {
+		if !gotPaths[wantPath] {
+			t.Errorf("read secretPaths = %v, want %q among them", gotPaths, wantPath)
+		}
+	}
+
+	// Second round: every reference is a cache hit with its own value.
+	for ref, wantValue := range want {
+		if got := mustResolve(t, p, ref); got != wantValue {
+			t.Fatalf("cached Resolve(%q) = %q, want %q", ref, got, wantValue)
+		}
+	}
+	if logins, reads := fake.requests.counts(); logins != 1 || reads != 3 {
+		t.Fatalf("requests after cache hits = (%d logins, %d reads), want (1, 3)", logins, reads)
+	}
+}
+
+// TestInfisicalResolveCoalescingIsFolderAware pins the concurrency contract
+// per full reference: concurrent callers for the SAME folder reference share
+// one in-flight fetch, while the same leaf under a different folder — or at
+// the configured root — fetches independently and observes its own value.
+func TestInfisicalResolveCoalescingIsFolderAware(t *testing.T) {
+	entered := make(chan string, 3)
+	gate := make(chan struct{})
+	unlock := sync.OnceFunc(func() { close(gate) })
+	fake := newFakeInfisical(t, nil, func(w http.ResponseWriter, r recordedSecretRead) {
+		select {
+		case entered <- r.query.Get("secretPath"):
+		default:
+		}
+		select {
+		case <-gate:
+		case <-r.clientDone:
+			return
+		}
+		writeInfisicalJSON(w, http.StatusOK, map[string]any{
+			"secret": map[string]string{
+				"secretValue": "value:" + r.query.Get("secretPath"),
+			},
+		})
+	})
+	t.Cleanup(unlock)
+	p := newInfisicalTestProvider(t, fake)
+
+	refs := []string{"team/burst", "team/burst", "other/burst", "burst"}
+	start := make(chan struct{})
+	type result struct {
+		value string
+		err   error
+	}
+	done := make(chan result, len(refs))
+	for _, ref := range refs {
+		go func() {
+			<-start
+			v, err := p.Resolve(context.Background(), ref)
+			done <- result{v, err}
+		}()
+	}
+	close(start)
+
+	// Exactly three distinct fetches enter the gate: one per distinct
+	// reference. The duplicate team/burst caller coalesces onto the first.
+	enteredPaths := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		select {
+		case path := <-entered:
+			enteredPaths[path] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d distinct fetches entered, want 3 (one per distinct reference)", i)
+		}
+	}
+	// Give the duplicate caller time to attach to the in-flight fetch.
+	time.Sleep(20 * time.Millisecond)
+	unlock()
+
+	wantValues := map[string]int{
+		"value:" + infisicalTestSecretPath + "/team":  2,
+		"value:" + infisicalTestSecretPath + "/other": 1,
+		"value:" + infisicalTestSecretPath:            1,
+	}
+	for i := 0; i < len(refs); i++ {
+		res := <-done
+		if res.err != nil {
+			t.Fatalf("caller %d: %v", i, res.err)
+		}
+		if wantValues[res.value] == 0 {
+			t.Fatalf("caller %d value = %q, want one of %v", i, res.value, wantValues)
+		}
+		wantValues[res.value]--
+	}
+	if logins, reads := fake.requests.counts(); logins != 1 || reads != 3 {
+		t.Fatalf("requests = (%d logins, %d reads), want (1, 3)", logins, reads)
+	}
+	if len(enteredPaths) != 3 {
+		t.Fatalf("entered secretPaths = %v, want the three distinct reference paths", enteredPaths)
+	}
+}
+
+// TestInfisicalFolderRefWaiterRetriesWhenLeaderContextEnds pins that the
+// coalescing retry also applies to folder references: when the leader's own
+// context ends mid-fetch, a waiter with a live context retries the
+// folder-extended read itself and succeeds.
+func TestInfisicalFolderRefWaiterRetriesWhenLeaderContextEnds(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	unlock := sync.OnceFunc(func() { close(gate) })
+	fake := newFakeInfisical(t, nil, func(w http.ResponseWriter, r recordedSecretRead) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-gate:
+		case <-r.clientDone:
+			return
+		}
+		writeInfisicalJSON(w, http.StatusOK, map[string]any{
+			"secret": map[string]string{"secretValue": "waiter-retry-value"},
+		})
+	})
+	t.Cleanup(unlock)
+	p := newInfisicalTestProvider(t, fake)
+
+	type result struct {
+		value string
+		err   error
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan result, 1)
+	go func() {
+		v, err := p.Resolve(leaderCtx, "team/app/gated-secret")
+		leaderDone <- result{v, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader's folder fetch never reached the fake Infisical server")
+	}
+
+	waiterDone := make(chan result, 1)
+	go func() {
+		v, err := p.Resolve(context.Background(), "team/app/gated-secret")
+		waiterDone <- result{v, err}
+	}()
+
+	cancelLeader()
+	select {
+	case res := <-leaderDone:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader did not return after its context was canceled")
+	}
+
+	unlock()
+	select {
+	case res := <-waiterDone:
+		if res.err != nil {
+			t.Fatalf("waiter error = %v, want the retried fetch to succeed", res.err)
+		}
+		if res.value != "waiter-retry-value" {
+			t.Fatalf("waiter value = %q, want waiter-retry-value", res.value)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not succeed after the leader's context ended")
+	}
+
+	if logins, reads := fake.requests.counts(); logins != 1 || reads != 2 {
+		t.Fatalf("requests = (%d logins, %d reads), want (1, 2): one retry, no storm", logins, reads)
+	}
+	for i, read := range fake.requests.secretCalls() {
+		if want := infisicalTestSecretPath + "/team/app"; read.query.Get("secretPath") != want {
+			t.Errorf("read %d secretPath = %q, want %q", i, read.query.Get("secretPath"), want)
+		}
+		if want := infisicalSecretPrefix + "gated-secret"; read.path != want {
+			t.Errorf("read %d path = %q, want %q", i, read.path, want)
+		}
 	}
 }
 

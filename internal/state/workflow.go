@@ -34,11 +34,6 @@ const MaxWorkflowStepEntries = 10_000
 // budgets; keep this equation in sync with runtime/execution_timeout.go.
 const WorkflowClaimLease = app.MaxTimeout + 2*time.Minute + 10*time.Second
 
-// WorkflowPublicationLease bounds one publisher's confirmation window. An
-// expired publishing lease is reclaimable; a confirmed publication is durable
-// and is never republished.
-const WorkflowPublicationLease = 30 * time.Second
-
 // WorkflowExecutionStatus is the PUBLIC lifecycle projection. Internal
 // readiness/claim/retry states never appear here.
 type WorkflowExecutionStatus string
@@ -123,59 +118,6 @@ func (a WorkflowExecutionActivity) publicStatus() WorkflowExecutionStatus {
 		return WorkflowExecutionRunning
 	}
 }
-
-// WorkflowPublicationState is the durable PG-native publication projection. It
-// is independent of task activity/claim authority.
-type WorkflowPublicationState string
-
-const (
-	WorkflowPublicationUnpublished WorkflowPublicationState = "unpublished"
-	WorkflowPublicationPending     WorkflowPublicationState = "pending"
-	WorkflowPublicationPublishing  WorkflowPublicationState = "publishing"
-	WorkflowPublicationPublished   WorkflowPublicationState = "published"
-)
-
-// WorkflowPublication is the publication fence/outcome stored on an execution.
-// Generation is the readiness epoch: it increments every time new work becomes
-// eligible (initial readiness, a transition into runnable/waiting work, a
-// released claim, or a retry). Token is the publisher-lease token within one
-// generation. A published message carries the generation it was produced for,
-// and a claim must present it, so a stale delivery cannot claim a later epoch.
-type WorkflowPublication struct {
-	State       WorkflowPublicationState `json:"state"`
-	Generation  int64                    `json:"generation"`
-	Token       int64                    `json:"token"`
-	Owner       string                   `json:"owner,omitempty"`
-	Instance    string                   `json:"instance,omitempty"`
-	LeaseUntil  time.Time                `json:"lease_until,omitzero"`
-	PublishedAt time.Time                `json:"published_at,omitzero"`
-}
-
-// WorkflowPublicationClaim is one fenced publication lease. Generation identifies
-// the readiness epoch the publisher must include in the delivered message.
-type WorkflowPublicationClaim struct {
-	ExecutionID string
-	Generation  int64
-	Token       int64
-	Owner       string
-	Instance    string
-	LeaseUntil  time.Time
-}
-
-// WorkflowPublicationRequest asks for up to Limit ready, unpublished executions.
-type WorkflowPublicationRequest struct {
-	Owner    string
-	Instance string
-	Limit    int
-}
-
-// WorkflowPublicationOutcome is the explicit publisher result.
-type WorkflowPublicationOutcome string
-
-const (
-	WorkflowPublicationConfirmed WorkflowPublicationOutcome = "confirmed"
-	WorkflowPublicationRetry     WorkflowPublicationOutcome = "retry"
-)
 
 // WorkflowTriggerKind identifies the source of an execution's trigger.
 type WorkflowTriggerKind string
@@ -269,16 +211,16 @@ type WorkflowFence struct {
 // WorkflowExecution is one durable workflow run. Definition is the immutable
 // normalized app.Workflow snapshot captured at trigger time and is never
 // updated by a later template change. Input is the original trigger JSON text
-// and never changes. Payload is the workflow's current JSON context,
-// initialized from Input at creation and snapshotted by each step occurrence.
-// Input and Payload are exact JSON text (not decoded or canonicalized) so a
-// workflow sees the same bytes the trigger supplied. Metadata is normalized
-// trigger diagnostics stored as JSONB. TerminalReason classifies a terminal
-// outcome; LastError carries its human-readable detail. A successful task
-// result stays only on its attempt row; the occurrence derives output from its
-// latest successful retry cycle. RedriveGeneration identifies a future manual
-// redrive cycle so attempts can preserve history while resetting the same
-// logical task's failure budget.
+// and never changes. Payload is the workflow's current JSON context and equals
+// Input byte-for-byte; it is derived rather than stored a second time. Each
+// step occurrence snapshots it at entry. Input and Payload are exact JSON text
+// (not decoded or canonicalized) so a workflow sees the same bytes the trigger
+// supplied. Metadata is normalized trigger diagnostics stored as JSONB.
+// TerminalReason classifies a terminal outcome; LastError carries its
+// human-readable detail. A successful task result stays only on its attempt
+// row; the occurrence derives output from its latest successful retry cycle.
+// RedriveGeneration identifies a future manual redrive cycle so attempts can
+// preserve history while resetting the same logical task's failure budget.
 type WorkflowExecution struct {
 	ID                  string                    `json:"id"`
 	App                 string                    `json:"app"`
@@ -291,7 +233,6 @@ type WorkflowExecution struct {
 	Status              WorkflowExecutionStatus   `json:"status"`
 	Activity            WorkflowExecutionActivity `json:"activity"`
 	TerminalReason      WorkflowTerminalReason    `json:"terminal_reason,omitempty"`
-	Publication         WorkflowPublication       `json:"publication"`
 	EligibleAt          time.Time                 `json:"eligible_at"`
 	Deadline            time.Time                 `json:"deadline"`
 	CurrentStep         string                    `json:"current_step,omitempty"`
@@ -309,10 +250,10 @@ type WorkflowExecution struct {
 }
 
 // WorkflowExecutionSummary is the list/inspection view without the definition,
-// input, payload, or metadata bodies. It is deliberately a separate projection
-// rather than a composition of WorkflowExecution: an embedded shared view would
-// either expose those bodies in list JSON or require custom marshalling, while
-// the separate field list keeps row scanning direct.
+// input, or metadata bodies. It is deliberately a separate projection rather
+// than a composition of WorkflowExecution: an embedded shared view would either
+// expose those bodies in list JSON or require custom marshalling, while the
+// separate field list keeps row scanning direct.
 type WorkflowExecutionSummary struct {
 	ID                  string                    `json:"id"`
 	App                 string                    `json:"app"`
@@ -321,7 +262,6 @@ type WorkflowExecutionSummary struct {
 	Status              WorkflowExecutionStatus   `json:"status"`
 	Activity            WorkflowExecutionActivity `json:"activity"`
 	TerminalReason      WorkflowTerminalReason    `json:"terminal_reason,omitempty"`
-	Publication         WorkflowPublication       `json:"publication"`
 	EligibleAt          time.Time                 `json:"eligible_at"`
 	Deadline            time.Time                 `json:"deadline"`
 	CurrentStep         string                    `json:"current_step,omitempty"`
@@ -349,10 +289,9 @@ type WorkflowExecutionCreate struct {
 	Workflow   string
 	Definition app.Workflow
 	Trigger    WorkflowTrigger
-	// Input is the exact immutable trigger JSON text and the initial workflow
-	// payload. Empty means JSON null; a non-empty value must be valid JSON and
-	// is stored byte-for-byte as the execution input, the execution payload, and
-	// the start occurrence's input.
+	// Input is the exact immutable trigger JSON text and the workflow payload.
+	// Empty means JSON null; a non-empty value must be valid JSON and is stored
+	// byte-for-byte as the execution input and the start occurrence's input.
 	Input string
 	// Metadata is optional normalized trigger diagnostics. Empty means {}.
 	// It must be a JSON object and is stored as JSONB.
@@ -362,17 +301,14 @@ type WorkflowExecutionCreate struct {
 // WorkflowClaimRequest asks for up to Limit eligible executions. Owner and
 // Instance are the claiming worker's stable identity and fresh process
 // incarnation. Eligibility and the lease are computed from the database clock;
-// callers cannot supply them. PublicationGeneration is required and fences the
-// claim to one readiness epoch: a delivery produced for an older generation
-// cannot claim work that has since been re-armed. A broker delivery must pass
-// the generation it was published for; there is no unfenced execution claim.
-// Recovery of an expired running lease is still a normal claim and must present
-// the execution's current generation.
+// callers cannot supply them. Claiming is the single PostgreSQL due boundary:
+// the execution's activity, eligibility instant, deadline, and current lease
+// decide whether it is claimable. Recovery of an expired running lease is a
+// normal claim.
 type WorkflowClaimRequest struct {
-	Owner                 string
-	Instance              string
-	PublicationGeneration int64
-	Limit                 int
+	Owner    string
+	Instance string
+	Limit    int
 }
 
 // WorkflowExecutionFilter selects a stable, cursor-paginated execution list.
@@ -571,9 +507,6 @@ const (
 	WorkflowHistoryExecutionCreated   WorkflowHistoryEventKind = "execution_created"
 	WorkflowHistoryExecutionReady     WorkflowHistoryEventKind = "execution_ready"
 	WorkflowHistoryExecutionClaimed   WorkflowHistoryEventKind = "execution_claimed"
-	WorkflowHistoryExecutionPublished WorkflowHistoryEventKind = "execution_published"
-	WorkflowHistoryPublicationClaimed WorkflowHistoryEventKind = "publication_claimed"
-	WorkflowHistoryPublicationRetry   WorkflowHistoryEventKind = "publication_retry"
 	WorkflowHistoryExecutionReleased  WorkflowHistoryEventKind = "execution_released"
 	WorkflowHistoryClaimRecovered     WorkflowHistoryEventKind = "claim_lease_recovered"
 	WorkflowHistoryStepEntered        WorkflowHistoryEventKind = "step_entered"
@@ -595,8 +528,8 @@ const (
 // event that created the occurrence); it is zero for execution-wide events and
 // differs from Sequence whenever a later event concerns that occurrence.
 // Details holds structured, normalized event facts (next branch, wait/deadline
-// instants, lease facts). Exact payloads and task results stay in the execution
-// payload and occurrence/attempt TEXT columns rather than being copied here.
+// instants, lease facts). Exact input and task results stay in the execution
+// input and occurrence/attempt TEXT columns rather than being copied here.
 type WorkflowHistoryEvent struct {
 	ExecutionID  string                   `json:"execution_id"`
 	Sequence     int64                    `json:"sequence"`
@@ -793,9 +726,6 @@ func validateClaimRequest(req WorkflowClaimRequest) error {
 	}
 	if req.Limit <= 0 {
 		return fmt.Errorf("workflow claim: limit must be positive")
-	}
-	if req.PublicationGeneration <= 0 {
-		return fmt.Errorf("workflow claim: publication generation must be positive")
 	}
 	return nil
 }

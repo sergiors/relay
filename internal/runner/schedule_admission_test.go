@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -56,7 +56,7 @@ func TestInvokeHandlerAdmissionPinsCurrentHandler(t *testing.T) {
 	pf := schedTmplFn(t, exec, sched("cleanup", "jobs.new", 42*time.Second, 3))
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "m-0", "fn", "cleanup", "jobs.old", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v", err)
@@ -84,7 +84,7 @@ func TestInvokeHandlerAdmittedHandlerChangeIgnoredOnRetry(t *testing.T) {
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// First admission: handler jobs.old, retries 4.
 	r1 := NewWithMetrics(
@@ -133,10 +133,10 @@ func TestInvokeHandlerScheduleRemovedBeforeAdmissionObsolete(t *testing.T) {
 	pf := schedTmplFn(t, exec)
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "m-0", "fn", "cleanup", "jobs.old", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationObsolete) {
+	if !errors.Is(err, brokerredis.ErrInvocationObsolete) {
 		t.Fatalf("err = %v, want ErrInvocationObsolete", err)
 	}
 	if exec.count() != 0 {
@@ -159,7 +159,7 @@ func TestInvokeHandlerScheduleRemovedAfterAdmissionStillCompletes(t *testing.T) 
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	failing := &countingExecutor{fail: true}
 	r1 := NewWithMetrics(
@@ -193,7 +193,7 @@ func TestInvokeHandlerPinnedTimeoutSurvivesTemplateChange(t *testing.T) {
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	r1 := NewWithMetrics(
 		[]*PreparedApp{schedTmplFn(t, &countingExecutor{fail: true}, sched("cleanup", "jobs.old", 30*time.Second, 4))},
@@ -264,7 +264,7 @@ func TestInvokeHandlerSharedHandlerScheduleNamesAreDistinct(t *testing.T) {
 	}{{"a", sched("a", "jobs.shared", 10*time.Second, 1)}, {"b", sched("b", "jobs.shared", 20*time.Second, 2)}} {
 		t.Run(tc.name, func(t *testing.T) {
 			prog := newFakeInvocationState()
-			ctx := stream.WithInvocationState(context.Background(), prog)
+			ctx := brokerredis.WithInvocationState(context.Background(), prog)
 			if err := r.InvokeHandler(ctx, "m-"+tc.name, "fn", tc.name, "jobs.shared", []byte(`{}`)); err != nil {
 				t.Fatalf("InvokeHandler: %v", err)
 			}
@@ -301,7 +301,7 @@ func TestInvokeHandlerDescriptorRaceExactlyOneHandler(t *testing.T) {
 		[]*PreparedApp{schedTmplFn(t, holding, sched("cleanup", "jobs.new", 30*time.Second, 4))},
 		testutil.DiscardLogger(), nil)
 
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	wg.Add(2)
@@ -326,7 +326,7 @@ func TestInvokeHandlerDescriptorRaceExactlyOneHandler(t *testing.T) {
 		// The losing replica legitimately observes the winner's running claim and
 		// reports the invocation not eligible (leave pending), exactly like a
 		// concurrent event delivery. Any other error is a real failure.
-		if !errors.Is(err, stream.ErrInvocationNotEligible) {
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 			t.Fatalf("replica %d: %v", i, err)
 		}
 	}
@@ -358,7 +358,7 @@ func TestInvokeHandlerRestartPreservesDescriptor(t *testing.T) {
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	r1 := NewWithMetrics(
 		[]*PreparedApp{schedTmplFn(t, &countingExecutor{fail: true}, sched("cleanup", "jobs.old", 30*time.Second, 4))},
@@ -412,9 +412,9 @@ func TestInvokeHandlerScheduleDescriptorEncodingRoundTrip(t *testing.T) {
 	base := time.Now()
 	prog := newFakeInvocationState()
 	prog.setClock(func() time.Time { return base })
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
-	want := stream.ScheduleDescriptor{Schedule: "a.b-c_1", Handler: "jobs.run", Timeout: 7 * time.Second, Retries: 2}
+	want := brokerredis.ScheduleDescriptor{Schedule: "a.b-c_1", Handler: "jobs.run", Timeout: 7 * time.Second, Retries: 2}
 	r := NewWithMetrics(
 		[]*PreparedApp{schedTmplFn(t, &countingExecutor{}, sched(want.Schedule, want.Handler, want.Timeout, want.Retries))},
 		testutil.DiscardLogger(), nil)

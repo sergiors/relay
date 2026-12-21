@@ -9,10 +9,10 @@ import (
 
 	"relay/internal/app"
 	eventmatch "relay/internal/event"
+	invstate "relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/retry"
 	"relay/internal/runtime"
-	"relay/internal/stream"
 )
 
 // ManualHandlerResult is one successful matching handler's captured outcome
@@ -52,7 +52,7 @@ func ValidCapturedResult(result json.RawMessage) bool {
 // env/secret resolution, the image in-flight reference, the panic boundary, the
 // normal runtime executor (Manager.Execute), and the handler success/failure
 // execution metrics. It deliberately does NOT reuse the broker lifecycle: it
-// never consults stream.InvocationState, never claims or counts the event
+// never consults invstate.State, never claims or counts the event
 // classification counters (events_received/matched/unmatched, and not
 // app_events_matched_total), never schedules a retry, and never
 // dead-letters. A manual invocation is an operator action, not a stream
@@ -385,7 +385,7 @@ func (r *Runner) InvokeAppStream(
 //     rules or schedules) returns ErrHandlerNotFound — the entry is retained and
 //     the operator sees that the configuration changed.
 //
-// The delegation runs with a context carrying NO stream.InvocationState (an
+// The delegation runs with a context carrying NO invstate.State (an
 // explicit opt-out, so it holds even if the caller's context came from the stream
 // delivery path), so InvokeHandler takes its state-free single-attempt path:
 // exactly one synchronous execution of the named handler (never event matching,
@@ -443,7 +443,7 @@ func (r *Runner) ReplayDLQ(
 	// TryStart/complete/retry/exhaustion, and no DLQ accounting. The opt-out
 	// makes the guarantee explicit even when the caller's context came from the
 	// stream delivery path.
-	ctx = stream.WithoutInvocationState(opCtx)
+	ctx = invstate.WithoutState(opCtx)
 	return r.invokeHandler(ctx, "", fnName, "", handler, event, nil, sourceMessageID)
 }
 

@@ -137,9 +137,11 @@
 // A row records ONE terminal source delivery's exhaustion of ONE invocation (or
 // one placeholder row for a delivery that never reached a handler). Its primary
 // key is a stable ID derived from the logical source delivery identity (source,
-// source group, source message ID) plus the invocation identity, never from a
-// broker-assigned row ID, so re-persisting the same exhaustion after a crash, an
-// ambiguous transaction, or a failed source ACK is idempotent
+// source group, source message ID) plus the invocation identity (the full
+// per-message invocation key persisted as InvocationKey, distinguishing named
+// rules that share a handler), never from a broker-assigned row ID, so
+// re-persisting the same exhaustion after a crash, an ambiguous transaction, or
+// a failed source ACK is idempotent
 // (INSERT ... ON CONFLICT DO NOTHING). The row payload is a private JSONB object
 // (data): event and reason are byte slices so encoding/json base64-encodes them,
 // which preserves arbitrary malformed bytes (including NUL) that JSONB itself
@@ -287,25 +289,27 @@
 //
 // workflow_executions is the durable root. Its immutable definition is a JSONB
 // snapshot of the caller's validated app.Workflow. input is the original trigger
-// JSON text and never changes; payload starts as the same exact input text at
-// creation and is snapshotted into each step occurrence; task results and step
-// outputs are TEXT so exact valid JSON (ordering, duplicate keys, number
-// spelling, escaped U+0000) survives byte-for-byte. An execution does not retain
-// a separate definition hash or a duplicate final output: the definition
-// snapshot is the definition, and a successful task result stays on its attempt
-// row. Definitions and normalized metadata use JSONB.
+// JSON text and never changes; the payload projection equals that exact input
+// and is not stored a second time, while each step occurrence snapshots the
+// exact payload at entry. Task results and step outputs are TEXT so exact valid
+// JSON (ordering, duplicate keys, number spelling, escaped U+0000) survives
+// byte-for-byte. An execution does not retain a separate definition hash or a
+// duplicate final output: the definition snapshot is the definition, and a
+// successful task result stays on its attempt row. Definitions and normalized
+// metadata use JSONB.
 //
 // activity is the single persisted execution state: pending, ready, running,
 // waiting, retrying, and the terminal activities. The public status (RUNNING,
 // WAITING, SUCCEEDED, FAILED, TIMED_OUT, CANCELED) is derived from activity in
-// Go and is never stored, so the two can never disagree. Readiness, publication,
-// and claim state never masquerade as public status. A new execution is initially
-// public RUNNING (activity pending); a wait step projects WAITING; deadline expiry
-// is TIMED_OUT. terminal_reason is a finite structured classification
-// (succeeded, task_failure, fail_step, cancelled, deadline_exceeded,
-// step_entry_limit) while last_error holds human-readable detail. CHECK
-// constraints keep terminal finish/reason, eligibility, deadlines, and the
-// running/publishing leases mutually consistent.
+// Go and is never stored, so the two can never disagree. Readiness and claim
+// state never masquerade as public status. A new execution is initially
+// public RUNNING (activity pending); MarkWorkflowExecutionReady promotes it to
+// ready; a wait step projects WAITING; deadline expiry is TIMED_OUT.
+// terminal_reason is a finite structured classification (succeeded,
+// task_failure, fail_step, cancelled, deadline_exceeded, step_entry_limit) while
+// last_error holds human-readable detail. CHECK constraints keep terminal
+// finish/reason, eligibility, deadlines, and the running lease mutually
+// consistent.
 //
 // Trigger deduplication is UNIQUE (app_name, trigger_kind, trigger_identity), so
 // the same caller identity in different trigger kinds cannot collide. The
@@ -323,23 +327,17 @@
 // atomically records the start-step occurrence. Every transition reads the
 // database clock after locking the execution row.
 //
-// Publication is a separate PG-native state machine: unpublished -> pending
-// (MarkReady) -> publishing (ClaimWorkflowPublications, generation/token/lease)
-// -> published (RecordWorkflowPublication confirmed). publication_generation is
-// the readiness epoch: it increments whenever new work is armed (initial
-// readiness, a task/switch entry, wait start, retry scheduling, or claim
-// release). A broker delivery carries that generation, and execution claims are
-// fenced to it; there is no unfenced execution claim. A confirmed publication is
-// durable, and a repeat confirmation with the same generation and token returns
-// the committed row as a readback. An uncertain publisher crash leaves an
-// expired publishing lease that a later publisher can reclaim. Task claims
-// require publication_state='published', so publication and task execution
-// authority never conflict.
-//
-// Task claim authority uses claim_token + claim_lease_until. The lease length is
-// fixed from the shared handler/preparation/teardown budgets. Every fresh
-// claim-bound mutation (renew, release, begin, attempt start/settle, transition)
-// locks the execution row, reads clock_timestamp() after the lock, and rejects an
+// Task claim authority uses claim_token + claim_lease_until. There is one
+// claim boundary: PostgreSQL due work. ClaimWorkflowExecutions selects active
+// rows whose eligible_at has arrived, whose deadline has not lapsed, and whose
+// lease is absent or expired, under FOR UPDATE SKIP LOCKED, then advances the
+// fencing token and lease. Readiness, wait expiry, retry scheduling, claim
+// release, and step entry are all ordinary activity/eligible_at transitions;
+// there is no broker publication protocol or execution-generation gate. The
+// lease length is fixed from the shared handler/preparation/teardown budgets.
+// Every fresh claim-bound mutation (renew, release, begin, attempt
+// start/settle, transition) locks the execution row, reads clock_timestamp()
+// after the lock, and rejects an
 // expired lease with a typed WorkflowClaimExpiredError even if no reclaimer has
 // won yet. Renewal extends an unexpired lease; it never revives one.
 //
@@ -375,10 +373,10 @@
 // ErrWorkflowDeadline or ErrWorkflowStepLimit together with that terminal
 // execution. Any other database or transport error, including an unacknowledged
 // commit, leaves the outcome unknown. For the mutations above with a replay
-// readback — attempt settlements, step transitions, and publication
-// confirmations — retry the identical request with the same fence/attempt
-// identity once the database is reachable, and that readback resolves whether
-// the earlier attempt committed. StartWorkflowTaskAttempt has no such readback:
+// readback — attempt settlements and step transitions — retry the identical
+// request with the same fence/attempt identity once the database is reachable,
+// and that readback resolves whether the earlier attempt committed.
+// StartWorkflowTaskAttempt has no such readback:
 // it allocates a new physical attempt, so a retry of an ambiguous start reports
 // ErrWorkflowAttemptInProgress (or a step-terminal error) rather than replaying.
 // A caller resolves that ambiguity by listing the durable attempts
@@ -432,10 +430,9 @@
 // WorkflowRetention is policy, not an automatic timer. NextWorkflowActivityAt and
 // ListDueWorkflowExecutions expose DB-clock wake-up/due discovery without
 // claiming or polling; ClaimWorkflowExecutions remains the only task claim.
-// Wake-up discovery covers unpublished eligibility, running lease expiry, and the
-// deadline only: already-published due work is woken by its broker message, so a
-// healthy published backlog does not spin a timer. Pending executions contribute
-// only their deadline because readiness is an external decision.
+// Wake-up discovery covers ready/waiting/retrying eligibility, running lease
+// expiry, and the deadline. Pending executions contribute only their deadline
+// because readiness is an external decision.
 //
 // Global node registry and service endpoint publication:
 //

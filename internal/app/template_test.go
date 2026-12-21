@@ -736,6 +736,38 @@ events:
 	}
 }
 
+// TestParseSecretRefFolderPreserved verifies folder-qualified secret
+// references parse and are preserved verbatim in the template: the folder
+// segments are part of the reference the provider receives, never stripped
+// down to the leaf name.
+func TestParseSecretRefFolderPreserved(t *testing.T) {
+	tmpl := mustParse(t, `
+runtime: python3.14
+secrets:
+  DATABASE_URL: team/app/database-url
+  API_TOKEN: team/api-token
+  FLAT: database-url
+events:
+  - handler: handler.main
+    pattern:
+      status: [COMPLETED]
+`)
+	want := map[string]string{
+		"DATABASE_URL": "team/app/database-url",
+		"API_TOKEN":    "team/api-token",
+		"FLAT":         "database-url",
+	}
+	if len(tmpl.Secrets) != len(want) {
+		t.Fatalf("secrets = %v, want %d entries", tmpl.Secrets, len(want))
+	}
+	for name, ref := range want {
+		if got, ok := tmpl.Secrets[name]; !ok || got.String() != ref {
+			t.Errorf("secrets[%q] = %q (present=%t), want %q verbatim",
+				name, got.String(), ok, ref)
+		}
+	}
+}
+
 // TestParseSecretRefInvalid verifies invalid secret references are rejected.
 func TestParseSecretRefInvalid(t *testing.T) {
 	cases := []struct {
@@ -747,6 +779,16 @@ func TestParseSecretRefInvalid(t *testing.T) {
 		{"uppercase with slash", "UPPER-with-slash"},
 		{"empty", ""},
 		{"trailing dot", "trail."},
+		{"empty folder segment", "team//db"},
+		{"trailing slash", "team/db/"},
+		{"dot segment", "team/./db"},
+		{"traversal segment", "team/../db"},
+		{"uppercase folder segment", "Team/db"},
+		{"uppercase secret segment", "team/DB"},
+		{"folder segment trailing dot", "team./db"},
+		{"secret segment trailing dot", "team/db."},
+		{"leading dash segment", "team/-db"},
+		{"encoded traversal segment", "team/%2e%2e"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -763,6 +805,95 @@ events:
 				t.Fatalf("expected error for secret ref %q", tc.ref)
 			}
 		})
+	}
+}
+
+// TestParseSecretRefSegmentLengthBoundaries pins the parser-level length
+// rule: each reference segment may be at most maxNameLen characters (63
+// accepted, 64 rejected in either position), while the joined reference may
+// exceed that length. Accepted references are preserved verbatim.
+func TestParseSecretRefSegmentLengthBoundaries(t *testing.T) {
+	parse := func(ref string) (*Template, error) {
+		return ParseTemplate([]byte(`
+runtime: python3.14
+secrets:
+  TOKEN: ` + ref + `
+events:
+  - handler: handler.main
+    pattern:
+      status: [COMPLETED]
+`))
+	}
+
+	valid := []string{
+		strings.Repeat("a", maxNameLen),           // flat at the cap
+		strings.Repeat("a", maxNameLen) + "/db",   // folder segment at the cap
+		"team/" + strings.Repeat("b", maxNameLen), // secret segment at the cap
+		strings.Repeat("a", maxNameLen) + "/" +
+			strings.Repeat("b", maxNameLen) + "/db", // joined length over the cap
+	}
+	for _, ref := range valid {
+		tmpl, err := parse(ref)
+		if err != nil {
+			t.Errorf("secret ref with %d-char segments: parse = %v, want nil", maxNameLen, err)
+			continue
+		}
+		if got := tmpl.Secrets["TOKEN"].String(); got != ref {
+			t.Errorf("secret ref = %q, want %q verbatim", got, ref)
+		}
+	}
+
+	invalid := []string{
+		strings.Repeat("a", maxNameLen+1),               // flat over the cap
+		strings.Repeat("a", maxNameLen+1) + "/db",       // folder segment over the cap
+		"team/" + strings.Repeat("b", maxNameLen+1),     // secret segment over the cap
+		"team/app/" + strings.Repeat("c", maxNameLen+1), // nested secret segment over the cap
+	}
+	for _, ref := range invalid {
+		if _, err := parse(ref); err == nil {
+			t.Errorf("secret ref with a %d-char segment parsed, want rejection", maxNameLen+1)
+		}
+	}
+}
+
+// TestParseSecretRefQuotedWhitespaceRejected pins that surrounding whitespace
+// in a quoted YAML scalar is never trimmed into acceptance: `" team/db"` and
+// `"team/db "` are invalid references, while the same reference quoted
+// without the whitespace parses and is preserved exactly.
+func TestParseSecretRefQuotedWhitespaceRejected(t *testing.T) {
+	parse := func(quoted string) (*Template, error) {
+		return ParseTemplate([]byte(`
+runtime: python3.14
+secrets:
+  TOKEN: "` + quoted + `"
+events:
+  - handler: handler.main
+    pattern:
+      status: [COMPLETED]
+`))
+	}
+
+	tmpl, err := parse("team/db")
+	if err != nil {
+		t.Fatalf("quoted clean reference: parse = %v, want nil", err)
+	}
+	if got := tmpl.Secrets["TOKEN"].String(); got != "team/db" {
+		t.Fatalf("quoted reference = %q, want team/db preserved", got)
+	}
+
+	for _, ref := range []string{
+		" team/db",  // leading space inside quotes
+		"team/db ",  // trailing space inside quotes
+		" team",     // flat name with a leading space
+		"team ",     // flat name with a trailing space
+		"team/ db",  // space after the separator
+		"team /db",  // space before the separator
+		" ",         // whitespace only
+		"\tteam/db", // leading tab inside quotes
+	} {
+		if _, err := parse(ref); err == nil {
+			t.Errorf("quoted secret ref %q parsed, want rejection (no trimming)", ref)
+		}
 	}
 }
 

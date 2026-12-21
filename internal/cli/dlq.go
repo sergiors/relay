@@ -14,7 +14,7 @@ import (
 
 // openPostgresDLQStore is the production OpenDLQStore: it opens the same
 // PostgreSQL state handle the other administrative commands use. The DLQ is a
-// durable table there, so `relay dlq` needs DATABASE_URL but never starts or
+// durable table there, so `relay dlq` needs DATABASE_URI but never starts or
 // contacts the worker: listing, inspection, removal, and replay read only the
 // recorded app/handler/event, and replay uses the running worker's socket when
 // one is available.

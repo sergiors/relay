@@ -973,14 +973,14 @@ func TestDLQReplayWorkerUnavailableKeepsEntry(t *testing.T) {
 	}
 }
 
-// TestOpenPostgresDLQStoreRequiresDatabaseURL pins that the production
+// TestOpenPostgresDLQStoreRequiresDatabaseURI pins that the production
 // `relay dlq` opener selects the PostgreSQL state store and reports a missing
-// DATABASE_URL clearly, without needing Redis or a running worker.
-func TestOpenPostgresDLQStoreRequiresDatabaseURL(t *testing.T) {
-	t.Setenv("DATABASE_URL", "")
+// DATABASE_URI clearly, without needing Redis or a running worker.
+func TestOpenPostgresDLQStoreRequiresDatabaseURI(t *testing.T) {
+	t.Setenv("DATABASE_URI", "")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if _, _, err := openPostgresDLQStore(context.Background(), logger); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
-		t.Fatalf("openPostgresDLQStore without DATABASE_URL = %v, want an error naming DATABASE_URL", err)
+	if _, _, err := openPostgresDLQStore(context.Background(), logger); err == nil || !strings.Contains(err.Error(), "DATABASE_URI") {
+		t.Fatalf("openPostgresDLQStore without DATABASE_URI = %v, want an error naming DATABASE_URI", err)
 	}
 }
 

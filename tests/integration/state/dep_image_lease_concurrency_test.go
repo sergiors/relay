@@ -12,7 +12,7 @@
 // so without a dedicated connection mutex concurrent Verify calls from
 // concurrent Managers sharing one ownerless State can overlap.
 //
-// The suite requires PostgreSQL at TEST_DATABASE_URL and fails rather than skips
+// The suite requires PostgreSQL at TEST_DATABASE_URI and fails rather than skips
 // without one, matching the rest of the state integration suite.
 package state_test
 

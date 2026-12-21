@@ -4,9 +4,8 @@
 // server, where a session advisory lock lives on a specific backend that can be
 // terminated server-side. It is excluded from the default suite by the
 // integration build tag and REQUIRES a reachable PostgreSQL at
-// TEST_DATABASE_URL (default localhost:5432, user/password/database relay, the
-// address the CI service container exposes). A missing dependency FAILS rather
-// than skips, matching the Redis/Docker integration convention.
+// TEST_DATABASE_URI. A missing dependency FAILS rather than skips, matching
+// the Redis/Docker integration convention.
 package state
 
 import (

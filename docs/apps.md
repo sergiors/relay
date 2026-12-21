@@ -379,11 +379,27 @@ default to `2`. A hot-swapped change is applied live without a restart;
   container. Values are never masked. Empty values are allowed.
 - `secrets` maps an env-var name to a **secret reference**. The active secret
   provider resolves it when needed.
-- Env-var names must match `[A-Za-z_][A-Za-z0-9_]*`; secret references must be
-  lowercase letters/digits/`.`/`_`/`-`, ≤ 63 chars. A variable may not appear in
-  both maps. `RELAY_HANDLER` is reserved and cannot be set.
+- Env-var names must match `[A-Za-z_][A-Za-z0-9_]*`. A secret reference is one
+  or more secret-name segments joined by `/`; each segment must be lowercase
+  letters/digits/`.`/`_`/`-`, start with a letter or digit, not end with `.`,
+  and be ≤ 63 characters. The full reference may be longer than 63 characters.
+  Leading or trailing `/`, empty segments, and `.`/`..` segments are rejected.
+  A variable may not appear in both maps. `RELAY_HANDLER` is reserved and
+  cannot be set.
 - **Never put secret values in `template.yaml`.** The template is not copied
   into the runtime image.
+
+```yaml
+secrets:
+  DATABASE_URI: database-uri
+  TYPESENSE_DSN: services/typesense-dsn
+  API_TOKEN: services/external/api-token
+```
+
+The local provider accepts flat names only. With the Infisical provider, the
+segments before the final one select folders relative to
+`INFISICAL_SECRET_PATH`; the final segment is the secret key. See
+[Installation](installation.md#infisical-provider) for provider setup.
 
 Injection and confidentiality — be precise about the boundaries:
 

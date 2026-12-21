@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/retry"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -87,7 +87,7 @@ func TestRetryAttemptsUpdateTimestampsThenSuccessPreservesFailure(t *testing.T) 
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "alpha", exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempt 1: retryable failure (execution + failure stamped).
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -139,7 +139,7 @@ func TestExhaustedAttemptSetsDLQOnlyOnExhaustion(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "alpha", 1, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Attempt 1: retryable → execution+failure, NO DLQ.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
@@ -154,7 +154,7 @@ func TestExhaustedAttemptSetsDLQOnlyOnExhaustion(t *testing.T) {
 	// signal is returned → LastDLQ is stamped. (The stream layer performs the
 	// actual DLQ write; a later write/XACK failure must not change attribution.)
 	prog.advance(retry.Backoff(1))
-	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 2 error = %v, want ErrInvocationExhausted", err)
 	}
 	s = execStats(m, "alpha")
@@ -169,7 +169,7 @@ func TestExhaustedAttemptSetsDLQOnlyOnExhaustion(t *testing.T) {
 	// the stream re-routes a message whose DLQ write or post-DLQ XACK failed
 	// (it must not ACK a message with no DLQ entry).
 	prog.advance(retry.Backoff(2))
-	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, stream.ErrInvocationExhausted) {
+	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("terminal skip error = %v, want ErrInvocationExhausted (redelivery must re-route to the DLQ)", err)
 	}
 	after := execStats(m, "alpha")
@@ -187,7 +187,7 @@ func TestExecuteRuleTerminalSkipDoesNotUpdateTimestamps(t *testing.T) {
 	exec := &countingExecutor{}
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "alpha", exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// First delivery succeeds and stamps execution/success.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err != nil {
@@ -257,13 +257,13 @@ func TestInvokeHandlerExhaustedSetsDLQ(t *testing.T) {
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{schedFn(t, "alpha", &countingExecutor{fail: true}, app.DefaultTimeout)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.InvokeHandler(ctx, "1-0", "alpha", "sched", "index.run", []byte(`{}`))
 	if err == nil {
 		t.Fatal("expected InvokeHandler to fail")
 	}
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("a retries:0 schedule failure must wrap ErrInvocationExhausted (single invocation, terminal): %v", err)
 	}
 	s := execStats(m, "alpha")

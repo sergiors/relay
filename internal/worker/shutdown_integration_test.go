@@ -6,9 +6,9 @@
 //
 // This file is excluded from the default suite by the integration build tag.
 // Running it (`go test -tags=integration ./...`) REQUIRES both a reachable
-// Docker daemon AND Redis at REDIS_TEST_ADDR (default localhost:6379); a missing
+// Docker daemon AND Redis at TEST_REDIS_URI; a missing
 // dependency fails the affected tests rather than skipping them. Start Docker
-// and Redis, or point DOCKER_HOST/REDIS_TEST_ADDR at running instances. The
+// and Redis, or point DOCKER_HOST/TEST_REDIS_URI at running instances. The
 // Docker daemon is located via client.FromEnv, so DOCKER_HOST, the local socket,
 // and a socket proxy are all respected.
 package worker
@@ -31,12 +31,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/reconciler"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/state"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -128,7 +128,13 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 	// match it.
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.redisURI})
+	redisOpts, err := testutil.ParseRedisOptions(cfg.redisURI)
+	if err != nil {
+		// ParseRedisOptions redacts the DSN, so a malformed TEST_REDIS_URI cannot
+		// leak credentials into the failure.
+		t.Fatalf("worker test Redis options (from TEST_REDIS_URI): %v", err)
+	}
+	rdb := redis.NewClient(redisOpts)
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	// Remove this run's built app images. The cleanup is registered EARLY so
@@ -175,11 +181,11 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 
 	// Mirror the FIRST step of Run()'s external-dependency preflight: the
 	// Redis stream/group bootstrap runs before apps are loaded or the
-	// state DB is opened. Run uses the package-level stream.EnsureGroup (the
+	// state DB is opened. Run uses the package-level brokerredis.EnsureGroup (the
 	// consumer method delegates to it), so this exercises the same path. The
 	// remaining wiring below is bespoke to this shutdown test (it needs concrete
 	// handles for its assertions), not a line-for-line copy of Run.
-	if err := stream.EnsureGroup(ctx, rdb, cfg.stream, cfg.group); err != nil {
+	if err := brokerredis.EnsureGroup(ctx, rdb, cfg.stream, cfg.group); err != nil {
 		t.Fatalf("ensure group: %v", err)
 	}
 
@@ -277,7 +283,7 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 		prepared = append(prepared, runner.NewPrepared(fn, p, manager))
 	}
 
-	consumer := stream.NewConsumer(stream.ConsumerConfig{
+	consumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:   rdb,
 		Stream:   cfg.stream,
 		Group:    cfg.group,
@@ -333,7 +339,7 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 
 	runWorker := runner.NewWithMetrics(prepared, logger, m)
 	runWorker.SetNodeID(cfg.consumerName)
-	runWorker.SetMaxHandlerTimeout(stream.MaxRuleTimeout)
+	runWorker.SetMaxHandlerTimeout(brokerredis.MaxRuleTimeout)
 
 	rec := reconciler.New(
 		reconciler.Config{
@@ -537,7 +543,7 @@ func TestIntegrationGracefulShutdownMidHandler(t *testing.T) {
 	testutil.RequireRedis(t)
 	dcli := testutil.RequireDocker(t)
 
-	redisURI := testutil.EnvOr("REDIS_TEST_ADDR", "localhost:6379")
+	redisURI := testutil.TestRedisURI(t)
 	prefix := fmt.Sprintf("shutdown-itest-%d", time.Now().UnixNano())
 	streamName := prefix + "-stream"
 	groupName := prefix + "-group"
@@ -723,12 +729,17 @@ export async function slow(event, context) {
 
 	var bCalls atomic.Int64
 	bCtx, bCancel := context.WithCancel(context.Background())
-	bConsumer := stream.NewConsumer(stream.ConsumerConfig{
-		Client:          env.client,
-		Stream:          streamName,
-		Group:           groupName,
-		Consumer:        consumerName + "-b",
-		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
+		Client:   env.client,
+		Stream:   streamName,
+		Group:    groupName,
+		Consumer: consumerName + "-b",
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		// Match consumer A above: a short XREADGROUP BLOCK keeps the stop well
+		// inside its 5s wait. The production default is 5s and
+		// go-redis's blocking read is not interrupted by ctx cancellation, so
+		// the default block would race the stop deadline under CI load.
+		Block:           250 * time.Millisecond,
 		MinPendingIdle:  300 * time.Millisecond,
 		ReclaimInterval: 100 * time.Millisecond,
 	})

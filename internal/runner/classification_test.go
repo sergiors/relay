@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/retry"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -105,7 +105,7 @@ func TestHandleFailureStaysMatched(t *testing.T) {
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "a", &countingExecutor{fail: true})}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil {
 		t.Fatal("expected handle to fail")
@@ -127,7 +127,7 @@ func TestHandleClassificationClaimedOnceAcrossRedeliveries(t *testing.T) {
 	exec := &countingExecutor{fail: true}
 	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "a", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Five deliveries (the fifth exhausts) all carry the same logical event.
 	for i := 1; i <= 5; i++ {
@@ -161,7 +161,7 @@ func TestHandleClassificationCountsNothingOnClaimError(t *testing.T) {
 
 	prog := newFakeInvocationState()
 	prog.classifyErr = context.DeadlineExceeded
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err != nil {
 		t.Fatalf("handle: %v", err)
@@ -215,13 +215,13 @@ func TestHandleMatchedButUnavailableIsMatchedNotUnmatched(t *testing.T) {
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{unavailableMatchFn(t, "broken")}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if !errors.Is(err, ErrAppUnavailable) {
 		t.Fatalf("handle error = %v, want ErrAppUnavailable (matched but unavailable is retryable)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, must NOT be ErrInvocationExhausted (unavailability must not DLQ)", err)
 	}
 	if got := m.Counter(metrics.MetricEventsReceived); got != 1 {
@@ -264,7 +264,7 @@ func TestHandleMixedFanOutAvailableCompletesUnavailablePending(t *testing.T) {
 		unavailableMatchFn(t, "broken"),
 	}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if !errors.Is(err, ErrAppUnavailable) {
@@ -310,7 +310,7 @@ func TestHandleMixedFanOutUnresolvedWorkCompletesAfterAvailable(t *testing.T) {
 		unavailableMatchFn(t, "broken"),
 	}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	// Delivery 1: available completes, broken is unresolved → pending.
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, ErrAppUnavailable) {
@@ -382,14 +382,14 @@ func TestHandleUnavailableExhaustedStaysPendingNotDLQ(t *testing.T) {
 	// broken already exhausted its attempts (retries:0 → attempt 1) on a previous
 	// delivery, before it became unavailable.
 	prog.exhausted["broken/index.run"] = 1
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	unavailable := NewWithMetrics([]*PreparedApp{unavailableMatchFn(t, "broken")}, testutil.DiscardLogger(), m)
 	err := unavailable.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 	if !errors.Is(err, ErrAppUnavailable) {
 		t.Fatalf("handle error = %v, want ErrAppUnavailable (unavailable stays pending)", err)
 	}
-	if errors.Is(err, stream.ErrInvocationExhausted) {
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("handle error = %v, must NOT be ErrInvocationExhausted (unavailability must not DLQ)", err)
 	}
 
@@ -397,10 +397,10 @@ func TestHandleUnavailableExhaustedStaysPendingNotDLQ(t *testing.T) {
 	// routing with the correct attempt count.
 	recovered := NewWithMetrics([]*PreparedApp{alwaysMatchFn(t, "broken", &countingExecutor{})}, testutil.DiscardLogger(), m)
 	err = recovered.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationExhausted) {
+	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("recovered handle error = %v, want ErrInvocationExhausted", err)
 	}
-	var typed *stream.HandlerExhaustedError
+	var typed *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &typed) || len(typed.Invocations) != 1 || typed.Invocations[0].Attempts != 1 {
 		t.Fatalf("recovered exhaustion metadata = %+v, want one invocation with attempts 1", err)
 	}
@@ -414,7 +414,7 @@ func TestHandleUnavailableMatchMetricsClaimedOnceAcrossRedeliveries(t *testing.T
 	m := metrics.New()
 	r := NewWithMetrics([]*PreparedApp{unavailableMatchFn(t, "broken")}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	for i := 0; i < 3; i++ {
 		if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, ErrAppUnavailable) {

@@ -6,9 +6,10 @@ invariants, or shared engineering practices change.
 
 Relay is an event-driven app runner (Go 1.27, module `relay`; main package
 `./cmd`).
-Producers publish to Redis Streams; Relay matches events to app handlers and
-runs them in isolated Docker containers. `relay start` owns the long-running
-worker; admin commands communicate with it or read persistent state.
+Producers publish to Redis Streams or NATS JetStream, Relay's operational event brokers; Relay
+matches events to app handlers and runs them in isolated Docker containers.
+`relay start` owns the long-running worker; admin commands communicate with it or
+read persistent state.
 
 ## Boundaries
 
@@ -25,14 +26,35 @@ worker; admin commands communicate with it or read persistent state.
   and fingerprinting; source selection policy is separate in `source`. `event`
   matches patterns; `envelope` decodes the transport payload (raw JSON,
   normalized Debezium, schedule claims, tombstones) before matching or
-  execution; `runner` dispatches and manages attempts; `stream` owns
-  consumption, recovery, invocation state, ACK, and DLQ.
-- `schedule` owns occurrence identity/publication; `cron` owns timing,
-  catch-up, and durable publication retry. `reconciler` owns reload and service
+  execution; `runner` dispatches and manages attempts; `invocation` owns the
+  broker-neutral invocation lifecycle contract; `processing` and `delivery` own
+  the broker-neutral decode/dispatch/disposition path; `broker` owns the
+  broker-neutral backend contract the worker composes (shared connection
+  lifecycle, group bootstrap, consumer construction, retention trimming,
+  settlement inspection, and schedule publication). `broker/redis` and
+  `broker/nats` both implement that contract. Redis owns key and field grammar,
+  consumer-group bootstrap/fencing, retention trimming, settlement inspection,
+  the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
+  invocation-state store with its Lua transitions, consumer readiness/metrics,
+  and cluster-wide schedule publication. `broker/nats` is an operational
+  transport core (stream/durable bootstrap, readiness,
+  event/schedule publication, bounded message acquisition, a KV-backed
+  `invocation.State`, an explicit component `Consume` that runs the shared
+  processing path with native-redelivery and ack-timing bounds,
+  server-confirmed component acknowledgment with durable intent/evidence,
+  evidence-based settlement inspection, and resource-generation-scoped delivery
+  identity) constructed for `BROKER=nats`: `Open` constructs it directly as the
+  broker-neutral backend, and its dispatch reuses the worker's
+  shared processing and settlement loops.
+- `schedule` owns occurrence identity and semantic validation; each broker
+  implements publish-if-new; `cron` owns timing, catch-up, and
+  durable publication retry. `reconciler` owns reload and service
   convergence, including the Docker health observer that only hints pending
   healthcheck candidates. `runtime` owns Docker integration; language engines
   live in `runtime/python` and `runtime/node`. `state` owns PostgreSQL, including
   the durable dead-letter rows; `observability` owns telemetry.
+- `internal/backoff` owns the shared pacing algorithm; callers retain retry
+  policy.
 
 ## Invariants to preserve
 
@@ -40,6 +62,31 @@ worker; admin commands communicate with it or read persistent state.
   app state is only a view: it must not drive matching, builds, or reconciliation.
   Post-start state-write failures are non-fatal. Staged Docker build contexts
   live under private temp storage, not `/apps` or state storage.
+- `BROKER` is a required, closed selector over operational transports: missing
+  or empty is an error before any backend-specific setting is read; `redis` and
+  `nats` are the only valid values; there is no default or implicit fallback.
+  Redis connection and retention settings are read,
+  required, and validated only for the Redis backend, while `DATABASE_URI` and
+  `NODE_ID` are required for every operational selection. The worker owns the
+  backend lifecycle through `broker.Backend`
+  and must not import go-redis. Both backend packages expose
+  `Open(cfg Config, logger *slog.Logger) (*Backend, error)` and require an
+  explicit non-nil logger. `broker/nats` is an operational backend wired to
+  `BROKER=nats`: the worker maps the validated NATS surface through `Open` and
+  the returned `Backend`, which directly implements `broker.Backend`. NATS
+  initialization creates missing streams and consumers with safe defaults,
+  never modifies existing resources, and creates a missing invocation-state
+  bucket only when the same startup creates the source stream. If the source
+  stream already exists but the bucket is missing, startup fails closed.
+  `NATS_URI`, `NATS_STREAM`, `NATS_SUBJECT`, `NATS_CONSUMER`, and
+  `NATS_KV_BUCKET` are all required when `BROKER=nats` and have no defaults.
+  Invocation-state cleanup uses the shared 48h default
+  without reading Redis retention settings: pending state stays durable
+  indefinitely and only confirmed settled records expire. There is no fake
+  backend, fallback backend, or URI alias. Delivery identity is scoped by the stream and durable-consumer creation
+  generation: a reused sequence after a replacement is a new delivery, a bound
+  process fails closed when it observes the replacement, and durable state is
+  never migrated across generations.
 - Delivery is at-least-once; handlers may run again and should be idempotent.
   ACK only after every matched invocation is terminal and required DLQ rows
   are committed to PostgreSQL. Claim transitions are atomic and fenced: an
@@ -64,10 +111,10 @@ worker; admin commands communicate with it or read persistent state.
   labeled volumes and immutable container labels), never PostgreSQL app state;
   PostgreSQL must not drive matching, builds, or reconciliation.
 - Schedule identity is app + stable schedule name + absolute scheduled instant.
-  Persist the exact intent to the PostgreSQL outbox before Redis publication;
+  Persist the exact intent to the PostgreSQL outbox before broker publication;
   the execution descriptor is pinned at the first successful claim
-  (`TryStartScheduled`). See `schedule`, `cron`, and `stream` package docs for
-  lifecycle details.
+  (`TryStartScheduled`). See `schedule`, `cron`, `broker/redis`, and `broker/nats` package
+  docs for lifecycle details.
 - Docker cleanup is restricted to strict Relay ownership labels, never names or
   global pruning. Keep invocation secret values out of Docker config, labels,
   logs, metrics, traces, and state; service environment is the documented
@@ -203,6 +250,15 @@ or troubleshooting.
   `integration`-tagged packages, 20m per-package timeout)
 - `make test-e2e` / `make test-e2e-race` (positive `e2e`-tagged packages,
   20m per-package timeout), `make test-all` (unit + integration + E2E)
+- The optional Compose NATS service backs the operational NATS broker: `make
+  ci-local-nats` starts it, `ci-local-nats-test` runs the opt-in `broker/nats`
+  transport suite in the CI runner, `ci-local-nats-e2e` runs the real-worker
+  NATS E2E in the CI runner, `ci-local-nats-down` stops it, and
+  `ci-local-nats-clean` removes it with its volume. Host runs use `make
+  test-integration-nats` or `make test-e2e-nats` with an explicit
+  `TEST_NATS_URI` and `TEST_DATABASE_URI` (the settlement scenarios persist
+  dead-letter rows; the E2E uses Docker and Relay's fixed runtime paths). No
+  default test target starts it.
 - Focus a test with `go test ./internal/<package> -run '^TestName$'`; add
   `-tags=integration` or `-tags=e2e` when needed. Tagged tests in the physical
   trees focus the same way via `./tests/<integration|e2e>/<area>`.
@@ -224,16 +280,16 @@ not real-app E2E. Full integration/E2E race runs are available locally and in
 the scheduled/manual workflow, not standard PR CI.
 
 Unit tests require Go only. Integration/E2E tests fail rather than skip when
-required dependencies are unavailable: PostgreSQL (`TEST_DATABASE_URL`, default
-CI DSN), Redis (`REDIS_TEST_ADDR`, default `localhost:6379`) for integration,
-Docker (client uses `FromEnv`) for Docker-backed suites, plus Node 24, Python
-3.14, and Git where needed. The local
-`ci-local-unit`, `ci-local-python`, and `ci-local-node` targets do not start
-Docker-in-Docker or the PostgreSQL/Redis services. Use `ci-local-clean` to
+required dependencies are unavailable: PostgreSQL (`TEST_DATABASE_URI`), Redis
+(`TEST_REDIS_URI`) for integration, Docker (client uses `FromEnv`) for
+Docker-backed suites, plus Node 24, Python 3.14, and Git where needed. Test
+connection URIs have no default endpoints; Compose and CI set them explicitly.
+The local `ci-local-unit`, `ci-local-python`, and `ci-local-node` targets do not
+start Docker-in-Docker or the PostgreSQL/Redis services. Use `ci-local-clean` to
 remove only the local CI Compose project's named volumes and cached images.
 
 For behavior and detailed contracts, consult `README.md`, `docs/*.md`, relevant
 `internal/*/doc.go` files, `Makefile`, and `.github/workflows/ci.yaml`. In
-particular, see the `app`, `source`, `event`, `runner`, `stream`, `schedule`,
+particular, see the `app`, `source`, `event`, `runner`, `broker/redis`, `schedule`,
 `cron`, `runtime`, `reconciler`, and `state` package docs rather than duplicating
 their implementation details here.

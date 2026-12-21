@@ -7,26 +7,28 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 )
 
-// secretNamePattern restricts the characters a secret name may contain. It is
-// deliberately the same shape as an app name (see internal/app) so a
-// secret reference is always a safe, single path component: it can never
-// contain a path separator, an absolute path, or "..", which is what lets the
-// store resolve it to a file under the secrets directory without any escaping
-// risk. The rule is duplicated in internal/app (which is a leaf package and
-// cannot import this one); the two are pinned equivalent by a cross-check test
-// in this package.
+// secretNamePattern restricts the characters one secret-name segment may
+// contain. It is deliberately the same shape as an app name (see internal/app)
+// so a segment is a safe single path component that can never contain a path
+// separator, an absolute path, or "..", which lets the store resolve it to a
+// file under the secrets directory without any escaping risk. The rule is
+// duplicated in internal/app (which is a leaf package and cannot import this
+// one); the two are pinned equivalent by a cross-check test in this package.
 var secretNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
-// maxSecretNameLen caps secret-name length, matching the app-name cap so a
-// secret reference can always be a valid app name too.
+// maxSecretNameLen caps one secret-name segment, matching the app-name cap so a
+// flat secret name can always be a valid app name too.
 const maxSecretNameLen = 63
 
-// ValidateName reports whether name is a legal secret name, returning nil when
-// it is and a descriptive error otherwise. It rejects empty names, names over
-// maxSecretNameLen characters, names containing path separators or "..", and
-// names ending in '.'. The value is never included in the error.
+// ValidateName reports whether name is a legal flat secret name, returning nil
+// when it is and a descriptive error otherwise. It rejects empty names, names
+// over maxSecretNameLen characters, names containing path separators or "..",
+// and names ending in '.'. This is the store/Git/CLI rule; a template reference
+// may instead be hierarchical (see ValidateReference). The value is never
+// included in the error.
 func ValidateName(name string) error {
 	if name == "" {
 		return fmt.Errorf("invalid secret name: must not be empty")
@@ -43,11 +45,26 @@ func ValidateName(name string) error {
 	return nil
 }
 
+// ValidateReference reports whether ref is a legal hierarchical secret
+// reference: one or more ValidateName segments joined by '/'. Each segment is
+// capped at maxSecretNameLen independently, so the complete reference may be
+// longer. Empty segments and "."/".." segments are rejected; the reference is
+// never normalized, trimmed, or repaired. The value is never included in the
+// error.
+func ValidateReference(ref string) error {
+	for segment := range strings.SplitSeq(ref, "/") {
+		if err := ValidateName(segment); err != nil {
+			return fmt.Errorf("invalid secret reference %q: %w", ref, err)
+		}
+	}
+	return nil
+}
+
 // LocalStore reads and writes secrets as files under a fixed directory: one
-// file per secret, named by the secret reference. It is the CLI's write path
-// and the LocalProvider's read path. The directory is created lazily on Set
-// (never on construction or Resolve), so a store over a missing directory is
-// valid until a write happens.
+// file per secret, named by the secret name. It is the CLI's write path and
+// the LocalProvider's read path. The directory is created lazily on Set (never
+// on construction or Resolve), so a store over a missing directory is valid
+// until a write happens.
 type LocalStore struct {
 	dir string
 }

@@ -65,9 +65,10 @@ func (e *infisicalNotFoundError) Unwrap() error {
 }
 
 // InfisicalOptions configures an InfisicalProvider. SiteURL and SecretPath
-// default when empty. ProjectID, Environment, ClientID, and ClientSecret are
-// required. CacheTTL defaults to DefaultInfisicalCacheTTL and is primarily
-// useful to shorten the window in tests.
+// default when empty; SecretPath is the base folder for every reference.
+// ProjectID, Environment, ClientID, and ClientSecret are required. CacheTTL
+// defaults to DefaultInfisicalCacheTTL and is primarily useful to shorten the
+// window in tests.
 //
 // HTTPClient is optional and exists so tests can trust an httptest TLS server.
 // Production callers leave it nil. Any supplied client is expected to keep
@@ -83,12 +84,13 @@ type InfisicalOptions struct {
 	HTTPClient   *http.Client
 }
 
-// InfisicalProvider resolves secret names from an Infisical project using
-// Universal Auth. One instance is intended to live for the whole worker and be
-// shared by the runner, service reconciliation, and the Git webhook. It keeps
-// its access token and a TTL cache per instance, and coalesces concurrent
-// requests for the same name so an event burst cannot fan out into duplicate
-// Infisical calls.
+// InfisicalProvider resolves secret references from an Infisical project using
+// Universal Auth. A reference's final segment is the secret key and any
+// preceding segments extend the configured base path. One instance is intended
+// to live for the whole worker and be shared by the runner, service
+// reconciliation, and the Git webhook. It keeps its access token and a TTL
+// cache per instance, and coalesces concurrent requests for the same reference
+// so an event burst cannot fan out into duplicate Infisical calls.
 type InfisicalProvider struct {
 	baseURL      *url.URL
 	projectID    string
@@ -234,12 +236,14 @@ func infisicalRedirectPolicy(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// Resolve implements Provider. A cache hit is returned only while its TTL is
-// still open; an expired entry is refreshed, and a failed refresh returns the
-// error rather than the stale value. Concurrent misses for the same name share
-// one in-flight fetch.
+// Resolve implements Provider. The complete reference is the cache and
+// in-flight identity, so the same secret key in different folders never
+// collides. A cache hit is returned only while its TTL is still open; an
+// expired entry is refreshed, and a failed refresh returns the error rather
+// than the stale value. Concurrent misses for the same reference share one
+// in-flight fetch.
 func (p *InfisicalProvider) Resolve(ctx context.Context, name string) (string, error) {
-	if err := ValidateName(name); err != nil {
+	if err := ValidateReference(name); err != nil {
 		return "", err
 	}
 
@@ -590,14 +594,31 @@ func infisicalTokenRefreshAt(now time.Time, expiresIn time.Duration) time.Time {
 	return now.Add(expiresIn - skew)
 }
 
-// fetchSecret reads one secret by name from the configured project,
+// secretLocation splits a validated reference into the Infisical secretPath and
+// secret key. The final segment is the key; preceding segments extend the
+// configured base path without changing it. A flat reference keeps the
+// configured base path as configured.
+func (p *InfisicalProvider) secretLocation(reference string) (string, string) {
+	before, after, ok := strings.CutLast(reference, "/")
+	if !ok {
+		return p.secretPath, reference
+	}
+	folder := before
+	key := after
+	base := strings.TrimRight(p.secretPath, "/")
+	return base + "/" + folder, key
+}
+
+// fetchSecret reads one secret by reference from the configured project,
 // environment, and path. It maps each HTTP status onto the package's typed
 // errors and never includes a response body in an error.
 func (p *InfisicalProvider) fetchSecret(ctx context.Context, token, name string) (string, error) {
+	secretPath, key := p.secretLocation(name)
+
 	query := url.Values{}
 	query.Set("projectId", p.projectID)
 	query.Set("environment", p.environment)
-	query.Set("secretPath", p.secretPath)
+	query.Set("secretPath", secretPath)
 	query.Set("type", "shared")
 	query.Set("viewSecretValue", "true")
 	query.Set("expandSecretReferences", "true")
@@ -606,7 +627,7 @@ func (p *InfisicalProvider) fetchSecret(ctx context.Context, token, name string)
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
-		p.endpoint("/api/v4/secrets/"+name, query),
+		p.endpoint("/api/v4/secrets/"+key, query),
 		nil,
 	)
 	if err != nil {
@@ -667,8 +688,9 @@ func (p *InfisicalProvider) fetchSecret(ctx context.Context, token, name string)
 	return body.Secret.SecretValue, nil
 }
 
-// endpoint builds an absolute API URL from the configured site base. The secret
-// name is already constrained by ValidateName to a safe single path segment.
+// endpoint builds an absolute API URL from the configured site base. Callers
+// pass only validated, safe path components: a secret key is a single segment
+// and every other path is a fixed API path.
 func (p *InfisicalProvider) endpoint(path string, query url.Values) string {
 	u := *p.baseURL
 	u.Path = strings.TrimSuffix(u.Path, "/") + path

@@ -65,7 +65,7 @@ func nestedChain(n int) map[string]any {
 // deepList returns a raw composite literal of n nested single-element lists.
 func deepList(n int) any {
 	var v any = 1
-	for i := 0; i < n; i++ {
+	for range n {
 		v = []any{v}
 	}
 	return v
@@ -400,7 +400,8 @@ events:
 		fmt.Fprintf(&deep, "%sf%d:\n", indent, i)
 		indent += "  "
 	}
-	deep.WriteString(indent + "status: null\n")
+	deep.WriteString(indent)
+	deep.WriteString("status: null\n")
 	_, err := ParseTemplate([]byte(deep.String()))
 	if err == nil || !strings.Contains(err.Error(), "depth") {
 		t.Fatalf("over-deep malformed pattern should fail for depth, got %v", err)

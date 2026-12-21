@@ -156,6 +156,18 @@ type HandlerReplayer interface {
 	ReplayDLQ(ctx context.Context, name, handler string, event []byte, trace, sourceMessageID string) error
 }
 
+// InvocationKeyReplayer is an optional extension of HandlerReplayer for an
+// entry that carries a persisted per-message invocation identity key. The
+// socket uses it when available so replay addresses the exact named rule;
+// otherwise it falls back to HandlerReplayer.ReplayDLQ, preserving the
+// historical app/handler replay contract.
+type InvocationKeyReplayer interface {
+	ReplayDLQWithInvocationKey(
+		ctx context.Context, name, handler, invocationKey string,
+		event []byte, trace, sourceMessageID string,
+	) error
+}
+
 // ReadinessChecker is the narrow worker-readiness view the health command
 // needs: whether the worker is ready to consume, plus a short fixed reason when
 // it is not. *readiness (internal/worker/readiness.go) satisfies it; the worker
@@ -480,7 +492,7 @@ func (s *SocketServer) handle(conn net.Conn) {
 	case cmdInvokeApp:
 		s.handleInvokeApp(conn, req.App, req.Event)
 	case cmdReplayDLQ:
-		s.handleReplayDLQ(conn, req.App, req.Handler, req.Event, req.Trace, req.SourceMessageID)
+		s.handleReplayDLQ(conn, req.App, req.Handler, req.InvocationKey, req.Event, req.Trace, req.SourceMessageID)
 	case cmdReady:
 		s.handleReady(conn)
 	case cmdServiceEndpoints:
@@ -797,12 +809,14 @@ func (s *SocketServer) respondInvokeError(conn net.Conn, code, message string) {
 }
 
 // handleReplayDLQ answers the synchronous DLQ-replay command for the exact
-// recorded app/handler. An empty app or handler, or an absent event
-// payload, is malformed. A nil replayer answers invoke_unavailable (there is no
-// offline fallback). The runner validates the app and handler against the
-// CURRENT registry and executes exactly that one handler once, bounded by
-// invokeTimeout on the worker side; it never touches Redis, ACK/retry,
-// invocation state, event classification, or the DLQ.
+// recorded app/handler, optionally addressed by the persisted invocation key so
+// named rules sharing a handler replay as the exact rule that exhausted. An
+// empty app or handler, or an absent event payload, is malformed. A nil
+// replayer answers invoke_unavailable (there is no offline fallback). The runner
+// validates the app and handler against the CURRENT registry and executes
+// exactly that one handler once, bounded by invokeTimeout on the worker side; it
+// never touches Redis, ACK/retry, invocation state, event classification, or the
+// DLQ.
 //
 // The runner's errors are classified:
 //
@@ -817,8 +831,12 @@ func (s *SocketServer) respondInvokeError(conn net.Conn, code, message string) {
 //
 // trace optionally carries the entry's compact lineage (a control-path field,
 // not part of the event payload); it is forwarded so the worker can link the
-// replay's new operation span back to the original failed invocation.
-func (s *SocketServer) handleReplayDLQ(conn net.Conn, name, handler string, rawEvent json.RawMessage, trace, sourceMessageID string) {
+// replay's new operation span back to the original failed invocation. An empty
+// invocationKey uses the historical app/handler replay contract.
+func (s *SocketServer) handleReplayDLQ(
+	conn net.Conn, name, handler, invocationKey string,
+	rawEvent json.RawMessage, trace, sourceMessageID string,
+) {
 	if name == "" || handler == "" || len(rawEvent) == 0 {
 		s.respond(conn, socketResponse{Error: errCodeMalformedRequest})
 		return
@@ -838,11 +856,19 @@ func (s *SocketServer) handleReplayDLQ(conn net.Conn, name, handler string, rawE
 
 	ctx, cancel := context.WithTimeout(s.baseCtx, invokeTimeout)
 	defer cancel()
-	if err := replayer.ReplayDLQ(ctx, name, handler, rawEvent, trace, sourceMessageID); err != nil {
+	var err error
+	if keyed, ok := replayer.(InvocationKeyReplayer); ok && invocationKey != "" {
+		err = keyed.ReplayDLQWithInvocationKey(
+			ctx, name, handler, invocationKey, rawEvent, trace, sourceMessageID)
+	} else {
+		err = replayer.ReplayDLQ(ctx, name, handler, rawEvent, trace, sourceMessageID)
+	}
+	if err != nil {
 		code := replayErrorCode(err)
 		s.log.Warn("DLQ replay: handler execution failed",
 			"app", name,
 			"handler", handler,
+			"invocation_key", invocationKey,
 			"code", code,
 			"error", err,
 		)

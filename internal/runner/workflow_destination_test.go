@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
-	"relay/internal/stream"
 	"relay/internal/testutil"
 )
 
@@ -34,10 +34,10 @@ func TestHandleWorkflowDestinationFailsClosed(t *testing.T) {
 		testutil.DiscardLogger(), metrics.New())
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible (pending, no ACK/DLQ)", err)
 	}
 	if exec.count() != 0 {
@@ -59,7 +59,7 @@ func TestHandleWorkflowDestinationFailsClosedWithoutState(t *testing.T) {
 		testutil.DiscardLogger(), nil)
 
 	err := r.Handle(context.Background(), "1-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -86,9 +86,9 @@ func TestInvokeHandlerWorkflowDestinationFailsClosed(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), metrics.New())
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	err := r.InvokeHandler(ctx, "1-0", "workflow-app", "sched", "workflow:flow", []byte(`{}`))
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("schedule error = %v, want ErrInvocationNotEligible", err)
 	}
 	if exec.count() != 0 {
@@ -118,13 +118,13 @@ func TestInvokeHandlerPinnedDescriptorBeatsWorkflowChange(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), metrics.New())
 
 	prog := newFakeInvocationState()
-	prog.scheduleDesc = &stream.ScheduleDescriptor{
+	prog.scheduleDesc = &brokerredis.ScheduleDescriptor{
 		Schedule: "sched",
 		Handler:  "index.run",
 		Timeout:  time.Second,
 		Retries:  0,
 	}
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 	if err := r.InvokeHandler(ctx, "1-0", "workflow-app", "sched", "workflow:flow", []byte(`{}`)); err != nil {
 		t.Fatalf("admitted occurrence must finish under its pinned handler: %v", err)
 	}
@@ -145,10 +145,10 @@ func TestHandleMixedHandlerAndWorkflowDestinationStaysPending(t *testing.T) {
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), metrics.New())
 
 	prog := newFakeInvocationState()
-	ctx := stream.WithInvocationState(context.Background(), prog)
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	err := r.Handle(ctx, "1-0", map[string]any{"status": "ok"})
-	if !errors.Is(err, stream.ErrInvocationNotEligible) {
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
 		t.Fatalf("handle error = %v, want ErrInvocationNotEligible (workflow share unresolved)", err)
 	}
 	if exec.count() != 1 {

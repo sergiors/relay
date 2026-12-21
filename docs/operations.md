@@ -9,8 +9,9 @@ environment variables, see [Configuration](configuration.md); for commands, see
 `relay start` runs in the foreground. Use Docker, systemd, Kubernetes, or another
 process manager to supervise it.
 
-At startup Relay requires Redis, PostgreSQL, Docker, and any configured
-`NETWORKS` networks. A missing dependency or configured network stops startup.
+At startup Relay requires the configured event broker (Redis Streams or NATS
+JetStream), PostgreSQL, Docker, and any configured `NETWORKS` networks. A
+missing dependency or configured network stops startup.
 See [Configuration](configuration.md) for network settings.
 
 Relay and Docker Engine must have a working route for handler execution.
@@ -57,7 +58,7 @@ Relay uses these locations:
 - `/apps`: authoritative app configuration and source.
 - `/var/lib/relay`: persistent local secrets and Git configuration/checkout.
 - `/run/relay`: temporary runtime files; not persistent state.
-- PostgreSQL (`DATABASE_URL`): app status, node statistics, and pending
+- PostgreSQL (`DATABASE_URI`): app status, node statistics, and pending
   scheduled occurrences.
 
 PostgreSQL is required at worker startup, but `/apps` remains the source of truth
@@ -289,9 +290,11 @@ Example: `REPORT RequestId: abc Duration: 12.34 ms Memory Used: 45 MiB Container
 
 ## Secrets
 
-The default `local` provider reads files under `/var/lib/relay/secrets`. The
-optional Infisical provider uses Universal Auth with a Machine Identity and
-resolves the same provider-neutral secret references used by app templates. See
+The default `local` provider reads files under `/var/lib/relay/secrets` and
+accepts flat names only. The optional Infisical provider uses Universal Auth
+with a Machine Identity and resolves the same provider-neutral secret references
+used by app templates, including hierarchical references whose leading segments
+select folders under `INFISICAL_SECRET_PATH`. See
 [Installation](installation.md#infisical-provider) for setup and
 [Configuration](configuration.md) for its environment variables.
 
@@ -306,19 +309,20 @@ healthy existing container when replacement cannot resolve its environment.
 Workers may observe a rotation at different times within that cache window.
 
 Use one shared Machine Identity for the Relay workers, with read-only access
-limited to the required Infisical project, environment, and secret path. Do not
-grant write or broader project access. Supply its credentials only to Relay;
-Relay does not put them in app environments, images, state, or logs. Resolved
-values are not stored in PostgreSQL, images, or Relay logs, and
-`relay app inspect` shows references only. See
-[Apps](apps.md#environment-and-secrets) for workload-specific exposure,
-including service environment variables.
+limited to the required Infisical project, environment, base path, and every
+folder a template references. Do not grant write or broader project access.
+Supply its credentials only to Relay; Relay does not put them in app
+environments, images, state, or logs. Resolved values are not stored in
+PostgreSQL, images, or Relay logs, and `relay app inspect` shows references
+only. See [Apps](apps.md#environment-and-secrets) for workload-specific
+exposure, including service environment variables.
 
 `relay secret ls` lists names from the single active provider: local files by
-default, or Infisical when configured. It does not display secret values.
-`relay secret set` and `relay secret rm` operate only on local files and fail
-when Infisical is active; manage Infisical secrets in Infisical. Relay uses one
-provider at a time and does not fall back between local files and Infisical.
+default, or the configured Infisical scope (not recursive) when configured. It
+does not display secret values. `relay secret set` and `relay secret rm` operate
+only on flat local files and fail when Infisical is active; manage Infisical
+secrets in Infisical. Relay uses one provider at a time and does not fall back
+between local files and Infisical.
 Anyone with Docker daemon access can inspect container environments and mounted
 data. Treat Docker access as access to Relay's secrets.
 
@@ -447,6 +451,75 @@ Source-stream retention (`REDIS_STREAM_RETENTION`) trims only entries every
 consumer group has acknowledged. Relay checks that its own group still exists
 and issues the trim in one atomic step; while the group is absent it skips trims
 and keeps checking instead of trimming unprotected or recreating the group.
+
+## NATS recovery and limitations
+
+With `BROKER=nats`, deliveries Relay has not acknowledged stay pending on the
+durable consumer and are redelivered by the server after the ACK window;
+everything else follows the common delivery semantics and the DLQ controls
+below, which this section does not change.
+
+Verified: restarting a single JetStream server over its persistent file storage
+preserves the Relay-created stream, durable consumer, and invocation-state
+bucket with their identity, keeps a pending unacknowledged delivery and its
+durable invocation state, and lets a running backend's connection recover on
+its own. This is proven by the opt-in restart suite, which provisions and
+restarts its own disposable server (see
+[Development](development.md#nats-service)). A separate real-worker E2E test
+gracefully restarts a test-owned JetStream server over file storage while a
+handler is running. It verifies that the worker remains running, loses and
+regains readiness, preserves the protected invocation claim and pending
+delivery, settles the work after reconnection, and processes a later event.
+Clustered operation is likewise proven by opt-in suites that provision
+their own disposable three-server, file-backed cluster. The backend
+integration suite proves that Relay-created resources keep the
+server-assigned single-replica default, that externally provisioned
+three-replica resources are bound create-only, and that a pending
+delivery's claim fencing, durable settlement authorization, and
+confirmed settlement survive stream-leader loss with quorum intact,
+while quorum loss blocks confirmation until recovery resumes the same
+delivery identity. The real-worker E2E suite proves that a running
+worker's in-flight claim, pending delivery, and settlement survive
+stream-leader loss, and that the worker reports not-ready without
+quorum and processes new work after quorum is repaired. Broader network
+partitions and abrupt NATS server termination remain unverified; Relay
+does not manage or orchestrate NATS cluster failover.
+
+Initial startup is create-only under the documented provisioning rules: a
+missing stream or durable consumer is created with safe defaults, and a
+consumer missing beside an existing stream is provisioned the same way. The
+stream and its bucket are paired more strictly: a missing invocation-state
+bucket beside an existing stream fails closed instead of being created, and so
+does a missing stream beside a surviving bucket.
+
+A running, bound backend never adopts a generation it has not bound: stream
+or invocation-state bucket loss or replacement and consumer replacement all
+fail closed with an error instead of being recreated or rebound. A deleted
+durable consumer differs only in side effect: the next bind attempt
+provisionally creates a fresh, empty consumer under the same name, but the
+currently bound process refuses that new generation — only a worker restart
+can acquire it, and it starts a fresh, empty generation rather than recovered
+state. Relay never migrates durable state across generations: records written
+under the old generation stay with it and are never read as the new
+generation's. Investigate a suspected administrative deletion before
+restarting the worker, and do not rely on startup provisioning or a recreated
+consumer to restore prior-generation state.
+
+A durable consumer created by Relay carries a durable identity, so it keeps its
+generation across such a restart. A pre-existing tokenless consumer — one
+created outside Relay or before that identity existed — keeps its
+server-reported creation timestamp as its identity instead. nats-server can
+rewrite that timestamp while persisting the consumer across a restart, so
+tokenless consumers remain vulnerable to that timestamp drift until they are
+recreated; Relay never modifies an existing consumer to add the identity. To
+avoid this limitation, an operator can pre-provision a compatible consumer with
+`relay.consumer_generation` metadata set to a positive base-10 integer before
+Relay first binds it. Relay accepts that metadata as the generation identity but
+does not validate or update it beyond requiring a positive integer. Keep the
+value unchanged for the lifetime of that consumer generation, including server
+restarts, and choose a different value when recreating the consumer; otherwise
+Relay cannot distinguish the replacement from the prior generation. Relay
+generates a random positive value when it creates a consumer itself.
 
 ## DLQ controls
 
