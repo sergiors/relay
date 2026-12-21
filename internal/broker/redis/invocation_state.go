@@ -418,10 +418,12 @@ func markerAdmission(kind scheduleMarkerKind, markers []scheduleMarker) Schedule
 
 // exhaustedInvocationsFromMarkers converts the reserve scan's exhausted markers
 // into the runner's per-invocation exhaustion metadata. Each marker's invocation
-// is the "<app>/<handler>" hash field it was recorded under; a field without a
-// separator (or an empty component, or a non-positive attempt) is not a real
-// invocation identity, so it is skipped rather than dead-lettered as an
-// unattributable entry. The caller falls back to pending when nothing remains.
+// is the full invocation identity hash field it was recorded under; the suffix
+// is retained as the historical handler attribution and the full key as
+// InvocationKey. A field without a separator (or an empty component, or a
+// non-positive attempt) is not a real invocation identity, so it is skipped
+// rather than dead-lettered as an unattributable entry. The caller falls back to
+// pending when nothing remains.
 func exhaustedInvocationsFromMarkers(markers []scheduleMarker) []ExhaustedInvocation {
 	out := make([]ExhaustedInvocation, 0, len(markers))
 	for _, m := range markers {
@@ -429,7 +431,9 @@ func exhaustedInvocationsFromMarkers(markers []scheduleMarker) []ExhaustedInvoca
 		if !ok || app == "" || handler == "" || m.Attempt < 1 {
 			continue
 		}
-		out = append(out, ExhaustedInvocation{App: app, Handler: handler, Attempts: m.Attempt})
+		out = append(out, ExhaustedInvocation{
+			App: app, Handler: handler, InvocationKey: m.Invocation, Attempts: m.Attempt,
+		})
 	}
 	return out
 }

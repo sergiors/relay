@@ -242,20 +242,31 @@ func (m *Manager) containerOps() containerOps {
 // Later entries win on duplicate names ("K=V" parse; later entries overwrite),
 // matching the old container-env semantics, so rotating a secret value never
 // requires a rebuild.
+//
+// captureResult requests the handler's structured result. On a successful
+// captured invocation the returned ExecutionResult carries the raw result member
+// from the bootstrap's result frame; an uncaptured invocation returns the zero
+// value. A handler failure, a pre-dispatch failure (*NotDispatchedError), or an
+// ambiguous container outcome never carries a result. A completed handler whose
+// requested result could not be captured is a definitive *ResultCaptureError.
 func (m *Manager) Execute(
 	ctx context.Context,
 	prepared *Prepared,
 	handler string,
 	eventJSON []byte,
 	extraEnv []string,
-) (retErr error) {
+	captureResult bool,
+) (result ExecutionResult, retErr error) {
 	// A warm-cache acquire can complete WITHOUT issuing a Docker call, so it is
 	// not covered by the per-operation admission inside startContainer. Refuse
 	// lifecycle-cancelled work here, before any pooled container is handed back
 	// or any operation context is derived, exactly as an explicit Docker entry
 	// point would.
 	if err := m.ordinaryRefused(); err != nil {
-		return fmt.Errorf("execute %s: %w", prepared.Name, err)
+		// Refused before any container was acquired: the handler definitively
+		// did not run, so this is a not-dispatched failure, not ambiguous.
+		return ExecutionResult{}, &NotDispatchedError{
+			Err: fmt.Errorf("execute %s: %w", prepared.Name, err)}
 	}
 	// The top-level execution span. It is a child of the invocation's context
 	// (which the runner already instrumented with function.invoke), so the
@@ -311,7 +322,9 @@ func (m *Manager) Execute(
 	// lease (no-runtime image, fake executor) is transparent.
 	owned, err := m.admitLease(prepCtx, prepared.Image)
 	if err != nil {
-		return fmt.Errorf("execute %s: %w", prepared.Name, err)
+		// No container was dispatched: the handler definitively did not run.
+		return ExecutionResult{}, &NotDispatchedError{
+			Err: fmt.Errorf("execute %s: %w", prepared.Name, err)}
 	}
 	if owned != nil {
 		defer owned.Release()
@@ -411,7 +424,7 @@ func (m *Manager) Execute(
 	return m.containers.executeVersion(
 		prepCtx, ctx, handlerTimeout,
 		prepared.Name, img.identity(), config, max, start, handler,
-		eventJSON, frameEnv,
+		eventJSON, frameEnv, captureResult,
 	)
 }
 

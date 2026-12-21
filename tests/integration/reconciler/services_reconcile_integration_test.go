@@ -181,11 +181,22 @@ func registerServiceTestCleanups(t *testing.T, m *runtime.Manager, cli *client.C
 }
 
 // sweepServiceTestApp stops and verifies one app's owned service containers
-// and retires its app images. The stop+verify step retries a bounded number
-// of times: shutdown can cancel a service pass between container create and
-// start, and that pass's own abort-time cleanup races this sweep (a concurrent
-// removal surfaces as a benign no-op for one side while the container still
-// exists). Reporting through t.Errorf keeps cleanup problems observable
+// and retires its app images. The stop step runs as a condition-based barrier:
+// shutdown can cancel a service pass between container create and start, and
+// that pass's own abort-time cleanup races this sweep (a concurrent removal
+// surfaces as a benign no-op for one side while the container still exists),
+// so a nil from StopServiceContainers does not always prove removal completed:
+// the daemon may report that another removal is still in progress. The sweep
+// ends only when the list proves no owned container remains or the caller's
+// bounded cleanup context expires, rechecking at a fixed cadence rather than
+// guessing how long the daemon needs. A listing that observes zero owned
+// containers is itself conclusive proof of removal, so a deadline expiring
+// after that proof — before the redundant verification re-list — never revives
+// a timeout failure. Without that proof, an expired context cannot run the
+// verification re-list, so the last observed owned set is retained and
+// reported as last observed/unproven (never as verified survivors), the
+// timeout is reported, and image removal is skipped as an inconclusive
+// verification. Reporting through t.Errorf keeps cleanup problems observable
 // without masking an original test failure.
 func sweepServiceTestApp(
 	ctx context.Context, t *testing.T, m *runtime.Manager,
@@ -193,18 +204,20 @@ func sweepServiceTestApp(
 ) {
 	t.Helper()
 	var stopErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-			case <-time.After(750 * time.Millisecond):
-			}
+	provenEmpty := false
+	// lastOwned retains the most recent strictly owned set the daemon actually
+	// returned: once the bounded context expires the verification re-list
+	// cannot run, and this is the only evidence concrete enough to report
+	// survivor ids instead of a context error that would mask them.
+	var lastOwned []runtime.ServiceContainer
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		listed, err := m.ServiceContainerList(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				break
 			}
-		}
-		listed, err := m.ServiceContainerList(ctx)
-		if err != nil {
 			t.Errorf("cleanup: list service containers: %v", err)
 			return
 		}
@@ -214,27 +227,58 @@ func sweepServiceTestApp(
 				owned = append(owned, ct)
 			}
 		}
+		lastOwned = owned
 		if len(owned) == 0 {
 			stopErr = nil
+			provenEmpty = true
 			break
 		}
 		stopErr = m.StopServiceContainers(ctx, owned)
-		if stopErr != nil {
-			continue
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 
-	// Re-list so a survivor is observable even when the stop was best-effort
-	// and removed only some of its containers.
-	remaining, err := m.ServiceContainerList(ctx)
-	if err != nil {
-		t.Errorf("cleanup: verify service containers: %v", err)
-		return
+	// A zero-owned list is conclusive even if the context expires before the
+	// redundant verification re-list.
+	reportVerificationTimeout := func() {
+		t.Errorf("cleanup: verification timed out after %s: last observed %d service container(s) for app %q; removal remains unproven",
+			serviceTestCleanupTimeout, len(lastOwned), name)
 	}
 	var survivors []runtime.ServiceContainer
-	for _, ct := range remaining {
-		if serviceContainerOwnedBy(ct.Labels, name, nodeID) {
-			survivors = append(survivors, ct)
+	inconclusive := ctx.Err() != nil && !provenEmpty
+	if provenEmpty {
+		// The loop's final successful listing already proved the app empty.
+		// Avoid converting that proof into a timeout because a redundant
+		// verification call began after the shared cleanup budget expired.
+	} else if inconclusive {
+		reportVerificationTimeout()
+		survivors = lastOwned
+	} else {
+		// Re-list so a survivor is observable even when the stop was best-effort
+		// and removed only some of its containers.
+		remaining, err := m.ServiceContainerList(ctx)
+		switch {
+		case err == nil:
+			for _, ct := range remaining {
+				if serviceContainerOwnedBy(ct.Labels, name, nodeID) {
+					survivors = append(survivors, ct)
+				}
+			}
+		case ctx.Err() != nil:
+			// The context expired during the re-list itself: same deadline
+			// outcome as above, and returning here would discard lastOwned's
+			// ids along with the conclusive check.
+			inconclusive = true
+			reportVerificationTimeout()
+			survivors = lastOwned
+		default:
+			t.Errorf("cleanup: verify service containers: %v", err)
+			return
 		}
 	}
 	if stopErr != nil {
@@ -245,11 +289,18 @@ func sweepServiceTestApp(
 		for _, id := range survivors {
 			ids = append(ids, id.ID)
 		}
-		t.Errorf("cleanup: %d service container(s) for app %q survived cleanup: %v", len(survivors), name, ids)
+		if inconclusive {
+			t.Errorf("cleanup: last observed %d service container(s) for app %q; removal remains unproven: %v",
+				len(survivors), name, ids)
+		} else {
+			t.Errorf("cleanup: %d service container(s) for app %q survived cleanup: %v", len(survivors), name, ids)
+		}
 	}
 	// Never force-remove an image reference while a container may still use
-	// it, or when the stop/verification was inconclusive.
-	if stopErr != nil || len(survivors) > 0 {
+	// it, or when the stop/verification was inconclusive — an expired cleanup
+	// context could not prove the containers are gone, so the image may still
+	// be in use by exactly the containers that could not be verified.
+	if stopErr != nil || len(survivors) > 0 || inconclusive {
 		return
 	}
 

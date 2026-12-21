@@ -360,7 +360,7 @@ func (h *executionContainerHarness) waitDiscardComplete(t *testing.T) {
 // (the pool-level non-reuse is pinned by the executeVersion pool test).
 func (h *executionContainerHarness) assertRefusesUse(t *testing.T) {
 	t.Helper()
-	err := h.c.Invoke(context.Background(), "index.run", []byte(`{}`), nil)
+	_, err := h.c.Invoke(context.Background(), "index.run", []byte(`{}`), nil, false)
 	if err == nil {
 		t.Fatal("a discarded container must never run another invocation")
 	}
@@ -398,7 +398,8 @@ func (h *executionContainerHarness) roundTrip(t *testing.T, handler string) (inv
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, handler, []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := h.c.Invoke(ctx, handler, []byte(`{"event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 	req := waitRead(t, readRequestAsync(h.peer))
 	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: req.ID, OK: true})
@@ -447,7 +448,8 @@ func TestExecutionContainerHandlerFailureKeepsContainer(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	req := waitRead(t, readRequestAsync(h.peer))
 	writeResult(t, h.peer, invokeResponse{
@@ -476,7 +478,8 @@ func TestExecutionContainerInvokeBlockedWriteCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 
 	// Barrier: the observing conn closes writeEntered the instant Invoke reaches
@@ -534,7 +537,8 @@ func TestExecutionContainerInvokeBlockedReadCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 
 	// Barrier: the request frame was written and consumed, so the reader is now
@@ -581,7 +585,8 @@ func TestExecutionContainerCancelClaimsTimeoutBeforeMonitorDiscard(t *testing.T)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
+		done <- err
 	}()
 
 	// Barrier: the request frame was written and consumed, so the invocation
@@ -642,7 +647,7 @@ func TestExecutionContainerInvokePreCancelledDoesNotDiscard(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+	_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("invoke error = %v, want context.Canceled", err)
 	}
@@ -669,7 +674,8 @@ func TestExecutionContainerInvokeDeadlineExceeded(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 
 	waitRead(t, readRequestAsync(h.peer)) // request written; result never comes
@@ -699,7 +705,8 @@ func TestExecutionContainerInvokeCancellationRacesCompletion(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+			_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+			done <- err
 		}()
 		req := waitRead(t, readRequestAsync(h.peer))
 
@@ -752,8 +759,9 @@ func TestExecutionContainerCancelledInvocationNotReusedByPool(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.executeVersion(ctx, ctx, 0, "fn", "img", cc.appConfig("fn"), 1,
-			start, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+		_, err := cc.executeVersion(ctx, ctx, 0, "fn", "img", cc.appConfig("fn"), 1,
+			start, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
+		firstDone <- err
 	}()
 	waitRead(t, readRequestAsync(first.peer))
 	cancel()
@@ -770,8 +778,9 @@ func TestExecutionContainerCancelledInvocationNotReusedByPool(t *testing.T) {
 	// is required.
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.executeVersion(context.Background(), context.Background(), 0, "fn", "img", cc.appConfig("fn"), 1,
-			start, "index.run", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), context.Background(), 0, "fn", "img", cc.appConfig("fn"), 1,
+			start, "index.run", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 	second.serveOne(t)
 	if err := waitInvoke(t, secondDone); err != nil {
@@ -798,7 +807,8 @@ func TestExecutionContainerResultIDViolationDiscardsPromptly(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	waitRead(t, readRequestAsync(h.peer))
 	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: "wrong-id", OK: true})
@@ -849,7 +859,8 @@ func TestExecutionContainerClosedOutcomeSurfacesBufferedFailure(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 
 	// Barrier: the observing conn reports the instant Invoke reaches the
@@ -908,7 +919,8 @@ func TestExecutionContainerTransportLossFailsPendingInvocation(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	waitRead(t, readRequestAsync(h.peer))
 
@@ -985,7 +997,7 @@ func TestExecutionContainerReaderRejectsProtocolViolations(t *testing.T) {
 	})
 	t.Run("result id mismatch", func(t *testing.T) {
 		h := newExecutionContainerHarness(t)
-		h.c.setPending("registered", make(chan invokeResponse, 1))
+		h.c.setPending("registered", false, make(chan invokeResponse, 1))
 		err := expectReaderSignal(t, h, []byte(`{"type":"result","id":"other","ok":true}`))
 		if !strings.Contains(err.Error(), "does not match") {
 			t.Errorf("signal = %v, want the id-mismatch violation", err)
@@ -995,7 +1007,7 @@ func TestExecutionContainerReaderRejectsProtocolViolations(t *testing.T) {
 	t.Run("duplicate result for one pending invocation", func(t *testing.T) {
 		h := newExecutionContainerHarness(t)
 		ch := make(chan invokeResponse, 1)
-		h.c.setPending("dup", ch)
+		h.c.setPending("dup", false, ch)
 		line := []byte(`{"type":"result","id":"dup","ok":true}`)
 		writeDone := make(chan error, 1)
 		go func() {
@@ -1062,7 +1074,7 @@ func TestExecutionContainerRequestFrameTooLargeIsCallerError(t *testing.T) {
 	huge := []byte(`{"pad":"` + strings.Repeat("x", maxRequestFrame) + `"}`)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := h.c.Invoke(ctx, "index.run", huge, nil)
+	_, err := h.c.Invoke(ctx, "index.run", huge, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("error = %v, want the request-size rejection", err)
 	}
@@ -1138,7 +1150,8 @@ func TestManagerShutdownReleasesInflightBlockedChannel(t *testing.T) {
 	// connection Write (the peer never reads, so the write can never complete).
 	invokeDone := make(chan error, 1)
 	go func() {
-		invokeDone <- lease.invoke(context.Background(), "index.run", []byte(`{}`), nil)
+		_, err := lease.invoke(context.Background(), "index.run", []byte(`{}`), nil, false)
+		invokeDone <- err
 	}()
 	select {
 	case <-h.writeEntered:
@@ -1249,7 +1262,7 @@ func TestExecutionContainerRemovalUnconfirmedOnFailure(t *testing.T) {
 func TestExecutionContainerDuplicateAfterConsumeBeforeClearIsProtocolError(t *testing.T) {
 	h := newExecutionContainerHarness(t)
 	ch := make(chan invokeResponse, 1)
-	h.c.setPending("dup", ch)
+	h.c.setPending("dup", false, ch)
 
 	// First result delivered and consumed, exactly as Invoke would drain it.
 	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: "dup", OK: true})
@@ -1300,7 +1313,8 @@ func TestExecutionContainerLateResultAfterCompletionDiscardsContainer(t *testing
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	req := waitRead(t, readRequestAsync(h.peer))
 	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: req.ID, OK: true})
@@ -1347,7 +1361,8 @@ func TestExecutionContainerConfirmedResponseSurvivesImmediateEOF(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- h.c.Invoke(ctx, "index.run", []byte(`{}`), nil)
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	req := waitRead(t, readRequestAsync(h.peer))
 	// The result frame is fully consumed by the reader, THEN the connection
@@ -1380,7 +1395,8 @@ func TestExecutionContainerConfirmedResponseSurvivesImmediateEOF(t *testing.T) {
 		ctx2, cancel2 := context.WithCancel(context.Background())
 		done2 := make(chan error, 1)
 		go func() {
-			done2 <- h2.c.Invoke(ctx2, "index.run", []byte(`{}`), nil)
+			_, err := h2.c.Invoke(ctx2, "index.run", []byte(`{}`), nil, false)
+			done2 <- err
 		}()
 		req2 := waitRead(t, readRequestAsync(h2.peer))
 		// Cancel first and wait until the cancellation callback has torn the
@@ -1403,4 +1419,183 @@ func TestExecutionContainerConfirmedResponseSurvivesImmediateEOF(t *testing.T) {
 		}
 		waitReaderExit(t, h2)
 	})
+}
+
+// TestExecutionContainerInvokeCapturedNullResultDelivered pins the captured
+// success path of Invoke(captureResult=true): the request frame carries the
+// capture request, a conformant ok:true result carrying an explicit JSON null
+// is delivered verbatim with HasResult true (a captured null is a value, never
+// confused with an absent member), and the container stays healthy for reuse.
+func TestExecutionContainerInvokeCapturedNullResultDelivered(t *testing.T) {
+	h := newExecutionContainerHarness(t)
+
+	type outcome struct {
+		res ExecutionResult
+		err error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, true)
+		done <- outcome{res: res, err: err}
+	}()
+
+	req := waitRead(t, readRequestAsync(h.peer))
+	if !req.CaptureResult {
+		t.Fatal("the request frame must carry the captureResult request")
+	}
+	writeResult(t, h.peer, invokeResponse{
+		Type: frameTypeResult, ID: req.ID, OK: true, Result: json.RawMessage("null"),
+	})
+
+	var out outcome
+	select {
+	case out = <-done:
+	case <-time.After(execChannelWatchdog):
+		t.Fatal("timed out waiting for Invoke to return")
+	}
+	if out.err != nil {
+		t.Fatalf("a conformant captured null must report success, got: %v", out.err)
+	}
+	if !out.res.HasResult {
+		t.Fatal("a captured JSON null must report HasResult (explicit null is not an absent member)")
+	}
+	if got := string(out.res.Result); got != "null" {
+		t.Errorf("result = %s, want the verbatim JSON null member", got)
+	}
+	if h.c.dead() {
+		t.Fatal("a capture-conformant success must keep the container healthy")
+	}
+	if h.killsDone() != 0 || h.removesDone() != 0 {
+		t.Fatalf("captured-null success issued teardown: kills=%d removes=%d",
+			h.killsDone(), h.removesDone())
+	}
+	// Still reusable on the SAME connection.
+	if _, err := h.roundTrip(t, "index.run"); err != nil {
+		t.Fatalf("reuse after a captured null: %v", err)
+	}
+}
+
+// TestExecutionContainerCaptureFalseAfterCapturedSuccessOmitsResult pins the
+// uncaptured contract on the SAME container after a captured one: the
+// capture=false request frame carries no capture request, its ok:true response
+// must omit the result member (a stale captured value must never leak into an
+// uncaptured invocation), and the container stays healthy and reusable.
+func TestExecutionContainerCaptureFalseAfterCapturedSuccessOmitsResult(t *testing.T) {
+	h := newExecutionContainerHarness(t)
+
+	type outcome struct {
+		res ExecutionResult
+		err error
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Given: one captured invocation delivered a result on this container.
+	captured := make(chan outcome, 1)
+	go func() {
+		res, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, true)
+		captured <- outcome{res: res, err: err}
+	}()
+	req := waitRead(t, readRequestAsync(h.peer))
+	if !req.CaptureResult {
+		t.Fatal("the first request frame must carry the captureResult request")
+	}
+	writeResult(t, h.peer, invokeResponse{
+		Type: frameTypeResult, ID: req.ID, OK: true, Result: json.RawMessage(`{"n":1}`),
+	})
+	first := <-captured
+	if first.err != nil {
+		t.Fatalf("captured invoke: %v", first.err)
+	}
+	if !first.res.HasResult || string(first.res.Result) != `{"n":1}` {
+		t.Fatalf("captured result = %+v, want the delivered value", first.res)
+	}
+
+	// When: an uncaptured invocation runs on the same container.
+	uncaptured := make(chan outcome, 1)
+	go func() {
+		res, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, false)
+		uncaptured <- outcome{res: res, err: err}
+	}()
+	req2 := waitRead(t, readRequestAsync(h.peer))
+	if req2.CaptureResult {
+		t.Fatal("the uncaptured request frame must not request capture")
+	}
+	// ok:true WITHOUT a result member: the conforming uncaptured response.
+	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: req2.ID, OK: true})
+	second := <-uncaptured
+	if second.err != nil {
+		t.Fatalf("uncaptured invoke after a captured one: %v", second.err)
+	}
+	if second.res.HasResult {
+		t.Fatalf("result = %+v, must not leak the earlier captured value", second.res)
+	}
+	if second.res.Result != nil {
+		t.Fatalf("result bytes = %s, want none for an uncaptured invocation", second.res.Result)
+	}
+
+	// Then: the container stays healthy and reusable.
+	if h.c.dead() {
+		t.Fatal("an uncaptured success must keep the container healthy")
+	}
+	if h.killsDone() != 0 || h.removesDone() != 0 {
+		t.Fatalf("sequence issued teardown: kills=%d removes=%d", h.killsDone(), h.removesDone())
+	}
+	if _, err := h.roundTrip(t, "index.run"); err != nil {
+		t.Fatalf("reuse after the captured/uncaptured sequence: %v", err)
+	}
+}
+
+// TestExecutionContainerCaptureMissingResultDiscardsPromptly pins the capture
+// contract on the reader: a capture-requested invocation whose ok:true result
+// omits the result member is a protocol violation, never a success with a
+// silently missing value. The violation reaches the pending invocation (which
+// fails with the capture-contract cause, promptly — no process-exit grace) and
+// discards the container as protocol_error, so the poisoned container is
+// torn down and refused for reuse.
+//
+// The ordering mirrors TestExecutionContainerResultIDViolationDiscardsPromptly:
+// the monitor routes the reader's signal, waitDiscardComplete proves the full
+// teardown (kill/remove, conn close, reader join) before the refusal proof.
+func TestExecutionContainerCaptureMissingResultDiscardsPromptly(t *testing.T) {
+	h := newExecutionContainerHarness(t)
+	h.startMonitor()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.c.Invoke(ctx, "index.run", []byte(`{}`), nil, true)
+		done <- err
+	}()
+	req := waitRead(t, readRequestAsync(h.peer))
+	if !req.CaptureResult {
+		t.Fatal("the request frame must carry the captureResult request")
+	}
+	// ok:true WITHOUT the requested result member: the exact contract breach.
+	writeResult(t, h.peer, invokeResponse{Type: frameTypeResult, ID: req.ID, OK: true})
+
+	start := time.Now()
+	err := waitInvoke(t, done)
+	if err == nil {
+		t.Fatal("a capture-requested success without a result must never report success")
+	}
+	if !strings.Contains(err.Error(), "missing the requested result") {
+		t.Errorf("error = %v, want the capture-contract violation surfaced", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("violation took %v to resolve, want prompt invalidation (no exit grace)", elapsed)
+	}
+	if !h.c.dead() {
+		t.Fatal("a capture-contract violation must discard the container")
+	}
+	if got := h.c.discardReason(); got != reasonProtocolError {
+		t.Errorf("discard reason = %q, want protocol_error", got)
+	}
+	h.waitDiscardComplete(t)
+	h.assertTornDown(t)
+	waitReaderExit(t, h)
+	h.assertRefusesUse(t)
 }

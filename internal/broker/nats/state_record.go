@@ -500,8 +500,11 @@ func stateDescriptorFromInvocation(
 }
 
 // exhaustedInvocations converts terminal exhausted markers into the runner's
-// per-invocation attribution. A field without a usable "<app>/<handler>"
-// identity is skipped, matching the Redis adapter's conservative behavior.
+// per-invocation attribution. The map key is the full invocation identity
+// ("<app>/<rule-identity>" or "<app>/<handler>"); the suffix is retained as the
+// historical handler attribution and the full key as InvocationKey. A field
+// without a usable identity is skipped, matching the Redis adapter's
+// conservative behavior.
 func exhaustedInvocations(record *stateRecord) []invocation.ExhaustedInvocation {
 	out := make([]invocation.ExhaustedInvocation, 0)
 	for name, entry := range record.Invocations {
@@ -513,7 +516,7 @@ func exhaustedInvocations(record *stateRecord) []invocation.ExhaustedInvocation 
 			continue
 		}
 		out = append(out, invocation.ExhaustedInvocation{
-			App: app, Handler: handler, Attempts: entry.Attempt,
+			App: app, Handler: handler, InvocationKey: name, Attempts: entry.Attempt,
 		})
 	}
 	return out

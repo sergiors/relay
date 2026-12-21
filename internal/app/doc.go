@@ -22,10 +22,11 @@
 //     consult the caller's persisted state to skip re-parsing an identity that
 //     is already recorded as invalid. File/read/path failures never carry an
 //     identity, so a transient read can never reuse an earlier one.
-//   - Model: rules pair handlers with patterns. This package owns the
-//     declarative model (Template/EventRule/Pattern and the parser that
-//     produces them); the matching behavior that evaluates events against a
-//     pattern lives in internal/event, which consumes these types read-only.
+//   - Model: rules pair destinations (a handler or a workflow) with patterns.
+//     This package owns the declarative model (Template/EventRule/Pattern/
+//     Workflow and the parser that produces them); the matching behavior that
+//     evaluates events against a pattern lives in internal/event, which
+//     consumes these types read-only.
 //   - Fingerprinting: a deterministic hash of an app's SELECTED source
 //     (internal/source: files included after applying the app's .gitignore
 //     rules) gates reconciler rebuilds; applicable ignore files are hashed too,
@@ -59,17 +60,18 @@
 //     bounded infrastructure preparation and teardown are separate internal
 //     windows and do not consume it, so a claim's persisted protection horizon
 //     can exceed MaxTimeout by that fixed allowance.
-//   - A rule that omits `retries` resolves to DefaultRetries (4): the number of
-//     additional executions attempted after the initial one, so a failing
-//     invocation is attempted 1 + Retries times in total. `retries` must be an
-//     integer in [0, MaxRetries] (0..100); a negative, above-max, or
-//     non-integer value (e.g. "abc", "1.5") fails template validation.
-//     `retries: 0` is valid (only the initial attempt). The cap is enforced at
-//     this parse boundary — both event and schedule entries resolve through the
-//     same helper — so the downstream 1 + Retries attempt arithmetic can never
-//     overflow and an unbounded retry budget can never be persisted. The
-//     per-invocation attempt count and retry backoff are owned by the
-//     stream/runner layers, not here.
+//   - A rule that omits `retries` resolves to retry.DefaultRetries (4): the
+//     number of additional executions attempted after the initial one, so a
+//     failing invocation is attempted 1 + Retries times in total. `retries`
+//     must be an integer in [retry.MinRetries, retry.MaxRetries] (0..100); a
+//     negative, above-max, or non-integer value (e.g. "abc", "1.5") fails
+//     template validation. `retries: 0` is valid (only the initial attempt).
+//     The cap is enforced at this parse boundary — both event and schedule
+//     entries resolve through the shared internal/retry policy — so the
+//     downstream 1 + Retries attempt arithmetic can never overflow and an
+//     unbounded retry budget can never be persisted. The policy package also
+//     owns the total attempt budget and the per-invocation retry backoff; the
+//     stream layer only persists and enforces the resulting marker.
 //
 // Env and secrets:
 //   - `env` maps an env-var name to a literal string value, injected into every
@@ -98,6 +100,29 @@
 //     identified deterministically across workers (breaking cluster-wide dedup);
 //     the `@every <duration>` descriptor is rejected because it is anchored to
 //     each worker's own job start rather than a shared calendar instant.
+//
+// Workflows:
+//   - `workflows` (optional) declares named state machines. Each workflow has a
+//     unique name, a `start` step, an optional `timeout` (default and maximum
+//     90d, minimum 1s), and a non-empty `steps` list. A step is exactly one of
+//     task (handler plus optional timeout/retries, `next`, and `catch`), switch
+//     (ordered `when`/`next` cases plus a required `default`), wait (1s..90d plus
+//     `next`), succeed, or fail. Mappings are decoded strictly: unknown keys are
+//     rejected, and a key belonging to another step kind is rejected too.
+//   - Event rules and schedules name exactly one destination: `handler` or
+//     `workflow`. A workflow destination must resolve to a workflow declared in
+//     the same app. Event rule names are unique; omitted names resolve to the
+//     destination reference. Named Event rules may share a destination when
+//     their effective names differ. Schedule names remain the schedule identity.
+//     Workflow task handlers participate in the app's image source and module
+//     extraction.
+//   - Graph validation requires every step to be reachable from `start` and at
+//     least one terminal (succeed/fail) to be reachable from `start`. Cycles,
+//     including cycles with no exit, are allowed and bounded by the workflow
+//     timeout.
+//   - Workflow EXECUTION is not part of this package (or this phase). A matched
+//     workflow destination is fail-closed by the runner: it is never dispatched
+//     as a handler and is left pending (not ACKed, not dead-lettered).
 //
 // Service health checks:
 //   - An `entrypoint` service may declare `healthcheck` with optional `path`

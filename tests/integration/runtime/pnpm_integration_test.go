@@ -144,7 +144,7 @@ func TestIntegrationNodePnpmInstallsDependencyAndExecutes(t *testing.T) {
 	if !strings.HasPrefix(prepared.Dependency, depRepoPrefix) {
 		t.Fatalf("dependency = %q, want a relay-dep-* layer", prepared.Dependency)
 	}
-	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED","event_id":"42"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED","event_id":"42"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 42")
@@ -325,9 +325,8 @@ func TestIntegrationNodePnpmManifestEditForcesDependencyReinstall(t *testing.T) 
 	}
 	assertBuiltPlatform(t, secondImg.Os, secondImg.Architecture)
 
-	if err := m.Execute(ctx, second, "handler.run",
-		[]byte(`{"status":"COMPLETED","event_id":"99"}`), nil,
-	); err != nil {
+	if _, err := m.Execute(ctx, second, "handler.run",
+		[]byte(`{"status":"COMPLETED","event_id":"99"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	awaitAppLogsFor(t, ctx, cli, fn.Name, "pnpm dep 99")

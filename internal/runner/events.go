@@ -12,6 +12,7 @@ import (
 	"relay/internal/delivery"
 	invstate "relay/internal/invocation"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 )
 
@@ -53,22 +54,21 @@ const (
 // execution (isolated, retried via the normal pending/reclaim flow), while
 // panics elsewhere (startup, reconciler, Redis client) stay fatal and visible.
 //
-// The invocation context's cancel is deferred here so it always runs, even when
-// the executor panics: without this, a panic that unwinds past the call site
-// would skip the explicit cancel() and leak the context's timer until it fired
-// on its own. executeWithRefs's own defers (image refcount release) run during
-// panic unwinding BEFORE the recover here, so the image reference is never
-// leaked; the returned panic value is logged by the caller.
+// executeWithRefs's own defers (image refcount release) run during panic
+// unwinding BEFORE the recover here, so the image reference is never leaked;
+// the returned panic value is logged by the caller. The caller owns the
+// invocation context's cancel; its deferred cancel always runs, including after a
+// recovered panic.
 func (r *Runner) runInvocation(
 	pf *PreparedApp,
 	invokeCtx context.Context,
-	cancel context.CancelFunc,
 	handler string,
 	eventJSON []byte,
 	extraEnv []string,
 	lease *runtime.ImageLease,
 	trace invocationTrace,
-) (panicked bool, panicValue any, err error) {
+	captureResult bool,
+) (result runtime.ExecutionResult, panicked bool, panicValue any, err error) {
 	// The end-to-end invocation span, shared by the event-rule, schedule, and
 	// manual paths (all funnel through here). It is a child of the delivery
 	// (or replay/manual operation) context, and its span context is propagated
@@ -92,7 +92,9 @@ func (r *Runner) runInvocation(
 	if pf != nil {
 		fnName = pf.fn.Name
 	}
-	spanCtx, span := startInvocationSpan(invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...)
+	spanCtx, span := startInvocationSpan(
+		invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...,
+	)
 	trace.record(span.SpanContext())
 	defer func() {
 		if panicked {
@@ -101,7 +103,6 @@ func (r *Runner) runInvocation(
 		}
 		finishInvocationSpan(span, err)
 	}()
-	defer cancel()
 	defer func() {
 		if pv := recover(); pv != nil {
 			panicked = true
@@ -109,7 +110,9 @@ func (r *Runner) runInvocation(
 			err = fmt.Errorf("executor panic: %v", pv)
 		}
 	}()
-	return false, nil, r.executeWithRefs(pf, spanCtx, handler, eventJSON, extraEnv, lease)
+	res, err := r.executeWithRefs(
+		pf, spanCtx, handler, eventJSON, extraEnv, lease, captureResult)
+	return res, false, nil, err
 }
 
 // Handle evaluates the event against all loaded apps and executes every
@@ -172,7 +175,7 @@ func (r *Runner) runInvocation(
 // brand-new app before its first image, or a new rule not yet in the active
 // generation) is matched-but-unavailable rather than unmatched, so it is never
 // ACKed away. A pending rule whose invocation is ALSO matched by the active
-// generation is deduped by "<app>/<handler>": the active generation executes it
+// generation is deduped by "<app>/<rule-identity>": the active generation executes it
 // and it is not separately held. When the new generation is installed (or the
 // app is removed/invalidated) the pending entry is cleared atomically with the
 // registry mutation.
@@ -214,9 +217,10 @@ func (r *Runner) runInvocation(
 // attempt (see runInvocation). A panicking execution is therefore isolated and
 // retried via the same failure/backoff/exhaustion machinery as any other
 // failure — it never escapes Handle to kill the worker. The image refcount is
-// still released (executeWithRefs's defer runs during unwinding) and the
-// invocation's context cancel is deferred so no timer leaks. Panics elsewhere
-// (startup, reconciler, Redis client) are not recovered here and stay fatal.
+// still released (executeWithRefs's defer runs during unwinding) and each entry
+// path defers the invocation context's cancel, so no timer leaks. Panics
+// elsewhere (startup, reconciler, Redis client) are not recovered here and stay
+// fatal.
 func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any) error {
 	// Best-effort delivery attempt, defaulting to 1 when the stream did not set
 	// it (e.g. when the runner is driven directly in tests). It is the delivery
@@ -306,7 +310,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		matchedFns = append(matchedFns, pf.fn.Name)
 		for _, rule := range rules {
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			matched = append(matched, invocation)
 			if !pf.available {
 				unavailableMatched = append(unavailableMatched, invocation)
@@ -345,7 +349,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		engaged := false
 		for _, rule := range rules {
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			if _, dup := matchedSet[invocation]; dup {
 				// Already matched (and executable) through the active
 				// generation: do not separately hold the same invocation.
@@ -438,14 +442,30 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		}
 		rules := snap.matchingRules(pf, event)
 		for _, rule := range rules {
+			// A workflow destination is matched but cannot execute yet: there is
+			// no workflow engine in this phase. Fail closed. Do not dispatch the
+			// workflow name as a handler, do not claim an attempt, and leave the
+			// message pending (no ACK and no DLQ) so a later delivery can run it
+			// once workflow execution exists.
+			if rule.IsWorkflow() {
+				skippedPending = true
+				r.log.Debug("App workflow: execution is not available; leaving event pending",
+					"app", pf.fn.Name,
+					"workflow", rule.Workflow,
+					"message_id", msgID,
+					"delivery_attempt", int(deliveryAttempt),
+				)
+				continue
+			}
 			// The invocation identity is stable across restarts and config
-			// reloads as long as the rule still exists: the app name and the
-			// rule handler string. Renaming either invalidates old invocation
-			// state — old entries simply never match, and the msg-level set of
+			// reloads as long as the rule still exists: the app name and rule
+			// identity. Renaming the app, handler, or explicit rule name
+			// invalidates old invocation state — old entries simply never match,
+			// and the msg-level set of
 			// required invocations is recomputed each delivery from current
 			// templates, so a rule removed from the template no longer gates the
 			// ACK.
-			invocation := pf.fn.Name + "/" + rule.Handler
+			invocation := pf.fn.Name + "/" + rule.InvocationIdentity()
 			if hasState && invState.IsComplete(invocation) {
 				r.log.Debug("App handler: already succeeded for event; skipping",
 					"app", pf.fn.Name,
@@ -501,7 +521,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// nothing, and leaves the message pending in the PEL for reclaim.
 				// The slots are released via defer as soon as THIS invocation
 				// finishes.
-				releaseSlots, waited := r.reserveSlots(ctx, pf.fn.Name, pf.fn.Template.Concurrency)
+				releaseSlots, waited := r.reserveSlots(
+					ctx, pf.fn.Name, pf.fn.Template.Concurrency,
+				)
 				if releaseSlots == nil {
 					// No slot freed in time: skip this invocation without marking
 					// it failed, leave the message pending (reclaim replays it
@@ -545,6 +567,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				}
 				warmPermit := runtime.WarmPermitFrom(warmCtx)
 				defer warmPermit.Release()
+				warmCtx = withAdmission(warmCtx)
 				// A lifecycle cancellation that landed while this invocation
 				// waited for capacity must not claim an attempt: with no claim
 				// there is no retry budget or exhaustion to charge, and the
@@ -581,7 +604,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// own read also covers "ok" and the same case, so the two are
 				// consistent.
 				if hasState {
-					started, startClaim, wait, startErr := invState.TryStart(invocation, claimProtectionHorizon(timeout))
+					started, startClaim, wait, startErr := invState.TryStart(
+						invocation, claimProtectionHorizon(timeout),
+					)
 					if startErr != nil {
 						// The claim outcome is unknown (Redis/transport or
 						// token-generation error): do NOT run the handler (an
@@ -630,9 +655,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 						if startClaim.Attempt > 0 {
 							anyExhausted = true
 							exhaustedInvocations = append(exhaustedInvocations, invstate.ExhaustedInvocation{
-								App:      pf.fn.Name,
-								Handler:  rule.Handler,
-								Attempts: startClaim.Attempt,
+								App:           pf.fn.Name,
+								Handler:       rule.Handler,
+								InvocationKey: invocation,
+								Attempts:      startClaim.Attempt,
 							})
 						}
 						r.log.Debug("App handler: terminal for event; skipping",
@@ -647,12 +673,11 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				}
 				handlerAttempt := claim.Attempt
 				// Start the invocation's single bounded wall scope immediately
-				// after the confirmed claim, BEFORE Relay resolves the
-				// per-invocation env/secrets. Secret resolution is Relay-owned
-				// preparation and runs inside this scope's infrastructure
-				// allowance, so a stalled provider is cancelled by the same
-				// horizon the claim protects; the handler's own clock still
-				// starts only at dispatch.
+				// after the confirmed claim, BEFORE Relay serializes the event or
+				// resolves per-invocation env/secrets. This keeps the scope aligned
+				// with the claim protection horizon TryStart just persisted, so a
+				// reclaim cannot start a duplicate while this attempt is still
+				// preparing or executing.
 				invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
 				defer cancel()
 				// The claimed attempt has begun: the TryStart above (or the
@@ -687,59 +712,10 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 							pf.fn.Name, rule.Handler, msgID, err,
 						)
 					}
-					return outcomeRetryable, fmt.Errorf("app %q handler %q: marshal event: %w", pf.fn.Name, rule.Handler, err)
+					return outcomeRetryable, fmt.Errorf(
+						"app %q handler %q: marshal event: %w", pf.fn.Name, rule.Handler, err,
+					)
 				}
-				// Resolve the template's env values and secret references into the
-				// per-invocation extra env, immediately before container creation
-				// and inside the invocation wall scope. Secret values are resolved
-				// per execution (never cached on Prepared, never in the
-				// fingerprint), so rotating a secret value never requires a
-				// rebuild. The resolution has its own bounded preparation deadline
-				// (cancelled with the wall scope), so a stalled provider cannot
-				// outlive the claim horizon or consume the handler's clock. A
-				// resolution failure is a failed attempt (the invocation was
-				// already claimed by TryStart), so it flows through the same
-				// retry/exhaustion machinery as an execution failure and, like
-				// marshal failures, does not short-circuit the remaining rules.
-				// The error names the secret REFERENCE only — never any value.
-				extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
-				if err != nil {
-					// A claimed attempt that cannot resolve its env/secret
-					// references is a failed attempt with zero execution time:
-					// count the handler failure (only for a confirmed claim, as
-					// above), then drive the same retry/exhaustion machinery as an
-					// execution failure.
-					if hasState {
-						r.recordHandlerFailure(pf.fn.Name, rule.Handler, 0)
-						return r.recordFailure(
-							ctx, invState, invocation, claim, rule.Retries,
-							pf.fn.Name, rule.Handler, msgID, err,
-						)
-					}
-					return outcomeRetryable, fmt.Errorf("app %q handler %q: %w", pf.fn.Name, rule.Handler, err)
-				}
-				// Carry the pre-admitted warm-budget permit into Execute so a
-				// newly created container owns the counted slot. The permit is
-				// released by Execute (unused, on a warm lease) or by the
-				// container on discard; the deferred release above is the safety
-				// net for paths that never reach Execute.
-				if warmPermit != nil {
-					invokeCtx = runtime.WithWarmPermit(invokeCtx, warmPermit)
-				}
-				// Stamp the invocation's diagnostic metadata into the context so
-				// the executor can attach it as container labels. This keeps the
-				// Executor interface (and every test fake) unchanged.
-				eventID, eventName := eventFields(event)
-				invokeCtx = runtime.WithRunMeta(invokeCtx, runtime.RunMeta{
-					Type:      runtime.ContainerTypeEvent,
-					App:       pf.fn.Name,
-					Handler:   rule.Handler,
-					MessageID: msgID,
-					EventID:   eventID,
-					EventName: eventName,
-					NodeID:    r.nodeID,
-					Image:     toImage(pf),
-				})
 				// Stamp the handler-visible execution identity. Any source broker
 				// message ID anchors a deterministic request ID, so it survives
 				// retries, redeliveries, and restarts even when this delivery has
@@ -755,21 +731,33 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				if !hasState {
 					attempt = 1
 				}
-				invokeCtx = runtime.WithHandlerContext(invokeCtx, newHandlerContext(
-					requestID, pf.fn.Name, rule.Handler, msgID,
-					attempt, 1+rule.Retries,
-				))
-				start := time.Now()
-				panicked, panicValue, err := r.runInvocation(
-					pf, invokeCtx, cancel, rule.Handler, eventJSON, extraEnv, snap.pinFor(pf),
-					invocationTrace{
+				eventID, eventName := eventFields(event)
+				result := r.ExecuteAttempt(invokeCtx, AttemptRequest{
+					App:     pf,
+					Handler: rule.Handler,
+					Payload: eventJSON,
+					Lease:   snap.pinFor(pf),
+					RunMeta: runtime.RunMeta{
+						Type:      runtime.ContainerTypeEvent,
+						App:       pf.fn.Name,
+						Handler:   rule.Handler,
+						MessageID: msgID,
+						EventID:   eventID,
+						EventName: eventName,
+						NodeID:    r.nodeID,
+						Image:     toImage(pf),
+					},
+					HandlerContext: newHandlerContext(
+						requestID, pf.fn.Name, rule.Handler, msgID,
+						attempt, retry.MaxAttempts(rule.Retries),
+					),
+					trace: invocationTrace{
 						state:      invState,
 						invocation: invocation,
 						attempt:    handlerAttempt,
 					},
-				)
-				elapsed := time.Since(start)
-				if panicked {
+				})
+				if result.Panicked {
 					// A panicking execution is a misbehaving handler, not a
 					// healthy failure: log the panic value and the full stack so
 					// the bug is visible and attributable, then funnel it through
@@ -780,12 +768,12 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 							hasState, pf.fn.Name, rule.Handler, msgID,
 							handlerAttempt, deliveryAttempt,
 						),
-							"panic_value", fmt.Sprintf("%v", panicValue),
+							"panic_value", fmt.Sprintf("%v", result.PanicValue),
 							"stack", string(debug.Stack()),
 						)...,
 					)
 				}
-				if warmSaturated(err) {
+				if result.Outcome == AttemptBackpressured {
 					// The container could not be created because the global warm
 					// budget saturated at create time (a race between admission
 					// and the actual create). This is BACKPRESSURE, not a handler
@@ -807,18 +795,28 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					)
 					return outcomePendingSkip, nil
 				}
-				if err != nil {
+				if !hasState && result.Preparation {
+					// A no-state caller never confirmed a claim, so a preparation
+					// failure is not a failed handler attempt and stays
+					// telemetry-free. Preserve the caller-facing app/handler
+					// context without charging a retry.
+					return outcomeRetryable, fmt.Errorf(
+						"app %q handler %q: %w", pf.fn.Name, rule.Handler, result.Err,
+					)
+				}
+				if result.Err != nil {
 					// Count the failed attempt through the shared helper (elapsed
 					// execution time), so this path attributes exactly the same
-					// metrics as the schedule/manual invocation paths.
-					r.recordHandlerFailure(pf.fn.Name, rule.Handler, elapsed)
+					// metrics as the schedule/manual invocation paths. A preparation
+					// failure carries a zero duration (nothing was dispatched).
+					r.recordHandlerFailure(pf.fn.Name, rule.Handler, result.Duration)
 					r.log.Warn("App handler: execution failed for event",
 						append(handlerLogFields(
 							hasState, pf.fn.Name, rule.Handler, msgID,
 							handlerAttempt, deliveryAttempt,
 						),
-							"duration", elapsed,
-							"reason", err,
+							"duration", result.Duration,
+							"reason", result.Err,
 						)...,
 					)
 					// Record the failure and decide retry vs exhaustion. This is
@@ -832,7 +830,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					if hasState {
 						return r.recordFailure(
 							ctx, invState, invocation, claim, rule.Retries,
-							pf.fn.Name, rule.Handler, msgID, err,
+							pf.fn.Name, rule.Handler, msgID, result.Err,
 						)
 					}
 					// No invocation state (direct callers/tests): every failure
@@ -843,7 +841,7 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 					// and observable.
 					r.metrics.IncLabels(metrics.MetricFunctionRetries,
 						[]metrics.Label{{Name: "app", Value: pf.fn.Name}})
-					return outcomeRetryable, err
+					return outcomeRetryable, result.Err
 				}
 				// Record the invocation as completed so a redelivery skips it.
 				// This happens BEFORE the success metrics so a crash between the
@@ -867,11 +865,12 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 						return outcomePendingSkip, nil
 					}
 				}
-				r.recordHandlerSuccess(pf.fn.Name, rule.Handler, elapsed)
+				r.recordHandlerSuccess(pf.fn.Name, rule.Handler, result.Duration)
 				r.log.Info("App handler: executed for event",
 					append(handlerLogFields(
-						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt, deliveryAttempt),
-						"duration", elapsed,
+						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt,
+						deliveryAttempt),
+						"duration", result.Duration,
 					)...,
 				)
 				return outcomeExecuted, nil
@@ -963,7 +962,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		//    and wraps invstate.ErrInvocationExhausted, so the stream layer writes
 		//    one correctly-attributed DLQ entry per exhausted invocation.
 		if anyExhausted && allMatchedTerminal(invState, matched) {
-			return &invstate.HandlerExhaustedError{Invocations: dedupeExhausted(exhaustedInvocations)}
+			return &invstate.HandlerExhaustedError{
+				Invocations: dedupeExhausted(exhaustedInvocations),
+			}
 		}
 		// 4. Any matched invocation was protected- or slot-timeout-skipped
 		//    (unresolved) → the message stays pending with NO retry accounting.
@@ -1003,13 +1004,15 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 // treats this exactly like any other retryable failure. The invocation IDs are
 // included so the log line names the outstanding app/handler.
 func unavailableMatchError(invocations []string) error {
-	return fmt.Errorf("%w: matched but unavailable: %s", ErrAppUnavailable, strings.Join(invocations, ", "))
+	return fmt.Errorf(
+		"%w: matched but unavailable: %s",
+		ErrAppUnavailable, strings.Join(invocations, ", "),
+	)
 }
 
 // dedupeExhausted returns the exhausted invocations deduplicated by
-// "<app>/<handler>", preserving first-seen order. This is a defensive
-// backstop: a parsed template rejects duplicate event handlers, so the same
-// invocation should not appear twice in the aggregate, but hand-built
+// invocation identity, preserving first-seen order. This is a defensive
+// backstop: hand-built
 // templates and legacy aggregates may still carry duplicate metadata; the DLQ
 // contract is one entry per exhausted invocation, so it is collapsed here.
 func dedupeExhausted(invocations []invstate.ExhaustedInvocation) []invstate.ExhaustedInvocation {

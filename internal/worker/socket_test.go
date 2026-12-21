@@ -3,6 +3,8 @@
 package worker
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -879,7 +881,15 @@ type fakeInvoker struct {
 	name    string
 	event   map[string]any
 	invoked int
+	results []runner.ManualHandlerResult
 	err     error
+	// beginBeforeErr makes a non-nil err arrive after the begin frame, as a
+	// handler/concurrency failure does, instead of before it as a registry
+	// validation failure does.
+	beginBeforeErr bool
+	// errAfterResults, when positive with beginBeforeErr, returns err after
+	// streaming that many results (a later handler failure).
+	errAfterResults int
 	// entered, when non-nil, is signalled once at the start of InvokeApp;
 	// release, when non-nil, makes InvokeApp block until it closes or ctx
 	// is done. They let tests observe shutdown cancelling an in-flight call.
@@ -888,12 +898,19 @@ type fakeInvoker struct {
 	once    sync.Once
 }
 
-func (f *fakeInvoker) InvokeApp(ctx context.Context, name string, event map[string]any) (int, error) {
+func (f *fakeInvoker) InvokeAppStream(
+	ctx context.Context, name string, event map[string]any,
+	onBegin func(invoked int) error,
+	onResult func(runner.ManualHandlerResult) error,
+) (int, error) {
 	f.mu.Lock()
 	f.calls++
 	f.name = name
 	f.event = event
 	entered, release := f.entered, f.release
+	results, err := f.results, f.err
+	invoked, beginBeforeErr := f.invoked, f.beginBeforeErr
+	errAfterResults := f.errAfterResults
 	f.mu.Unlock()
 	if entered != nil {
 		f.once.Do(func() { close(entered) })
@@ -905,13 +922,51 @@ func (f *fakeInvoker) InvokeApp(ctx context.Context, name string, event map[stri
 			return 0, ctx.Err()
 		}
 	}
-	return f.invoked, f.err
+	if err != nil && !beginBeforeErr {
+		return 0, err
+	}
+	if onBegin != nil {
+		if err := onBegin(invoked); err != nil {
+			return 0, err
+		}
+	}
+	if err != nil && errAfterResults == 0 {
+		return 0, err
+	}
+	for i, result := range results {
+		if onResult == nil {
+			continue
+		}
+		if err := onResult(result); err != nil {
+			return 0, err
+		}
+		if errAfterResults > 0 && i+1 == errAfterResults {
+			return 0, err
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	return invoked, nil
 }
 
 func (f *fakeInvoker) snapshot() (calls int, name string, event map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls, f.name, f.event
+}
+
+// capturedResult builds one conforming manual-invocation result for socket
+// tests: capture is always requested, so a successful handler carries raw
+// result JSON.
+func capturedResult(handler, raw string) runner.ManualHandlerResult {
+	return runner.ManualHandlerResult{
+		Handler: handler,
+		Result: runtime.ExecutionResult{
+			Result:    json.RawMessage(raw),
+			HasResult: true,
+		},
+	}
 }
 
 // startTestSocketWithInvoker starts a SocketServer backed by pools at path with
@@ -934,18 +989,40 @@ func startTestSocketWithInvoker(t *testing.T, path string, pools map[string]runt
 
 // TestRuntimeSocketInvokeAppDelegates verifies the invoke_app command
 // forwards the app name and decoded event object to the wired invoker and
-// answers with the handler count.
+// answers with the handler count and each captured result in declaration
+// order, preserving raw JSON verbatim (an explicit JSON null is a valid
+// captured value).
 func TestRuntimeSocketInvokeAppDelegates(t *testing.T) {
 	path := testSocketPath(t)
-	inv := &fakeInvoker{invoked: 2}
+	inv := &fakeInvoker{
+		invoked: 3,
+		results: []runner.ManualHandlerResult{
+			capturedResult("a.one", `{"n":1}`),
+			capturedResult("b.two", `{"ok":true}`),
+			capturedResult("c.three", `null`),
+		},
+	}
 	startTestSocketWithInvoker(t, path, nil, inv)
 
 	invoked, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{"event_name":"INSERT","n":7}`))
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
-	if invoked != 2 {
-		t.Fatalf("invoked = %d, want 2", invoked)
+	if invoked.Invoked != 3 {
+		t.Fatalf("invoked = %d, want 3", invoked.Invoked)
+	}
+	want := []InvokeHandlerResult{
+		{Handler: "a.one", Result: json.RawMessage(`{"n":1}`)},
+		{Handler: "b.two", Result: json.RawMessage(`{"ok":true}`)},
+		{Handler: "c.three", Result: json.RawMessage(`null`)},
+	}
+	if len(invoked.Results) != len(want) {
+		t.Fatalf("results = %+v, want %d entries", invoked.Results, len(want))
+	}
+	for i, got := range invoked.Results {
+		if got.Handler != want[i].Handler || string(got.Result) != string(want[i].Result) {
+			t.Fatalf("result[%d] = %+v, want %+v (order and raw JSON preserved)", i, got, want[i])
+		}
 	}
 	calls, name, event := inv.snapshot()
 	if calls != 1 {
@@ -998,7 +1075,9 @@ func TestRuntimeSocketInvokeAppUnknownApp(t *testing.T) {
 
 // TestRuntimeSocketInvokeAppNoInvoker verifies a socket with no wired
 // invoker answers invoke_unavailable (there is no offline fallback), rather than
-// appearing to have run zero handlers.
+// appearing to have run zero handlers. The refusal happens before any handler
+// dispatch, so it is a definitive no-start: both sentinels wrap the error and
+// the unknown-outcome guidance must not appear.
 func TestRuntimeSocketInvokeAppNoInvoker(t *testing.T) {
 	path := testSocketPath(t)
 	startTestSocket(t, path, nil)
@@ -1006,6 +1085,15 @@ func TestRuntimeSocketInvokeAppNoInvoker(t *testing.T) {
 	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
 	if !errors.Is(err, ErrInvokeUnavailable) {
 		t.Fatalf("error = %v, want ErrInvokeUnavailable", err)
+	}
+	if !errors.Is(err, ErrInvokeNotStarted) {
+		t.Fatalf("error = %v, want ErrInvokeNotStarted (refused before dispatch)", err)
+	}
+	if errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("a refused dispatch must not look like a failed invocation: %v", err)
+	}
+	if strings.Contains(err.Error(), invokeOutcomeUnknown) {
+		t.Fatalf("error = %v, must not claim an unknown outcome on an explicit refusal", err)
 	}
 }
 
@@ -1018,20 +1106,20 @@ func TestRuntimeSocketInvokeAppMalformed(t *testing.T) {
 	startTestSocketWithInvoker(t, path, nil, inv)
 
 	for _, line := range []string{
-		`{"command":"invoke_function"}` + "\n",
-		`{"command":"invoke_function","app":""}` + "\n",
-		`{"command":"invoke_function","app":"fn"}` + "\n",
-		`{"command":"invoke_function","app":"fn","event":"not-json"}` + "\n",
-		`{"command":"invoke_function","app":"fn","event":[1,2]}` + "\n",
-		`{"command":"invoke_function","app":"fn","event":null}` + "\n",
-		`{"command":"invoke_function","app":"fn","event":"scalar"}` + "\n",
+		`{"command":"invoke_app"}` + "\n",
+		`{"command":"invoke_app","app":""}` + "\n",
+		`{"command":"invoke_app","app":"fn"}` + "\n",
+		`{"command":"invoke_app","app":"fn","event":"not-json"}` + "\n",
+		`{"command":"invoke_app","app":"fn","event":[1,2]}` + "\n",
+		`{"command":"invoke_app","app":"fn","event":null}` + "\n",
+		`{"command":"invoke_app","app":"fn","event":"scalar"}` + "\n",
 	} {
-		resp := rawQuery(t, path, line)
-		if resp.Error != errCodeMalformedRequest {
-			t.Fatalf("line %q: error = %q, want %q", line, resp.Error, errCodeMalformedRequest)
+		frames := decodeInvokeFrames(t, rawInvokeFrame(t, path, line))
+		if len(frames) != 1 || frames[0].Type != invokeFrameError {
+			t.Fatalf("line %q: frames = %+v, want one error frame", line, frames)
 		}
-		if resp.InvokeResult != nil {
-			t.Fatalf("line %q: malformed request must not carry a result", line)
+		if frames[0].Error != errCodeMalformedRequest {
+			t.Fatalf("line %q: error = %q, want %q", line, frames[0].Error, errCodeMalformedRequest)
 		}
 	}
 	if calls, _, _ := inv.snapshot(); calls != 0 {
@@ -1039,12 +1127,45 @@ func TestRuntimeSocketInvokeAppMalformed(t *testing.T) {
 	}
 }
 
-// TestInvokeAppNoSocket verifies the standalone no-worker case reports
-// ErrInvokeUnavailable (there is no offline fallback for a manual invocation).
+// TestInvokeAppNoSocket verifies the standalone no-worker case reports BOTH
+// ErrInvokeUnavailable and ErrInvokeNotStarted: no connection existed, so no
+// request byte was sent and no handler can have started — never the
+// unknown-outcome guidance.
 func TestInvokeAppNoSocket(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.sock")
-	if _, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`)); !errors.Is(err, ErrInvokeUnavailable) {
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeUnavailable) {
 		t.Fatalf("error = %v, want ErrInvokeUnavailable", err)
+	}
+	if !errors.Is(err, ErrInvokeNotStarted) {
+		t.Fatalf("error = %v, want ErrInvokeNotStarted (no connection was made)", err)
+	}
+	if errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("a failed dial must not look like a failed invocation: %v", err)
+	}
+	if strings.Contains(err.Error(), invokeOutcomeUnknown) {
+		t.Fatalf("error = %v, must not claim an unknown outcome on dial failure", err)
+	}
+}
+
+// TestInvokeAppStaleSocketFileReportsNotStarted covers the other positively
+// absent dial failure: a stale socket file with no listener (ECONNREFUSED)
+// still proves nothing was sent, so it reports both sentinels too.
+func TestInvokeAppStaleSocketFileReportsNotStarted(t *testing.T) {
+	path := testSocketPath(t)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("create stale socket file: %v", err)
+	}
+
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeUnavailable) {
+		t.Fatalf("error = %v, want ErrInvokeUnavailable", err)
+	}
+	if !errors.Is(err, ErrInvokeNotStarted) {
+		t.Fatalf("error = %v, want ErrInvokeNotStarted (nothing was sent)", err)
+	}
+	if strings.Contains(err.Error(), invokeOutcomeUnknown) {
+		t.Fatalf("error = %v, must not claim an unknown outcome on dial failure", err)
 	}
 }
 
@@ -1359,23 +1480,38 @@ func TestReplayDLQWriteFailureIsAmbiguous(t *testing.T) {
 }
 
 // testExecutor is a minimal runner.Executor for the full-stack socket test: it
-// records the executed handlers without Docker.
+// records the executed handlers without Docker and conforms to the capture
+// contract by echoing raw result JSON only when capture was requested.
 type testExecutor struct {
 	mu       sync.Mutex
 	handlers []string
+	captures []bool
 }
 
-func (e *testExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string) error {
+func (e *testExecutor) Execute(_ context.Context, _ *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.handlers = append(e.handlers, handler)
-	return nil
+	e.captures = append(e.captures, captureResult)
+	if !captureResult {
+		return runtime.ExecutionResult{}, nil
+	}
+	return runtime.ExecutionResult{
+		Result:    json.RawMessage(`{"ran":"` + handler + `"}`),
+		HasResult: true,
+	}, nil
 }
 
 func (e *testExecutor) got() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]string(nil), e.handlers...)
+}
+
+func (e *testExecutor) gotCaptures() []bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]bool(nil), e.captures...)
 }
 
 // TestRuntimeSocketInvokeAppFullStack wires the REAL runner through the
@@ -1409,12 +1545,22 @@ events:
 	if err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
-	if invoked != 1 {
-		t.Fatalf("invoked = %d, want 1", invoked)
+	if invoked.Invoked != 1 {
+		t.Fatalf("invoked = %d, want 1", invoked.Invoked)
+	}
+	if len(invoked.Results) != 1 ||
+		invoked.Results[0].Handler != "events.created.handler" ||
+		string(invoked.Results[0].Result) != `{"ran":"events.created.handler"}` {
+		t.Fatalf("results = %+v, want the handler's captured result", invoked.Results)
 	}
 	got := exec.got()
 	if len(got) != 1 || got[0] != "events.created.handler" {
 		t.Fatalf("executed handlers = %v, want [events.created.handler]", got)
+	}
+	for i, captured := range exec.gotCaptures() {
+		if !captured {
+			t.Fatalf("handler %d ran without result capture; manual invocations must capture", i)
+		}
 	}
 
 	// A non-matching event runs nothing and answers zero (success).
@@ -1422,8 +1568,11 @@ events:
 	if err != nil {
 		t.Fatalf("non-matching InvokeApp: %v", err)
 	}
-	if invoked != 0 {
-		t.Fatalf("non-matching invoked = %d, want 0", invoked)
+	if invoked.Invoked != 0 {
+		t.Fatalf("non-matching invoked = %d, want 0", invoked.Invoked)
+	}
+	if len(invoked.Results) != 0 {
+		t.Fatalf("non-matching results = %+v, want none", invoked.Results)
 	}
 	if len(exec.got()) != 1 {
 		t.Fatalf("a non-matching event must execute nothing, got %v", exec.got())
@@ -1514,7 +1663,721 @@ func TestInvokeAppClientCancelAborts(t *testing.T) {
 		if !errors.Is(err, ErrInvokeUnavailable) {
 			t.Fatalf("error = %v, want ErrInvokeUnavailable after cancel", err)
 		}
+		// The request was already delivered when the context was cancelled, so
+		// handlers may have run: unknown-outcome guidance, never a definitive
+		// no-start.
+		if errors.Is(err, ErrInvokeNotStarted) {
+			t.Fatalf("a cancelled in-flight invocation must not claim a definitive no-start: %v", err)
+		}
+		if !strings.Contains(err.Error(), invokeOutcomeUnknown) {
+			t.Fatalf("error = %v, want the unknown-outcome guidance after cancel", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("InvokeApp did not abort promptly on client cancel")
+	}
+}
+
+// --- manual-invocation streaming response boundaries ---
+
+// rawInvokeFrame sends a raw command line and returns the complete response
+// stream exactly as the server encoded it. The server answers one command per
+// connection and closes it, so reading to EOF yields every frame including the
+// trailing newline and lets a test assert the true byte sizes on the wire.
+func rawInvokeFrame(t *testing.T, path, line string) []byte {
+	t.Helper()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, line); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	frame, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read response frame: %v", err)
+	}
+	return frame
+}
+
+// decodeInvokeFrames splits a complete invoke response into its newline-JSON
+// frames. The worker compacts raw result JSON, so a newline can only separate
+// frames, never appear inside one.
+func decodeInvokeFrames(t *testing.T, data []byte) []invokeWireFrame {
+	t.Helper()
+	trimmed := bytes.TrimSuffix(data, []byte("\n"))
+	if len(trimmed) == 0 {
+		return nil
+	}
+	lines := bytes.Split(trimmed, []byte("\n"))
+	frames := make([]invokeWireFrame, 0, len(lines))
+	for i, line := range lines {
+		var frame invokeWireFrame
+		if err := json.Unmarshal(line, &frame); err != nil {
+			t.Fatalf("decode invoke frame %d: %v", i, err)
+		}
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+// resultPayloadForFrameSize builds an explicit JSON string result whose encoded
+// result frame occupies exactly size bytes for the given handler and index. The
+// payload is ASCII, so JSON escaping never changes its length.
+func resultPayloadForFrameSize(t *testing.T, index int, handler string, size int) json.RawMessage {
+	t.Helper()
+	const probeChars = 1024
+	probe := json.RawMessage(`"` + strings.Repeat("x", probeChars) + `"`)
+	probeSize, err := invokeResultFrameBytes(index, handler, probe)
+	if err != nil {
+		t.Fatalf("size probe frame: %v", err)
+	}
+	overhead := probeSize - len(probe)
+	payloadLen := size - overhead
+	if payloadLen < 2 {
+		t.Fatalf("frame size %d cannot hold the JSON envelope (overhead %d)", size, overhead)
+	}
+	return json.RawMessage(`"` + strings.Repeat("x", payloadLen-2) + `"`)
+}
+
+// TestRuntimeSocketInvokeAppStreamsAggregateBeyondOldLimit pins the core fix:
+// nine individually valid ~1 MiB captures (well over the former 8 MiB aggregate
+// ceiling) stream as begin + nine result frames + end over the real socket, and
+// the real client returns every result in declaration order.
+func TestRuntimeSocketInvokeAppStreamsAggregateBeyondOldLimit(t *testing.T) {
+	path := testSocketPath(t)
+	const count = 9
+	payload := `"` + strings.Repeat("x", (1<<20)-2) + `"`
+	results := make([]runner.ManualHandlerResult, count)
+	for i := range results {
+		results[i] = capturedResult(fmt.Sprintf("handler.h%d", i), payload)
+	}
+	inv := &fakeInvoker{invoked: count, results: results}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	raw := rawInvokeFrame(t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n")
+	if len(raw) <= 8<<20 {
+		t.Fatalf("response = %d bytes, want the aggregate to exceed the former 8 MiB ceiling", len(raw))
+	}
+	frames := decodeInvokeFrames(t, raw)
+	if len(frames) != count+2 {
+		t.Fatalf("frames = %d, want begin + %d results + end", len(frames), count)
+	}
+	if frames[0].Type != invokeFrameBegin || frames[0].Invoked != count {
+		t.Fatalf("begin = %+v, want invoked=%d", frames[0], count)
+	}
+	for i := 0; i < count; i++ {
+		frame := frames[i+1]
+		if frame.Type != invokeFrameResult || frame.Index != i {
+			t.Fatalf("frame %d = %+v, want result index %d", i+1, frame, i)
+		}
+		if frame.Handler != results[i].Handler {
+			t.Fatalf("frame %d handler = %q, want %q", i+1, frame.Handler, results[i].Handler)
+		}
+		if string(frame.Result) != payload {
+			t.Fatalf("frame %d result changed", i+1)
+		}
+		size, err := invokeResultFrameBytes(frame.Index, frame.Handler, frame.Result)
+		if err != nil {
+			t.Fatalf("size frame %d: %v", i+1, err)
+		}
+		if size <= maxIndividualResultPayload {
+			t.Fatalf("frame %d = %d bytes, want an individually large result", i+1, size)
+		}
+		if size > invokeMaxResultFrame {
+			t.Fatalf("frame %d = %d bytes, exceeds the per-frame limit %d", i+1, size, invokeMaxResultFrame)
+		}
+	}
+	if frames[count+1].Type != invokeFrameEnd {
+		t.Fatalf("last frame = %+v, want end", frames[count+1])
+	}
+
+	invoked, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("client invoke: %v", err)
+	}
+	if invoked.Invoked != count || len(invoked.Results) != count {
+		t.Fatalf("client result = %d/%d, want %d/%d",
+			invoked.Invoked, len(invoked.Results), count, count)
+	}
+	for i, result := range invoked.Results {
+		if result.Handler != results[i].Handler || string(result.Result) != payload {
+			t.Fatalf("client result[%d] = %+v, want %q", i, result, results[i].Handler)
+		}
+	}
+}
+
+// maxIndividualResultPayload is a lower bound used to prove the aggregate test
+// exercises individually large frames rather than many tiny ones.
+const maxIndividualResultPayload = 900 << 10
+
+// TestRuntimeSocketInvokeAppPerResultFrameExactLimit pins the exact per-frame
+// success boundary including the frame envelope, index, handler, and newline.
+func TestRuntimeSocketInvokeAppPerResultFrameExactLimit(t *testing.T) {
+	path := testSocketPath(t)
+	const handler = "handler.exact"
+	payload := resultPayloadForFrameSize(t, 0, handler, invokeMaxResultFrame)
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{capturedResult(handler, string(payload))},
+	}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	raw := rawInvokeFrame(t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n")
+	lines := bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) != 3 {
+		t.Fatalf("frames = %d, want begin/result/end", len(lines))
+	}
+	if got := len(lines[1]) + 1; got != invokeMaxResultFrame {
+		t.Fatalf("result frame = %d bytes including newline, want exactly %d", got, invokeMaxResultFrame)
+	}
+	frames := decodeInvokeFrames(t, raw)
+	if frames[1].Index != 0 || frames[1].Handler != handler {
+		t.Fatalf("result frame = %+v, want index 0 handler %q", frames[1], handler)
+	}
+	if frames[2].Type != invokeFrameEnd {
+		t.Fatalf("last frame = %+v, want end", frames[2])
+	}
+
+	invoked, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("client invoke at the exact frame limit: %v", err)
+	}
+	if invoked.Invoked != 1 || len(invoked.Results) != 1 {
+		t.Fatalf("client result = %+v, want one result", invoked)
+	}
+}
+
+// TestRuntimeSocketInvokeAppPerResultFrameOneByteOverLimit pins the per-frame
+// failure side: a result frame one byte over the bound answers with a terminal
+// invoke_failed frame and never an end frame or a truncated result.
+func TestRuntimeSocketInvokeAppPerResultFrameOneByteOverLimit(t *testing.T) {
+	path := testSocketPath(t)
+	const handler = "handler.over"
+	payload := resultPayloadForFrameSize(t, 0, handler, invokeMaxResultFrame+1)
+	inv := &fakeInvoker{
+		invoked: 1,
+		results: []runner.ManualHandlerResult{capturedResult(handler, string(payload))},
+	}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	frames := decodeInvokeFrames(t, rawInvokeFrame(
+		t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n"))
+	if len(frames) != 2 {
+		t.Fatalf("frames = %+v, want begin + terminal error", frames)
+	}
+	if frames[0].Type != invokeFrameBegin {
+		t.Fatalf("first frame = %+v, want begin", frames[0])
+	}
+	if frames[1].Type != invokeFrameError || frames[1].Error != errCodeInvokeFailed {
+		t.Fatalf("terminal frame = %+v, want invoke_failed", frames[1])
+	}
+	if !strings.Contains(frames[1].Message, "exceeding") {
+		t.Fatalf("message = %q, want the frame-limit diagnostic", frames[1].Message)
+	}
+
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("error = %v, want ErrInvokeFailed", err)
+	}
+	if errors.Is(err, ErrInvokeUnavailable) {
+		t.Fatalf("an oversized result is a completed invocation, not a transport failure: %v", err)
+	}
+}
+
+// TestRuntimeSocketInvokeAppStreamOrderIdentityNullAndFalsy pins the streamed
+// result identity and order end to end, including an explicit JSON null and a
+// falsy number, without HTML-escaping the raw result.
+func TestRuntimeSocketInvokeAppStreamOrderIdentityNullAndFalsy(t *testing.T) {
+	path := testSocketPath(t)
+	results := []runner.ManualHandlerResult{
+		capturedResult("a.one", `{"n":1}`),
+		capturedResult("b.two", `{"label":"<tag>"}`),
+		capturedResult("c.three", `null`),
+		capturedResult("d.four", `0`),
+	}
+	inv := &fakeInvoker{invoked: len(results), results: results}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	raw := rawInvokeFrame(t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n")
+	if !bytes.Contains(raw, []byte("<tag>")) || bytes.Contains(raw, []byte(`\u003c`)) {
+		t.Fatal("raw result '<' must stay unescaped")
+	}
+	frames := decodeInvokeFrames(t, raw)
+	if len(frames) != len(results)+2 {
+		t.Fatalf("frames = %d, want begin + %d results + end", len(frames), len(results))
+	}
+	for i, want := range results {
+		frame := frames[i+1]
+		if frame.Type != invokeFrameResult || frame.Index != i {
+			t.Fatalf("frame %d = %+v, want result index %d", i+1, frame, i)
+		}
+		if frame.Handler != want.Handler || string(frame.Result) != string(want.Result.Result) {
+			t.Fatalf("frame %d = %+v, want handler=%q result=%s",
+				i+1, frame, want.Handler, want.Result.Result)
+		}
+	}
+
+	invoked, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("InvokeApp: %v", err)
+	}
+	if invoked.Invoked != len(results) || len(invoked.Results) != len(results) {
+		t.Fatalf("client result = %+v, want %d entries", invoked, len(results))
+	}
+	for i, got := range invoked.Results {
+		want := results[i]
+		if got.Handler != want.Handler || string(got.Result) != string(want.Result.Result) {
+			t.Fatalf("result[%d] = %+v, want %+v", i, got, want)
+		}
+	}
+}
+
+// TestRuntimeSocketInvokeAppHandlerFailureAfterBeginSendsTerminalError pins the
+// partial-failure protocol: after a begin frame, a runner failure answers with a
+// terminal error frame, never an end frame, so the client classifies a failed
+// invocation rather than a truncated success.
+func TestRuntimeSocketInvokeAppHandlerFailureAfterBeginSendsTerminalError(t *testing.T) {
+	path := testSocketPath(t)
+	inv := &fakeInvoker{
+		invoked:        2,
+		beginBeforeErr: true,
+		err:            errors.New("later handler boom"),
+	}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	frames := decodeInvokeFrames(t, rawInvokeFrame(
+		t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n"))
+	if len(frames) != 2 {
+		t.Fatalf("frames = %+v, want begin + terminal error", frames)
+	}
+	if frames[0].Type != invokeFrameBegin || frames[0].Invoked != 2 {
+		t.Fatalf("first frame = %+v, want begin invoked=2", frames[0])
+	}
+	if frames[1].Type != invokeFrameError || frames[1].Error != errCodeInvokeFailed {
+		t.Fatalf("terminal frame = %+v, want invoke_failed", frames[1])
+	}
+	if !strings.Contains(frames[1].Message, "later handler boom") {
+		t.Fatalf("message = %q, want the runner failure preserved", frames[1].Message)
+	}
+
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("error = %v, want ErrInvokeFailed", err)
+	}
+	if !strings.Contains(err.Error(), "later handler boom") {
+		t.Fatalf("error = %v, want the runner failure preserved", err)
+	}
+}
+
+// TestRuntimeSocketInvokeAppMidStreamFailureSendsTerminalError pins that a
+// failure after some results still terminates with an error frame, so the client
+// never treats the prefix as a completed success.
+func TestRuntimeSocketInvokeAppMidStreamFailureSendsTerminalError(t *testing.T) {
+	path := testSocketPath(t)
+	inv := &fakeInvoker{
+		invoked:         3,
+		beginBeforeErr:  true,
+		err:             errors.New("third handler boom"),
+		errAfterResults: 2,
+		results: []runner.ManualHandlerResult{
+			capturedResult("a.one", `{"n":1}`),
+			capturedResult("b.two", `{"n":2}`),
+		},
+	}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	frames := decodeInvokeFrames(t, rawInvokeFrame(
+		t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n"))
+	if len(frames) != 4 {
+		t.Fatalf("frames = %+v, want begin + 2 results + terminal error", frames)
+	}
+	if frames[0].Type != invokeFrameBegin {
+		t.Fatalf("first frame = %+v, want begin", frames[0])
+	}
+	for i := 0; i < 2; i++ {
+		if frames[i+1].Type != invokeFrameResult || frames[i+1].Index != i {
+			t.Fatalf("frame %d = %+v, want result index %d", i+1, frames[i+1], i)
+		}
+	}
+	if frames[3].Type != invokeFrameError || frames[3].Error != errCodeInvokeFailed {
+		t.Fatalf("terminal frame = %+v, want invoke_failed", frames[3])
+	}
+
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("error = %v, want ErrInvokeFailed (a partial stream is not a success)", err)
+	}
+}
+
+// TestRuntimeSocketInvokeAppConcurrentClients pins that the socket serves
+// independent invoke streams concurrently and each request reaches the invoker
+// exactly once.
+func TestRuntimeSocketInvokeAppConcurrentClients(t *testing.T) {
+	path := testSocketPath(t)
+	inv := &countingStreamInvoker{}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	const clients = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, clients)
+	for range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent invoke: %v", err)
+		}
+	}
+	inv.mu.Lock()
+	calls := inv.calls
+	inv.mu.Unlock()
+	if calls != clients {
+		t.Fatalf("invoker calls = %d, want %d (one per request, never rerun)", calls, clients)
+	}
+}
+
+// countingStreamInvoker is a minimal concurrent-safe AppInvoker for the
+// concurrency test: every call streams exactly one result.
+type countingStreamInvoker struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *countingStreamInvoker) InvokeAppStream(
+	_ context.Context, _ string, _ map[string]any,
+	onBegin func(invoked int) error,
+	onResult func(runner.ManualHandlerResult) error,
+) (int, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	if onBegin != nil {
+		if err := onBegin(1); err != nil {
+			return 0, err
+		}
+	}
+	if onResult != nil {
+		if err := onResult(capturedResult("handler.concurrent", `{"ok":true}`)); err != nil {
+			return 0, err
+		}
+	}
+	return 1, nil
+}
+
+// --- capture-contract rejection ---
+
+// assertInvokeFailureStream runs a raw invoke request and pins the failure
+// framing: a begin frame, zero or more completed result frames, and a terminal
+// invoke_failed error frame, with no end frame.
+func assertInvokeFailureStream(t *testing.T, path string) []invokeWireFrame {
+	t.Helper()
+	frames := decodeInvokeFrames(t, rawInvokeFrame(
+		t, path, `{"command":"invoke_app","app":"fn","event":{}}`+"\n"))
+	if len(frames) < 2 {
+		t.Fatalf("frames = %+v, want begin + terminal error", frames)
+	}
+	if frames[0].Type != invokeFrameBegin {
+		t.Fatalf("first frame = %+v, want begin", frames[0])
+	}
+	for _, frame := range frames[1 : len(frames)-1] {
+		if frame.Type != invokeFrameResult {
+			t.Fatalf("intermediate frame = %+v, want only results before the error", frame)
+		}
+	}
+	last := frames[len(frames)-1]
+	if last.Type != invokeFrameError || last.Error != errCodeInvokeFailed {
+		t.Fatalf("terminal frame = %+v, want invoke_failed", last)
+	}
+	for _, frame := range frames {
+		if frame.Type == invokeFrameEnd {
+			t.Fatalf("frames = %+v, a failed invocation must not send an end frame", frames)
+		}
+	}
+	return frames
+}
+
+// TestRuntimeSocketInvokeAppRejectsResultCountMismatch pins the worker's
+// refusal to render a success whose result set does not account for every
+// reported handler: the handlers may have executed, so the answer is a terminal
+// invoke_failed frame — never a completed result stream.
+func TestRuntimeSocketInvokeAppRejectsResultCountMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		invoked int
+		results []runner.ManualHandlerResult
+	}{
+		{"no results", 1, nil},
+		{"partial results", 3, []runner.ManualHandlerResult{
+			capturedResult("a.one", `{"n":1}`),
+			capturedResult("b.two", `{"n":2}`),
+		}},
+		{"extra results", 1, []runner.ManualHandlerResult{
+			capturedResult("a.one", `{"n":1}`),
+			capturedResult("b.two", `{"n":2}`),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := testSocketPath(t)
+			inv := &fakeInvoker{invoked: tc.invoked, results: tc.results}
+			startTestSocketWithInvoker(t, path, nil, inv)
+
+			_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+			if !errors.Is(err, ErrInvokeFailed) {
+				t.Fatalf("error = %v, want ErrInvokeFailed", err)
+			}
+			if errors.Is(err, ErrInvokeUnavailable) {
+				t.Fatalf("a reported invocation must not look unavailable: %v", err)
+			}
+			if !strings.Contains(err.Error(), "the handlers may have executed") {
+				t.Fatalf("error = %v, want the may-have-executed guidance", err)
+			}
+
+			assertInvokeFailureStream(t, path)
+		})
+	}
+}
+
+// TestRuntimeSocketInvokeAppRejectsMissingCapturedResult pins that a
+// conforming result count with one handler lacking its capture is still
+// rejected: capture is requested for every manual handler, so a success
+// without its result is never rendered as one.
+func TestRuntimeSocketInvokeAppRejectsMissingCapturedResult(t *testing.T) {
+	path := testSocketPath(t)
+	inv := &fakeInvoker{invoked: 2, results: []runner.ManualHandlerResult{
+		capturedResult("a.one", `{"n":1}`),
+		{Handler: "b.nonconforming"},
+	}}
+	startTestSocketWithInvoker(t, path, nil, inv)
+
+	_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("error = %v, want ErrInvokeFailed", err)
+	}
+	if !strings.Contains(err.Error(), "no captured result") {
+		t.Fatalf("error = %v, want the missing-capture diagnostic", err)
+	}
+	if !strings.Contains(err.Error(), "b.nonconforming") {
+		t.Fatalf("error = %v, want it to name the offending handler", err)
+	}
+
+	assertInvokeFailureStream(t, path)
+}
+
+// TestRuntimeSocketInvokeAppRejectsInvalidCapturedResult pins that
+// HasResult=true without explicit, valid JSON bytes is never read as a
+// captured null: nil, empty, and malformed raw all answer invoke_failed, while
+// the literal null member stays valid (TestRuntimeSocketInvokeAppDelegates).
+func TestRuntimeSocketInvokeAppRejectsInvalidCapturedResult(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{"nil raw", nil},
+		{"empty raw", json.RawMessage{}},
+		{"malformed raw", json.RawMessage(`{`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := testSocketPath(t)
+			inv := &fakeInvoker{invoked: 1, results: []runner.ManualHandlerResult{
+				{Handler: "a.one", Result: runtime.ExecutionResult{HasResult: true, Result: tc.raw}},
+			}}
+			startTestSocketWithInvoker(t, path, nil, inv)
+
+			_, err := InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+			if !errors.Is(err, ErrInvokeFailed) {
+				t.Fatalf("error = %v, want ErrInvokeFailed", err)
+			}
+			if !strings.Contains(err.Error(), "invalid captured result") {
+				t.Fatalf("error = %v, want the invalid-capture diagnostic", err)
+			}
+
+			assertInvokeFailureStream(t, path)
+		})
+	}
+}
+
+// TestInvokeAppMidStreamUnavailableIsNotNoStart pins classification after a
+// begin frame: even an invoke_unavailable error code cannot prove a no-start
+// once the worker has begun streaming, so it must surface as a failed
+// invocation rather than ErrInvokeNotStarted.
+func TestInvokeAppMidStreamUnavailableIsNotNoStart(t *testing.T) {
+	path := testSocketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		if _, readErr := bufio.NewReader(conn).ReadBytes('\n'); readErr != nil {
+			return
+		}
+		_, _ = io.WriteString(conn,
+			`{"type":"begin","invoked":1}`+"\n"+
+				`{"type":"error","error":"invoke_unavailable","message":"gone"}`+"\n")
+	}()
+
+	_, err = InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("error = %v, want ErrInvokeFailed after begin", err)
+	}
+	if errors.Is(err, ErrInvokeNotStarted) {
+		t.Fatalf("error = %v, a mid-stream failure must not claim a definitive no-start", err)
+	}
+}
+
+// TestInvokeAppResultIndexMismatchIsAmbiguous pins result correlation: a stream
+// whose result index does not match declaration order is a malformed transport,
+// never a successful ordered result set.
+func TestInvokeAppResultIndexMismatchIsAmbiguous(t *testing.T) {
+	path := testSocketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		if _, readErr := bufio.NewReader(conn).ReadBytes('\n'); readErr != nil {
+			return
+		}
+		_, _ = io.WriteString(conn,
+			`{"type":"begin","invoked":2}`+"\n"+
+				`{"type":"result","index":1,"handler":"a.one","result":{"n":1}}`+"\n"+
+				`{"type":"end"}`+"\n")
+	}()
+
+	_, err = InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	assertInvokeOutcomeUnknown(t, "result index mismatch", err)
+	if !strings.Contains(err.Error(), "index") {
+		t.Fatalf("error = %v, want the index diagnostic", err)
+	}
+}
+
+// --- post-dial transport ambiguity ---
+
+// assertInvokeOutcomeUnknown pins the post-dial ambiguity contract: once a
+// request may have reached the worker, handlers may already have run, so the
+// error is unavailable-only with the unknown-outcome guidance — never a
+// definitive no-start and never a failed invocation.
+func assertInvokeOutcomeUnknown(t *testing.T, scenario string, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrInvokeUnavailable) {
+		t.Fatalf("%s: error = %v, want ErrInvokeUnavailable", scenario, err)
+	}
+	if errors.Is(err, ErrInvokeNotStarted) {
+		t.Fatalf("%s: error = %v, must not claim a definitive no-start", scenario, err)
+	}
+	if errors.Is(err, ErrInvokeFailed) {
+		t.Fatalf("%s: error = %v, must not look like a worker-reported failure", scenario, err)
+	}
+	if !strings.Contains(err.Error(), invokeOutcomeUnknown) {
+		t.Fatalf("%s: error = %v, want the unknown-outcome guidance", scenario, err)
+	}
+}
+
+// TestInvokeAppWriteFailureMarksOutcomeUnknown covers the post-dial write
+// failure: the peer accepts and drops the connection while the request is
+// still being sent (the payload far exceeds socket buffers, so the send
+// cannot complete into kernel buffers alone). The client cannot know whether
+// the worker received the request.
+func TestInvokeAppWriteFailureMarksOutcomeUnknown(t *testing.T) {
+	path := testSocketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		// Never read: the client's send outgrows the socket buffers and fails
+		// once the connection drops.
+		_ = conn.Close()
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		bigEvent := json.RawMessage(`{"blob":"` + strings.Repeat("x", 4<<20) + `"}`)
+		_, invokeErr := InvokeApp(context.Background(), path, "fn", bigEvent)
+		done <- invokeErr
+	}()
+	select {
+	case err := <-done:
+		assertInvokeOutcomeUnknown(t, "write failure", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("InvokeApp did not fail promptly when the peer dropped the connection")
+	}
+}
+
+// TestInvokeAppReadFailureMarksOutcomeUnknown covers a response read/decode
+// failure after a delivered request: the request was fully written, so the
+// worker may already have run handlers.
+func TestInvokeAppReadFailureMarksOutcomeUnknown(t *testing.T) {
+	path := testSocketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		// Consume the complete request so the client's write succeeds, then
+		// drop the connection without answering.
+		_, _ = bufio.NewReader(conn).ReadBytes('\n')
+		_ = conn.Close()
+	}()
+
+	_, err = InvokeApp(context.Background(), path, "fn", json.RawMessage(`{"event_name":"INSERT"}`))
+	assertInvokeOutcomeUnknown(t, "read failure", err)
+}
+
+// TestInvokeAppEmptySuccessMarksOutcomeUnknown covers a parsed but non-invoke
+// first frame: with no begin frame the client cannot prove what ran, so it is
+// unavailable-only with unknown-outcome guidance — never a zero-handler success.
+func TestInvokeAppEmptySuccessMarksOutcomeUnknown(t *testing.T) {
+	path := testSocketPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		if _, readErr := bufio.NewReader(conn).ReadBytes('\n'); readErr != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "{}\n")
+	}()
+
+	_, err = InvokeApp(context.Background(), path, "fn", json.RawMessage(`{}`))
+	assertInvokeOutcomeUnknown(t, "empty success", err)
+	if !strings.Contains(err.Error(), "unexpected first invoke frame type") {
+		t.Fatalf("error = %v, want the malformed-stream diagnostic", err)
 	}
 }

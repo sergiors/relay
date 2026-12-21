@@ -7,8 +7,9 @@ import (
 
 // State is the read/write view of a single message's invocation state, carried
 // in the delivery context so the runner can decide whether to execute an
-// invocation. The invocation argument is the full "<app>/<handler>" ID; the
-// broker adapter never parses it.
+// invocation. The invocation argument is the full per-message invocation key
+// ("<app>/<rule-identity>" for named event rules, or "<app>/<handler>" for
+// unnamed rules and schedules); the broker adapter never parses it.
 //
 // The lifecycle of a single invocation's field value (deadlines are integer
 // Unix milliseconds; tokens are opaque claim identities):

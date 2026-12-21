@@ -4,8 +4,11 @@ import * as telemetry from "./telemetry.mjs";
 import * as loggingContext from "./logging-context.mjs";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_RESPONSE_SEGMENT_CHARS = 4096;
 const MAX_ERROR_BYTES = 64 * 1024;
 const MAX_ERROR_TEXT_LENGTH = 64 * 1024;
+const UNSUPPORTED_CAPTURE = Symbol("unsupported captured result");
+const OVERSIZED_CAPTURE = Symbol("captured result exceeds response limit");
 const NATIVE_ERROR_STACK_GETTER_SOURCE = "function () { [native code] }";
 // Node 24 and 26 use this exact default formatter implementation.
 const NODE_DEFAULT_PREPARE_STACK_TRACE =
@@ -102,12 +105,13 @@ function applyEnv(env) {
   }
 }
 
-function boundedError(id, message) {
+function boundedError(id, message, errorKind) {
   const emptyResult = JSON.stringify({
     type: "result",
     id,
     ok: false,
     error: "",
+    ...(errorKind === undefined ? {} : { errorKind }),
   });
   const budget = Math.min(
     MAX_ERROR_BYTES,
@@ -133,7 +137,7 @@ function boundedError(id, message) {
   return result;
 }
 
-function makeResult(id, ok, error) {
+function makeResult(id, ok, error, errorKind) {
   if (ok) {
     return { type: "result", id, ok: true };
   }
@@ -142,8 +146,126 @@ function makeResult(id, ok, error) {
     type: "result",
     id,
     ok: false,
-    error: boundedError(id, typeof error === "string" ? error : ""),
+    error: boundedError(
+      id,
+      typeof error === "string" ? error : "",
+      errorKind,
+    ),
+    ...(errorKind === undefined ? {} : { errorKind }),
   };
+}
+
+function encodeCapturedResponse(id, value) {
+  const parts = [];
+  let bytes = 0;
+  let pending = "";
+  const flush = () => {
+    if (pending.length === 0) return;
+    bytes += Buffer.byteLength(pending, "utf8");
+    if (bytes > MAX_RESPONSE_BYTES) throw OVERSIZED_CAPTURE;
+    parts.push(pending);
+    pending = "";
+  };
+  const append = (part) => {
+    while (part.length > 0) {
+      if (pending.length === MAX_RESPONSE_SEGMENT_CHARS) {
+        flush();
+      }
+      const room = MAX_RESPONSE_SEGMENT_CHARS - pending.length;
+      let end = Math.min(room, part.length);
+      if (
+        end < part.length &&
+        end > 0 &&
+        part.charCodeAt(end - 1) >= 0xd800 &&
+        part.charCodeAt(end - 1) <= 0xdbff &&
+        part.charCodeAt(end) >= 0xdc00 &&
+        part.charCodeAt(end) <= 0xdfff
+      ) {
+        end--;
+      }
+      if (end === 0) {
+        flush();
+        continue;
+      }
+      pending += part.slice(0, end);
+      part = part.slice(end);
+    }
+  };
+  const ancestors = new Set();
+  const hex = "0123456789abcdef";
+  const encode = (item) => {
+    if (item === null) return append("null");
+    if (typeof item === "string") {
+      append('"');
+      let start = 0;
+      for (let i = 0; i < item.length; i++) {
+        const code = item.charCodeAt(i);
+        const pairedHigh =
+          code >= 0xd800 &&
+          code <= 0xdbff &&
+          item.charCodeAt(i + 1) >= 0xdc00 &&
+          item.charCodeAt(i + 1) <= 0xdfff;
+        if (code === 34 || code === 92 || code < 32 ||
+          ((code >= 0xd800 && code <= 0xdfff) && !pairedHigh)) {
+          append(item.slice(start, i));
+          if (code === 34 || code === 92) {
+            append("\\" + item[i]);
+          } else {
+            append("\\u" + hex[(code >> 12) & 15] + hex[(code >> 8) & 15] + hex[(code >> 4) & 15] + hex[code & 15]);
+          }
+          start = i + 1;
+        } else if (pairedHigh) {
+          i++;
+        }
+      }
+      append(item.slice(start));
+      return append('"');
+    }
+    if (typeof item === "number") {
+      if (!Number.isFinite(item)) throw UNSUPPORTED_CAPTURE;
+      return append(Object.is(item, -0) ? "-0" : `${item}`);
+    }
+    if (typeof item === "boolean") return append(item ? "true" : "false");
+    if (typeof item !== "object" || ancestors.has(item)) throw UNSUPPORTED_CAPTURE;
+    if (types.isProxy(item) || Buffer.isBuffer(item) || ArrayBuffer.isView(item) ||
+      item instanceof ArrayBuffer || item instanceof Date || item instanceof Map ||
+      item instanceof Set || Object.getPrototypeOf(item) !== (Array.isArray(item) ? Array.prototype : Object.prototype)) {
+      throw UNSUPPORTED_CAPTURE;
+    }
+    ancestors.add(item);
+    const array = Array.isArray(item);
+    const keys = Reflect.ownKeys(item);
+    if (array && keys.length !== item.length + 1) throw UNSUPPORTED_CAPTURE;
+    append(array ? "[" : "{");
+    let first = true;
+    const count = array ? item.length : keys.length;
+    for (let i = 0; i < count; i++) {
+      const key = array ? `${i}` : keys[i];
+      if (typeof key !== "string") throw UNSUPPORTED_CAPTURE;
+      const descriptor = Object.getOwnPropertyDescriptor(item, key);
+      if (!descriptor || !Object.hasOwn(descriptor, "value") ||
+        (!array && !descriptor.enumerable) || (array && !descriptor.enumerable)) {
+        throw UNSUPPORTED_CAPTURE;
+      }
+      if (!first) append(",");
+      first = false;
+      if (!array) {
+        encode(key);
+        append(":");
+      }
+      encode(descriptor.value);
+    }
+    if (array && count !== item.length) throw UNSUPPORTED_CAPTURE;
+    append(array ? "]" : "}");
+    ancestors.delete(item);
+  };
+  append('{"type":"result","id":');
+  encode(id);
+  append(',"ok":true,"result":');
+  encode(value);
+  append("}");
+  flush();
+  return Buffer.from(parts.join(""), "utf8");
 }
 
 async function invoke(req, loadHandler) {
@@ -170,10 +292,27 @@ async function invoke(req, loadHandler) {
       }
 
       const handlerContext = new HandlerContext(req.context);
-      await telemetry.withParent(req.trace ?? {}, async () => {
+      const result = await telemetry.withParent(req.trace ?? {}, async () => {
         const fn = await loadHandler(handler);
         return fn(req.event ?? null, handlerContext);
       });
+      if (req.captureResult === true) {
+        const captured = result === undefined ? null : result;
+        try {
+          return encodeCapturedResponse(id, captured);
+        } catch (e) {
+          const error =
+            e === OVERSIZED_CAPTURE
+              ? "captured result exceeds response limit"
+              : "unsupported captured result";
+          return makeResult(
+            id,
+            false,
+            error,
+            "result_capture",
+          );
+        }
+      }
     } catch (e) {
       // Module resolution, import errors, and handler errors are all
       // invocation failures (ok:false): the container stays healthy.

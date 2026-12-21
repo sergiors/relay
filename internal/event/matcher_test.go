@@ -47,6 +47,63 @@ events:
 	}
 }
 
+func TestMatchEventPatternRejectsNonObjects(t *testing.T) {
+	tmpl := mustParse(t, `
+runtime: python3.14
+events:
+  - handler: handler.main
+    pattern:
+      status: [COMPLETED]
+`)
+	for _, payload := range []any{nil, true, 42, "COMPLETED", []any{"COMPLETED"}} {
+		if MatchEventPattern(tmpl.Events[0].Pattern, payload) {
+			t.Errorf("non-object payload %#v unexpectedly matched", payload)
+		}
+	}
+}
+
+func TestWorkflowLiteralNumericRoundTripMatches(t *testing.T) {
+	for _, value := range []any{int64(42), uint64(1<<63 + 1), float64(1.5)} {
+		pattern := app.Pattern{"value": {Alternatives: []app.Alternative{{Literal: &app.Literal{Value: value}}}}}
+		workflow := app.Workflow{Steps: []app.WorkflowStep{{Cases: []app.WorkflowCase{{When: pattern}}}}}
+		encoded, err := json.Marshal(workflow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded app.Workflow
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		got := decoded.Steps[0].Cases[0].When
+		if !MatchEventPattern(got, map[string]any{"value": value}) {
+			t.Errorf("round-tripped literal %#v did not match its original value", value)
+		}
+	}
+}
+
+func TestMatchEventPatternNestedObject(t *testing.T) {
+	tmpl := mustParse(t, `
+runtime: python3.14
+events:
+  - handler: handler.main
+    pattern:
+      user:
+        status: [ACTIVE]
+        age: [{gt: 18}]
+`)
+	pattern := tmpl.Events[0].Pattern
+	if !MatchEventPattern(pattern, map[string]any{
+		"user": map[string]any{"status": "ACTIVE", "age": 20},
+	}) {
+		t.Fatal("expected nested object with matching operator to match")
+	}
+	if MatchEventPattern(pattern, map[string]any{
+		"user": map[string]any{"status": "ACTIVE", "age": 18},
+	}) {
+		t.Fatal("expected nested object failing operator to not match")
+	}
+}
+
 // TestMatchingEventRulesMultiple pins that multiple matching rules are returned
 // in declaration order.
 func TestMatchingEventRulesMultiple(t *testing.T) {

@@ -149,10 +149,10 @@ func TestExecuteManagedOtelConfigChangeRotatesWarmPool(t *testing.T) {
 	prepared := managedPrepared(configA)
 	f.m.containers.setAppManagedConfig(prepared.Name, configA)
 
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("second execute: %v", err)
 	}
 	if n := f.creates(); n != 1 {
@@ -163,7 +163,7 @@ func TestExecuteManagedOtelConfigChangeRotatesWarmPool(t *testing.T) {
 	// The next prepare+activate publishes the changed provider identity.
 	prepared.otelConfig = configB
 	f.m.containers.setAppManagedConfig(prepared.Name, configB)
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute after config change: %v", err)
 	}
 	if n := f.creates(); n != 2 {
@@ -174,7 +174,7 @@ func TestExecuteManagedOtelConfigChangeRotatesWarmPool(t *testing.T) {
 	}
 
 	// The new generation is warm: another execute reuses it.
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute after rotation: %v", err)
 	}
 	if n := f.creates(); n != 2 {
@@ -210,7 +210,7 @@ func TestExecuteOrdinaryEnvChangeKeepsWarmContainer(t *testing.T) {
 		{"FOO=two", "SECRET=rotated-value"},
 		nil,
 	} {
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra, false); err != nil {
 			t.Fatalf("execute with %v: %v", extra, err)
 		}
 	}
@@ -235,10 +235,10 @@ func TestExecuteOtelFrameValueRotatesWarmContainer(t *testing.T) {
 	f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
 	auth := []string{"OTEL_EXPORTER_OTLP_HEADERS=authorization=tok-1"}
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), auth); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), auth, false); err != nil {
 		t.Fatalf("first execute: %v", err)
 	}
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), auth); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), auth, false); err != nil {
 		t.Fatalf("same-auth execute: %v", err)
 	}
 	if n := f.creates(); n != 1 {
@@ -246,7 +246,7 @@ func TestExecuteOtelFrameValueRotatesWarmContainer(t *testing.T) {
 	}
 
 	rotated := []string{"OTEL_EXPORTER_OTLP_HEADERS=authorization=tok-2"}
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), rotated); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), rotated, false); err != nil {
 		t.Fatalf("rotated-auth execute: %v", err)
 	}
 	if n := f.creates(); n != 2 {
@@ -301,7 +301,7 @@ func TestExecuteStalePreparedKeepsOwnProviderConfigIdentity(t *testing.T) {
 	// Given the already-admitted OLD Prepared, when it executes against the
 	// NEWER activation, its environment must be keyed as the OLD config: a
 	// create carrying the old environment, pooled under the old identity.
-	if err := f.m.Execute(context.Background(), preparedOld, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), preparedOld, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute with the stale Prepared: %v", err)
 	}
 	if n := f.creates(); n != 1 {
@@ -313,7 +313,7 @@ func TestExecuteStalePreparedKeepsOwnProviderConfigIdentity(t *testing.T) {
 
 	// The new Prepared must NOT reuse that old-environment container: it
 	// rotates the generation and creates with the new environment.
-	if err := f.m.Execute(context.Background(), preparedNew, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), preparedNew, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute with the new Prepared: %v", err)
 	}
 	if n := f.creates(); n != 2 {
@@ -329,7 +329,7 @@ func TestExecuteStalePreparedKeepsOwnProviderConfigIdentity(t *testing.T) {
 	// A LATER stale execute can run at-least-once on a throwaway (its
 	// generation is retired now), but that container is discarded on release
 	// and never pooled under the new config.
-	if err := f.m.Execute(context.Background(), preparedOld, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), preparedOld, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("second stale execute: %v", err)
 	}
 	if n := f.creates(); n != 3 {
@@ -344,7 +344,7 @@ func TestExecuteStalePreparedKeepsOwnProviderConfigIdentity(t *testing.T) {
 	}
 
 	// The new configuration keeps its own warm container throughout.
-	if err := f.m.Execute(context.Background(), preparedNew, "h", []byte(`{}`), nil); err != nil {
+	if _, err := f.m.Execute(context.Background(), preparedNew, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("final new-config execute: %v", err)
 	}
 	if n := f.creates(); n != 3 {
@@ -372,7 +372,7 @@ func TestExecuteProviderEnvScopedToManagedExecution(t *testing.T) {
 		prepared := managedPrepared("a11ce00000000000000000000000000000000000000000000000000000000001")
 		f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		got := f.lastCreateEnv()
@@ -404,7 +404,7 @@ func TestExecuteProviderEnvScopedToManagedExecution(t *testing.T) {
 			Env:         []string{"NODE_ENV=production"},
 			Concurrency: 1,
 		}
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		got := f.lastCreateEnv()
@@ -436,7 +436,7 @@ func TestExecuteManagedFrameOverridesJoinRequestFrame(t *testing.T) {
 			"FOO=bar",
 			"OTEL_EXPORTER_OTLP_ENDPOINT=http://app-collector:4318",
 		}
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 
@@ -470,7 +470,7 @@ func TestExecuteManagedFrameOverridesJoinRequestFrame(t *testing.T) {
 		f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
 		extra := []string{"OTEL_RESOURCE_ATTRIBUTES=service.name=orders-attr"}
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		frame := f.lastFrameEnv()
@@ -490,8 +490,8 @@ func TestExecuteManagedFrameOverridesJoinRequestFrame(t *testing.T) {
 		prepared := managedPrepared("cfg")
 		f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
-			[]string{"OTEL_SERVICE_NAME="}); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
+			[]string{"OTEL_SERVICE_NAME="}, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		frame := f.lastFrameEnv()
@@ -522,7 +522,7 @@ func TestExecuteAppOtelValuesStayOnFrame(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_HEADERS=authorization=" + authCanary,
 		"OTEL_RESOURCE_ATTRIBUTES=service.name=orders-attr,team=pay",
 	}
-	if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra); err != nil {
+	if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 
@@ -600,7 +600,7 @@ func TestExecuteFrameOverlayGatedOnManagedIdentity(t *testing.T) {
 		}
 
 		extra := []string{"OTEL_SERVICE_NAME="}
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`), extra, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 
@@ -624,8 +624,8 @@ func TestExecuteFrameOverlayGatedOnManagedIdentity(t *testing.T) {
 		prepared := managedPrepared("cfg")
 		f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
-			[]string{"OTEL_SERVICE_NAME="}); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
+			[]string{"OTEL_SERVICE_NAME="}, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		frame := f.lastFrameEnv()
@@ -654,8 +654,8 @@ func TestExecuteFrameOverlayGatedOnManagedIdentity(t *testing.T) {
 		}
 		f.m.containers.setAppManagedConfig(prepared.Name, prepared.otelConfig)
 
-		if err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
-			[]string{"OTEL_SERVICE_NAME="}); err != nil {
+		if _, err := f.m.Execute(context.Background(), prepared, "h", []byte(`{}`),
+			[]string{"OTEL_SERVICE_NAME="}, false); err != nil {
 			t.Fatalf("execute: %v", err)
 		}
 		frame := f.lastFrameEnv()

@@ -29,7 +29,7 @@ type holdThenRecordContainer struct {
 	calls    int
 }
 
-func (c *holdThenRecordContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string) error {
+func (c *holdThenRecordContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string, captureResult bool) (ExecutionResult, error) {
 	deadline, ok := ctx.Deadline()
 	c.mu.Lock()
 	c.calls++
@@ -40,7 +40,7 @@ func (c *holdThenRecordContainer) Invoke(ctx context.Context, _ string, _ []byte
 		c.entered <- struct{}{}
 		<-c.release
 	}
-	return nil
+	return ExecutionResult{}, nil
 }
 
 func (c *holdThenRecordContainer) discard(string) bool   { return true }
@@ -70,13 +70,13 @@ type deadlineWaitingContainer struct {
 	has      bool
 }
 
-func (c *deadlineWaitingContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string) error {
+func (c *deadlineWaitingContainer) Invoke(ctx context.Context, _ string, _ []byte, _ map[string]string, captureResult bool) (ExecutionResult, error) {
 	deadline, ok := ctx.Deadline()
 	c.mu.Lock()
 	c.invokeAt, c.deadline, c.has = time.Now(), deadline, ok
 	c.mu.Unlock()
 	<-ctx.Done()
-	return ctx.Err()
+	return ExecutionResult{}, ctx.Err()
 }
 
 func (c *deadlineWaitingContainer) discard(string) bool   { return true }
@@ -119,8 +119,9 @@ func TestExecuteVersionCapacityWaitKeepsHandlerTimeout(t *testing.T) {
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.executeVersion(context.Background(), context.Background(), 0,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), context.Background(), 0,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-c.entered // the sole slot is now held by the first invocation
 
@@ -130,8 +131,9 @@ func TestExecuteVersionCapacityWaitKeepsHandlerTimeout(t *testing.T) {
 	defer wallCancel()
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.executeVersion(context.Background(), invokeParent, handlerTimeout,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), invokeParent, handlerTimeout,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 
 	// The waits counter ticks exactly when the second acquire blocks at the
@@ -195,8 +197,9 @@ func TestExecuteVersionCapacityWaitDeadlineIsInfrastructureTimeout(t *testing.T)
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.executeVersion(context.Background(), context.Background(), 0,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), context.Background(), 0,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-c.entered
 
@@ -204,8 +207,9 @@ func TestExecuteVersionCapacityWaitDeadlineIsInfrastructureTimeout(t *testing.T)
 	defer cancel()
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.executeVersion(infraCtx, context.Background(), time.Second,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(infraCtx, context.Background(), time.Second,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 
 	// The failure can only originate inside the capacity wait, so observing the
@@ -266,8 +270,9 @@ func TestExecuteVersionPreparationCancellationIsNotInfrastructureTimeout(t *test
 
 	firstDone := make(chan error, 1)
 	go func() {
-		firstDone <- cc.executeVersion(context.Background(), context.Background(), 0,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(context.Background(), context.Background(), 0,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		firstDone <- err
 	}()
 	<-c.entered
 
@@ -275,8 +280,9 @@ func TestExecuteVersionPreparationCancellationIsNotInfrastructureTimeout(t *test
 	defer cancel()
 	secondDone := make(chan error, 1)
 	go func() {
-		secondDone <- cc.executeVersion(infraCtx, context.Background(), time.Second,
-			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+		_, err := cc.executeVersion(infraCtx, context.Background(), time.Second,
+			"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
+		secondDone <- err
 	}()
 
 	// Cancel only once the acquire is demonstrably blocked in the capacity wait.
@@ -335,8 +341,8 @@ func TestExecuteVersionHandlerTimeoutIsNotInfrastructureTimeout(t *testing.T) {
 		context.Background(), InvocationWallTimeout(handlerTimeout))
 	defer wallCancel()
 
-	err := cc.executeVersion(context.Background(), invokeParent, handlerTimeout,
-		"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil)
+	_, err := cc.executeVersion(context.Background(), invokeParent, handlerTimeout,
+		"fn-a", "img-1", "cfg", 1, start, "h", []byte(`{}`), nil, false)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("execute error = %v, want context.DeadlineExceeded (the handler timed out)", err)
 	}

@@ -646,6 +646,10 @@ func (st *State) Close() error {
 // marshalled to JSON text and stored with the jsonb type, and read back as JSON
 // text.
 //
+// Initialization is idempotent on the current schema: every table is created
+// only when absent, so repeated runs leave existing data untouched and unrelated
+// Relay tables are preserved.
+//
 // apps stores a whole per-app snapshot as one JSONB object in data, with only
 // the stable name key, the write timestamp, and the internal fencing token
 // (fencing_token) kept as columns. There are deliberately no
@@ -658,7 +662,7 @@ func (st *State) Close() error {
 // schedule_pending the durable schedule-publication outbox, dlq the durable
 // dead-letter store, nodes the PostgreSQL-backed, lease-fenced global node
 // registration, and service_registry_endpoints the published service endpoint
-// view.
+// view. The Workflow tables follow them in their fixed order.
 func (st *State) initSchema(ctx context.Context) error {
 	tx, err := st.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -921,6 +925,187 @@ func (st *State) initSchema(ctx context.Context) error {
 		// endpoints under an active node.
 		`CREATE INDEX IF NOT EXISTS service_registry_endpoints_expiry
 			ON service_registry_endpoints (expires_at)`,
+
+		// Workflow DDL follows in load-bearing order: workflow_executions
+		// precedes the child tables that reference it, and each table precedes
+		// its indexes. input and task results are TEXT so exact valid JSON
+		// survives byte-for-byte; definition, metadata, and history details are
+		// JSONB.
+
+		// workflow_executions is the durable root. Trigger deduplication is UNIQUE
+		// (app_name, trigger_kind, trigger_identity) on the caller's complete
+		// canonical identity; trigger_name is diagnostics only. Mutations match
+		// (id, claim_token), so a superseded claimant cannot advance a reclaimed
+		// execution. CHECKs keep terminal finish/reason, lease, and eligibility
+		// states consistent so due/next scans never observe impossible rows.
+		`CREATE TABLE IF NOT EXISTS workflow_executions (
+			id TEXT PRIMARY KEY,
+			app_name TEXT NOT NULL,
+			workflow_name TEXT NOT NULL,
+			definition JSONB NOT NULL CHECK (jsonb_typeof(definition) = 'object'),
+			trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('event','schedule','manual')),
+			trigger_identity TEXT NOT NULL,
+			trigger_name TEXT NOT NULL DEFAULT '',
+			input TEXT NOT NULL,
+			metadata JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
+			activity TEXT NOT NULL CHECK (activity IN (
+				'pending','ready','running','waiting','retrying',
+				'succeeded','failed','cancelled','timed_out')),
+			terminal_reason TEXT NOT NULL DEFAULT '' CHECK (terminal_reason IN (
+				'','succeeded','task_failure','fail_step','cancelled',
+				'deadline_exceeded','step_entry_limit')),
+			eligible_at TIMESTAMPTZ NOT NULL,
+			deadline TIMESTAMPTZ NOT NULL,
+			current_step TEXT NOT NULL DEFAULT '',
+			current_step_kind TEXT NOT NULL DEFAULT '' CHECK (current_step_kind IN (
+				'','task','switch','wait','succeed','fail')),
+			current_step_seq BIGINT NOT NULL DEFAULT 0 CHECK (current_step_seq >= 0),
+			step_entry_count BIGINT NOT NULL DEFAULT 0
+				CHECK (step_entry_count >= 0 AND step_entry_count <= 10000),
+			redrive_generation BIGINT NOT NULL DEFAULT 0
+				CHECK (redrive_generation >= 0),
+			history_seq BIGINT NOT NULL DEFAULT 0 CHECK (history_seq >= 0),
+			claim_token BIGINT NOT NULL DEFAULT 0 CHECK (claim_token >= 0),
+			claim_owner TEXT NOT NULL DEFAULT '',
+			claim_instance TEXT NOT NULL DEFAULT '',
+			claim_lease_until TIMESTAMPTZ,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL,
+			updated_at TIMESTAMPTZ NOT NULL,
+			started_at TIMESTAMPTZ,
+			finished_at TIMESTAMPTZ,
+			UNIQUE (app_name, trigger_kind, trigger_identity),
+			CHECK (
+				(terminal_reason = ''
+					AND activity IN ('pending','ready','running','waiting','retrying'))
+				OR (terminal_reason = 'succeeded' AND activity = 'succeeded')
+				OR (terminal_reason IN ('task_failure','fail_step')
+					AND activity = 'failed')
+				OR (terminal_reason = 'cancelled' AND activity = 'cancelled')
+				OR (terminal_reason = 'deadline_exceeded' AND activity = 'timed_out')
+				OR (terminal_reason = 'step_entry_limit' AND activity = 'failed')),
+			CHECK ((activity IN ('succeeded','failed','cancelled','timed_out'))
+				= (finished_at IS NOT NULL)),
+			CHECK (eligible_at >= created_at),
+			CHECK (deadline > created_at),
+			CHECK ((activity = 'running') = (claim_lease_until IS NOT NULL)),
+			CHECK ((current_step = '') = (current_step_kind = ''))
+		)`,
+		// Task claim, due scans, and wake-up discovery order active work by due
+		// time; this partial index matches that ORDER BY rather than the lease
+		// column.
+		`CREATE INDEX IF NOT EXISTS workflow_executions_claimable
+			ON workflow_executions (eligible_at, id)
+			WHERE activity IN ('ready','waiting','retrying','running')`,
+		// Operator inspection pages one app/workflow in creation order.
+		`CREATE INDEX IF NOT EXISTS workflow_executions_inspect
+			ON workflow_executions (app_name, workflow_name, created_at, id)`,
+		// Bounded terminal cleanup selects by finish time.
+		`CREATE INDEX IF NOT EXISTS workflow_executions_terminal
+			ON workflow_executions (finished_at, id)
+			WHERE activity IN ('succeeded','failed','cancelled','timed_out')`,
+		// Wake-up discovery bounds due eligibility, lease, and deadline scans;
+		// NextWorkflowActivityAt evaluates each branch in index order.
+		`CREATE INDEX IF NOT EXISTS workflow_executions_deadline
+			ON workflow_executions (deadline)
+			WHERE activity IN ('pending','ready','running','waiting','retrying')`,
+		`CREATE INDEX IF NOT EXISTS workflow_executions_lease
+			ON workflow_executions (claim_lease_until)
+			WHERE activity = 'running'`,
+		// workflow_step_occurrences records every step entry. sequence is the
+		// execution's shared history event that created the occurrence.
+		// attempt_count counts started physical invocations, including abandoned
+		// ones; failure_count counts definitive handler failures only, so
+		// infrastructure recovery consumes no retry.
+		`CREATE TABLE IF NOT EXISTS workflow_step_occurrences (
+			execution_id TEXT NOT NULL
+				REFERENCES workflow_executions (id) ON DELETE CASCADE,
+			sequence BIGINT NOT NULL CHECK (sequence > 0),
+			step_name TEXT NOT NULL,
+			step_kind TEXT NOT NULL CHECK (step_kind IN (
+				'task','switch','wait','succeed','fail')),
+			status TEXT NOT NULL CHECK (status IN (
+				'entered','running','waiting','retrying',
+				'succeeded','failed','cancelled')),
+			entered_at TIMESTAMPTZ NOT NULL,
+			updated_at TIMESTAMPTZ NOT NULL,
+			completed_at TIMESTAMPTZ,
+			wait_until TIMESTAMPTZ,
+			next_attempt_at TIMESTAMPTZ,
+			transition_to TEXT NOT NULL DEFAULT '',
+			selected_case INTEGER NOT NULL DEFAULT -1 CHECK (selected_case >= -1),
+			selected_default BOOLEAN NOT NULL DEFAULT FALSE,
+			input TEXT NOT NULL DEFAULT 'null',
+			attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+			failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+			last_error TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (execution_id, sequence),
+			CHECK (failure_count <= attempt_count),
+			CHECK ((status IN ('succeeded','failed','cancelled'))
+				= (completed_at IS NOT NULL))
+		)`,
+		// workflow_task_attempts records each physical task invocation. sequence
+		// is the shared history event that created it; attempt advances across
+		// infrastructure recovery without consuming the retry budget. Only a
+		// succeeded attempt carries result text (SQL NOT NULL); the text "null" is
+		// a captured JSON null, while running, failed, and abandoned attempts have
+		// SQL NULL.
+		`CREATE TABLE IF NOT EXISTS workflow_task_attempts (
+			execution_id TEXT NOT NULL,
+			sequence BIGINT NOT NULL CHECK (sequence > 0),
+			step_sequence BIGINT NOT NULL CHECK (step_sequence > 0),
+			retry_cycle BIGINT NOT NULL DEFAULT 0 CHECK (retry_cycle >= 0),
+			attempt INTEGER NOT NULL CHECK (attempt > 0),
+			status TEXT NOT NULL CHECK (status IN (
+				'running','succeeded','failed','abandoned')),
+			started_at TIMESTAMPTZ NOT NULL,
+			finished_at TIMESTAMPTZ,
+			error TEXT NOT NULL DEFAULT '',
+			result TEXT,
+			metadata JSONB NOT NULL DEFAULT '{}'::jsonb
+				CHECK (jsonb_typeof(metadata) = 'object'),
+			PRIMARY KEY (execution_id, sequence),
+			FOREIGN KEY (execution_id, step_sequence)
+				REFERENCES workflow_step_occurrences (execution_id, sequence)
+				ON DELETE CASCADE,
+			UNIQUE (execution_id, step_sequence, retry_cycle, attempt),
+			CHECK ((status = 'succeeded') = (result IS NOT NULL)),
+			CHECK ((status <> 'running') = (finished_at IS NOT NULL))
+		)`,
+		// At most one successful attempt per retry cycle, so the current output
+		// attempt is unambiguous without a stored reference; a later redrive may
+		// add another success while earlier attempts are preserved.
+		`CREATE UNIQUE INDEX IF NOT EXISTS workflow_task_attempts_success
+			ON workflow_task_attempts (execution_id, step_sequence, retry_cycle)
+			WHERE status = 'succeeded'`,
+		// workflow_history is the append-only event log. sequence is the
+		// execution's shared history event ID: an occurrence or attempt sequence
+		// is the event that created it, and later updates append separate events.
+		// Payload/result bodies stay in their own tables. PRIMARY KEY
+		// (execution_id, sequence) serves ordered reads.
+		`CREATE TABLE IF NOT EXISTS workflow_history (
+			execution_id TEXT NOT NULL
+				REFERENCES workflow_executions (id) ON DELETE CASCADE,
+			sequence BIGINT NOT NULL CHECK (sequence > 0),
+			event TEXT NOT NULL CHECK (event IN (
+				'execution_created','execution_ready','execution_claimed',
+				'execution_released','claim_lease_recovered',
+				'step_entered','wait_started','step_completed','step_failed',
+				'attempt_started','attempt_succeeded','attempt_failed',
+				'retry_scheduled','execution_succeeded','execution_failed',
+				'execution_cancelled','execution_timed_out')),
+			step_sequence BIGINT NOT NULL DEFAULT 0 CHECK (step_sequence >= 0),
+			step_name TEXT NOT NULL DEFAULT '',
+			step_kind TEXT NOT NULL DEFAULT '' CHECK (step_kind IN (
+				'','task','switch','wait','succeed','fail')),
+			attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+			status TEXT NOT NULL DEFAULT '',
+			message TEXT NOT NULL DEFAULT '',
+			details JSONB NOT NULL DEFAULT '{}'::jsonb
+				CHECK (jsonb_typeof(details) = 'object'),
+			occurred_at TIMESTAMPTZ NOT NULL,
+			PRIMARY KEY (execution_id, sequence)
+		)`,
 	}
 
 	for _, s := range stmts {
@@ -2407,6 +2592,11 @@ func snapshotHandlers(tmpl *app.Template) []Handler {
 	}
 	out := make([]Handler, 0, len(tmpl.Events))
 	for _, rule := range tmpl.Events {
+		if rule.IsWorkflow() {
+			// Workflow destinations are not handler invocations and are not
+			// persisted as handler state in this phase.
+			continue
+		}
 		out = append(out, Handler{Name: rule.Handler, Timeout: rule.Timeout, Retries: rule.Retries})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

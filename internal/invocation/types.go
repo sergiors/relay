@@ -48,8 +48,8 @@ func (c Claim) Valid() bool {
 // schedule's removal) can no longer reset the claim/attempts or cancel an
 // invocation that is mid-retry/DLQ: it completes under the contract it started
 // with. The schedule NAME remains the occurrence/dedup identity; the descriptor
-// is execution provenance only, and invocation/DLQ attribution stays
-// handler-based ("<app>/<handler>").
+// is execution provenance only, and invocation/DLQ attribution stays the
+// invocation identity key.
 type ScheduleDescriptor struct {
 	// Schedule is the schedule's stable name (the template schedules[].name).
 	Schedule string
@@ -186,6 +186,14 @@ type ExhaustedInvocation struct {
 	App string
 	// Handler is the exact handler string ("module.function").
 	Handler string
+	// InvocationKey is the full per-message invocation identity key the
+	// exhausted invocation was tracked under (for example
+	// "<app>/event:handler:<len>:<name>" for a named event rule, or
+	// "<app>/<handler>" for an unnamed rule or schedule). Empty falls back to
+	// App + "/" + Handler for legacy callers and schedules. It distinguishes
+	// named rules that share one handler through exhaustion, DLQ attribution,
+	// settlement, and persisted dead letters.
+	InvocationKey string
 	// Attempts is the 1-based handler attempt that exhausted. It is always >= 1
 	// for a real exhausted invocation.
 	Attempts int
@@ -196,9 +204,12 @@ type ExhaustedInvocation struct {
 	Err error
 }
 
-// Invocation returns the "<app>/<handler>" invocation ID used by the
-// per-message invocation state.
+// Invocation returns the per-message invocation identity key: InvocationKey
+// when recorded, otherwise the historical "<app>/<handler>" ID.
 func (e ExhaustedInvocation) Invocation() string {
+	if e.InvocationKey != "" {
+		return e.InvocationKey
+	}
 	return e.App + "/" + e.Handler
 }
 

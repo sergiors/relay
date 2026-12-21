@@ -1,18 +1,18 @@
 # Schedules
 
-A schedule is a trigger for a one-shot function. Each firing creates an
-occurrence and publishes it to the same Redis Stream used for external events.
-Relay dispatches an occurrence directly to its configured handler; event
-patterns are not evaluated. See [Events](events.md) for the shared retry and
-DLQ behavior.
+A schedule is a trigger for a one-shot function or a workflow. Each firing
+creates an occurrence and publishes it to the same Redis stream or JetStream
+subject used for external events. Relay dispatches an occurrence directly to its configured
+destination; event patterns are not evaluated. See [Events](events.md) for the
+shared retry and DLQ behavior.
 
 An app must also declare at least one event rule or service; schedules alone do
 not make a valid app. See [Apps](apps.md).
 
 ## Configure a schedule
 
-Each schedule needs a stable, app-unique `name`, a handler, and a cron
-expression:
+Each schedule needs a stable, app-unique `name`, exactly one destination
+(`handler` or `workflow`), and a cron expression:
 
 ```yaml
 schedules:
@@ -23,6 +23,19 @@ schedules:
     timeout: 20s
     retries: 2 # additional attempts; defaults to 4, maximum 100
 ```
+
+A schedule may target a declared workflow instead:
+
+```yaml
+schedules:
+  - name: nightly-reconcile
+    workflow: order-flow
+    cron: "0 3 * * *"
+```
+
+See [Workflows](workflows.md). Workflow execution is not enabled in this
+release: a workflow occurrence is held pending rather than acknowledged or
+dispatched as a handler named after the workflow.
 
 Schedule handler timeouts follow the same rules as event handlers: `timeout`
 (default `6s`, max `15m`) bounds the handler itself after dispatch, while Relay's
@@ -56,12 +69,16 @@ The scheduled handler receives only this payload:
 { "source": "relay.schedule", "scheduled_at": "2026-10-31T03:00:00Z" }
 ```
 
-Every worker may evaluate every schedule. Relay deduplicates publication by
-occurrence, so only one stream entry is published cluster-wide. This guarantees
-single publication, not exactly-once handler execution: schedule handlers use
-the same at-least-once delivery and recovery behavior as event handlers and
-should be idempotent. Publication deduplication lasts 14 days, longer than the
-seven-day publication retry window.
+Every worker may evaluate every schedule. Redis suppresses duplicate
+publication for 14 days from the first successful publication. On JetStream,
+Relay uses the occurrence ID as the message ID; duplicates are suppressed
+within the stream's duplicate window. Relay creates streams with a 14-day
+window and requires at least that long on existing streams.
+
+Both windows cover Relay's seven-day publication retry period. After the
+broker's window expires, publishing the same occurrence can create another
+entry. Even a single entry can be delivered more than once, so schedule
+handlers should be idempotent.
 
 ## Changes to schedules
 
@@ -76,8 +93,8 @@ cancel it.
 
 ## Recovery and availability
 
-Relay records each due occurrence in PostgreSQL before publishing it to Redis.
-If publication is ambiguous or Redis is unavailable, Relay retries the same
+Relay records each due occurrence in PostgreSQL before publishing it to the broker.
+If publication is ambiguous or the broker is unavailable, Relay retries the same
 occurrence across restarts. Unresolved publications are retried for up to seven
 days; expired occurrences are not published.
 
@@ -87,10 +104,9 @@ are intentionally skipped. Catch-up and publication retries use the same
 deduplication, so they do not create a second entry for an occurrence already
 published.
 
-Schedule execution shares the event consumer group. If that group or the
-stream is lost, Relay recreates it and replays occurrences still present, so an
-occurrence can execute again (at least once); an occurrence whose stream entry
-was already trimmed cannot be recovered.
+Schedule occurrences share the Redis consumer group or JetStream durable
+consumer with external events. The same [broker recovery rules](events.md#execution-retries-and-delivery)
+apply to both.
 
 Schedule firing pauses if PostgreSQL is unavailable and resumes when it
 recovers. This does not stop event consumption or make the worker unready.

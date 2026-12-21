@@ -31,8 +31,8 @@ read persistent state.
   the broker-neutral decode/dispatch/disposition path; `broker` owns the
   broker-neutral backend contract the worker composes (shared connection
   lifecycle, group bootstrap, consumer construction, retention trimming,
-  settlement inspection, and schedule publication); `broker/redis` is its only
-  operational implementation and owns every Redis adapter: key and field grammar,
+  settlement inspection, and schedule publication). `broker/redis` and
+  `broker/nats` both implement that contract. Redis owns key and field grammar,
   consumer-group bootstrap/fencing, retention trimming, settlement inspection,
   the XREADGROUP consumer/recovery loop, ACK/DLQ coordination, the
   invocation-state store with its Lua transitions, consumer readiness/metrics,
@@ -46,8 +46,8 @@ read persistent state.
   identity) constructed for `BROKER=nats`: `Open` constructs it directly as the
   broker-neutral backend, and its dispatch reuses the worker's
   shared processing and settlement loops.
-- `schedule` owns occurrence identity and semantic validation; `broker/redis`
-  owns the Redis publish-if-new adapter; `cron` owns timing, catch-up, and
+- `schedule` owns occurrence identity and semantic validation; each broker
+  implements publish-if-new; `cron` owns timing, catch-up, and
   durable publication retry. `reconciler` owns reload and service
   convergence, including the Docker health observer that only hints pending
   healthcheck candidates. `runtime` owns Docker integration; language engines
@@ -111,9 +111,9 @@ read persistent state.
   labeled volumes and immutable container labels), never PostgreSQL app state;
   PostgreSQL must not drive matching, builds, or reconciliation.
 - Schedule identity is app + stable schedule name + absolute scheduled instant.
-  Persist the exact intent to the PostgreSQL outbox before Redis publication;
+  Persist the exact intent to the PostgreSQL outbox before broker publication;
   the execution descriptor is pinned at the first successful claim
-  (`TryStartScheduled`). See `schedule`, `cron`, and `broker/redis` package
+  (`TryStartScheduled`). See `schedule`, `cron`, `broker/redis`, and `broker/nats` package
   docs for lifecycle details.
 - Docker cleanup is restricted to strict Relay ownership labels, never names or
   global pruning. Keep invocation secret values out of Docker config, labels,

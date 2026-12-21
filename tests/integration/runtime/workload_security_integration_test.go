@@ -350,7 +350,7 @@ events:
 
 	execCtx := WithRunMeta(context.Background(),
 		RunMeta{NodeID: "test-host", App: "ctl-exec", Image: prepared.Image})
-	err = m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil)
+	_, err = m.Execute(execCtx, prepared, "index.run", []byte(`{"event_name":"INSERT"}`), nil, false)
 	if err == nil {
 		t.Fatal("an execution on the control network must be rejected")
 	}

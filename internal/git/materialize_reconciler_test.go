@@ -39,9 +39,9 @@ func (b *reconcileProbeBuilder) Prepare(
 }
 
 func (b *reconcileProbeBuilder) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
-	return nil
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // nestedContentProbeBuilder reports the content of one nested file in the tree
@@ -69,9 +69,9 @@ func (b *nestedContentProbeBuilder) Prepare(
 }
 
 func (b *nestedContentProbeBuilder) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
-	return nil
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // startMaterializeReconciler starts a real Reconciler/watch over apps with one

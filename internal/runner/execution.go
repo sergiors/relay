@@ -10,6 +10,7 @@ import (
 	"relay/internal/app"
 	invstate "relay/internal/invocation"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 )
 
@@ -102,9 +103,9 @@ func (r *Runner) admitWarm(ctx context.Context) (context.Context, bool) {
 // teardown) and secret resolution cannot outlive it. It also carries the handler
 // timeout the runtime applies immediately before dispatch. The runtime therefore
 // owns the handler deadline and never spends it on secret resolution, capacity,
-// image, create/start, or channel-readiness work. The returned cancel must
-// always be called; runInvocation defers it and the claiming path defers it too
-// so pre-dispatch failures release the timer.
+// image, create/start, or channel-readiness work. The caller owns the returned
+// cancel and must defer it so pre-dispatch failures release the timer; the
+// execution core neither creates nor cancels this scope.
 func invocationExecutionContext(
 	parent context.Context, handlerTimeout time.Duration,
 ) (context.Context, context.CancelFunc) {
@@ -164,30 +165,31 @@ func (r *Runner) executeWithRefs(
 	eventJSON []byte,
 	extraEnv []string,
 	lease *runtime.ImageLease,
-) error {
+	captureResult bool,
+) (runtime.ExecutionResult, error) {
 	image := toImage(pf)
 	r.refs.acquire(image)
 	defer r.refs.release(image)
 	if lease != nil {
 		invokeCtx = runtime.WithSnapshotLease(invokeCtx, lease)
 	}
-	return pf.executor.Execute(invokeCtx, pf.prepared, handler, eventJSON, extraEnv)
+
+	return pf.executor.Execute(
+		invokeCtx, pf.prepared, handler, eventJSON, extraEnv, captureResult,
+	)
 }
 
-// invokeOnce is the smallest reusable single-handler execution core shared by
-// InvokeHandler (with or without invocation state): it opens the bounded
-// invocation wall scope, resolves the per-invocation template env/secrets inside
-// it, runs the handler inside the panic boundary and the caller-provided capped
-// timeout, and emits the handler success/failure metrics.
+// invokeOnce is the single-handler execution path used by InvokeHandler (with
+// or without invocation state). It relies on ExecuteAttempt for the shared
+// execution mechanics and keeps the schedule-specific settlement here: on
+// success, when invState is non-nil it marks the invocation complete BEFORE the
+// success metrics so a crash between the side effect and MarkComplete re-runs
+// the handler (at-least-once; the handler must remain idempotent), mirroring
+// Handle's per-rule ordering. It returns the plain execution error (nil on
+// success) that the caller routes through the invocation-state lifecycle.
 // A create-time warm-budget saturation is the one executor error that is NOT a
 // failed execution: it is backpressure, so no failure metric is emitted and the
 // caller maps the sentinel to its pending (or synchronous error) contract.
-// It assumes the caller has already reserved the concurrency slots; on success,
-// when invState is non-nil it marks the invocation complete BEFORE the success
-// metrics so a crash between the side effect and MarkComplete re-runs the
-// handler (at-least-once; the handler must remain idempotent), mirroring
-// Handle's per-rule ordering. It returns the plain execution error (nil on
-// success) that the caller routes through the invocation-state lifecycle.
 func (r *Runner) invokeOnce(
 	ctx context.Context,
 	pf *PreparedApp,
@@ -199,6 +201,7 @@ func (r *Runner) invokeOnce(
 	invocation string,
 	claim invstate.Claim,
 	msgID string,
+	handlerContext runtime.HandlerContext,
 ) error {
 	// The claimed attempt has begun: the caller claimed it via TryStart (or is a
 	// direct no-state caller) and holds the concurrency slots. The persisted
@@ -208,21 +211,11 @@ func (r *Runner) invokeOnce(
 	// included.
 	r.metrics.SetAppTimestamp(pf.fn.Name, metrics.AppTimestampExecution, time.Now().Unix())
 
-	// Open the bounded wall scope before resolving secrets, so a stalled
-	// provider is cancelled inside the invocation's infrastructure allowance
-	// instead of outliving the persisted claim horizon.
-	invokeCtx, cancel := invocationExecutionContext(ctx, timeout)
+	// Open the bounded wall scope immediately, before resolving secrets, so a
+	// stalled provider is cancelled inside the invocation's infrastructure
+	// allowance instead of outliving the persisted claim horizon.
+	invokeCtx, cancel := invocationExecutionContext(withAdmission(ctx), timeout)
 	defer cancel()
-
-	// Resolve the template's env values and secret references immediately before
-	// container creation, mirroring Handle's rule path.
-	extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
-	if err != nil {
-		// Counted as a handler failure with a zero duration (no execution
-		// happened), mirroring how Handle attributes a resolution failure.
-		r.recordHandlerFailure(pf.fn.Name, handler, 0)
-		return fmt.Errorf("schedule invocation: app %q handler %q: %w", pf.fn.Name, handler, err)
-	}
 
 	r.log.Debug("Schedule: invoking handler",
 		"app", pf.fn.Name,
@@ -233,46 +226,56 @@ func (r *Runner) invokeOnce(
 	// occurrence's real Redis stream message ID, stamped on relay.message_id;
 	// EventID/EventName are empty. Type: containerTypeSchedule is the strict
 	// relay.type marker that classifies this one-shot invocation container.
-	invokeCtx = runtime.WithRunMeta(invokeCtx, runtime.RunMeta{
-		Type:      runtime.ContainerTypeSchedule,
-		App:       pf.fn.Name,
-		Handler:   handler,
-		MessageID: msgID,
-		NodeID:    r.nodeID,
-		Image:     toImage(pf),
+	result := r.ExecuteAttempt(invokeCtx, AttemptRequest{
+		App:     pf,
+		Handler: handler,
+		Payload: payload,
+		Lease:   lease,
+		RunMeta: runtime.RunMeta{
+			Type:      runtime.ContainerTypeSchedule,
+			App:       pf.fn.Name,
+			Handler:   handler,
+			MessageID: msgID,
+			NodeID:    r.nodeID,
+			Image:     toImage(pf),
+		},
+		HandlerContext: handlerContext,
+		trace:          invocationTrace{state: invState, invocation: invocation, attempt: claim.Attempt},
 	})
-	start := time.Now()
-	panicked, panicValue, err := r.runInvocation(pf, invokeCtx, cancel, handler, payload, extraEnv, lease,
-		invocationTrace{state: invState, invocation: invocation, attempt: claim.Attempt})
-	elapsed := time.Since(start)
-	if panicked {
+	if result.Panicked {
 		r.log.Error("App handler: PANICKED for schedule",
 			"app", pf.fn.Name,
 			"handler", handler,
-			"panic_value", fmt.Sprintf("%v", panicValue),
+			"panic_value", fmt.Sprintf("%v", result.PanicValue),
 			"stack", string(debug.Stack()),
 		)
-		r.recordHandlerFailure(pf.fn.Name, handler, elapsed)
-		return err
+		// The schedule path historically attributed a panicking execution as one
+		// failed attempt without also logging the ordinary execution-failure
+		// warning; keep that exact telemetry.
+		r.recordHandlerFailure(pf.fn.Name, handler, result.Duration)
+		return result.Err
 	}
-	if err != nil {
-		// A create-time warm-budget saturation is BACKPRESSURE, not a failed
-		// execution: the caller leaves the occurrence pending without a retry,
-		// exhaustion, or DLQ entry (see schedules.go). It must therefore not be
-		// attributed as a handler failure either. The event and manual paths
-		// guard the same sentinel before recordHandlerFailure; this shared
-		// schedule core does the same so the telemetry contract is identical.
-		if warmSaturated(err) {
-			return err
+	if result.Outcome == AttemptBackpressured {
+		// The caller leaves the occurrence pending without a retry, exhaustion,
+		// or DLQ entry (see schedules.go). It must therefore not be attributed as
+		// a handler failure either.
+		return result.Err
+	}
+	if result.Err != nil {
+		if result.Preparation {
+			result.Err = fmt.Errorf(
+				"schedule invocation: app %q handler %q: %w", pf.fn.Name, handler, result.Err,
+			)
 		}
-		r.recordHandlerFailure(pf.fn.Name, handler, elapsed)
+		// A preparation failure carries a zero duration (nothing was dispatched).
+		r.recordHandlerFailure(pf.fn.Name, handler, result.Duration)
 		r.log.Warn("App handler: execution failed for schedule",
 			"app", pf.fn.Name,
 			"handler", handler,
-			"duration", elapsed,
-			"reason", err,
+			"duration", result.Duration,
+			"reason", result.Err,
 		)
-		return err
+		return result.Err
 	}
 	// Mark the invocation complete on success BEFORE the success metrics so a
 	// crash between the side effect and MarkComplete re-runs the handler
@@ -283,14 +286,16 @@ func (r *Runner) invokeOnce(
 	// the message pending rather than ACK a superseded claim's outcome.
 	if invState != nil {
 		if !invState.MarkComplete(invocation, claim) {
-			return fmt.Errorf("%w: completion superseded for %v", invstate.ErrInvocationNotEligible, invocation)
+			return fmt.Errorf(
+				"%w: completion superseded for %v", invstate.ErrInvocationNotEligible, invocation,
+			)
 		}
 	}
-	r.recordHandlerSuccess(pf.fn.Name, handler, elapsed)
+	r.recordHandlerSuccess(pf.fn.Name, handler, result.Duration)
 	r.log.Info("App handler: executed for schedule",
 		"app", pf.fn.Name,
 		"handler", handler,
-		"duration", elapsed,
+		"duration", result.Duration,
 	)
 	return nil
 }
@@ -301,7 +306,10 @@ func (r *Runner) invokeOnce(
 // Redis-backed handler attempt (the count that drives retry/exhaustion); without
 // it there is no handler attempt to attribute, so the message delivery attempt is
 // reported instead. It never presents a delivery count as a handler attempt.
-func handlerLogFields(hasState bool, fnName, handler, msgID string, handlerAttempt int, deliveryAttempt int64) []any {
+func handlerLogFields(
+	hasState bool, fnName, handler, msgID string, handlerAttempt int,
+	deliveryAttempt int64,
+) []any {
 	fields := []any{
 		"app", fnName,
 		"handler", handler,
@@ -438,7 +446,7 @@ func (r *Runner) recordFailure(
 		return outcomePendingSkip, nil
 	}
 	handlerAttempt := claim.Attempt
-	maxAttempts := 1 + retries
+	maxAttempts := retry.MaxAttempts(retries)
 	if handlerAttempt >= maxAttempts {
 		// Exhausted: mark the invocation terminal, CASed on this attempt's claim
 		// (attempt + token). If the store refuses (the claim is stale — a newer
@@ -475,10 +483,11 @@ func (r *Runner) recordFailure(
 		)
 		return outcomeExhausted, &invstate.HandlerExhaustedError{
 			Invocations: []invstate.ExhaustedInvocation{{
-				App:      fnName,
-				Handler:  handler,
-				Attempts: handlerAttempt,
-				Err:      origErr,
+				App:           fnName,
+				Handler:       handler,
+				InvocationKey: invocation,
+				Attempts:      handlerAttempt,
+				Err:           origErr,
 			}},
 		}
 	}
@@ -489,7 +498,7 @@ func (r *Runner) recordFailure(
 	// refuses (stale claim or terminal marker), this delivery does not own the
 	// invocation: leave the message pending rather than schedule a retry on a
 	// superseded claim's behalf.
-	backoff := retryBackoff(handlerAttempt)
+	backoff := retry.Backoff(handlerAttempt)
 	if !invState.RecordFailure(invocation, claim, backoff) {
 		r.log.Warn("App handler: retry superseded; leaving pending",
 			"app", fnName,
@@ -514,23 +523,6 @@ func (r *Runner) recordFailure(
 		"app %q handler %q: handler attempt %d failed: %w",
 		fnName, handler, handlerAttempt, origErr,
 	)
-}
-
-// retryBackoff returns the retry delay to apply after a failed attempt with the
-// given completed attempt number. The schedule is fixed and non-configurable:
-// attempt 1 → 1m, 2 → 2m, 3 → 5m, 4+ → 10m (capped). The runner owns rule
-// semantics, so the schedule lives here, not in the stream store.
-func retryBackoff(completedAttempts int) time.Duration {
-	switch {
-	case completedAttempts <= 1:
-		return time.Minute
-	case completedAttempts == 2:
-		return 2 * time.Minute
-	case completedAttempts == 3:
-		return 5 * time.Minute
-	default:
-		return 10 * time.Minute
-	}
 }
 
 // eventFields extracts the low-cardinality, label-safe event_id and event_name
@@ -570,7 +562,9 @@ func (r *Runner) resolveExtraEnv(ctx context.Context, tmpl *app.Template) ([]str
 	}
 	for _, sb := range tmpl.SecretList() {
 		if r.secrets == nil {
-			return nil, fmt.Errorf("app references secret %q but no secret provider is configured", sb.Ref)
+			return nil, fmt.Errorf(
+				"app references secret %q but no secret provider is configured", sb.Ref,
+			)
 		}
 		val, err := r.secrets.Resolve(ctx, sb.Ref.String())
 		if err != nil {

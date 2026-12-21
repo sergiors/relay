@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
 	"relay/internal/runtime"
@@ -26,7 +27,7 @@ type concurrencyTrackingExecutor struct {
 	calls    int
 }
 
-func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.running++
 	if f.running > f.peak {
@@ -42,7 +43,7 @@ func (f *concurrencyTrackingExecutor) Execute(ctx context.Context, _ *runtime.Pr
 	f.mu.Lock()
 	f.running--
 	f.mu.Unlock()
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (f *concurrencyTrackingExecutor) peakConcurrency() int {
@@ -289,5 +290,83 @@ func TestRunnerConcurrencyWaitsCounter(t *testing.T) {
 	<-firstDone
 	if got := m.Gauge(metrics.MetricInFlightInvocations); got != 0 {
 		t.Fatalf("in_flight_invocations = %g, want 0 after drain", got)
+	}
+}
+
+// kindMatchRule matches only events carrying kind=<kind>, so a multi-app
+// runner can drive each app with its own event and a single Handle can never
+// touch both apps' reservations.
+func kindMatchRule(kind string) app.EventRule {
+	return app.EventRule{
+		Handler: "index.run",
+		Pattern: app.Pattern{"kind": {Alternatives: []app.Alternative{
+			{Literal: &app.Literal{Value: kind}},
+		}}},
+		Timeout: time.Second,
+		Retries: 0,
+	}
+}
+
+// TestHandlePerAppSlotTimeoutReleasesGlobalSlot pins the resource-cleanup side
+// of the two-level reservation: when reserveSlots holds the GLOBAL slot but
+// the PER-APP slot never frees within slotWait, the global slot must be
+// released before the reservation fails — otherwise every timed-out
+// reservation would leak global capacity until no app could be admitted at
+// all. With a global cap of 2 (one slot held by a blocked execution), the same
+// app's second delivery times out on its per-app slot, and a DIFFERENT app's
+// delivery must still find the remaining global slot immediately: a leaked
+// slot would make it wait out slotWait and never execute.
+func TestHandlePerAppSlotTimeoutReleasesGlobalSlot(t *testing.T) {
+	m := metrics.New()
+	release := make(chan struct{})
+	holding := newBlockingExecutor(release)
+	other := &countingExecutor{}
+	r := NewWithMetrics([]*PreparedApp{
+		buildFn(fnSpec{
+			name: "blocked", concurrency: 1,
+			rules: []app.EventRule{kindMatchRule("blocked")},
+		}, holding),
+		buildFn(fnSpec{
+			name: "other", concurrency: 1,
+			rules: []app.EventRule{kindMatchRule("other")},
+		}, other),
+	}, testutil.DiscardLogger(), m)
+	r.SetMaxConcurrentInvocations(2)
+	r.slotWait = 50 * time.Millisecond
+
+	// Given a blocked execution holding its app slot and one of the two global
+	// slots.
+	firstDone := make(chan struct{})
+	go func() {
+		_ = r.Handle(context.Background(), "1-0", map[string]any{"kind": "blocked"})
+		close(firstDone)
+	}()
+	defer func() { close(release); <-firstDone }()
+	holding.waitEntered()
+
+	// When the same app's next delivery times out on the per-app slot after
+	// acquiring a global slot.
+	err := r.Handle(context.Background(), "2-0", map[string]any{"kind": "blocked"})
+
+	// Then it stays pending without executing, and its global-slot acquisition
+	// is released: the still-held execution is the only in-flight reservation.
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+		t.Fatalf("second Handle = %v, want ErrInvocationNotEligible (per-app slot timeout)", err)
+	}
+	if got := holding.callCount(); got != 1 {
+		t.Fatalf("blocked executor calls = %d, want 1 (only the holding execution)", got)
+	}
+	if got := m.Gauge(metrics.MetricInFlightInvocations); got != 1 {
+		t.Fatalf("in_flight_invocations = %g, want 1 (holding execution only)", got)
+	}
+
+	// And a different app still finds the remaining global slot immediately: if
+	// the timed-out reservation had leaked its global slot, this delivery would
+	// wait out slotWait and never execute.
+	if err := r.Handle(context.Background(), "3-0", map[string]any{"kind": "other"}); err != nil {
+		t.Fatalf("other app's Handle = %v, want nil (global slot released by the timed-out reservation)", err)
+	}
+	if got := other.count(); got != 1 {
+		t.Fatalf("other executor calls = %d, want 1", got)
 	}
 }

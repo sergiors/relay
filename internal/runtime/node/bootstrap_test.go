@@ -58,6 +58,83 @@ func TestBootstrapIsEmbeddedAndResolvesModulesByStat(t *testing.T) {
 	}
 }
 
+func TestCapturedResultsAreEncodedOnceAndWrittenAsBytes(t *testing.T) {
+	joined := joinedModuleSources(t)
+	for _, required := range []string{
+		`return Buffer.from(parts.join(""), "utf8")`,
+		`const MAX_RESPONSE_SEGMENT_CHARS = 4096`,
+		`parts.push(pending)`,
+		`if (bytes > MAX_RESPONSE_BYTES) throw OVERSIZED_CAPTURE`,
+		`Object.is(item, -0) ? "-0"`,
+		`"captured result exceeds response limit"`,
+		`"unsupported captured result"`,
+		`!descriptor.enumerable`,
+	} {
+		if !strings.Contains(joined, required) {
+			t.Errorf("captured response encoding must contain %q", required)
+		}
+	}
+	if strings.Contains(joined, `parts.push(part)`) {
+		t.Error("captured response must not retain one output part per character")
+	}
+	if strings.Contains(joined, "JSON.stringify(response)") {
+		t.Error("captured response must not be serialized a second time")
+	}
+}
+
+func TestCapturedResultFailuresHaveSafeDiscriminator(t *testing.T) {
+	invocation := embeddedModuleSources(t)["invocation.mjs"]
+	for _, required := range []string{
+		`"captured result exceeds response limit"`,
+		`"unsupported captured result"`,
+		`"result_capture"`,
+		`errorKind`,
+	} {
+		if !strings.Contains(invocation, required) {
+			t.Errorf("capture failures must include safe discriminator contract %q", required)
+		}
+	}
+	if strings.Contains(invocation, `makeResult(id, false, e.message`) {
+		t.Error("capture failures must not expose serialization errors or result content")
+	}
+}
+
+func TestNodeInvokeRequiresExplicitCaptureResultBoolean(t *testing.T) {
+	protocol := embeddedModuleSources(t)["protocol.mjs"]
+	start := strings.Index(protocol, "function parseInvoke(value)")
+	if start < 0 {
+		t.Fatal("parseInvoke implementation not found")
+	}
+	end := strings.Index(protocol[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("parseInvoke implementation not found")
+	}
+	parseInvoke := protocol[start : start+end]
+	if !strings.Contains(parseInvoke, "!Object.hasOwn(value, \"captureResult\")") ||
+		!strings.Contains(parseInvoke, "typeof value.captureResult !== \"boolean\"") {
+		t.Fatal("parseInvoke must require an explicit boolean captureResult")
+	}
+}
+
+func TestNodeShutdownRequiresProtocolVersionTwo(t *testing.T) {
+	protocol := embeddedModuleSources(t)["protocol.mjs"]
+	start := strings.Index(protocol, "function parseShutdown(value)")
+	if start < 0 {
+		t.Fatal("parseShutdown implementation not found")
+	}
+	end := strings.Index(protocol[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("parseShutdown implementation not found")
+	}
+	parseShutdown := protocol[start : start+end]
+	if !strings.Contains(parseShutdown, "value.version !== 2") {
+		t.Fatal("shutdown must accept protocol version 2")
+	}
+	if strings.Contains(parseShutdown, "value.version !== 1") {
+		t.Fatal("shutdown must reject protocol version 1")
+	}
+}
+
 // TestBootstrapSourceMountConstantsMatchEngine pins the module/engine
 // agreement on the HOT_RELOAD layout: the argv flag, the mount target, the
 // persisted esbuild path, and the shared resolve-hook preload are embedded

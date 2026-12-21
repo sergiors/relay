@@ -167,8 +167,8 @@ func (s *startupSpyPreparer) MaxConcurrentBuilds() int {
 	return runtime.DefaultMaxConcurrentBuilds
 }
 
-func (s *startupSpyPreparer) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (s *startupSpyPreparer) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 type ctxObservation struct {
@@ -494,8 +494,8 @@ func (b *blockingPreparer) MaxConcurrentBuilds() int {
 	return runtime.DefaultMaxConcurrentBuilds
 }
 
-func (b *blockingPreparer) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *blockingPreparer) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 func (b *blockingPreparer) peakActive() int {

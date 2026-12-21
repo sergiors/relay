@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/redis/go-redis/v9"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
@@ -60,6 +62,17 @@ func debugBufferLogger() (*slog.Logger, *testutil.SyncBuffer) {
 
 // --- executors ---
 
+// conformingCapture is the success value a conforming test executor reports:
+// the manual path always requests capture, so a successful dispatch carries an
+// explicit captured value (a JSON null is a value), while broker paths run
+// uncaptured and report no result member.
+func conformingCapture(captureResult bool) runtime.ExecutionResult {
+	if !captureResult {
+		return runtime.ExecutionResult{}
+	}
+	return runtime.ExecutionResult{Result: json.RawMessage("null"), HasResult: true}
+}
+
 // countingExecutor records how many times it was invoked and can be told to fail
 // on demand, optionally holding each execution briefly so concurrent Handles
 // interleave. It is the default Executor for tests that only care about call
@@ -73,7 +86,7 @@ type countingExecutor struct {
 	hold time.Duration
 }
 
-func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
 	fail := f.fail
@@ -87,13 +100,13 @@ func (f *countingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ s
 		select {
 		case <-time.After(hold):
 		case <-ctx.Done():
-			return ctx.Err()
+			return runtime.ExecutionResult{}, ctx.Err()
 		}
 	}
 	if fail {
-		return fmt.Errorf("boom")
+		return runtime.ExecutionResult{}, fmt.Errorf("boom")
 	}
-	return nil
+	return conformingCapture(captureResult), nil
 }
 
 func (f *countingExecutor) count() int {
@@ -110,27 +123,61 @@ func (f *countingExecutor) setFail(v bool) {
 
 // captureExecutor records everything a test may want to inspect about the
 // invocation's context and arguments: the injected RunMeta, the handler and
-// event JSON, and the per-invocation extra env. Unused fields stay zero.
+// event JSON, the per-invocation extra env, and the per-call capture flag.
+// A handler mapped through setResult returns that raw JSON (with HasResult)
+// when capture is requested, mirroring a conforming executor. Unused fields
+// stay zero.
 type captureExecutor struct {
 	mu         sync.Mutex
+	calls      int
 	meta       runtime.RunMeta
 	handlerCtx runtime.HandlerContext
 	handler    string
 	payload    []byte
 	extraEnv   []string
 	prepared   *runtime.Prepared
+	captures   []bool
+	results    map[string]string
 }
 
-func (e *captureExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, extraEnv []string) error {
+func (e *captureExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, extraEnv []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
+	e.calls++
 	e.meta = runtime.RunMetaFrom(ctx)
 	e.handlerCtx = runtime.HandlerContextFrom(ctx)
 	e.handler = handler
 	e.payload = append([]byte(nil), eventJSON...)
 	e.extraEnv = append([]string(nil), extraEnv...)
 	e.prepared = prepared
+	e.captures = append(e.captures, captureResult)
+	result := conformingCapture(captureResult)
+	if raw, ok := e.results[handler]; ok && captureResult {
+		result = runtime.ExecutionResult{
+			Result:    json.RawMessage(raw),
+			HasResult: true,
+		}
+	}
 	e.mu.Unlock()
-	return nil
+	return result, nil
+}
+
+// setResult maps a handler to the raw result JSON Execute returns when capture
+// is requested, so manual-invocation tests can assert capture propagation and
+// result ordering end to end.
+func (e *captureExecutor) setResult(handler, raw string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.results == nil {
+		e.results = map[string]string{}
+	}
+	e.results[handler] = raw
+}
+
+// gotCaptures returns the per-call capture flags observed by Execute.
+func (e *captureExecutor) gotCaptures() []bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]bool(nil), e.captures...)
 }
 
 // gotPrepared returns the Prepared handle the executor was invoked with. The
@@ -141,6 +188,12 @@ func (e *captureExecutor) gotPrepared() *runtime.Prepared {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.prepared
+}
+
+func (e *captureExecutor) count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
 }
 
 func (e *captureExecutor) gotMeta() runtime.RunMeta {
@@ -231,22 +284,22 @@ func newBlockingExecutor(release chan struct{}) *blockingExecutor {
 	return &blockingExecutor{release: release, entered: make(chan struct{})}
 }
 
-func (f *blockingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (f *blockingExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
 	release, entered := f.release, f.entered
 	f.mu.Unlock()
 	if release == nil {
-		return nil
+		return runtime.ExecutionResult{}, nil
 	}
 	if entered != nil {
 		f.enteredOnce.Do(func() { close(entered) })
 	}
 	select {
 	case <-release:
-		return nil
+		return runtime.ExecutionResult{}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return runtime.ExecutionResult{}, ctx.Err()
 	}
 }
 
@@ -353,13 +406,13 @@ func (f *blockingExecutor) removedImages() []string {
 // test can observe the handler deadline the runtime would enforce at dispatch.
 type ctxAwareExecutor struct{}
 
-func (ctxAwareExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (ctxAwareExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	if bounded, cancel := handlerDeadlineContext(ctx); cancel != nil {
 		defer cancel()
 		ctx = bounded
 	}
 	<-ctx.Done()
-	return ctx.Err()
+	return runtime.ExecutionResult{}, ctx.Err()
 }
 
 // handlerDeadlineContext models the runtime's dispatch-time handler deadline
@@ -417,7 +470,7 @@ func buildFn(spec fnSpec, exec Executor) *PreparedApp {
 
 // alwaysMatchRule is a single any-event rule with the default retry count.
 func alwaysMatchRule(timeout time.Duration) app.EventRule {
-	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: app.DefaultRetries}
+	return app.EventRule{Handler: "index.run", Pattern: app.Pattern{}, Timeout: timeout, Retries: retry.DefaultRetries}
 }
 
 // newFn builds a prepared app with no rules, used by registry-only tests.

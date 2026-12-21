@@ -39,9 +39,10 @@ var _ State = (*invocationState)(nil)
 // exhausted); an active running or retry-backoff marker, or a pinned schedule
 // descriptor with no terminal invocation, refuses authorization because
 // recoverable state remains. Every exhausted invocation must have a matching
-// supplied dead-letter row with the same app/handler identity and handler
-// attempt count, and every supplied real-invocation row must match an exhausted
-// marker. A placeholder row with no invocation attribution is accepted only for
+// supplied dead-letter row with the same invocation identity key (the persisted
+// InvocationKey, or the historical app/handler pair) and handler attempt count,
+// and every supplied real-invocation row must match an exhausted marker. A
+// placeholder row with no invocation attribution is accepted only for
 // a delivery that never reached a handler and must carry zero handler attempts;
 // an invalid schedule rejection requires such a row, while an obsolete
 // rejection accepts no rows. Every supplied row must belong to this delivery's
@@ -302,11 +303,14 @@ func validateDeadLetterIdentity(
 }
 
 // deadLetterInvocation resolves one row's invocation attribution. A row with no
-// attribution is a placeholder for a delivery that never reached a handler.
+// attribution is a placeholder for a delivery that never reached a handler. A
+// real row uses its persisted InvocationKey when present so named rules sharing
+// one handler are validated against their distinct invocation state keys; older
+// persisted rows without the key fall back to "<app>/<handler>".
 func deadLetterInvocation(entry dlq.Entry) (string, bool, error) {
 	placeholderApp := entry.App == "" || entry.App == dlq.NoHandler
 	placeholderHandler := entry.Handler == "" || entry.Handler == dlq.NoHandler
-	if placeholderApp && placeholderHandler {
+	if placeholderApp && placeholderHandler && entry.InvocationKey == "" {
 		return "", false, nil
 	}
 	if placeholderApp || placeholderHandler {
@@ -314,7 +318,11 @@ func deadLetterInvocation(entry dlq.Entry) (string, bool, error) {
 			"nats: settlement authorization refused: dead-letter entry %q has incomplete invocation attribution",
 			entry.ID)
 	}
-	return entry.App + "/" + entry.Handler, true, nil
+	invocationID := entry.InvocationKey
+	if invocationID == "" {
+		invocationID = entry.App + "/" + entry.Handler
+	}
+	return invocationID, true, nil
 }
 
 // AuthorizeSettlement binds the message identity to its durable record and

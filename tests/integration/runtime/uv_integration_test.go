@@ -103,7 +103,7 @@ func TestIntegrationRequirementsInstalledWithUvAndExecutes(t *testing.T) {
 	if !strings.HasPrefix(prepared.Dependency, depRepoPrefix) {
 		t.Fatalf("requirements function dependency = %q, want a relay-dep-* layer", prepared.Dependency)
 	}
-	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")
@@ -155,7 +155,7 @@ func TestIntegrationNativeUvProjectExecutes(t *testing.T) {
 	if !strings.HasPrefix(prepared.Dependency, depRepoPrefix) {
 		t.Fatalf("native function dependency = %q, want a relay-dep-* layer", prepared.Dependency)
 	}
-	if err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "handler.run", []byte(`{"status":"COMPLETED"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	_ = awaitAppLogsFor(t, ctx, cli, fn.Name, "six version 1.16.0")

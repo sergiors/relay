@@ -109,7 +109,7 @@ events:
 	event1 := fmt.Sprintf(
 		`{"event_id":"otc-1","status":"COMPLETED","expect":%q,"lazy_expect":%q}`,
 		traceOne, traceOne)
-	if err := m.Execute(runCtx1, prepared, "handler.check", []byte(event1), nil); err != nil {
+	if _, err := m.Execute(runCtx1, prepared, "handler.check", []byte(event1), nil, false); err != nil {
 		t.Fatalf("the first invocation must observe the incoming W3C context during lazy module evaluation and across await: %v", err)
 	}
 	span1.End()
@@ -143,7 +143,7 @@ events:
 	event2 := fmt.Sprintf(
 		`{"event_id":"otc-2","status":"COMPLETED","expect":%q,"lazy_expect":%q}`,
 		traceTwo, traceOne)
-	if err := m.Execute(runCtx2, prepared, "handler.check", []byte(event2), nil); err != nil {
+	if _, err := m.Execute(runCtx2, prepared, "handler.check", []byte(event2), nil, false); err != nil {
 		t.Fatalf("the warm process must accept a second, different trace: %v", err)
 	}
 	span2.End()

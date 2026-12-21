@@ -17,8 +17,15 @@ import (
 // containers to exercise the pool's get-or-create, leasing, capacity,
 // invalidation, eviction, and removal logic without a Docker daemon.
 type reusableContainer interface {
-	// Invoke runs one handler invocation against the container.
-	Invoke(ctx context.Context, handler string, eventJSON []byte, env map[string]string) error
+	// Invoke runs one handler invocation against the container. captureResult
+	// requests the handler's structured result, returned raw when present.
+	Invoke(
+		ctx context.Context,
+		handler string,
+		eventJSON []byte,
+		env map[string]string,
+		captureResult bool,
+	) (ExecutionResult, error)
 	// discard tears the container down (idempotent). reason is one of the
 	// documented discard reasons.
 	discard(reason string) bool
@@ -912,8 +919,9 @@ func (cc *containerCache) execute(
 	handler string,
 	eventJSON []byte,
 	env map[string]string,
-) (retErr error) {
-	return cc.executeVersion(ctx, ctx, 0, fnName, image, cc.appConfig(fnName), max, start, handler, eventJSON, env)
+	captureResult bool,
+) (ExecutionResult, error) {
+	return cc.executeVersion(ctx, ctx, 0, fnName, image, cc.appConfig(fnName), max, start, handler, eventJSON, env, captureResult)
 }
 
 // executeVersion is execute with an explicit resource-config fingerprint: the
@@ -921,7 +929,8 @@ func (cc *containerCache) execute(
 // their fingerprint so the container is pooled under exactly the configuration
 // it was created with. image is the version's image identity (the resolved
 // content identity in production; a bare reference from direct callers). It is
-// the production path (Manager.Execute).
+// the production path (Manager.Execute). captureResult is the per-invocation
+// result capture option carried to the leased container.
 //
 // infraCtx bounds the pool acquire (capacity wait plus cold create/start and
 // readiness); invokeParent is the invocation's overall wall-clock scope from
@@ -939,7 +948,8 @@ func (cc *containerCache) executeVersion(
 	handler string,
 	eventJSON []byte,
 	env map[string]string,
-) (retErr error) {
+	captureResult bool,
+) (result ExecutionResult, retErr error) {
 	// A span around the pool acquire (a warm lease or a cold container start),
 	// distinct from the invocation protocol exchange below, so a slow pool wait
 	// or cold start is attributable separately. Spans carry the stable mutable
@@ -950,7 +960,7 @@ func (cc *containerCache) executeVersion(
 	lease, err := cc.acquireVersion(acquireCtx, fnName, image, config, max, start)
 	if err != nil {
 		finishRuntimeSpan(acquireSpan, err)
-		return infrastructureError(PhaseAcquire, err)
+		return ExecutionResult{}, infrastructureError(PhaseAcquire, err)
 	}
 	acquireSpan.End()
 	// The lease is always returned, even if the invocation panics: a panic
@@ -968,7 +978,7 @@ func (cc *containerCache) executeVersion(
 		defer cancel()
 		invokeCtx = handlerCtx
 	}
-	return lease.invoke(invokeCtx, handler, eventJSON, env)
+	return lease.invoke(invokeCtx, handler, eventJSON, env, captureResult)
 }
 
 // acquire leases one container for fnName's version, blocking (context-aware)
@@ -2166,14 +2176,17 @@ type containerLease struct {
 // invoke runs one invocation on the leased container. A panicking Invoke poisons
 // the container before the panic is re-raised, so the deferred release discards
 // it instead of returning a possibly-corrupt protocol state to the pool.
-func (l *containerLease) invoke(ctx context.Context, handler string, eventJSON []byte, env map[string]string) (err error) {
+func (l *containerLease) invoke(
+	ctx context.Context, handler string, eventJSON []byte,
+	env map[string]string, captureResult bool,
+) (ExecutionResult, error) {
 	defer func() {
 		if r := recover(); r != nil {
 			l.poison("protocol_error")
 			panic(r)
 		}
 	}()
-	return l.pc.c.Invoke(ctx, handler, eventJSON, env)
+	return l.pc.c.Invoke(ctx, handler, eventJSON, env, captureResult)
 }
 
 // poison marks the leased container retired so release discards it. It is used

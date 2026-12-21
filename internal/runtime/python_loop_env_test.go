@@ -205,7 +205,7 @@ func TestExecutePythonLoopBaselineStaysInContainerEnv(t *testing.T) {
 		},
 	}
 
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute baseline: %v", err)
 	}
 	if len(createdEnv) != 2 ||
@@ -217,10 +217,10 @@ func TestExecutePythonLoopBaselineStaysInContainerEnv(t *testing.T) {
 		t.Fatalf("baseline frame env = %v, want no Relay-injected frame copy", got)
 	}
 
-	if err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{
+	if _, err := m.Execute(context.Background(), prepared, "h", []byte(`{}`), []string{
 		"PYTHON_ZUVLOOP_SLOW_CALLBACK_DURATION=0.05",
 		"PYTHON_ZUVLOOP_SLOW_CALLBACK_CPU_TIME=false",
-	}); err != nil {
+	}, false); err != nil {
 		t.Fatalf("execute override: %v", err)
 	}
 	got := c.lastEnv()

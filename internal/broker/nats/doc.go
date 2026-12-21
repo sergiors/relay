@@ -55,8 +55,11 @@
 // A successful or otherwise
 // terminal delivery is acknowledged only after settlement authorization is
 // durable; exhaustion and invalid schedule occurrences persist their required
-// dead-letter rows first. A confirmed tombstone or an unmatched event claims its
-// one-time classification at acknowledgement, so an otherwise empty record has
+// dead-letter rows first, each real row carrying its full per-message invocation
+// key (InvocationKey) so named rules that share a handler keep distinct
+// attribution, settlement validation, and replay identity. A confirmed tombstone
+// or an unmatched event claims its one-time classification at acknowledgement,
+// so an otherwise empty record has
 // the evidence authorization requires. A pre-handler decode failure (a malformed
 // or oversized envelope) claims the same classification and persists one
 // placeholder row before settlement, so it is dead-lettered rather than retried

@@ -11,6 +11,7 @@ import (
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/testutil"
 )
 
@@ -77,8 +78,8 @@ func TestHandleCountsAppOnceDespiteMultipleMatchingRules(t *testing.T) {
 	m := metrics.New()
 	exec := &countingExecutor{}
 	pf := buildFn(fnSpec{name: "multi", rules: []app.EventRule{
-		{Handler: "a.run", Pattern: app.Pattern{}, Timeout: time.Second, Retries: app.DefaultRetries},
-		{Handler: "b.run", Pattern: app.Pattern{}, Timeout: time.Second, Retries: app.DefaultRetries},
+		{Handler: "a.run", Pattern: app.Pattern{}, Timeout: time.Second, Retries: retry.DefaultRetries},
+		{Handler: "b.run", Pattern: app.Pattern{}, Timeout: time.Second, Retries: retry.DefaultRetries},
 	}}, exec)
 	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), m)
 
@@ -124,7 +125,7 @@ func TestHandleFailureStaysMatched(t *testing.T) {
 func TestHandleClassificationClaimedOnceAcrossRedeliveries(t *testing.T) {
 	m := metrics.New()
 	exec := &countingExecutor{fail: true}
-	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "a", app.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
+	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "a", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 

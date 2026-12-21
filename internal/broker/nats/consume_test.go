@@ -299,6 +299,47 @@ func TestDeadLetterSpecsPlaceholderNeverFabricatesAttempts(t *testing.T) {
 	}
 }
 
+// TestDeadLetterEntriesKeepDistinctNamedRuleIdentities pins the NATS adapter's
+// settlement attribution for DISTINCT NAMED event rules sharing one handler:
+// each exhausted invocation's InvocationKey survives the spec expansion into
+// the durable row identity, so one delivery dead-letters one row per rule with
+// distinct stable IDs — never a single collapsed entry keyed by the shared
+// handler.
+func TestDeadLetterEntriesKeepDistinctNamedRuleIdentities(t *testing.T) {
+	const (
+		first  = "fn/event:handler:5:first"
+		second = "fn/event:handler:6:second"
+	)
+	coordinator, backend, _ := newDeadLetterFixture()
+	reason := &invocation.HandlerExhaustedError{Invocations: []invocation.ExhaustedInvocation{
+		{App: "fn", Handler: "index.track", InvocationKey: first, Attempts: 1},
+		{App: "fn", Handler: "index.track", InvocationKey: second, Attempts: 1},
+	}}
+	coordinator.DeadLetter(context.Background(), delivery.Message{
+		ID:    coordinator.message.Identity.String(),
+		Body:  delivery.BodyPresent,
+		Value: delivery.Field{State: delivery.FieldString, Text: `{"type":"user"}`},
+	}, reason, 1, []byte(`{"type":"user"}`))
+
+	if len(backend.entries) != 2 {
+		t.Fatalf("dead-letter entries = %d, want one per distinct named rule", len(backend.entries))
+	}
+	rowA, rowB := backend.entries[0], backend.entries[1]
+	if rowA.InvocationKey != first || rowB.InvocationKey != second {
+		t.Fatalf("persisted invocation_key = %q, %q, want %q, %q",
+			rowA.InvocationKey, rowB.InvocationKey, first, second)
+	}
+	if rowA.ID == rowB.ID {
+		t.Fatalf("named-rule rows share the ID %q; distinct InvocationKeys must yield distinct rows",
+			rowA.ID)
+	}
+	for _, row := range backend.entries {
+		if row.App != "fn" || row.Handler != "index.track" || row.HandlerAttempts != 1 {
+			t.Fatalf("row attribution = %+v, want fn/index.track at attempt 1", row)
+		}
+	}
+}
+
 // fakeDeliveryState records the one-time classification claim. Every other
 // State method is unused on the dead-letter path, so embedding the interface is
 // enough for the test double.

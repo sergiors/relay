@@ -63,7 +63,8 @@ func wireWorkerRunner(
 	// lets the CLI run handlers against the live runtime pool without ever
 	// instantiating Docker/runtime in the CLI process. The same runner also
 	// serves the `relay dlq replay` semantic command, which re-executes one DLQ
-	// entry's exact recorded app/handler once against the current registry.
+	// entry's exact recorded app/handler once against the current registry, with
+	// its persisted invocation key when present.
 	rtSocket.SetInvoker(runWorker)
 	rtSocket.SetReplayer(runWorker)
 }

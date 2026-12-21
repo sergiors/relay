@@ -38,7 +38,8 @@ type Builder interface {
 		handler string,
 		eventJSON []byte,
 		extraEnv []string,
-	) error
+		captureResult bool,
+	) (runtime.ExecutionResult, error)
 }
 
 // selectionPreparer is the OPTIONAL extension of Builder implemented by the

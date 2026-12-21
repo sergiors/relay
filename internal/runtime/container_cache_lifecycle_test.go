@@ -122,7 +122,8 @@ func TestIdleEvictionOnlyHealthyIdle(t *testing.T) {
 	}
 	busyDone := make(chan error, 1)
 	go func() {
-		busyDone <- cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil, false)
+		busyDone <- err
 	}()
 	<-busy.entered
 	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 2, "h"); err != nil {
@@ -312,7 +313,8 @@ func TestGenerationDrainingRemovedWhenEmpty(t *testing.T) {
 	ff.build = func() *fakeContainer { return oldC }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-oldC.entered
 
@@ -394,7 +396,8 @@ func TestAppRemovalDiscardsIdleAndBusy(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 2, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
@@ -453,7 +456,8 @@ func TestAppRemovalLateReleaseCannotRecreate(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
@@ -848,7 +852,8 @@ func TestAppLateReleaseCannotUndoReactivation(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
@@ -931,13 +936,15 @@ func TestAppRemovalWakesWaiter(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
 	waiter := make(chan error, 1)
 	go func() {
-		waiter <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		waiter <- err
 	}()
 
 	cc.removeApp("fn-a")

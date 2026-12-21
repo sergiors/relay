@@ -11,15 +11,15 @@ import (
 
 // bootstrapHash returns a short (16 hex char) sha256 over the plan's
 // runtime-injected files (the embedded bootstrap and anything else the engine
-// injects, e.g. a package.json), the runtime's external tools (the pinned uv
-// binary or the pinned pnpm artifact), the source-independent and
-// source-dependent build-time Install commands (e.g. the managed OTel installs
-// or the pinned esbuild TypeScript transpilation), the COPY --chown ownership,
-// the user-setup command, the runtime user, AND the entrypoint. It is the
-// content the relay.bootstrap image label pins: an image whose label differs
-// was built with a different (stale) bootstrap, tool version, compile step, or
-// ownership model and must be rebuilt even though its tag is content-current
-// for the app source.
+// injects, e.g. a package.json), the execution protocol version, the runtime's
+// external tools (the pinned uv binary or the pinned pnpm artifact), the
+// source-independent and source-dependent build-time Install commands (e.g. the
+// managed OTel installs or the pinned esbuild TypeScript transpilation), the
+// COPY --chown ownership, the user-setup command, the runtime user, AND the
+// entrypoint. It is the content the relay.bootstrap image label pins: an image
+// whose label differs was built with a different (stale) bootstrap, protocol,
+// tool version, compile step, or ownership model and must be rebuilt even though
+// its tag is content-current for the app source.
 //
 // Each runtime tool is hashed by its RESOLVED identity for the plan's target
 // architecture (the artifact variant selected by arch), so the pinned download
@@ -28,6 +28,11 @@ import (
 // arch is an error, never a hash of an unresolved tool.
 func bootstrapHash(p plan.BuildPlan, arch string) (string, error) {
 	h := sha256.New()
+	// The execution protocol is owned by Relay, not the embedded bootstrap
+	// bytes. Hashing it here makes a protocol bump invalidate every prebuilt
+	// image, so an image whose bootstrap speaks an older wire version is never
+	// reused under an unchanged app tag.
+	hashField(h, fmt.Sprintf("execution-protocol-v%d", executionProtocolVersion))
 	for _, f := range p.Files {
 		_, _ = h.Write([]byte(f.Path))
 		_, _ = h.Write([]byte{0})

@@ -99,8 +99,8 @@ type ctxFakeContainer struct {
 	delay time.Duration
 }
 
-func (f *ctxFakeContainer) Invoke(context.Context, string, []byte, map[string]string) error {
-	return nil
+func (f *ctxFakeContainer) Invoke(_ context.Context, _ string, _ []byte, _ map[string]string, _ bool) (ExecutionResult, error) {
+	return ExecutionResult{}, nil
 }
 
 func (f *ctxFakeContainer) discard(reason string) bool {

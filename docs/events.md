@@ -1,25 +1,34 @@
 # Events
 
-Relay reads messages from the configured Redis Stream. Put the JSON object in
-`value`; unrelated fields do not affect envelope decoding or event matching.
-`format=raw` is optional and forces a message to be treated as a raw event.
-Trace context fields (`traceparent`, `tracestate`, and `baggage`) are used for
-distributed tracing when tracing is enabled.
+Publish events to the broker selected by `BROKER`:
+
+- **Redis Streams:** Put the payload in the stream entry's `value` field.
+- **NATS JetStream:** Publish the payload directly as the message body on
+  `NATS_SUBJECT`, without a `value` wrapper.
+
+To force raw event decoding, set the Redis field or NATS header `format` to
+`raw`. Trace context (`traceparent`, `tracestate`, and `baggage`) uses Redis
+fields or NATS headers when tracing is enabled.
 
 Decoded external events are matched against app rules. Every matching handler
-runs as a one-shot function. Schedule occurrences use the same stream, but are
-dispatched directly to their configured handler; they do not use event matching.
-See [Schedules](schedules.md).
+runs as a one-shot function. A rule may target a workflow instead; see
+[Workflows](workflows.md). Schedule occurrences use the same stream, but are
+dispatched directly to their configured destination; they do not use event
+matching. See [Schedules](schedules.md).
 
 ## Event formats
 
 ### Raw JSON
 
-An ordinary JSON object in `value` is delivered to matching rules without
-normalization. For example:
+An ordinary JSON object is delivered to matching rules without normalization.
+For example, publish the same event with the CLI for your broker:
 
 ```sh
 redis-cli XADD events '*' value '{"type":"course.completed","studentId":"123"}'
+```
+
+```sh
+nats pub "$NATS_SUBJECT" '{"type":"course.completed","studentId":"123"}'
 ```
 
 Use `format=raw` when an object intentionally resembles a Debezium or schedule
@@ -29,13 +38,13 @@ envelope:
 redis-cli XADD events '*' format raw value '{"source":"custom","op":"c"}'
 ```
 
-The value must be a JSON object. Missing or non-string `value` fields,
-non-string or unknown `format` markers, invalid JSON, and invalid recognized
-envelopes are sent to the DLQ without running a handler.
+Invalid JSON, invalid recognized envelopes, and unknown `format` markers are
+sent to the DLQ without running a handler. On Redis this also applies to a
+missing or non-string `value` or a non-string `format`.
 
 ### Debezium CDC
 
-Use Debezium Server's Redis sink in `extended` format:
+For Debezium Server's Redis sink, use `extended` format:
 `debezium.sink.redis.message.format=extended`. Relay reads the change from
 `value`; compact format is not supported. MongoDB and PostgreSQL records may use
 schema-enabled or schemaless JSON.
@@ -91,7 +100,7 @@ to MongoDB-specific normalization. Values too large for a safe numeric
 conversion remain exact, but numeric matching operators may not match those
 values.
 
-A Debezium tombstone is acknowledged without execution when `value` is exactly
+A Debezium tombstone is acknowledged without execution when the payload is exactly
 the default null-value sentinel `default`. `format=raw` takes precedence, and
 custom null-value sentinels are not recognized.
 
@@ -103,12 +112,28 @@ Declare event rules in an app's `template.yaml`. This MongoDB CDC example matche
 ```yaml
 events:
   - handler: events.created.handler
+    name: created-user
     pattern:
       recordType: [INSERT]
       collectionName: [users]
     timeout: 20s
     retries: 2
 ```
+
+`name` is optional and identifies a rule independently of its destination. If
+omitted, the effective name is the handler reference, or the workflow reference
+for a workflow rule. Explicit names must be unique within the app. Use distinct
+names when multiple rules target the same handler or workflow; each matching
+rule then has independent retry and completion state. Names are stable across
+declaration reordering. Renaming a rule gives it a new identity; an event that
+is still pending may be processed again under the new identity, consistent with
+Relay's at-least-once delivery guarantee.
+
+A rule may name a `workflow` instead of a `handler`; exactly one destination is
+allowed and the workflow must be declared in the same app. See
+[Workflows](workflows.md). Workflow execution is not enabled in this release:
+matching a workflow destination leaves the event pending rather than
+acknowledging it or dispatching the workflow name as a handler.
 
 `timeout` bounds the handler itself (default `6s`, max `15m`), including the
 app's lazy imports and initialization once the request is dispatched. Relay
@@ -146,8 +171,9 @@ Unknown operators and invalid pattern structures fail template validation.
 Patterns are limited to depth 8 and a canonical JSON size of 4096 Unicode code
 points.
 
-Every rule is evaluated independently. Multiple rules may match one event, and
-each matching handler runs once for that delivery. Unmatched events are
+Every rule is evaluated independently. Multiple rules may match one event,
+including multiple named rules targeting the same handler, and each matching
+rule runs once for that delivery. Unmatched events are
 acknowledged without retry.
 
 ## Execution, retries, and delivery
@@ -170,32 +196,38 @@ only after normal consumption succeeds. See
 [Operations](operations.md#redis-recovery-and-reliability) for the operational
 details.
 
+JetStream uses a durable consumer to redeliver unacknowledged messages. If a
+running worker detects that its stream or durable consumer was replaced, it
+stops consuming and must be restarted. See
+[NATS recovery and limitations](operations.md#nats-recovery-and-limitations).
+
 `retries` is the number of additional attempts (default `4`, maximum `100`).
 Backoff is fixed at 1m, 2m, 5m, then 10m for later retries. Events remain
 pending while an app is unavailable, a handler is running or in backoff, or
 execution capacity is unavailable. Capacity rejections do not consume a retry.
-Pending messages are reclaimed for recovery after about one minute; reclaim is a
-recovery backstop, not the retry timer. See [Configuration](configuration.md)
+Redis reclaims pending messages for recovery after about one minute; JetStream
+redelivers after the consumer's acknowledgment window. Neither mechanism
+shortens handler backoff. See [Configuration](configuration.md)
 for concurrency and buffer limits.
 
 ## Size limit
 
-`MAX_EVENT_BYTES` (default `256KiB`, maximum `1MiB`) limits the raw `value` size.
+`MAX_EVENT_BYTES` (default `256KiB`, maximum `1MiB`) limits the Redis `value`
+or NATS message body.
 Oversized messages are dead-lettered before decoding or execution, with a bounded
 diagnostic summary instead of the full payload. The setting limits the message
-body after Redis has delivered it; it does not limit Redis entry overhead. See
+body after broker delivery; it does not limit transport overhead. See
 [Configuration](configuration.md#event-size-limit).
 
 ## Dead-letter queue
 
 Relay stores dead letters durably in PostgreSQL before acknowledging their
 source message. A row is written per exhausted invocation. Malformed and
-oversized messages cannot be replayed. Rows remain unsettled until Redis proves
-the source delivery is settled; a source that is still pending, unread after a
-group recreation, or unknown (its entry is gone with no proof it was delivered)
-keeps the row. Only settled rows can be removed or expired.
+oversized messages cannot be replayed. Relay keeps rows unsettled until it
+confirms the acknowledgment or verifies settlement with the source broker.
+A missing message alone is not proof. Only settled rows can be removed or expired.
 
-Inspection preserves the original Redis `value`. Replay uses the logical handler
+For replayable rows, inspection preserves the original payload. Replay uses the logical handler
 input: normalized Debezium event, unchanged raw event, or schedule handler
 payload. Replay is also at least once; keep handlers idempotent. See
 [CLI](cli.md#relay-dlq) for inspection, replay, and

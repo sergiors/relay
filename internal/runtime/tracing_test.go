@@ -106,7 +106,7 @@ func TestEncodeInvokeRequestCarriesTraceFrame(t *testing.T) {
 	defer span.End()
 
 	const event = `{"event_name":"INSERT","new_image":{"id":1}}`
-	frame, err := encodeInvokeRequest(ctx, "req-1", "index.handler", []byte(event), map[string]string{"K": "V"})
+	frame, err := encodeInvokeRequest(ctx, "req-1", "index.handler", []byte(event), map[string]string{"K": "V"}, false)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestEncodeInvokeRequestCarriesHandlerContext(t *testing.T) {
 	ctx = WithRunMeta(ctx, RunMeta{App: "app"})
 
 	const event = `{"event_name":"INSERT","new_image":{"id":1}}`
-	frame, err := encodeInvokeRequest(ctx, "req-1", "events.created", []byte(event), nil)
+	frame, err := encodeInvokeRequest(ctx, "req-1", "events.created", []byte(event), nil, false)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestEncodeInvokeRequestCarriesHandlerContext(t *testing.T) {
 // context has none.
 func TestEncodeInvokeRequestNormalizesStateFreeContext(t *testing.T) {
 	ctx := WithRunMeta(context.Background(), RunMeta{App: "fn"})
-	frame, err := encodeInvokeRequest(ctx, "req-2", "index.handler", []byte(`{}`), nil)
+	frame, err := encodeInvokeRequest(ctx, "req-2", "index.handler", []byte(`{}`), nil, false)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestEncodeInvokeRequestPreservesConfiguredBudget(t *testing.T) {
 		App:         "fn",
 		Handler:     "index.run",
 	})
-	frame, err := encodeInvokeRequest(ctx, "req-3", "index.run", []byte(`{}`), nil)
+	frame, err := encodeInvokeRequest(ctx, "req-3", "index.run", []byte(`{}`), nil, false)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
 	}
@@ -291,7 +291,7 @@ func TestEncodeInvokeRequestPreservesConfiguredBudget(t *testing.T) {
 // span: the "trace" key is absent, so a bootstrap that ignores it cannot tell
 // the difference from the pre-tracing frame shape.
 func TestEncodeInvokeRequestOmitsTraceWithoutContext(t *testing.T) {
-	frame, err := encodeInvokeRequest(context.Background(), "req-2", "h", []byte(`{}`), nil)
+	frame, err := encodeInvokeRequest(context.Background(), "req-2", "h", []byte(`{}`), nil, false)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
 	}

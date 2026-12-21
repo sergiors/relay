@@ -11,6 +11,7 @@ import (
 
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
@@ -25,7 +26,7 @@ type stateProbeExecutor struct {
 	probe     func() (bool, bool) // returns (running, ok) for the invocation
 }
 
-func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string) error {
+func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls++
@@ -35,7 +36,7 @@ func (e *stateProbeExecutor) Execute(ctx context.Context, prepared *runtime.Prep
 			e.runningAt = running
 		}
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 func (e *stateProbeExecutor) got() (int, bool) {
@@ -53,7 +54,7 @@ func TestInvokeHandlerTryStartWritesRunningBeforeExecution(t *testing.T) {
 		_, ok := prog.runningDeadline("fn/index.run")
 		return ok, ok
 	}}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
@@ -79,7 +80,7 @@ func TestInvokeHandlerTryStartWritesRunningBeforeExecution(t *testing.T) {
 // the invocation complete and returns nil.
 func TestInvokeHandlerSuccessMarksComplete(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -102,7 +103,7 @@ func TestInvokeHandlerSuccessMarksComplete(t *testing.T) {
 // retryable error, not an exhausted or not-eligible one.
 func TestInvokeHandlerFailureRecordsRetryBackoff(t *testing.T) {
 	exec := &countingExecutor{fail: true}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -160,7 +161,7 @@ func TestInvokeHandlerExhaustedAfterRetries(t *testing.T) {
 // clears state).
 func TestInvokeHandlerSkipsCompletedOnRedelivery(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	prog.done["fn/index.run"] = true
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
@@ -179,7 +180,7 @@ func TestInvokeHandlerSkipsCompletedOnRedelivery(t *testing.T) {
 // message pending).
 func TestInvokeHandlerProtectedRunningNotEligible(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
@@ -205,7 +206,7 @@ func TestInvokeHandlerProtectedRunningNotEligible(t *testing.T) {
 func TestInvokeHandlerSlotTimeoutLeavesPending(t *testing.T) {
 	release := make(chan struct{})
 	holding := newBlockingExecutor(release)
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", holding, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", holding, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	r.SetMaxConcurrentInvocations(1)
 	r.slotWait = 50 * time.Millisecond
 
@@ -407,7 +408,7 @@ func TestInvokeHandlerUnavailableAppStillRetryable(t *testing.T) {
 // executes the handler, with no retry/exhaustion accounting.
 func TestInvokeHandlerClaimErrorLeavesPendingAndSkipsHandler(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	prog.startErr = errors.New("redis down")
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
@@ -433,7 +434,7 @@ func TestInvokeHandlerClaimErrorLeavesPendingAndSkipsHandler(t *testing.T) {
 // returns nil, and no state methods are touched.
 func TestInvokeHandlerWithoutStateStillExecutes(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 
 	if err := r.InvokeHandler(context.Background(), "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
 		t.Fatalf("InvokeHandler: %v", err)
@@ -443,7 +444,7 @@ func TestInvokeHandlerWithoutStateStillExecutes(t *testing.T) {
 	}
 
 	// A failing no-state invocation returns a plain error.
-	rfail := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", &countingExecutor{fail: true}, app.DefaultTimeout, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	rfail := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", &countingExecutor{fail: true}, app.DefaultTimeout, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	err := rfail.InvokeHandler(context.Background(), "1-0", "fn", "sched", "index.run", []byte(`{}`))
 	if err == nil {
 		t.Fatal("expected no-state failure to return an error")

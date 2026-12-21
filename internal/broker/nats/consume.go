@@ -531,6 +531,7 @@ func (d deliveryCoordinator) deadLetterEntries(
 			Reason:          spec.reason,
 			App:             spec.app,
 			Handler:         spec.handler,
+			InvocationKey:   spec.invocation,
 			Deliveries:      deliveries,
 			HandlerAttempts: spec.attempts,
 			Trace:           trace,
@@ -542,6 +543,8 @@ func (d deliveryCoordinator) deadLetterEntries(
 
 // deadLetterSpec is one dead-letter row to write: exactly one exhausted
 // invocation, or the placeholder for a delivery with no handler attribution.
+// invocation is the full per-message invocation identity key; it is persisted as
+// the entry's InvocationKey.
 type deadLetterSpec struct {
 	app        string
 	handler    string
@@ -551,9 +554,11 @@ type deadLetterSpec struct {
 }
 
 // deadLetterSpecs expands the runner's terminal exhaustion signal into one row
-// per exhausted invocation. The placeholder path (a failure with no typed
-// invocation metadata) carries dlq.NoHandler and an explicit zero attempt count,
-// never a fabricated one from the broker delivery count.
+// per exhausted invocation, keyed by the full per-message invocation identity so
+// distinct named rules sharing a handler stay separate. The placeholder path (a
+// failure with no typed invocation metadata) carries dlq.NoHandler and an
+// explicit zero attempt count, never a fabricated one from the broker delivery
+// count.
 func deadLetterSpecs(reason error) []deadLetterSpec {
 	var exhausted *invocation.HandlerExhaustedError
 	if errors.As(reason, &exhausted) {

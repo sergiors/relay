@@ -21,8 +21,8 @@ type leaseExecutor struct{ mgr *runtime.Manager }
 
 func newLeaseExecutor() *leaseExecutor { return &leaseExecutor{mgr: &runtime.Manager{}} }
 
-func (e *leaseExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (e *leaseExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // preparedWithLease builds a PreparedApp whose publication carries a real
@@ -73,6 +73,39 @@ func TestRegistrySnapshotPinHoldsUntilRelease(t *testing.T) {
 	snap.release()
 	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 0 {
 		t.Fatalf("lease count after snapshot release = %d, want 0", got)
+	}
+}
+
+// TestRegistryAcquirePinsPublication pins the exported execution-path lookup:
+// Acquire atomically returns the registered app and a shared pin of its
+// published image, so an external caller's admitted attempt keeps the image
+// alive even when the entry is superseded concurrently.
+func TestRegistryAcquirePinsPublication(t *testing.T) {
+	exec := newLeaseExecutor()
+	reg := New(nil, testutil.DiscardLogger()).Registry()
+
+	pf := preparedWithLease(t, "a", "relay-app-a:v1", exec)
+	reg.Set([]*PreparedApp{pf})
+
+	acquired, lease := reg.Acquire("a")
+	if acquired != pf {
+		t.Fatalf("Acquire returned %p, want the registered app %p", acquired, pf)
+	}
+	if lease == nil {
+		t.Fatal("Acquire must pin the published image")
+	}
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 2 {
+		t.Fatalf("lease count after Acquire = %d, want 2 (publication + pin)", got)
+	}
+
+	reg.Replace("a", nil)
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 1 {
+		t.Fatalf("lease count after supersede = %d, want 1 (acquired pin only)", got)
+	}
+
+	lease.Release()
+	if got := exec.mgr.LeaseCount("relay-app-a:v1"); got != 0 {
+		t.Fatalf("lease count after release = %d, want 0", got)
 	}
 }
 
@@ -136,13 +169,13 @@ type blockingExec struct {
 	once    sync.Once
 }
 
-func (e *blockingExec) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *blockingExec) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.once.Do(func() { close(e.entered) })
 	select {
 	case <-e.release:
-		return nil
+		return runtime.ExecutionResult{}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return runtime.ExecutionResult{}, ctx.Err()
 	}
 }
 

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
@@ -128,7 +128,7 @@ func TestHandleClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 // attempt runs and completes.
 func TestHandleCrashAfterClaimSkipsUntilDeadlineThenExecutes(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", app.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
@@ -220,7 +220,7 @@ func TestHandlePostCrashFailureExhaustsWithInflatedAttemptCount(t *testing.T) {
 func TestHandlePreClaimCapacityRejectionDoesNotSpendAttempt(t *testing.T) {
 	m := metrics.New()
 	exec := &warmAdmitterExecutor{admitErr: errors.New("warm budget saturated")}
-	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", app.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
+	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "fn", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), m)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -261,7 +261,7 @@ func TestInvokeHandlerClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 		_, ok := prog.runningDeadline("fn/index.run")
 		return ok, ok
 	}}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 	if err := r.InvokeHandler(ctx, "1-0", "fn", "sched", "index.run", []byte(`{}`)); err != nil {
@@ -285,14 +285,14 @@ func TestInvokeHandlerClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 // deadline elapses the next attempt runs. The unexecuted claim was spent.
 func TestInvokeHandlerCrashAfterClaimWindowSpendsAttempt(t *testing.T) {
 	exec := &countingExecutor{}
-	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, app.DefaultRetries)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{schedFnRetries(t, "fn", exec, time.Second, retry.DefaultRetries)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	now := time.Now()
 	prog.setClock(func() time.Time { return now })
 	// A real atomic schedule admission (descriptor pinned + attempt 1 claimed),
 	// then no transition: the crash-after-admission state.
 	admitAfterCrash(t, prog, brokerredis.ScheduleDescriptor{
-		Schedule: "sched", Handler: "index.run", Timeout: time.Second, Retries: app.DefaultRetries,
+		Schedule: "sched", Handler: "index.run", Timeout: time.Second, Retries: retry.DefaultRetries,
 	})
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -329,15 +329,16 @@ type interruptThenFailExecutor struct {
 	saturate   int
 }
 
-func (e *interruptThenFailExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string) error {
+func (e *interruptThenFailExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.saturateMu.Lock()
 	if e.saturate > 0 {
 		e.saturate--
 		e.saturateMu.Unlock()
-		return runtime.ErrWarmBudgetSaturated
+		return runtime.ExecutionResult{}, runtime.ErrWarmBudgetSaturated
 	}
 	e.saturateMu.Unlock()
-	return e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env)
+	res, err := e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env, false)
+	return res, err
 }
 
 // TestHandleRepeatedUnexecutedClaimsAdvanceAttemptUntilRealFailureExhausts pins

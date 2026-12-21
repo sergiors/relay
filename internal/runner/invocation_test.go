@@ -12,6 +12,7 @@ import (
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
@@ -346,8 +347,8 @@ func TestRetryBackoffSchedule(t *testing.T) {
 		{10, 10 * time.Minute},
 	}
 	for _, tc := range cases {
-		if got := retryBackoff(tc.attempt); got != tc.want {
-			t.Errorf("retryBackoff(%d) = %s, want %s", tc.attempt, got, tc.want)
+		if got := retry.Backoff(tc.attempt); got != tc.want {
+			t.Errorf("retry.Backoff(%d) = %s, want %s", tc.attempt, got, tc.want)
 		}
 	}
 }
@@ -382,7 +383,7 @@ func TestHandleRetriesZeroExhaustsAfterOneAttempt(t *testing.T) {
 // schedule 1m/2m/5m/10m applied after attempts 1..4.
 func TestHandleDefaultRetriesFiveAttempts(t *testing.T) {
 	exec := &countingExecutor{fail: true}
-	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", app.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -393,7 +394,7 @@ func TestHandleDefaultRetriesFiveAttempts(t *testing.T) {
 			t.Fatalf("attempt %d: expected a retryable failure, got %v", i, err)
 		}
 		// Advance past the just-scheduled backoff so the next attempt is eligible.
-		prog.advance(retryBackoff(i))
+		prog.advance(retry.Backoff(i))
 	}
 	if exec.count() != 4 {
 		t.Fatalf("executor calls after 4 retryable attempts = %d, want 4", exec.count())
@@ -573,7 +574,7 @@ func TestHandleRetriesTotalOnlyOnRetryable(t *testing.T) {
 	}
 	// Attempt 2: exhausts → function_retries_total does NOT increment, but
 	// function_dlq_total does.
-	prog.advance(retryBackoff(1))
+	prog.advance(retry.Backoff(1))
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); !errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("attempt 2 error = %v, want ErrInvocationExhausted", err)
 	}
@@ -854,7 +855,7 @@ func TestHandleExhaustedRedeliveryWithProtectedSiblingStaysPending(t *testing.T)
 // carried the message.
 func TestHandleExhaustionCarriesHandlerAttempts(t *testing.T) {
 	exec := &countingExecutor{fail: true}
-	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", app.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
+	r := NewWithMetrics([]*PreparedApp{fnWithRetries(t, "user-events", retry.DefaultRetries, exec)}, testutil.DiscardLogger(), nil)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
@@ -863,7 +864,7 @@ func TestHandleExhaustionCarriesHandlerAttempts(t *testing.T) {
 		if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 			t.Fatalf("attempt %d: expected a retryable failure, got %v", i, err)
 		}
-		prog.advance(retryBackoff(i))
+		prog.advance(retry.Backoff(i))
 	}
 	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 
@@ -914,12 +915,12 @@ func TestHandleMultipleExhaustionsCarryPerInvocationMetadata(t *testing.T) {
 	}
 	// Advance past beta's first backoff (attempt 1 → 1m) and fail again: attempt
 	// 2 is still retryable.
-	prog.advance(retryBackoff(1))
+	prog.advance(retry.Backoff(1))
 	if err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"}); err == nil || errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("delivery 2 error = %v, want a plain retryable error (beta attempt 2)", err)
 	}
 	// Advance past beta's second backoff (attempt 2 → 2m): attempt 3 exhausts.
-	prog.advance(retryBackoff(2))
+	prog.advance(retry.Backoff(2))
 	err = r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
 
 	var exhausted *brokerredis.HandlerExhaustedError
@@ -951,9 +952,8 @@ func TestHandleMultipleExhaustionsCarryPerInvocationMetadata(t *testing.T) {
 
 // TestDedupeExhaustedCollapsesSameInvocation pins that duplicate invocation
 // metadata in an exhaustion aggregate collapses to a single exhausted
-// invocation, so the DLQ contract stays one entry per invocation. A parsed
-// template rejects duplicate event handlers, but this defensive collapse
-// remains for aggregates that still carry duplicates.
+// invocation, so the DLQ contract stays one entry per invocation. This
+// defensive collapse remains for aggregates that still carry duplicates.
 func TestDedupeExhaustedCollapsesSameInvocation(t *testing.T) {
 	in := []brokerredis.ExhaustedInvocation{
 		{App: "fn", Handler: "notify", Attempts: 3},

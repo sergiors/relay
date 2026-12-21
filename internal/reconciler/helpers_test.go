@@ -138,8 +138,8 @@ func (f *fakeBuilder) Prepare(ctx context.Context, fn app.App) (*runtime.Prepare
 	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name}, nil
 }
 
-func (f *fakeBuilder) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string) error {
-	return nil
+func (f *fakeBuilder) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 func (f *fakeBuilder) prepares() int {
@@ -193,8 +193,8 @@ func (b *fixedImageBuilder) Prepare(_ context.Context, fn app.App) (*runtime.Pre
 	return &runtime.Prepared{Name: fn.Name, Image: b.image}, nil
 }
 
-func (b *fixedImageBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *fixedImageBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // deploymentEvent is one captured DeploymentProgress or DeploymentDrift
@@ -381,11 +381,11 @@ func (b *barrierBuilder) Prepare(ctx context.Context, fn app.App) (*runtime.Prep
 	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name}, nil
 }
 
-func (b *barrierBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (b *barrierBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.executes++
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 // runReconcile runs r.reconcileApp(name) on a goroutine and returns a channel
@@ -450,8 +450,8 @@ func (s *selectionSpyBuilder) PrepareWithFingerprintAndSelection(
 	return &runtime.Prepared{Name: fn.Name, Image: "img-" + fn.Name, Fingerprint: built}, nil
 }
 
-func (s *selectionSpyBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (s *selectionSpyBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // RefreshRuntimeImageSelections and PublishPrepared complete the fenced seam so

@@ -26,6 +26,14 @@ const invokeStdinArg = "-"
 // the single seam between them. There is deliberately no offline fallback — a
 // manual invocation must run against the live worker.
 //
+// On success the command writes the matching handlers' captured results to
+// stdout as JSON: a single matching handler's result verbatim, or an ordered
+// array of {"handler","result"} objects when several rules matched. No-match and
+// other diagnostics go to stderr so stdout never carries non-JSON. A handler
+// failure, or a worker response whose result count does not match its handler
+// count, returns a nonzero exit and writes no result JSON: a missing or partial
+// captured-result set is never presented as success.
+//
 // The command is deliberately thin: argument parsing and payload validation
 // happen here (so a bad payload is reported without dialing), and the semantic
 // work (matching and execution) belongs entirely to the worker's runner.
@@ -37,8 +45,8 @@ func appInvokeCommand(deps Dependencies) *cli.Command {
 		Description: "Run all handlers of NAME whose patterns match the event, synchronously " +
 			"on the running worker. Pass the event as a JSON object, or use - to read it from " +
 			"stdin; stdin is never read implicitly. Requires a running worker. Manual " +
-			"invocations bypass retries and the dead-letter queue; the worker reports how " +
-			"many handlers ran.",
+			"invocations bypass retries and the dead-letter queue. On success the handler " +
+			"result JSON is written to stdout (a JSON array when multiple handlers match).",
 		Arguments: []cli.Argument{
 			&cli.StringArgs{Name: "name", Min: 1, Max: 1, UsageText: "NAME"},
 			&cli.StringArgs{Name: "event", Min: 0, Max: 1, UsageText: "JSON|-"},
@@ -55,21 +63,131 @@ func appInvokeCommand(deps Dependencies) *cli.Command {
 				return err
 			}
 
-			invoked, err := worker.InvokeApp(ctx, deps.SocketPath, name, rawEvent)
-			if err != nil {
+			// Stream results so memory stays bounded by one result frame, never
+			// by the aggregate set. A failed invocation writes no completed JSON:
+			// a single result is buffered until the stream's end frame, while a
+			// multi-result array is left unterminated on any transport failure.
+			output := &invokeOutput{writer: cmd.Writer, errWriter: cmd.ErrWriter}
+			if _, err := worker.InvokeAppStream(
+				ctx, deps.SocketPath, name, rawEvent, output.begin, output.result,
+			); err != nil {
 				return fmt.Errorf("app invoke: %w", err)
 			}
-			switch invoked {
-			case 0:
-				fmt.Fprintln(cmd.Writer, "No matching handlers")
-			case 1:
-				fmt.Fprintln(cmd.Writer, "Invoked 1 handler")
-			default:
-				fmt.Fprintf(cmd.Writer, "Invoked %d handlers\n", invoked)
-			}
-			return nil
+			return output.finish()
 		},
 	}
+}
+
+// invokeOutput writes manual-invocation results without buffering the aggregate
+// set. A single result is retained until the stream completes, so a transport
+// failure leaves stdout empty. Multiple results stream into an array whose
+// closing bracket is written only after the stream's end frame, so a truncated
+// stream can only leave invalid, unterminated JSON — never a completed output
+// that could be mistaken for success.
+type invokeOutput struct {
+	writer    io.Writer
+	errWriter io.Writer
+	invoked   int
+	written   int
+	single    []worker.InvokeHandlerResult
+}
+
+// begin records the handler count before results arrive and opens the array for
+// a multi-result invocation. It writes nothing for zero or one handler.
+func (o *invokeOutput) begin(invoked int) error {
+	o.invoked = invoked
+	if invoked <= 1 {
+		return nil
+	}
+	if _, err := io.WriteString(o.writer, "["); err != nil {
+		return fmt.Errorf("app invoke: write results: %w", err)
+	}
+	return nil
+}
+
+// result consumes one captured result in declaration order. A single-result
+// invocation buffers its one bounded result until finish; a multi-result
+// invocation writes each entry immediately.
+func (o *invokeOutput) result(handlerResult worker.InvokeHandlerResult) error {
+	if len(handlerResult.Result) == 0 || !json.Valid(handlerResult.Result) {
+		return fmt.Errorf(
+			"app invoke: handler %q returned invalid result JSON", handlerResult.Handler)
+	}
+	switch {
+	case o.invoked == 1:
+		o.single = append(o.single[:0], handlerResult)
+		return nil
+	case o.invoked > 1:
+		if o.written > 0 {
+			if _, err := io.WriteString(o.writer, ","); err != nil {
+				return fmt.Errorf("app invoke: write results: %w", err)
+			}
+		}
+		if err := writeInvokeResultEntry(o.writer, handlerResult); err != nil {
+			return err
+		}
+		o.written++
+		return nil
+	default:
+		return fmt.Errorf(
+			"app invoke: worker streamed a result for a zero-handler invocation")
+	}
+}
+
+// finish completes a successful stream. It writes the buffered single result or
+// the array's closing bracket only after InvokeAppStream has observed the end
+// frame.
+func (o *invokeOutput) finish() error {
+	switch {
+	case o.invoked == 0:
+		fmt.Fprintln(o.errWriter, "No matching handlers")
+		return nil
+	case o.invoked == 1:
+		if len(o.single) != 1 {
+			return fmt.Errorf(
+				"app invoke: worker reported 1 handler but %d result(s); "+
+					"the handlers may have executed",
+				len(o.single))
+		}
+		if _, err := o.writer.Write(o.single[0].Result); err != nil {
+			return fmt.Errorf("app invoke: write result: %w", err)
+		}
+		if _, err := fmt.Fprintln(o.writer); err != nil {
+			return fmt.Errorf("app invoke: write result: %w", err)
+		}
+		return nil
+	default:
+		if o.written != o.invoked {
+			return fmt.Errorf(
+				"app invoke: worker reported %d handler(s) but %d result(s); "+
+					"the handlers may have executed",
+				o.invoked, o.written)
+		}
+		if _, err := io.WriteString(o.writer, "]\n"); err != nil {
+			return fmt.Errorf("app invoke: write results: %w", err)
+		}
+		return nil
+	}
+}
+
+// writeInvokeResultEntry writes one {"handler","result"} array entry without
+// HTML-escaping the raw result JSON. It buffers only the single entry, so
+// memory stays proportional to one result frame.
+func writeInvokeResultEntry(w io.Writer, handlerResult worker.InvokeHandlerResult) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(struct {
+		Handler string          `json:"handler"`
+		Result  json.RawMessage `json:"result"`
+	}{Handler: handlerResult.Handler, Result: handlerResult.Result}); err != nil {
+		return fmt.Errorf("app invoke: write result: %w", err)
+	}
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if _, err := w.Write(data); err != nil {
+		return fmt.Errorf("app invoke: write result: %w", err)
+	}
+	return nil
 }
 
 // noInvokeEventError is the shared usage error for a missing payload. It names

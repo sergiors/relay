@@ -225,6 +225,18 @@ func (r *Registry) getByNamePinned(name string) (*PreparedApp, *runtime.ImageLea
 	return nil, nil
 }
 
+// Acquire returns the prepared app for name PLUS a shared pin of its published
+// image, acquired while the registry lock protects the entry. It is the
+// exported execution-path lookup for callers outside package runner: the
+// returned lease is what AttemptRequest.Lease requires, and the caller must
+// release it (nil-safe) after the app's last attempt. A nil app means the name
+// is not registered; a nil lease means the app has no Relay-owned image
+// (unavailable, no-runtime, or a test value), in which case ExecuteAttempt
+// rejects an unavailable app and requires no caller pin for a runnable one.
+func (r *Registry) Acquire(name string) (*PreparedApp, *runtime.ImageLease) {
+	return r.getByNamePinned(name)
+}
+
 // Set replaces the entire registry contents in one atomic step. Apps are
 // kept sorted by name so iteration order (and Names) is deterministic. The
 // publication lease of every superseded entry is released AFTER the swap, once

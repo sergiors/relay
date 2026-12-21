@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,12 @@ const (
 	// runtimeStateDialTimeout bounds the CLI's dial to the worker socket, so a
 	// missing/unresponsive worker cannot stall `relay app inspect`.
 	runtimeStateDialTimeout = 1 * time.Second
+
+	// invokeOutcomeUnknown is attached to invocation failures that happen after
+	// a request may have reached the worker. The client cannot prove whether a
+	// handler started, so the operator must not assume a retry is safe.
+	invokeOutcomeUnknown = "invocation outcome unknown; " +
+		"handlers may already have run"
 )
 
 // QueryRuntimeState dials the live worker query socket at path and asks for
@@ -173,24 +180,68 @@ func socketPositivelyAbsent(dialErr error) bool {
 
 // InvokeApp asks the live worker at path to run the named app's
 // matching event handlers synchronously against the live runtime pool, and
-// returns the number of handlers executed. event must be a JSON object (the
-// matcher is defined over a map); the CLI validates it before dialing and the
-// worker validates it again on the wire. ctx bounds the CLI side (a cancelled
-// ctx, e.g. Ctrl-C, closes the connection so the command aborts promptly rather
-// than waiting out the invocation deadline).
+// returns the number of handlers executed together with each successful
+// handler's captured result in declaration order. event must be a JSON object
+// (the matcher is defined over a map); the CLI validates it before dialing and
+// the worker validates it again on the wire. ctx bounds the CLI side (a
+// cancelled ctx, e.g. Ctrl-C, closes the connection so the command aborts
+// promptly rather than waiting out the invocation deadline).
 //
-// It is the CLI's running-worker path for `relay app invoke`; there is no
-// offline fallback (a manual invocation must run through the live runner/runtime
-// pool, which only the worker owns). A missing/unresponsive worker, or a worker
-// whose runner is not wired yet, reports ErrInvokeUnavailable. The worker's
-// unknown-app / app-unavailable / handler-failure answers report
-// ErrInvokeFailed with the worker's message, so the CLI surfaces the real cause
-// (including a failed handler's reason) rather than masking it.
-func InvokeApp(ctx context.Context, path, name string, event json.RawMessage) (int, error) {
+// It is the collected convenience view for callers that do not need to consume
+// results incrementally. InvokeAppStream is the streaming form the CLI uses to
+// keep memory bounded regardless of how many individually valid results a
+// manual invocation returns.
+//
+// There is no offline fallback (a manual invocation must run through the live
+// runner/runtime pool, which only the worker owns). A failed dial or an
+// explicit no-invoker answer reports both ErrInvokeUnavailable and
+// ErrInvokeNotStarted because no request was sent or dispatched. A request
+// write failure, response read failure, cancellation, or malformed/truncated
+// success stream reports only ErrInvokeUnavailable and marks the outcome
+// unknown, because a handler may already have run. The worker's unknown-app /
+// app-unavailable / handler-failure answers report ErrInvokeFailed with the
+// worker's message, so the CLI surfaces the real cause (including a failed
+// handler's reason) rather than masking it.
+func InvokeApp(
+	ctx context.Context, path, name string, event json.RawMessage,
+) (InvokeResult, error) {
+	var result InvokeResult
+	invoked, err := InvokeAppStream(ctx, path, name, event, nil,
+		func(handlerResult InvokeHandlerResult) error {
+			result.Results = append(result.Results, handlerResult)
+			return nil
+		})
+	if err != nil {
+		return InvokeResult{}, err
+	}
+	result.Invoked = invoked
+	return result, nil
+}
+
+// InvokeAppStream asks the live worker at path to run the named app's
+// matching handlers and streams each captured result to onResult in declaration
+// order. onBegin, when non-nil, receives the total handler count before the
+// first result so a caller can choose its output shape without buffering the
+// set. Both callbacks run on the calling goroutine; a callback error aborts the
+// exchange and is returned as-is (a local failure, not a worker classification).
+//
+// The worker answers with a begin frame, exactly Invoked result frames, and an
+// end frame, or with one error frame before any result. Each result frame is
+// bounded, so the aggregate response has no size ceiling. A malformed,
+// out-of-order, or truncated stream is an ambiguous transport failure: handlers
+// may have run, so it reports ErrInvokeUnavailable with unknown-outcome guidance.
+func InvokeAppStream(
+	ctx context.Context, path, name string, event json.RawMessage,
+	onBegin func(invoked int) error,
+	onResult func(InvokeHandlerResult) error,
+) (int, error) {
 	dialer := net.Dialer{Timeout: runtimeStateDialTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInvokeUnavailable, err)
+		// A failed dial means no connection exists, so no request byte was sent
+		// and no handler can have started.
+		return 0, fmt.Errorf(
+			"%w: %w: %v", ErrInvokeUnavailable, ErrInvokeNotStarted, err)
 	}
 	defer conn.Close()
 	// A manual invocation can spend its bounded pre-claim admission waits and
@@ -212,27 +263,153 @@ func InvokeApp(ctx context.Context, path, name string, event json.RawMessage) (i
 		App:     name,
 		Event:   event,
 	}); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInvokeUnavailable, err)
-	}
-	var resp socketResponse
-	if err := json.NewDecoder(io.LimitReader(conn, runtimeStateMaxResponse)).Decode(&resp); err != nil {
-		if ctx.Err() != nil {
-			return 0, fmt.Errorf("%w: %v", ErrInvokeUnavailable, ctx.Err())
-		}
-		return 0, fmt.Errorf("%w: %v", ErrInvokeUnavailable, err)
-	}
-	if resp.Error != "" {
-		if resp.Error == errCodeInvokeUnavailable {
-			return 0, fmt.Errorf("%w: %s", ErrInvokeUnavailable, messageOr(resp.Message, resp.Error))
-		}
-		return 0, fmt.Errorf("%w: %s", ErrInvokeFailed, messageOr(resp.Message, resp.Error))
+		return 0, fmt.Errorf(
+			"%w: %s: %v", ErrInvokeUnavailable, invokeOutcomeUnknown, err)
 	}
 
-	if resp.InvokeResult == nil {
-		return 0, fmt.Errorf("%w: empty response", ErrInvokeUnavailable)
+	reader := bufio.NewReader(conn)
+	first, err := readInvokeStreamFrame(reader)
+	if err != nil {
+		return 0, invokeStreamReadError(ctx, err)
 	}
+	switch first.Type {
+	case invokeFrameError:
+		return 0, classifyInvokeErrorFrame(first, false)
+	case invokeFrameBegin:
+	default:
+		return 0, fmt.Errorf(
+			"%w: %s: unexpected first invoke frame type %q",
+			ErrInvokeUnavailable, invokeOutcomeUnknown, first.Type)
+	}
+	if first.Invoked < 0 {
+		return 0, fmt.Errorf(
+			"%w: %s: begin frame reported %d handlers",
+			ErrInvokeUnavailable, invokeOutcomeUnknown, first.Invoked)
+	}
+	if onBegin != nil {
+		if err := onBegin(first.Invoked); err != nil {
+			return 0, fmt.Errorf("stream invocation begin: %w", err)
+		}
+	}
+	for i := 0; i < first.Invoked; i++ {
+		frame, err := readInvokeStreamFrame(reader)
+		if err != nil {
+			return 0, invokeStreamReadError(ctx, err)
+		}
+		switch frame.Type {
+		case invokeFrameError:
+			// The worker may report a handler failure after streaming earlier
+			// results. The stream is not a completed success; surface the
+			// worker's classification and let the caller discard/fail output.
+			return 0, classifyInvokeErrorFrame(frame, true)
+		case invokeFrameResult:
+		default:
+			return 0, fmt.Errorf(
+				"%w: %s: result frame %d has type %q",
+				ErrInvokeUnavailable, invokeOutcomeUnknown, i, frame.Type)
+		}
+		if frame.Index != i {
+			return 0, fmt.Errorf(
+				"%w: %s: result frame %d has index %d",
+				ErrInvokeUnavailable, invokeOutcomeUnknown, i, frame.Index)
+		}
+		if frame.Handler == "" || frame.Result == nil || !json.Valid(frame.Result) {
+			return 0, fmt.Errorf(
+				"%w: %s: result frame %d is missing its handler or valid raw JSON",
+				ErrInvokeUnavailable, invokeOutcomeUnknown, i)
+		}
+		if onResult == nil {
+			continue
+		}
+		if err := onResult(InvokeHandlerResult{
+			Handler: frame.Handler,
+			Result:  frame.Result,
+		}); err != nil {
+			return 0, fmt.Errorf("stream invocation result: %w", err)
+		}
+	}
+	end, err := readInvokeStreamFrame(reader)
+	if err != nil {
+		return 0, invokeStreamReadError(ctx, err)
+	}
+	switch end.Type {
+	case invokeFrameEnd:
+		return first.Invoked, nil
+	case invokeFrameError:
+		return 0, classifyInvokeErrorFrame(end, true)
+	default:
+		return 0, fmt.Errorf(
+			"%w: %s: expected end frame, got %q",
+			ErrInvokeUnavailable, invokeOutcomeUnknown, end.Type)
+	}
+}
 
-	return resp.InvokeResult.Invoked, nil
+// classifyInvokeErrorFrame maps the worker's explicit error frame onto the
+// shared sentinel errors. Only an explicit no-invoker answer BEFORE any begin
+// frame proves no handler started; every other worker-reported failure may have
+// executed handlers, even when the code is invoke_unavailable.
+func classifyInvokeErrorFrame(frame invokeWireFrame, began bool) error {
+	if frame.Error == errCodeInvokeUnavailable && !began {
+		return fmt.Errorf(
+			"%w: %w: %s", ErrInvokeUnavailable, ErrInvokeNotStarted,
+			messageOr(frame.Message, frame.Error),
+		)
+	}
+	return fmt.Errorf(
+		"%w: %s", ErrInvokeFailed, messageOr(frame.Message, frame.Error))
+}
+
+// invokeStreamReadError classifies a read/decode failure after the request may
+// have reached the worker. Handlers may already have run, so it is always an
+// unknown-outcome unavailable error, never a definitive no-start or a
+// worker-reported failure.
+func invokeStreamReadError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf(
+			"%w: %s: %v", ErrInvokeUnavailable, invokeOutcomeUnknown, ctx.Err())
+	}
+	return fmt.Errorf(
+		"%w: %s: %v", ErrInvokeUnavailable, invokeOutcomeUnknown, err)
+}
+
+// readInvokeStreamFrame reads exactly one bounded newline-JSON invoke frame. The
+// per-frame limit matches the worker's per-result frame ceiling, so one
+// individually valid result always fits while an oversized or unterminated
+// frame cannot grow memory without bound.
+func readInvokeStreamFrame(reader *bufio.Reader) (invokeWireFrame, error) {
+	line, err := readLimitedLine(reader, invokeMaxResultFrame)
+	if err != nil {
+		return invokeWireFrame{}, err
+	}
+	var frame invokeWireFrame
+	if err := json.Unmarshal(line, &frame); err != nil {
+		return invokeWireFrame{}, err
+	}
+	return frame, nil
+}
+
+// readLimitedLine reads one newline-terminated frame without exceeding limit
+// bytes, including the newline. It copies fragments out of bufio's internal
+// buffer so a large-but-valid result frame is assembled once, at most limit
+// bytes.
+func readLimitedLine(reader *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if len(line)+len(fragment) > limit {
+			return nil, fmt.Errorf(
+				"control-socket frame exceeds the %d-byte limit", limit)
+		}
+		line = append(line, fragment...)
+		switch {
+		case err == nil:
+			return line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return nil, err
+		}
+	}
 }
 
 // ReplayDLQ asks the live worker at path to re-execute the exact app and
@@ -244,6 +421,8 @@ func InvokeApp(ctx context.Context, path, name string, event json.RawMessage) (i
 // of event) so the worker's replay operation can link back to the original failed
 // invocation; it is never part of the event payload. sourceMessageID is optional
 // provenance from the DLQ entry and is exposed only as handler context metadata.
+// An optional invocationKey (at most one) addresses the exact named rule that
+// exhausted when several named rules share one handler.
 //
 // ctx bounds the CLI side (a cancelled ctx, e.g. Ctrl-C, closes the connection
 // so the command aborts promptly). A missing/unresponsive worker, or a worker
@@ -254,7 +433,11 @@ func InvokeApp(ctx context.Context, path, name string, event json.RawMessage) (i
 // worker's unknown-app / app-unavailable / handler-not-found / handler-failure
 // answers report ErrInvokeFailed with the worker's message, so the CLI surfaces
 // the real cause (including a failed handler's reason) rather than masking it.
-func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, trace, sourceMessageID string) error {
+func ReplayDLQ(
+	ctx context.Context, path, name, handler string, event []byte,
+	trace, sourceMessageID string, invocationKey ...string,
+) error {
+	key := firstInvocationKey(invocationKey)
 	dialer := net.Dialer{Timeout: runtimeStateDialTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -263,7 +446,16 @@ func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, tr
 		return fmt.Errorf("%w: %w: %v", ErrInvokeUnavailable, ErrInvokeNotStarted, err)
 	}
 	defer conn.Close()
-	return replayDLQConn(ctx, conn, name, handler, event, trace, sourceMessageID)
+	return replayDLQConn(ctx, conn, name, handler, event, trace, sourceMessageID, key)
+}
+
+func firstInvocationKey(keys []string) string {
+	for _, key := range keys {
+		if key != "" {
+			return key
+		}
+	}
+	return ""
 }
 
 // replayDLQConn performs one replay exchange over an established connection. It
@@ -276,8 +468,9 @@ func ReplayDLQ(ctx context.Context, path, name, handler string, event []byte, tr
 // classification so a caller holding a replay lease retains it until expiry.
 func replayDLQConn(
 	ctx context.Context, conn net.Conn, name, handler string, event []byte,
-	trace, sourceMessageID string,
+	trace, sourceMessageID string, invocationKey ...string,
 ) error {
+	key := firstInvocationKey(invocationKey)
 	// A replay can spend its bounded pre-claim admission waits and then run a
 	// handler up to the rule timeout, which can exceed the short query deadline,
 	// so the client deadline mirrors the worker-side invocation bound plus the
@@ -292,6 +485,7 @@ func replayDLQConn(
 		Command:         cmdReplayDLQ,
 		App:             name,
 		Handler:         handler,
+		InvocationKey:   key,
 		Event:           event,
 		Trace:           trace,
 		SourceMessageID: sourceMessageID,

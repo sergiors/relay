@@ -87,9 +87,11 @@
 //     or lose a row. Exhaustion is per-invocation: when every non-complete
 //     matched invocation is exhausted, the whole message is routed to the DLQ
 //     and one row is written PER exhausted invocation, each carrying its exact
-//     app/handler and handler attempt count. Before a real invocation's row is
-//     written, its retained exhausted marker is re-read from Redis and its
-//     attempt/token identity must still match the runner's attribution, so a
+//     app/handler, full invocation key (InvocationKey, distinguishing named
+//     rules that share a handler), and handler attempt count. Before a real
+//     invocation's row is written, its retained exhausted marker is re-read from
+//     Redis and its attempt/token identity must still match the runner's
+//     attribution, so a
 //     stale claim can never create an entry. A malformed message that never
 //     reached a handler produces a single row with the "-" placeholder and an
 //     explicit handler_attempts of 0. A message whose raw `value` exceeds
@@ -129,8 +131,9 @@
 //     idempotent row. The payload is private JSONB; event/replay-payload/reason
 //     and broker diagnostic identity bytes are base64 inside it so arbitrary
 //     bytes (including NUL and invalid UTF-8) survive JSONB losslessly.
-//   - Invocation state: per-handler lifecycle is recorded in a Redis hash
-//     (relay:invocation:{stream}:{group}:{msgID}, field "<app>/<handler>" →
+//   - Invocation state: per-invocation lifecycle is recorded in a Redis hash
+//     (relay:invocation:{stream}:{group}:{msgID}, field
+//     "<app>/<rule-identity>" (or "<app>/<handler>" for unnamed rules and schedules) →
 //     "ok" when complete, "running:<deadline_ms>:<attempt>:<token>" while an
 //     attempt is protected, "next_attempt_at:<deadline_ms>:<attempt>:<token>"
 //     while a failed attempt waits out its retry backoff, or

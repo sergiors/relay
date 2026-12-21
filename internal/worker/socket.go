@@ -39,6 +39,13 @@ const (
 	// allocate unboundedly.
 	runtimeStateMaxRequest  = 64 << 10
 	runtimeStateMaxResponse = 64 << 10
+	// invokeMaxResultFrame bounds ONE streamed manual-invocation result frame.
+	// A manual invocation answers with a begin frame, one result frame per
+	// matching handler, and an end frame, so the aggregate response may span any
+	// number of results without an aggregate ceiling. The runtime already caps
+	// each captured result below its 1 MiB result frame; the extra headroom
+	// covers this frame's smaller envelope and the handler name.
+	invokeMaxResultFrame = runtime.MaxExecutionResponseBytes + (64 << 10)
 	// serviceEndpointsRequestTimeout bounds the live service-endpoint query.
 	// It is longer than runtimeStateRequestTimeout because the worker inspects
 	// every replica container (one Docker call each) rather than answering from
@@ -146,26 +153,30 @@ var ErrRuntimeStatsUnavailable = errors.New("runtime stats unavailable")
 // it rather than silently falling back, so a failed worker reset is not masked.
 var ErrRuntimeStatsFailed = errors.New("runtime stats reset failed")
 
-// ErrInvokeUnavailable reports that the live worker query socket could not be
-// reached — no worker is running, the socket is stale, or the exchange failed —
-// or that the worker has no runner wired to serve manual invocations. The CLI
-// surfaces it as an error (a manual invocation has no offline fallback: it must
-// run through the live runtime pool).
+// ErrInvokeUnavailable reports that the live worker query socket could not
+// be reached — no worker is running, the socket is stale, or the exchange
+// failed — or that the worker has no runner wired to serve manual
+// invocations. The CLI surfaces it as an error (a manual invocation has no
+// offline fallback: it must run through the live runtime pool). When the
+// failure happens after a request may have reached the worker, the error
+// also states that the invocation outcome is unknown because handlers may
+// already have run.
 var ErrInvokeUnavailable = errors.New("app invocation unavailable")
 
 // ErrInvokeNotStarted reports that a control-socket invocation or DLQ replay
 // definitively did not begin executing a handler: the dial failed (no
-// connection exists, so no request was sent), or the worker explicitly answered
-// that it has no invoker. It wraps ErrInvokeUnavailable, so existing callers keep
-// their classification. A DLQ replay uses it to release its admission claim
-// because no handler can have run.
+// connection exists, so no request was sent), or the worker explicitly
+// answered that it has no invoker. It wraps ErrInvokeUnavailable, so existing
+// callers keep their classification. A DLQ replay uses it to release its
+// admission claim because no handler can have run.
 //
-// A request write/encode failure is deliberately NOT classified here. A net.Conn
-// write can return an error after delivering some or even all request bytes, so
-// the worker may have received a complete frame and started the handler; that
-// outcome is ambiguous. The same applies to a response read/decode failure or
-// client cancellation, so all of those report only ErrInvokeUnavailable and the
-// replay claim must be retained.
+// A request write/encode failure is deliberately NOT classified here. A
+// net.Conn write can return an error after delivering some or even all
+// request bytes, so the worker may have received a complete frame and started
+// the handler; that outcome is ambiguous. The same applies to a response
+// read/decode failure, client cancellation, or an empty success response, so
+// all of those report only ErrInvokeUnavailable (and say the outcome is
+// unknown) and the replay claim must be retained.
 var ErrInvokeNotStarted = errors.New("app invocation did not start")
 
 // ErrInvokeFailed reports that the worker attempted the manual invocation but at
@@ -208,11 +219,56 @@ type RuntimeState struct {
 	Starting   int `json:"starting"`
 }
 
-// InvokeResult is the synchronous manual-invocation result returned by the query
-// socket: the number of matching handlers the runner executed. It is only
+// InvokeResult is the collected synchronous manual-invocation result returned by
+// the query client: the number of matching handlers the runner executed and the
+// captured result of each successful handler in declaration order. The wire
+// protocol streams these as separate frames; this is the convenience view for
+// callers that do not need to consume results incrementally. It is only
 // meaningful on success; a failed invocation is reported through Error instead.
+// A successful answer carries exactly one captured result per invoked handler.
 type InvokeResult struct {
-	Invoked int `json:"invoked"`
+	Invoked int                   `json:"invoked"`
+	Results []InvokeHandlerResult `json:"results,omitempty"`
+}
+
+// InvokeHandlerResult is one successful matching handler's captured result. A
+// manual invocation always requests capture, so Result is present (and may be
+// the JSON null value) for every entry. Handler is the exact template handler
+// string, preserving the runner's declaration order.
+type InvokeHandlerResult struct {
+	Handler string          `json:"handler"`
+	Result  json.RawMessage `json:"result"`
+}
+
+// Manual-invocation stream frame types. A successful invoke_app answer is a
+// begin frame, exactly `invoked` result frames in declaration order, and an end
+// frame. A failed answer is a terminal error frame; it may follow a begin and
+// some result frames when a later matching handler fails or the stream is
+// invalidated, so a client must treat any error frame as a failed invocation and
+// must never treat the preceding prefix as a completed response. The begin/end
+// pair correlates the stream with the one request on this connection; each
+// result frame carries its declaration index, handler identity, and raw result.
+const (
+	invokeFrameBegin  = "begin"
+	invokeFrameResult = "result"
+	invokeFrameEnd    = "end"
+	invokeFrameError  = "error"
+)
+
+// invokeWireFrame is one newline-JSON frame of the manual-invocation stream. It
+// is deliberately separate from socketResponse: the invoke response is
+// multi-frame, and keeping its shape explicit avoids overloading the
+// single-object query response. Type selects the frame; Invoked is set on a
+// begin frame, Handler/Result on a result frame, and Error/Message on an error
+// frame. Result is present (and may be JSON null) on every result frame.
+type invokeWireFrame struct {
+	Type    string          `json:"type"`
+	Invoked int             `json:"invoked,omitempty"`
+	Index   int             `json:"index"`
+	Handler string          `json:"handler,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   string          `json:"error,omitempty"`
+	Message string          `json:"message,omitempty"`
 }
 
 // ReadyResult is the readiness answer returned by the query socket. Ready is
@@ -263,35 +319,40 @@ type ServiceEndpointsResult struct {
 // matching event handlers
 // synchronously (App is required and Event carries the operator-supplied
 // JSON event object); cmdReplayDLQ re-executes one DLQ entry's exact
-// app/handler (App and Handler are required, Event carries the
-// replayed payload, Trace optionally carries the entry's compact lineage, and
-// SourceMessageID optionally carries the original source delivery ID); cmdReady
+// app/handler (App and Handler are required, InvocationKey optionally carries
+// the persisted per-message invocation identity key for named rules sharing a
+// handler, Event carries the replayed payload, Trace optionally carries the
+// entry's compact lineage, and SourceMessageID optionally carries the original
+// source delivery ID); cmdReady
 // asks whether the worker is ready to consume. A frame carries
 // exactly one command, and an absent or unknown command is malformed.
 //
-// Trace and SourceMessageID are control-path metadata, not part of Event. The
-// lineage links the replay operation to its origin, while the source ID is
-// exposed as handler context metadata without making the replay a broker delivery.
+// Trace, SourceMessageID, and InvocationKey are control-path metadata, not part
+// of Event. The lineage links the replay operation to its origin, the source ID
+// is exposed as handler context metadata without making the replay a broker
+// delivery, and the invocation key addresses the exact named rule that
+// exhausted.
 type socketRequest struct {
 	Command         string          `json:"command,omitempty"`
 	App             string          `json:"app,omitempty"`
 	Handler         string          `json:"handler,omitempty"`
+	InvocationKey   string          `json:"invocation_key,omitempty"`
 	Event           json.RawMessage `json:"event,omitempty"`
 	Trace           string          `json:"trace,omitempty"`
 	SourceMessageID string          `json:"source_message_id,omitempty"`
 	NodeID          string          `json:"node_id,omitempty"`
 }
 
-// socketResponse is the newline-JSON response frame. Exactly one of the
-// embedded RuntimeState (success), Error (failure), ResetStats=true
-// (reset success), *InvokeResult (manual-invocation success), or *ReadyResult
-// (readiness answer, ready or not) is present. Message optionally carries
+// socketResponse is the newline-JSON response frame for every single-object
+// query. Exactly one of the embedded RuntimeState (success), Error (failure),
+// ResetStats=true (reset success), *ReadyResult (readiness answer, ready or not),
+// or *ServiceEndpointsResult (service endpoints) is present. Manual invocation
+// uses the invokeWireFrame stream instead. Message optionally carries
 // human-readable detail for an Error, so the CLI can surface a clear cause (e.g.
 // a handler failure reason) while Error remains the stable machine code it
 // classifies on.
 type socketResponse struct {
 	*RuntimeState
-	*InvokeResult
 	*ReadyResult
 	*ServiceEndpointsResult
 	ResetStats bool   `json:"reset_stats,omitempty"`

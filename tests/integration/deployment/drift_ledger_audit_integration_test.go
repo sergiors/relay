@@ -649,9 +649,9 @@ func (b *blockingBuildBuilder) Prepare(
 }
 
 func (b *blockingBuildBuilder) Execute(
-	context.Context, *runtime.Prepared, string, []byte, []string,
-) error {
-	return nil
+	_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string,
+	_ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // TestIndependentDriftCheckHashesQueuedAppWhilePumpBlocked is the end-to-end

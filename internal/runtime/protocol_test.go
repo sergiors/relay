@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -414,13 +415,26 @@ func TestEncodeInvokeRequestShape(t *testing.T) {
 	event := []byte(`{"event_name":"INSERT","id":9}`)
 	env := map[string]string{"TOKEN": "v1"}
 	ctx := context.WithValue(context.Background(), runMetaKey{}, RunMeta{App: "app-fn"})
-	frame, err := encodeInvokeRequest(ctx, "req-1", "index.hi", event, env)
+	frame, err := encodeInvokeRequest(ctx, "req-1", "index.hi", event, env, true)
 	if err != nil {
 		t.Fatalf("encodeInvokeRequest: %v", err)
+	}
+	if !bytes.Contains(frame, []byte(`"captureResult":true`)) {
+		t.Errorf("frame = %s, want an explicit captureResult member", frame)
 	}
 	var req invokeRequest
 	if err := json.Unmarshal(frame, &req); err != nil {
 		t.Fatalf("frame is not valid JSON: %v", err)
+	}
+	if !req.CaptureResult {
+		t.Error("captureResult = false, want the requested capture option")
+	}
+	uncaptured, err := encodeInvokeRequest(ctx, "req-2", "index.hi", event, env, false)
+	if err != nil {
+		t.Fatalf("encodeInvokeRequest without capture: %v", err)
+	}
+	if !bytes.Contains(uncaptured, []byte(`"captureResult":false`)) {
+		t.Errorf("frame = %s, want an explicit captureResult member even when false", uncaptured)
 	}
 	if req.Type != frameTypeInvoke {
 		t.Errorf("type = %q, want %q", req.Type, frameTypeInvoke)
@@ -464,5 +478,164 @@ func TestEncodeInvokeRequestShape(t *testing.T) {
 	}
 	if req.Trace != nil {
 		t.Errorf("trace = %+v, want no trace object without a trace context", req.Trace)
+	}
+}
+
+// TestEncodeInvokeRequestValidatesEventJSON pins the payload admission
+// contract at the encode boundary: a missing (nil) payload, an empty or
+// whitespace-only payload, and every syntactically malformed value are
+// rejected with NO frame emitted, while an explicit JSON null is an accepted
+// VALUE whose member stays present in the encoded frame — an absent payload
+// and an explicit null are never interchangeable.
+func TestEncodeInvokeRequestValidatesEventJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event []byte
+		valid bool
+	}{
+		{name: "missing is nil", event: nil},
+		{name: "empty", event: []byte{}},
+		{name: "whitespace only", event: []byte(" \n\t")},
+		{name: "truncated object", event: []byte(`{`)},
+		{name: "truncated array", event: []byte(`[1,`)},
+		{name: "unterminated string", event: []byte(`"abc`)},
+		{name: "non-JSON constant", event: []byte(`NaN`)},
+		{name: "trailing garbage", event: []byte(`null null`)},
+		{name: "explicit null", event: []byte(`null`), valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame, err := encodeInvokeRequest(
+				context.Background(), "req", "handler", tc.event, nil, false,
+			)
+			if !tc.valid {
+				if err == nil {
+					t.Fatalf(
+						"encodeInvokeRequest(%q) succeeded, want invalid event JSON rejected",
+						tc.event,
+					)
+				}
+				if frame != nil {
+					t.Errorf(
+						"frame = %s, want no frame emitted with a rejected payload",
+						frame,
+					)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("encodeInvokeRequest: %v", err)
+			}
+			// The member is always emitted, so an explicit null stays
+			// distinguishable from a frame that omits the payload entirely.
+			if !bytes.Contains(frame, []byte(`"event":null`)) {
+				t.Errorf("frame = %s, want an explicit \"event\":null member", frame)
+			}
+			var req invokeRequest
+			if err := json.Unmarshal(frame, &req); err != nil {
+				t.Fatalf("decode request frame: %v", err)
+			}
+			if string(req.Event) != "null" {
+				t.Errorf("event = %q, want explicit null", req.Event)
+			}
+		})
+	}
+}
+
+// TestInvokeResponseUnmarshalStrictness pins the result-frame contract: ok is
+// explicit, a success omits error/errorKind, a failure carries a string error
+// and only the result_capture discriminator, and a captured JSON null is
+// distinguishable from an omitted result.
+func TestInvokeResponseUnmarshalStrictness(t *testing.T) {
+	valid := []struct {
+		name  string
+		frame string
+		want  invokeResponse
+	}{
+		{
+			name:  "uncaptured success",
+			frame: `{"type":"result","id":"req","ok":true}`,
+			want:  invokeResponse{Type: frameTypeResult, ID: "req", OK: true},
+		},
+		{
+			name:  "captured success with null",
+			frame: `{"type":"result","id":"req","ok":true,"result":null}`,
+			want: invokeResponse{
+				Type: frameTypeResult, ID: "req", OK: true,
+				Result: json.RawMessage("null"), hasResult: true,
+			},
+		},
+		{
+			name:  "captured success with value",
+			frame: `{"type":"result","id":"req","ok":true,"result":{"n":1}}`,
+			want: invokeResponse{
+				Type: frameTypeResult, ID: "req", OK: true,
+				Result: json.RawMessage(`{"n":1}`), hasResult: true,
+			},
+		},
+		{
+			name:  "failure with error",
+			frame: `{"type":"result","id":"req","ok":false,"error":"boom"}`,
+			want: invokeResponse{
+				Type: frameTypeResult, ID: "req", Error: "boom",
+			},
+		},
+		{
+			name:  "failure with empty error string",
+			frame: `{"type":"result","id":"req","ok":false,"error":""}`,
+			want: invokeResponse{
+				Type: frameTypeResult, ID: "req",
+			},
+		},
+		{
+			name:  "failure with result capture kind",
+			frame: `{"type":"result","id":"req","ok":false,"error":"too big","errorKind":"result_capture"}`,
+			want: invokeResponse{
+				Type: frameTypeResult, ID: "req", Error: "too big",
+				errorKind: errorKindResultCapture,
+			},
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			var got invokeResponse
+			if err := json.Unmarshal([]byte(tc.frame), &got); err != nil {
+				t.Fatalf("json.Unmarshal(%s): %v", tc.frame, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("decoded = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name  string
+		frame string
+	}{
+		{"wrong type", `{"type":"invoke","id":"req","ok":true}`},
+		{"missing id", `{"type":"result","ok":true}`},
+		{"empty id", `{"type":"result","id":"","ok":true}`},
+		{"missing ok", `{"type":"result","id":"req"}`},
+		{"null ok", `{"type":"result","id":"req","ok":null}`},
+		{"success with error", `{"type":"result","id":"req","ok":true,"error":"boom"}`},
+		{"success with null error", `{"type":"result","id":"req","ok":true,"error":null}`},
+		{"success with errorKind", `{"type":"result","id":"req","ok":true,"errorKind":"result_capture"}`},
+		{"success with null errorKind", `{"type":"result","id":"req","ok":true,"errorKind":null}`},
+		{"failure without error", `{"type":"result","id":"req","ok":false}`},
+		{"failure with null error", `{"type":"result","id":"req","ok":false,"error":null}`},
+		{"failure with numeric error", `{"type":"result","id":"req","ok":false,"error":1}`},
+		{"failure with unknown errorKind", `{"type":"result","id":"req","ok":false,"error":"boom","errorKind":"handler_error"}`},
+		{"failure with null errorKind", `{"type":"result","id":"req","ok":false,"error":"boom","errorKind":null}`},
+		{"failure with numeric errorKind", `{"type":"result","id":"req","ok":false,"error":"boom","errorKind":1}`},
+		{"failure with result", `{"type":"result","id":"req","ok":false,"error":"boom","result":{"n":1}}`},
+		{"failure with null result", `{"type":"result","id":"req","ok":false,"error":"boom","result":null}`},
+		{"malformed frame", `{"type":"result","id":"req","ok":true`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			var got invokeResponse
+			if err := json.Unmarshal([]byte(tc.frame), &got); err == nil {
+				t.Fatalf("json.Unmarshal(%s) = %+v, want a protocol error", tc.frame, got)
+			}
+		})
 	}
 }

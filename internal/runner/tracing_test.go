@@ -188,12 +188,12 @@ type spanAwareExecutor struct {
 	observed oteltrace.SpanContext
 }
 
-func (e *spanAwareExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string) error {
+func (e *spanAwareExecutor) Execute(ctx context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, captureResult bool) (runtime.ExecutionResult, error) {
 	e.observed = oteltrace.SpanContextFromContext(ctx)
 	_, span := tracing.Start(ctx, "test.executor.child")
 	e.sawSpan = span.IsRecording()
 	span.End()
-	return nil
+	return conformingCapture(captureResult), nil
 }
 
 // retryFlipExecutor fails its first execution and succeeds thereafter, so one
@@ -202,12 +202,12 @@ type retryFlipExecutor struct {
 	calls int
 }
 
-func (e *retryFlipExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+func (e *retryFlipExecutor) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
 	e.calls++
 	if e.calls == 1 {
-		return context.DeadlineExceeded
+		return runtime.ExecutionResult{}, context.DeadlineExceeded
 	}
-	return nil
+	return runtime.ExecutionResult{}, nil
 }
 
 // linkTargetsOf returns the span contexts a recorded span links to.
@@ -455,7 +455,7 @@ events:
       event_name: [INSERT]
 `, exec)}, testutil.DiscardLogger())
 
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
 	root := spanByName(t, rec, "app.manual_invoke")
@@ -734,7 +734,7 @@ events:
       event_name: [INSERT]
 `, &countingExecutor{})}, testutil.DiscardLogger())
 
-	if _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
+	if _, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "INSERT"}); err != nil {
 		t.Fatalf("InvokeApp: %v", err)
 	}
 	child := spanByName(t, rec, "function.invoke")
@@ -751,7 +751,7 @@ func TestInvokeAppInvalidStillTraced(t *testing.T) {
 	t.Run("unknown function", func(t *testing.T) {
 		rec := withSpanRecorder(t)
 		r := New(nil, testutil.DiscardLogger())
-		count, err := r.InvokeApp(context.Background(), "ghost", map[string]any{"x": 1})
+		count, _, err := r.InvokeApp(context.Background(), "ghost", map[string]any{"x": 1})
 		if count != 0 || !errors.Is(err, ErrAppNotFound) {
 			t.Fatalf("InvokeApp = (%d, %v), want (0, ErrAppNotFound)", count, err)
 		}
@@ -767,7 +767,7 @@ func TestInvokeAppInvalidStillTraced(t *testing.T) {
 	t.Run("unavailable function", func(t *testing.T) {
 		rec := withSpanRecorder(t)
 		r := New([]*PreparedApp{NewUnavailable(app.App{Name: "broken"})}, testutil.DiscardLogger())
-		count, err := r.InvokeApp(context.Background(), "broken", map[string]any{"x": 1})
+		count, _, err := r.InvokeApp(context.Background(), "broken", map[string]any{"x": 1})
 		if count != 0 || !errors.Is(err, ErrAppUnavailable) {
 			t.Fatalf("InvokeApp = (%d, %v), want (0, ErrAppUnavailable)", count, err)
 		}
@@ -785,7 +785,7 @@ events:
     pattern:
       event_name: [INSERT]
 `, &countingExecutor{})}, testutil.DiscardLogger())
-		count, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "DELETE"})
+		count, _, err := r.InvokeApp(context.Background(), "fn", map[string]any{"event_name": "DELETE"})
 		if count != 0 || err != nil {
 			t.Fatalf("InvokeApp = (%d, %v), want (0, nil)", count, err)
 		}

@@ -17,6 +17,11 @@
 // to a service-only image, and services keep their own command and loop. The
 // related slow-callback settings are runtime configuration applied per
 // invocation by the bootstrap, not build inputs.
+//
+// Invocation result capture is opt-in. Captured values must be plain
+// JSON-compatible values (None, booleans, finite numbers, strings, lists,
+// tuples, and dictionaries with string keys) and fit within the 1 MiB response
+// frame. Unlike JavaScript, Python integers keep their full precision.
 package python
 
 import (

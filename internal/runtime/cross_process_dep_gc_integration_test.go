@@ -332,6 +332,14 @@ events:
 		errA <- err
 	}()
 	select {
+	case err := <-errA:
+		// Prepare ended before reaching the park seam: fail immediately with
+		// the real cause instead of waiting out the deadlock bound below and
+		// misreporting it as a missing park.
+		if err != nil {
+			t.Fatalf("Manager A's Prepare failed before reaching the park seam: %v", err)
+		}
+		t.Fatal("Manager A's Prepare completed with a nil error before reaching the park seam")
 	case <-gate.entered:
 	case <-time.After(2 * time.Minute):
 		// A deadlock bound only: the parked signal arrives through the

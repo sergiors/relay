@@ -56,14 +56,42 @@ func (e *warmAdmitterExecutor) AcquireWarmPermit(ctx context.Context) (*runtime.
 	return nil, nil
 }
 
-func (e *warmAdmitterExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string) error {
+func TestReserveWarmFailureReleasesConcurrencySlots(t *testing.T) {
+	exec := &warmAdmitterExecutor{admitErr: errors.New("saturated")}
+	pf := buildFn(fnSpec{name: "fn", rules: []app.EventRule{alwaysMatchRule(time.Second)}}, exec)
+	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
+
+	if admission, ok, _ := r.Reserve(context.Background(), pf); ok || admission != nil {
+		t.Fatal("Reserve succeeded despite warm admission failure")
+	}
+	if got := r.inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight after failed warm admission = %d, want 0", got)
+	}
+
+	exec.admitErr = nil
+	admission, ok, _ := r.Reserve(context.Background(), pf)
+	if !ok {
+		t.Fatal("Reserve failed after warm admission recovered; slots may have leaked")
+	}
+	if runtime.WarmPermitFrom(admission.Context()) != nil {
+		t.Fatal("nil permit from an unbounded warm admitter unexpectedly propagated")
+	}
+	admission.Release()
+	admission.Release()
+	if got := r.inFlight.Load(); got != 0 {
+		t.Fatalf("in-flight after admission release = %d, want 0", got)
+	}
+}
+
+func (e *warmAdmitterExecutor) Execute(ctx context.Context, prepared *runtime.Prepared, handler string, eventJSON []byte, env []string, captureResult bool) (runtime.ExecutionResult, error) {
 	if e.executeErr != nil {
 		e.mu.Lock()
 		e.calls++
 		e.mu.Unlock()
-		return e.executeErr
+		return runtime.ExecutionResult{}, e.executeErr
 	}
-	return e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env)
+	res, err := e.countingExecutor.Execute(ctx, prepared, handler, eventJSON, env, false)
+	return res, err
 }
 
 // TestRunnerWarmBudgetSaturationLeavesPendingWithoutAttempt pins the core

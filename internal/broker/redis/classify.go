@@ -50,6 +50,7 @@ func dlqEntry(
 		Reason:          spec.reason,
 		App:             spec.app,
 		Handler:         spec.handler,
+		InvocationKey:   spec.invocation,
 		Deliveries:      deliveries,
 		HandlerAttempts: spec.attempts,
 		Trace:           spec.trace,
@@ -88,9 +89,10 @@ type dlqEntrySpec struct {
 	handler  string
 	attempts int
 	reason   string
-	// invocation is the "<app>/<handler>" ID used to record this entry's
-	// persistence in the invocation-state hash. It is empty when there is no
-	// invocation (malformed message routed pre-handler).
+	// invocation is the full per-message invocation identity key used to record
+	// this entry's persistence in the invocation-state hash and persisted as the
+	// entry's InvocationKey. It is empty when there is no invocation (malformed
+	// message routed pre-handler).
 	invocation string
 	// trace is the OPTIONAL compact lineage of the final failed invocation,
 	// read from the invocation-state hash by routeDeliveryToDLQ just before the write
@@ -118,11 +120,9 @@ func dlqEntrySpecs(reason error) []dlqEntrySpec {
 	specs := make([]dlqEntrySpec, 0, len(invocations))
 	seen := make(map[string]bool, len(invocations))
 	for _, iv := range invocations {
-		// Duplicate "<app>/<handler>" metadata in the aggregate collapses
-		// to one entry: a parsed template rejects duplicate event handlers, but
-		// this defensive dedup keeps the contract ("one entry per exhausted
-		// invocation") explicit. The persistence-marker skip would also cover
-		// it.
+		// Duplicate invocation identities collapse to one entry. This defensive
+		// dedup keeps the contract ("one entry per exhausted invocation")
+		// explicit. The persistence-marker skip would also cover it.
 		if seen[iv.Invocation()] {
 			continue
 		}

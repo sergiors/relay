@@ -93,11 +93,11 @@ func TestExecuteCarriedEntitlementHoldsOwnReferenceAcrossRetirement(t *testing.T
 	// The admitted execution now starts and parks inside its container create.
 	execDone := make(chan error, 1)
 	go func() {
-		execDone <- m.Execute(
+		_, err := m.Execute(
 			WithImageLease(context.Background(), carried),
 			&Prepared{Name: "a", Image: image, Concurrency: 1},
-			"h", nil, nil,
-		)
+			"h", nil, nil, false)
+		execDone <- err
 	}()
 	select {
 	case <-createEntered:
@@ -166,11 +166,10 @@ func TestExecuteCarriedLeaseForOtherImageAcquiresOwn(t *testing.T) {
 	}
 	defer carried.Release()
 
-	if err := m.Execute(
+	if _, err := m.Execute(
 		WithImageLease(context.Background(), carried),
 		&Prepared{Name: "a", Image: image, Concurrency: 1},
-		"h", nil, nil,
-	); err != nil {
+		"h", nil, nil, false); err != nil {
 		t.Fatalf("Execute with a mismatched carried lease: %v", err)
 	}
 	if ownDuringCreate != 1 {
@@ -202,11 +201,10 @@ func TestExecuteReleasedCarriedLeaseAcquiresOwn(t *testing.T) {
 	}
 	carried.Release()
 
-	if err := m.Execute(
+	if _, err := m.Execute(
 		WithImageLease(context.Background(), carried),
 		&Prepared{Name: "a", Image: image, Concurrency: 1},
-		"h", nil, nil,
-	); err != nil {
+		"h", nil, nil, false); err != nil {
 		t.Fatalf("Execute with a released carried lease: %v", err)
 	}
 	if ownDuringCreate != 1 {
@@ -236,11 +234,10 @@ func TestExecuteReleasedCarriedLeaseCannotBypassRetirement(t *testing.T) {
 	// Commit the retirement gate (no owner: the lower-level commit primitive).
 	m.leaseCoord().beginRetire(image)
 
-	err = m.Execute(
+	_, err = m.Execute(
 		WithImageLease(context.Background(), carried),
 		&Prepared{Name: "a", Image: image, Concurrency: 1},
-		"h", nil, nil,
-	)
+		"h", nil, nil, false)
 	if !errors.Is(err, ErrImageRetiring) {
 		t.Fatalf("Execute against a retiring image with a released carried lease = %v, want wrapped ErrImageRetiring", err)
 	}
@@ -275,11 +272,11 @@ func TestExecuteCarriedLeaseReleasedMidExecutionKeepsOwnReference(t *testing.T) 
 
 	execDone := make(chan error, 1)
 	go func() {
-		execDone <- m.Execute(
+		_, err := m.Execute(
 			WithImageLease(context.Background(), carried),
 			&Prepared{Name: "a", Image: image, Concurrency: 1},
-			"h", nil, nil,
-		)
+			"h", nil, nil, false)
+		execDone <- err
 	}()
 	select {
 	case <-createEntered:

@@ -54,6 +54,9 @@ func renderDLQEntry(w io.Writer, entry dlq.Entry) error {
 	fmt.Fprintf(tw, "Consumer:\t%s\n", entry.Consumer)
 	fmt.Fprintf(tw, "App:\t%s\n", entry.App)
 	fmt.Fprintf(tw, "Handler:\t%s\n", entry.Handler)
+	if entry.InvocationKey != "" {
+		fmt.Fprintf(tw, "Invocation key:\t%s\n", entry.InvocationKey)
+	}
 	fmt.Fprintf(tw, "Handler attempts:\t%d\n", entry.HandlerAttempts)
 	fmt.Fprintf(tw, "Deliveries:\t%d\n", entry.Deliveries)
 	if entry.Trace != "" {

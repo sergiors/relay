@@ -60,8 +60,8 @@ func (b *diskIdentityBuilder) build(fn app.App) (*runtime.Prepared, error) {
 	}, nil
 }
 
-func (b *diskIdentityBuilder) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
-	return nil
+func (b *diskIdentityBuilder) Execute(_ context.Context, _ *runtime.Prepared, _ string, _ []byte, _ []string, _ bool) (runtime.ExecutionResult, error) {
+	return runtime.ExecutionResult{}, nil
 }
 
 // The fenced publication half of the optional seam. This fake has no runtime

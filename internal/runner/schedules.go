@@ -8,6 +8,7 @@ import (
 
 	"relay/internal/app"
 	invstate "relay/internal/invocation"
+	"relay/internal/retry"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
 )
@@ -179,7 +180,7 @@ func (r *Runner) rejectAppAbsent(invState invstate.State, fnName, scheduleName s
 func (r *Runner) InvokeHandler(
 	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
 ) error {
-	return r.invokeHandler(ctx, msgID, fnName, scheduleName, handler, payload, nil, msgID)
+	return r.invokeHandler(ctx, msgID, fnName, scheduleName, handler, payload, nil, msgID, nil)
 }
 
 // InvokeOccurrence executes one schedule occurrence routed through the stream.
@@ -204,7 +205,7 @@ func (r *Runner) InvokeOccurrence(
 	ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte,
 ) error {
 	return r.invokeHandler(ctx, msgID, occ.App, occ.Schedule, occ.Handler, payload,
-		func(tmpl *app.Template) error { return validateOccurrence(tmpl, occ) }, msgID)
+		func(tmpl *app.Template) error { return validateOccurrence(tmpl, occ) }, msgID, nil)
 }
 
 // invokeHandler is the shared implementation of InvokeHandler and
@@ -217,6 +218,7 @@ func (r *Runner) InvokeOccurrence(
 func (r *Runner) invokeHandler(
 	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
 	validate func(tmpl *app.Template) error, handlerMessageID string,
+	replayDesc *invstate.ScheduleDescriptor,
 ) error {
 	// Invocation state (when present) distinguishes the production stream path
 	// from direct callers/tests: obsolete-removal and descriptor pinning only
@@ -308,7 +310,22 @@ func (r *Runner) invokeHandler(
 	// single-attempt behavior exactly: resolve the current schedule, cap the
 	// timeout, and execute once. No descriptor, no broker lifecycle.
 	if !hasState {
-		desc := resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
+		if workflow, ok := scheduleWorkflowDestination(pf.fn.Template, scheduleName); ok {
+			r.log.Debug("Schedule: workflow execution is not available; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+				"workflow", workflow,
+			)
+			return fmt.Errorf(
+				"schedule invocation: app %q schedule %q targets workflow %q; workflow execution is not available",
+				fnName, scheduleName, workflow)
+		}
+		var desc invstate.ScheduleDescriptor
+		if replayDesc != nil {
+			desc = *replayDesc
+		} else {
+			desc = resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
+		}
 		if cap := time.Duration(r.maxHandlerTimeout.Load()); cap > 0 && desc.Timeout > cap {
 			desc.Timeout = cap
 		}
@@ -322,11 +339,11 @@ func (r *Runner) invokeHandler(
 		if msgID != "" {
 			requestID = brokerRequestID(requestIDSourceSchedule, msgID, pf.fn.Name, desc.Handler)
 		}
-		schedCtx = runtime.WithHandlerContext(schedCtx, newHandlerContext(
+		handlerContext := newHandlerContext(
 			requestID, pf.fn.Name, desc.Handler, handlerMessageID,
-			1, 1+desc.Retries,
-		))
-		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", invstate.Claim{}, msgID)
+			1, retry.MaxAttempts(desc.Retries),
+		)
+		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", invstate.Claim{}, msgID, handlerContext)
 	}
 
 	// Read the pinned schedule descriptor ONCE (a Redis read, and the
@@ -375,6 +392,23 @@ func (r *Runner) invokeHandler(
 		// app is still configured).
 		r.log.Warn("Schedule: app is temporarily unavailable", "app", fnName)
 		return fmt.Errorf("schedule invocation: app %q is not available", fnName)
+	}
+
+	// An UNADMITTED occurrence whose current schedule targets a workflow cannot
+	// execute yet. Fail closed: no descriptor is admitted, no attempt is
+	// claimed, and the occurrence stays pending (no ACK and no DLQ) instead of
+	// being dispatched as a handler named after the workflow. An already pinned
+	// descriptor is authoritative and is allowed to finish (the schedule may
+	// have changed since admission).
+	if !known {
+		if workflow, ok := scheduleWorkflowDestination(pf.fn.Template, scheduleName); ok {
+			r.log.Debug("Schedule: workflow execution is not available; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+				"workflow", workflow,
+			)
+			return invstate.ErrInvocationNotEligible
+		}
 	}
 
 	// Resolve the descriptor that owns this message. A pinned descriptor (read
@@ -557,6 +591,15 @@ func (r *Runner) invokeHandler(
 
 	// The descriptor that owns the message (adopted on a lost race, else our own).
 	ed := admission.Descriptor
+	// A descriptor must always name a handler. A workflow destination is never
+	// admitted; an empty handler here would otherwise dispatch "" as a handler.
+	if ed.Handler == "" {
+		r.log.Warn("Schedule: admitted descriptor has no handler; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return invstate.ErrInvocationNotEligible
+	}
 	handler = ed.Handler
 	timeout := ed.Timeout
 	retries := ed.Retries
@@ -595,9 +638,10 @@ func (r *Runner) invokeHandler(
 		)
 		return &invstate.HandlerExhaustedError{
 			Invocations: []invstate.ExhaustedInvocation{{
-				App:      fnName,
-				Handler:  handler,
-				Attempts: admission.Claim.Attempt,
+				App:           fnName,
+				Handler:       handler,
+				InvocationKey: invocation,
+				Attempts:      admission.Claim.Attempt,
 			}},
 		}
 	}
@@ -608,12 +652,12 @@ func (r *Runner) invokeHandler(
 	// every retry/redelivery (including after a restart). The attempt is the
 	// confirmed claim; maxAttempts is the admitted budget even when a config
 	// change leaves the claimed attempt above it.
-	schedCtx = runtime.WithHandlerContext(schedCtx, newHandlerContext(
+	handlerContext := newHandlerContext(
 		brokerRequestID(requestIDSourceSchedule, msgID, fnName, handler), fnName, handler, handlerMessageID,
-		admission.Claim.Attempt, 1+retries,
-	))
+		admission.Claim.Attempt, retry.MaxAttempts(retries),
+	)
 
-	err = r.invokeOnce(schedCtx, pf, handler, payload, timeout, pin, invState, invocation, admission.Claim, msgID)
+	err = r.invokeOnce(schedCtx, pf, handler, payload, timeout, pin, invState, invocation, admission.Claim, msgID, handlerContext)
 	if err != nil {
 		// A stale completion (the claim was superseded or the marker is already
 		// terminal) is not a handler failure: do NOT ACK a superseded claim's
@@ -670,7 +714,7 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 	desc := invstate.ScheduleDescriptor{
 		Handler: handler,
 		Timeout: app.DefaultTimeout,
-		Retries: app.DefaultRetries,
+		Retries: retry.DefaultRetries,
 	}
 	found := false
 	if scheduleName != "" {
@@ -687,7 +731,7 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 	}
 	if !found {
 		for _, sch := range tmpl.Schedules {
-			if sch.Handler == handler {
+			if !sch.IsWorkflow() && sch.Handler == handler {
 				desc.Handler = handler
 				desc.Timeout = sch.Timeout
 				desc.Retries = sch.Retries
@@ -708,6 +752,21 @@ func resolveScheduleDescriptor(tmpl *app.Template, scheduleName, handler string)
 		}
 	}
 	return desc
+}
+
+// scheduleWorkflowDestination reports the workflow named by the schedule's
+// current definition, if that schedule exists and targets a workflow. Workflow
+// execution is not implemented yet, so the caller must fail closed instead of
+// admitting the occurrence.
+func scheduleWorkflowDestination(tmpl *app.Template, scheduleName string) (string, bool) {
+	if tmpl == nil || scheduleName == "" {
+		return "", false
+	}
+	sch, ok := scheduleByName(tmpl, scheduleName)
+	if !ok || !sch.IsWorkflow() {
+		return "", false
+	}
+	return sch.Workflow, true
 }
 
 // scheduleNameExists reports whether the template still declares a schedule with

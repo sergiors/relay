@@ -102,7 +102,7 @@ export function handler(event, context) {
 		t.Fatalf("creating an ignored node_modules moved the source fingerprint: %q -> %q", fpBefore, fpAfter)
 	}
 
-	if err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "index.handler", []byte(`{"event_id":"1"}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	logs := awaitAppLogsFor(t, ctx, m.cli, fn.Name, "late=", "V1")

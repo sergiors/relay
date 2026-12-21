@@ -98,11 +98,12 @@ def validate_invoke_request(request):
 
     The frame is Relay's complete invocation contract: a non-empty id, a string
     handler, an optional object/null env, a present event of any JSON value, an
-    optional trace object, and a context object with every required identity
-    field. A structural violation is a protocol error (the channel closes); it
-    never runs a handler. The required context fields are validated here rather
-    than defaulted, so a malformed identity is never fabricated from a partial
-    frame.
+    explicit boolean captureResult, an optional trace object, and a context
+    object with every required identity field. A structural violation is a
+    protocol error (the channel closes); it never runs a handler. The required
+    context fields are validated here rather than defaulted, so a malformed
+    identity is never fabricated from a partial frame. captureResult is required
+    for the same reason: an absent capture option is never an implied false.
     """
     if not isinstance(request, dict):
         raise protocol.ProtocolError("request frame is not a JSON object")
@@ -120,6 +121,11 @@ def validate_invoke_request(request):
         raise protocol.ProtocolError("request env must be an object or null")
     if "event" not in request:
         raise protocol.ProtocolError("invocation frame is missing the event")
+    if "captureResult" not in request:
+        raise protocol.ProtocolError("invocation frame is missing captureResult")
+    capture_result = request["captureResult"]
+    if not isinstance(capture_result, bool):
+        raise protocol.ProtocolError("captureResult must be a boolean")
     trace = request.get("trace")
     if "trace" in request and not isinstance(trace, dict):
         raise protocol.ProtocolError("trace carrier must be an object")
@@ -149,19 +155,28 @@ def validate_invoke_request(request):
             "context.handler does not match the invocation handler"
         )
 
-    # Reject an id that cannot fit any result envelope before a handler runs, so
-    # an impossible response is a protocol failure with no execution side effect.
+    # Reject an id that cannot fit the largest fixed result envelope before a
+    # handler runs, so an impossible response is a protocol failure with no
+    # execution side effect. The empty result_capture error envelope carries
+    # both error and errorKind, so an id that fits it also fits every ordinary
+    # error and uncaptured success frame.
     if (
         len(
             protocol.dumps(
-                {"type": "result", "id": req_id, "ok": False, "error": ""}
+                {
+                    "type": "result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "",
+                    "errorKind": protocol.ERROR_KIND_RESULT_CAPTURE,
+                }
             ).encode("utf-8")
         )
         > protocol.MAX_RESPONSE_BYTES
     ):
         raise protocol.ProtocolError("invocation id exceeds the response limit")
 
-    return req_id, handler, env, context, trace
+    return req_id, handler, env, context, capture_result, trace
 
 
 async def serve_invocations(reader, writer, secret, shutdown_state):
@@ -183,7 +198,12 @@ async def serve_invocations(reader, writer, secret, shutdown_state):
     cancellation raised by the handler propagates past END, so an interrupted
     invocation is not reported as completed. A completed invocation (success or
     handled failure) is followed by one REPORT line carrying its monotonic
-    duration and memory sample.
+    duration and memory sample. A successful invocation that requested result
+    capture carries the handler's pre-encoded result frame; an uncaptured
+    success keeps the result frame unchanged. A post-handler capture
+    serialization/size failure carries errorKind "result_capture"; handler
+    failures omit it, so Relay can classify the failure without parsing the
+    bounded error text.
     """
     while True:
         request = protocol.decode_json(
@@ -194,7 +214,14 @@ async def serve_invocations(reader, writer, secret, shutdown_state):
                 protocol.validate_shutdown_frame(request, secret)
             )
             return
-        req_id, handler, env, context, trace = validate_invoke_request(request)
+        (
+            req_id,
+            handler,
+            env,
+            context,
+            capture_result,
+            trace,
+        ) = validate_invoke_request(request)
         request_id = context["requestId"]
 
         lifecycle.start_invocation(request_id)
@@ -205,11 +232,13 @@ async def serve_invocations(reader, writer, secret, shutdown_state):
         # configuration. It runs before the handler module is imported, so
         # import-time instrumentation exports under this invocation's trace.
         telemetry.ensure_started()
-        error = await invoke(
+        error, captured_payload, error_kind = await invoke(
             handler,
             request.get("event"),
             context,
             trace,
+            capture_result=capture_result,
+            result_id=req_id,
         )
         duration_ms = (time.perf_counter() - started_at) * 1000.0
 
@@ -221,12 +250,15 @@ async def serve_invocations(reader, writer, secret, shutdown_state):
             # ``invoke`` already formatted the complete operator-visible text;
             # the same string is mirrored here and returned in the result.
             print(error, file=sys.stderr)
+            payload = protocol.result_payload(
+                req_id, False, error, error_kind=error_kind
+            )
+        elif capture_result:
+            payload = captured_payload
+        else:
+            payload = protocol.result_payload(req_id, True)
 
-        await protocol.write_frame(
-            writer,
-            protocol.result_payload(req_id, error is None, error),
-            protocol.MAX_RESPONSE_BYTES,
-        )
+        await protocol.write_frame(writer, payload, protocol.MAX_RESPONSE_BYTES)
 
 
 # Admission is checked before any await: while Relay's authenticated session is

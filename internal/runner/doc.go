@@ -8,6 +8,12 @@
 //     is still MATCHED and engages that app; it is never misclassified as
 //     unmatched
 //   - Execute: matching handlers run sequentially, bounded by their rule's timeout
+//   - Workflow destinations: an event rule or schedule may target a workflow.
+//     Workflow execution is not implemented yet, so this path is FAIL CLOSED:
+//     the workflow name is never dispatched as a handler, no attempt is claimed,
+//     and the message/occurrence stays pending (no ACK, no DLQ). An
+//     already-admitted schedule descriptor remains authoritative and finishes
+//     under its pinned handler even if the schedule later targets a workflow.
 //   - Unavailable: a matched invocation of an unavailable app cannot run
 //     this delivery. It claims no handler attempt and touches no handler counter
 //     (no handler ran); Handle reports the retryable runner.ErrAppUnavailable
@@ -23,20 +29,36 @@
 //     TryStart or advance its attempt count, never exhausts, ACKs, or DLQs;
 //     it only holds the event pending, so an event arriving during preparation
 //     is never ACKed away as unmatched. A pending
-//     rule whose invocation is also matched by the active generation is deduped
-//     by "<app>/<handler>", so the active generation executes it and it is not
-//     separately held. Installing the new generation (or removing/invalidating
-//     the app) clears the pending entry atomically with the registry mutation.
+//     rule whose invocation identity is also matched by the active generation
+//     is deduped by "<app>/<rule-identity>", so the active generation executes
+//     it and it is not separately held. Installing the new generation (or
+//     removing/invalidating the app) clears the pending entry atomically with
+//     the registry mutation.
 //   - Skip: when the stream layer injects invocation state into the context,
-//     a matching handler whose "<app>/<rule-handler>" invocation already
+//     a matching rule whose "<app>/<rule-identity>" invocation already
 //     succeeded on a previous delivery, is protected by an active attempt
 //     deadline or a retry backoff, or is exhausted is skipped (not executed, not
 //     counted)
 //   - Retry: a failing invocation records a per-invocation retry backoff
-//     (1m/2m/5m/10m, capped at 10m) and counts function_retries_total; once its
-//     attempts (1 + rule.Retries) are exhausted it is marked terminal. Outcomes
-//     are per-invocation and aggregated after the full rule loop (the loop is
-//     sequential, never parallel)
+//     (1m/2m/5m/10m, capped at 10m) from the shared internal/retry policy and
+//     counts function_retries_total; once its attempts (1 + rule.Retries) are
+//     exhausted it is marked terminal. That handler policy is deliberately
+//     distinct from the stream consumer's infrastructure backoff, which paces
+//     Redis reconnects and message reclaims. Outcomes are per-invocation and
+//     aggregated after the full rule loop (the loop is sequential, never
+//     parallel)
+//   - Shared execution: events, schedules, and manual/replay all run one
+//     admitted attempt through ExecuteAttempt, which owns per-invocation
+//     env/secret resolution, execution identity, the panic boundary, and
+//     dispatch inside the caller's already-open wall scope. It never claims or
+//     settles: each caller keeps its own workload-specific admission
+//     (matching/availability, capacity, claim, descriptor pinning), opens the
+//     wall scope right after the claim, and applies the outcome through
+//     MarkComplete, RecordFailure, or MarkExhausted (or, for operator paths,
+//     returns it). ExecuteAttempt is the reusable boundary a future
+//     orchestration package can call without inheriting Redis settlement; it
+//     obtains the app and its pinned image lease together from
+//     Registry.Acquire.
 //   - Attempt boundary: the concurrency slots and the warm-container budget are
 //     admitted BEFORE the per-invocation attempt is claimed, so a capacity
 //     rejection (a slot timeout or a saturated warm budget) records no attempt
@@ -100,9 +122,10 @@
 // Key Guarantees:
 //   - Handle holds one registry snapshot for the whole call, so in-flight
 //     executions never observe a half-replaced set during a live swap
-//   - Invocation identity is "app/rule-handler", stable across restarts and
-//     config reloads as long as the rule still exists; renaming an app or
-//     handler invalidates old invocation state (old entries simply never match)
+//   - Invocation identity is "app/rule-identity", stable across restarts and
+//     config reloads as long as the rule still exists; renaming an app, handler,
+//     or explicit rule name invalidates old invocation state (old entries simply
+//     never match).
 //
 // The package owns no Redis, Docker, or matching internals; execution is
 // delegated to a runtime executor.

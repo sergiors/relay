@@ -117,11 +117,13 @@ func TestWarmBudgetHardBoundAllBusyBackpressures(t *testing.T) {
 	doneA := make(chan error, 1)
 	doneB := make(chan error, 1)
 	go func() {
-		doneA <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		doneA <- err
 	}()
 	<-blockA.entered
 	go func() {
-		doneB <- cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		doneB <- err
 	}()
 	<-blockB.entered
 
@@ -206,11 +208,12 @@ func TestWarmBudgetNeverEvictsBusy(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
-	err := cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+	_, err := cc.execute(context.Background(), "fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
 	if !errors.Is(err, ErrWarmBudgetSaturated) {
 		t.Fatalf("execute for fn-b at bound = %v, want ErrWarmBudgetSaturated", err)
 	}
@@ -412,7 +415,8 @@ func TestWarmBudgetCloseUnblocksWaiters(t *testing.T) {
 	ff.build = func() *fakeContainer { return busy }
 	done := make(chan error, 1)
 	go func() {
-		done <- cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil)
+		_, err := cc.execute(context.Background(), "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false)
+		done <- err
 	}()
 	<-busy.entered
 
@@ -450,7 +454,7 @@ func TestWarmBudgetExecuteConsumesPermitAndReleasesOnDiscard(t *testing.T) {
 		t.Fatalf("reserveWarm = (%v, %v), want a permit", permit, err)
 	}
 	ctx := WithWarmPermit(context.Background(), permit)
-	if err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	if got := warmCount(cc); got != 1 {
@@ -488,7 +492,7 @@ func TestWarmBudgetExecuteReleasesPermitOnReuse(t *testing.T) {
 		t.Fatalf("warmCount before execute = %d, want 2", got)
 	}
 	ctx := WithWarmPermit(context.Background(), permit)
-	if err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	if got := ff.count(); got != 1 {
@@ -549,7 +553,7 @@ func TestWarmBudgetTransientBypassesBound(t *testing.T) {
 	cc.invalidateImage("img-b")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := cc.execute(ctx, "fn-b", "img-b", 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
+	if _, err := cc.execute(ctx, "fn-b", "img-b", 1, ff.start(), "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("stale execute: %v", err)
 	}
 	if got := warmCount(cc); got != 1 {
@@ -578,7 +582,7 @@ func TestWarmBudgetManagerExecuteThroughPermit(t *testing.T) {
 		t.Fatalf("AcquireWarmPermit = (%v, %v), want a permit", permit, err)
 	}
 	ctx := WithWarmPermit(context.Background(), permit)
-	if err := m.Execute(ctx, prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(ctx, prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	if started != 1 {
@@ -599,7 +603,7 @@ func TestWarmBudgetManagerExecuteThroughPermit(t *testing.T) {
 	if err != nil || permit2 == nil {
 		t.Fatalf("AcquireWarmPermit 2 = (%v, %v), want a permit", permit2, err)
 	}
-	if err := m.Execute(WithWarmPermit(context.Background(), permit2), prepared, "h", []byte(`{}`), nil); err != nil {
+	if _, err := m.Execute(WithWarmPermit(context.Background(), permit2), prepared, "h", []byte(`{}`), nil, false); err != nil {
 		t.Fatalf("Execute 2: %v", err)
 	}
 	if started != 1 {

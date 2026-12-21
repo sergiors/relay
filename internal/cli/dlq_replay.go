@@ -84,6 +84,7 @@ func replayDLQEntry(
 
 	if err := worker.ReplayDLQ(
 		ctx, socketPath, entry.App, entry.Handler, payload, entry.Trace, entry.SourceMessageID,
+		entry.InvocationKey,
 	); err != nil {
 		replayErr := fmt.Errorf("replay %s: %w", id, err)
 		// A definitive worker answer means no handler is still running. A
