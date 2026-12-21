@@ -60,8 +60,6 @@ func TestWorkflowExecutionClaimLeaseAndFencing(t *testing.T) {
 		WorkflowHistoryExecutionCreated,
 		WorkflowHistoryStepEntered,
 		WorkflowHistoryExecutionReady,
-		WorkflowHistoryPublicationClaimed,
-		WorkflowHistoryExecutionPublished,
 		WorkflowHistoryExecutionClaimed,
 	}
 	if len(events) != len(wantKinds) {
@@ -77,9 +75,7 @@ func TestWorkflowExecutionClaimLeaseAndFencing(t *testing.T) {
 	// An unexpired lease is invisible to other claimants.
 	workflowAt(st, workflowTestBase.Add(2*time.Second))
 	busy, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
-		Owner: "worker-b", Instance: "inc-b",
-		PublicationGeneration: getWorkflowExecution(t, st, pending.ID).Publication.Generation,
-		Limit:                 5,
+		Owner: "worker-b", Instance: "inc-b", Limit: 5,
 	})
 	if err != nil {
 		t.Fatalf("ClaimWorkflowExecutions during active lease: %v", err)
@@ -171,13 +167,9 @@ func TestWorkflowExecutionClaimLeaseAndFencing(t *testing.T) {
 		WorkflowHistoryExecutionCreated,
 		WorkflowHistoryStepEntered,
 		WorkflowHistoryExecutionReady,
-		WorkflowHistoryPublicationClaimed,
-		WorkflowHistoryExecutionPublished,
 		WorkflowHistoryExecutionClaimed,
 		WorkflowHistoryExecutionClaimed,
 		WorkflowHistoryExecutionReleased,
-		WorkflowHistoryPublicationClaimed,
-		WorkflowHistoryExecutionPublished,
 		WorkflowHistoryExecutionClaimed,
 	}
 	if len(events) != len(wantKinds) {
@@ -235,9 +227,9 @@ func TestWorkflowExecutionClaimRecoveryFinishesInflightAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartWorkflowTaskAttempt: %v", err)
 	}
-	if attempt.Attempt != 1 || attempt.Sequence != 7 || attempt.StepSequence != occ.Sequence ||
+	if attempt.Attempt != 1 || attempt.Sequence != 5 || attempt.StepSequence != occ.Sequence ||
 		attempt.Status != WorkflowTaskAttemptRunning {
-		t.Fatalf("first attempt = %+v, want attempt 1/seq 7/step %d/running",
+		t.Fatalf("first attempt = %+v, want attempt 1/seq 5/step %d/running",
 			attempt, occ.Sequence)
 	}
 
@@ -283,19 +275,19 @@ func TestWorkflowExecutionClaimRecoveryFinishesInflightAttempt(t *testing.T) {
 	}
 
 	events := workflowHistoryEvents(t, st, pending.ID)
-	if len(events) != 9 {
-		t.Fatalf("history has %d events, want 9: %+v", len(events), events)
+	if len(events) != 7 {
+		t.Fatalf("history has %d events, want 7: %+v", len(events), events)
 	}
-	recovered := events[7]
+	recovered := events[5]
 	if recovered.Event != WorkflowHistoryClaimRecovered ||
-		recovered.Sequence != 8 ||
+		recovered.Sequence != 6 ||
 		recovered.Status != string(WorkflowStepRetrying) ||
 		recovered.Message != recoveryMessage {
-		t.Errorf("recovery event = %+v, want claim_lease_recovered/8/retrying", recovered)
+		t.Errorf("recovery event = %+v, want claim_lease_recovered/6/retrying", recovered)
 	}
-	if claimed := events[8]; claimed.Event != WorkflowHistoryExecutionClaimed ||
-		claimed.Sequence != 9 {
-		t.Errorf("reclaim event = %+v, want execution_claimed/9", claimed)
+	if claimed := events[6]; claimed.Event != WorkflowHistoryExecutionClaimed ||
+		claimed.Sequence != 7 {
+		t.Errorf("reclaim event = %+v, want execution_claimed/7", claimed)
 	}
 
 	// The stale claimant stays fenced out of the recovered execution.
@@ -336,11 +328,10 @@ func TestWorkflowExecutionClaimConcurrentDisjoint(t *testing.T) {
 
 	const total = 12
 	for i := 0; i < total; i++ {
-		exec := createReadyWorkflowTestExecution(t, first,
+		createReadyWorkflowTestExecution(t, first,
 			newWorkflowCreate("store", "orders",
 				workflowTestIdentity("race", i),
 				workflowTestDefinition("orders", 1), workflowTestBase))
-		publishWorkflowTestExecution(t, first, exec.ID)
 	}
 
 	now := workflowTestBase.Add(time.Minute)
@@ -358,8 +349,7 @@ func TestWorkflowExecutionClaimConcurrentDisjoint(t *testing.T) {
 			<-start
 			claimed, err := handle.ClaimWorkflowExecutions(context.Background(), WorkflowClaimRequest{
 				Owner: owners[i], Instance: "inc-" + owners[i],
-				PublicationGeneration: 1,
-				Limit:                 total,
+				Limit: total,
 			})
 			results[i], errs[i] = claimed, err
 		}()
@@ -397,13 +387,173 @@ func TestWorkflowExecutionClaimConcurrentDisjoint(t *testing.T) {
 	workflowAt(first, now)
 	again, err := first.ClaimWorkflowExecutions(context.Background(), WorkflowClaimRequest{
 		Owner: "worker-c", Instance: "inc-c",
-		PublicationGeneration: 1,
-		Limit:                 total,
+		Limit: total,
 	})
 	if err != nil {
 		t.Fatalf("follow-up claim: %v", err)
 	}
 	if len(again) != 0 {
 		t.Fatalf("follow-up claim returned %d executions, want 0 while leases hold", len(again))
+	}
+}
+
+// TestWorkflowExecutionClaimDuePredicateMatrix walks one execution per case
+// through the complete due-claim predicate in a single claim pass: activity
+// decides visibility (pending and terminal rows are never claimable;
+// ready/waiting/retrying are), eligibility, deadline, and lease gates each
+// exclude their row independently, and every claimable row has its fencing
+// token advanced exactly once while every excluded row stays untouched. A
+// repeat claim at the same instant is empty because the fresh leases hold.
+func TestWorkflowExecutionClaimDuePredicateMatrix(t *testing.T) {
+	requireTestDB(t)
+	st := testOpenOrFail(t, newTestDSN(t))
+	setClock := installWorkflowClock(workflowTestBase, st)
+	ctx := context.Background()
+
+	// The terminal row is driven through the API first, while it is the only
+	// ready row, so its setup claim cannot pick any matrix row.
+	terminalPending := createWorkflowTestExecution(t, st,
+		newWorkflowCreate("store", "quick", "matrix-terminal",
+			workflowSucceedDefinition("quick")))
+	if _, err := st.MarkWorkflowExecutionReady(ctx, terminalPending.ID); err != nil {
+		t.Fatalf("MarkWorkflowExecutionReady(terminal): %v", err)
+	}
+	terminalClaim := claimWorkflowTestExecution(t, st, terminalPending.ID,
+		"worker-setup", "inc-setup")
+	if _, _, err := st.BeginWorkflowExecution(ctx, workflowFenceOf(terminalClaim)); err != nil {
+		t.Fatalf("BeginWorkflowExecution(terminal): %v", err)
+	}
+	terminal := getWorkflowExecution(t, st, terminalPending.ID)
+	if terminal.Activity != WorkflowActivitySucceeded {
+		t.Fatalf("terminal activity = %q, want succeeded", terminal.Activity)
+	}
+
+	// Given one pending execution per predicate case, all created at the same
+	// instant and seeded to differ in exactly one dimension.
+	newCase := func(identity string) WorkflowExecution {
+		t.Helper()
+		return createWorkflowTestExecution(t, st,
+			newWorkflowCreate("store", "orders", identity,
+				workflowTestDefinition("orders", 1)))
+	}
+	cases := map[string]WorkflowExecution{
+		"pending":         newCase("matrix-pending"),
+		"ready":           newCase("matrix-ready"),
+		"future-elig":     newCase("matrix-future-eligibility"),
+		"lapsed-deadline": newCase("matrix-lapsed-deadline"),
+		"waiting":         newCase("matrix-waiting"),
+		"retrying":        newCase("matrix-retrying"),
+		"running-live":    newCase("matrix-running-live-lease"),
+		"running-expired": newCase("matrix-running-expired-lease"),
+	}
+	seed := func(name, query string, args ...any) {
+		t.Helper()
+		args = append([]any{cases[name].ID}, args...)
+		if _, err := st.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+	seed("ready", `UPDATE workflow_executions SET activity = 'ready' WHERE id = $1`)
+	seed("future-elig", `UPDATE workflow_executions
+		SET activity = 'ready', eligible_at = $2 WHERE id = $1`,
+		workflowTestBase.Add(10*time.Minute))
+	seed("lapsed-deadline", `UPDATE workflow_executions
+		SET activity = 'ready', deadline = $2 WHERE id = $1`,
+		workflowTestBase.Add(30*time.Second))
+	seed("waiting", `UPDATE workflow_executions SET activity = 'waiting' WHERE id = $1`)
+	seed("retrying", `UPDATE workflow_executions SET activity = 'retrying' WHERE id = $1`)
+	seed("running-live", `UPDATE workflow_executions
+		SET activity = 'running', claim_token = 1, claim_lease_until = $2 WHERE id = $1`,
+		workflowTestBase.Add(2*time.Hour))
+	seed("running-expired", `UPDATE workflow_executions
+		SET activity = 'running', claim_token = 1, claim_lease_until = $2 WHERE id = $1`,
+		workflowTestBase.Add(30*time.Second))
+
+	// When: one claim pass runs at an instant where every gate is decided.
+	claimAt := workflowTestBase.Add(time.Minute)
+	setClock(claimAt)
+	claimed, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
+		Owner: "matrix-worker", Instance: "inc-matrix", Limit: 100,
+	})
+	if err != nil {
+		t.Fatalf("matrix claim: %v", err)
+	}
+
+	// Then: exactly the rows satisfying every gate are returned, each with its
+	// fencing token advanced exactly once.
+	wantClaimed := map[string]int64{
+		"ready": 1, "waiting": 1, "retrying": 1, "running-expired": 2,
+	}
+	claimedIDs := make(map[string]int, len(claimed))
+	for _, exec := range claimed {
+		claimedIDs[exec.ID]++
+	}
+	if len(claimedIDs) != len(wantClaimed) {
+		claimedNames := make([]string, 0, len(claimed))
+		for name, exec := range cases {
+			if claimedIDs[exec.ID] > 0 {
+				claimedNames = append(claimedNames, name)
+			}
+		}
+		t.Fatalf("matrix claim returned %d rows (%v), want %d",
+			len(claimedIDs), claimedNames, len(wantClaimed))
+	}
+	for name, wantToken := range wantClaimed {
+		got, ok := claimedIDs[cases[name].ID]
+		if !ok || got != 1 {
+			t.Errorf("case %q claimed %d times, want exactly once", name, got)
+			continue
+		}
+		row := getWorkflowExecution(t, st, cases[name].ID)
+		if row.Claim.Token != wantToken {
+			t.Errorf("case %q token after claim = %d, want %d", name, row.Claim.Token, wantToken)
+		}
+		if row.Claim.Owner != "matrix-worker" ||
+			!row.Claim.LeaseUntil.Equal(claimAt.Add(WorkflowClaimLease)) {
+			t.Errorf("case %q claim = owner %q/lease %v, want matrix-worker at %v",
+				name, row.Claim.Owner, row.Claim.LeaseUntil,
+				claimAt.Add(WorkflowClaimLease))
+		}
+	}
+
+	// And: every excluded row keeps its exact pre-claim authority.
+	unchanged := map[string]struct {
+		activity WorkflowExecutionActivity
+		token    int64
+	}{
+		"pending":         {WorkflowActivityPending, 0},
+		"future-elig":     {WorkflowActivityReady, 0},
+		"lapsed-deadline": {WorkflowActivityReady, 0},
+		"running-live":    {WorkflowActivityRunning, 1},
+	}
+	for name, want := range unchanged {
+		row := getWorkflowExecution(t, st, cases[name].ID)
+		if row.Activity != want.activity || row.Claim.Token != want.token {
+			t.Errorf("excluded case %q = activity %q/token %d, want %q/%d (never claimed)",
+				name, row.Activity, row.Claim.Token, want.activity, want.token)
+		}
+	}
+	if live := getWorkflowExecution(t, st, cases["running-live"].ID); !live.Claim.LeaseUntil.Equal(
+		workflowTestBase.Add(2 * time.Hour)) {
+		t.Errorf("running-live lease after claim = %v, want the seeded live lease",
+			live.Claim.LeaseUntil)
+	}
+	finalTerminal := getWorkflowExecution(t, st, terminal.ID)
+	if finalTerminal.Activity != WorkflowActivitySucceeded ||
+		finalTerminal.Claim.Token != terminal.Claim.Token {
+		t.Errorf("terminal row after claim = %q/token %d, want untouched succeeded/%d",
+			finalTerminal.Activity, finalTerminal.Claim.Token, terminal.Claim.Token)
+	}
+
+	// And: a repeat claim at the same instant finds nothing — every claimable
+	// row now holds a live lease and every excluded row stays excluded.
+	again, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
+		Owner: "matrix-worker-2", Instance: "inc-matrix", Limit: 100,
+	})
+	if err != nil {
+		t.Fatalf("repeat matrix claim: %v", err)
+	}
+	if len(again) != 0 {
+		t.Errorf("repeat matrix claim = %d rows, want 0 while leases hold", len(again))
 	}
 }

@@ -17,10 +17,11 @@ import (
 )
 
 // TestWorkflowDueDiscoveryReadOnly proves the due-work view is a read-only
-// database-clock projection: only published, due, unexpired, unleased rows are
-// visible, its cursor pages through the due set without repeats, a lapsed
-// lease makes a claimed row due again, and listing never claims or mutates
-// anything.
+// database-clock projection: only due, unexpired, unleased rows of ready,
+// waiting, retrying, or running activity are visible, its cursor pages through
+// the due set without repeats, a lapsed lease makes a claimed row due again, a
+// future eligibility instant hides a ready row until it arrives, and listing
+// never claims or mutates anything.
 func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 	dsn := newTestDSN(t)
 	st := testOpenOrFail(t, dsn)
@@ -28,19 +29,17 @@ func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 	ctx := context.Background()
 	def := workflowSucceedDefinition("quick")
 
-	// Given a claimed row with a live lease, a published ready row, a
-	// published row whose deadline has lapsed, a ready-but-unpublished row,
-	// and a pending row. The claimed row is created first, so it sorts first
-	// once its lease lapses.
+	// Given a claimed row with a live lease, a due ready row, a ready row
+	// whose deadline has lapsed, a ready row whose eligibility instant is in
+	// the future, and a pending row. The claimed row is created first, so it
+	// sorts first once its lease lapses.
 	claimedRow := createReadyWorkflowTestExecution(t, st,
 		newWorkflowCreate("store", "quick", "due-claimed", def))
 	claimedRow = claimWorkflowTestExecution(t, st, claimedRow.ID, "worker-a", "inc-a")
 	due := createReadyWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "quick", "due-published", def))
-	publishWorkflowTestExecution(t, st, "publisher", "pub-1")
+		newWorkflowCreate("store", "quick", "due-ready", def))
 	lapsed := createReadyWorkflowTestExecution(t, st,
 		newWorkflowCreate("store", "quick", "due-lapsed", def))
-	publishWorkflowTestExecution(t, st, "publisher", "pub-2")
 	if _, err := raw.ExecContext(ctx,
 		`UPDATE workflow_executions
 		 SET created_at = clock_timestamp() - interval '2 minutes',
@@ -48,8 +47,14 @@ func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 		 WHERE id = $1`, lapsed.ID); err != nil {
 		t.Fatalf("seed lapsed deadline: %v", err)
 	}
-	createReadyWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "quick", "due-unpublished", def))
+	future := createReadyWorkflowTestExecution(t, st,
+		newWorkflowCreate("store", "quick", "due-future", def))
+	if _, err := raw.ExecContext(ctx,
+		`UPDATE workflow_executions
+		 SET eligible_at = clock_timestamp() + interval '1 minute'
+		 WHERE id = $1`, future.ID); err != nil {
+		t.Fatalf("seed future eligibility: %v", err)
+	}
 	createWorkflowTestExecution(t, st,
 		newWorkflowCreate("store", "quick", "due-pending", def))
 
@@ -66,7 +71,7 @@ func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 		return ids, next
 	}
 
-	// Then: only the due published row is visible.
+	// Then: only the due eligible execution is visible.
 	got, next := duePage(state.WorkflowDueCursor{}, 10)
 	if len(got) != 1 || got[0] != due.ID {
 		t.Fatalf("due executions = %v, want only %s", got, due.ID)
@@ -91,10 +96,9 @@ func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 		t.Errorf("second due listing = %v, want the same single row", again)
 	}
 	row := getWorkflowExecution(t, st, due.ID)
-	if row.Claim.Token != 0 || row.Activity != state.WorkflowActivityReady ||
-		row.Publication.State != state.WorkflowPublicationPublished {
-		t.Errorf("due row after listings = claim %d/activity %q/publication %q, want untouched",
-			row.Claim.Token, row.Activity, row.Publication.State)
+	if row.Claim.Token != 0 || row.Activity != state.WorkflowActivityReady {
+		t.Errorf("due row after listings = claim %d/activity %q, want untouched",
+			row.Claim.Token, row.Activity)
 	}
 
 	// When the claimed row's lease lapses, it becomes due again and the
@@ -118,5 +122,25 @@ func TestWorkflowDueDiscoveryReadOnly(t *testing.T) {
 	if len(rest) != 0 || end != next {
 		t.Errorf("page past the end = %v/cursor %+v, want no rows and cursor %+v",
 			rest, end, next)
+	}
+
+	// And: a ready row whose future eligibility instant arrives becomes due
+	// without any other promotion — the view tracks eligibility, and a fresh
+	// pass pages all three due rows in (eligible_at, id) order.
+	if _, err := raw.ExecContext(ctx,
+		`UPDATE workflow_executions
+		 SET eligible_at = created_at
+		 WHERE id = $1`, future.ID); err != nil {
+		t.Fatalf("advance eligibility: %v", err)
+	}
+	allDue, _ := duePage(state.WorkflowDueCursor{}, 10)
+	wantIDs := []string{claimedRow.ID, due.ID, future.ID}
+	if len(allDue) != len(wantIDs) {
+		t.Fatalf("due executions after eligibility = %v, want %v", allDue, wantIDs)
+	}
+	for i, id := range wantIDs {
+		if allDue[i] != id {
+			t.Fatalf("due executions after eligibility = %v, want %v in order", allDue, wantIDs)
+		}
 	}
 }

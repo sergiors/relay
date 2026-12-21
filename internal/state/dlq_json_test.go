@@ -24,6 +24,7 @@ func TestDLQDataRoundTripsArbitraryIdentityAndPayloadBytes(t *testing.T) {
 		Consumer:        "\xffworker",
 		App:             "fn",
 		Handler:         "h",
+		InvocationKey:   "fn/event:handler:11:audit-trail",
 		Event:           `{"a":1}` + lossy,
 		ReplayPayload:   []byte(`{"collectionName":"customers"}` + lossy),
 		Reason:          "exhausted" + lossy,
@@ -46,6 +47,13 @@ func TestDLQDataRoundTripsArbitraryIdentityAndPayloadBytes(t *testing.T) {
 	if got.Source != entry.Source || got.SourceGroup != entry.SourceGroup ||
 		got.SourceMessageID != entry.SourceMessageID || got.Consumer != entry.Consumer {
 		t.Fatalf("identity round-trip mismatch: %+v", got)
+	}
+	// The named-rule identity must survive the private payload: replay and
+	// operator listing read invocation_key from the stored JSON, not from the
+	// row ID.
+	if got.InvocationKey != entry.InvocationKey {
+		t.Fatalf("InvocationKey round-trip mismatch: got %q want %q",
+			got.InvocationKey, entry.InvocationKey)
 	}
 	if got.Event != entry.Event || got.Reason != entry.Reason {
 		t.Fatalf("payload round-trip mismatch: event=%q reason=%q", got.Event, got.Reason)

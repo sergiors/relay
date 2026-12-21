@@ -96,7 +96,7 @@ func createWorkflowTestExecution(t *testing.T, st *state.State, in state.Workflo
 }
 
 // createReadyWorkflowTestExecution creates an execution already promoted to
-// ready (publication pending).
+// ready.
 func createReadyWorkflowTestExecution(t *testing.T, st *state.State, in state.WorkflowExecutionCreate) state.WorkflowExecution {
 	t.Helper()
 	pending := createWorkflowTestExecution(t, st, in)
@@ -107,52 +107,14 @@ func createReadyWorkflowTestExecution(t *testing.T, st *state.State, in state.Wo
 	return ready
 }
 
-// publishWorkflowTestExecution claims and confirms one broker publication.
-// Use it only when the execution is the sole ready, unpublished row: the
-// publication claim picks the earliest eligible ready row.
-func publishWorkflowTestExecution(t *testing.T, st *state.State, owner string, instance ...string) {
-	t.Helper()
-	ownerName, instanceName := owner, "publisher-1"
-	if len(instance) > 0 {
-		instanceName = instance[0]
-	} else {
-		ownerName = "publisher"
-	}
-	ctx := context.Background()
-	claims, err := st.ClaimWorkflowPublications(ctx, state.WorkflowPublicationRequest{
-		Owner: ownerName, Instance: instanceName, Limit: 1,
-	})
-	if err != nil {
-		t.Fatalf("ClaimWorkflowPublications: %v", err)
-	}
-	if len(claims) != 1 {
-		t.Fatalf("ClaimWorkflowPublications claimed %d rows, want exactly 1", len(claims))
-	}
-	confirmed, err := st.RecordWorkflowPublication(ctx, claims[0], state.WorkflowPublicationConfirmed)
-	if err != nil {
-		t.Fatalf("RecordWorkflowPublication(confirmed): %v", err)
-	}
-	if confirmed.Publication.State != state.WorkflowPublicationPublished {
-		t.Fatalf("publication state = %q, want %q",
-			confirmed.Publication.State, state.WorkflowPublicationPublished)
-	}
-}
-
-// claimWorkflowTestExecution publishes and then claims exactly one eligible
-// execution, verifying it is the row the caller expects. Execution claims are
-// gated on a confirmed publication, so every claim path publishes first. Use
-// it only when the execution is the sole ready row of its schema.
+// claimWorkflowTestExecution claims exactly one eligible execution, verifying
+// it is the row the caller expects. Use it only when the execution is the sole
+// ready row of its schema: the claim picks the earliest eligible ready row.
 func claimWorkflowTestExecution(t *testing.T, st *state.State, id, owner, instance string) state.WorkflowExecution {
 	t.Helper()
 	ctx := context.Background()
-	if current := getWorkflowExecution(t, st, id); current.Publication.State != state.WorkflowPublicationPublished {
-		publishWorkflowTestExecution(t, st, owner, instance)
-	}
-	current := getWorkflowExecution(t, st, id)
 	claimed, err := st.ClaimWorkflowExecutions(ctx, state.WorkflowClaimRequest{
-		Owner: owner, Instance: instance,
-		PublicationGeneration: current.Publication.Generation,
-		Limit:                 1,
+		Owner: owner, Instance: instance, Limit: 1,
 	})
 	if err != nil {
 		t.Fatalf("ClaimWorkflowExecutions: %v", err)

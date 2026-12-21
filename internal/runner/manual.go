@@ -405,6 +405,12 @@ func (r *Runner) InvokeAppStream(
 // rule's timeout for that exact handler, otherwise the app default — always
 // capped by the configured maximum. Resolving the event rule is by exact handler
 // string, never event matching, so the replay still runs exactly one handler.
+// When the entry carries a named event rule's persisted InvocationKey, the exact
+// rule is resolved by identity instead, so its current handler, timeout, and
+// retry budget apply and a removed named rule is ErrHandlerNotFound even when
+// another rule shares the recorded handler. Legacy entries (empty InvocationKey
+// or the historical "<app>/<handler>" key) keep the schedule-first handler
+// resolution above.
 // event is the entry's original payload, replayed verbatim.
 // sourceMessageID is optional origin metadata from the entry; it is exposed to
 // the handler but does not participate in request identity or broker state.
@@ -422,6 +428,25 @@ func (r *Runner) ReplayDLQ(
 	ctx context.Context, fnName, handler string, event []byte, lineage,
 	sourceMessageID string,
 ) (err error) {
+	return r.replayDLQ(ctx, fnName, handler, "", event, lineage, sourceMessageID)
+}
+
+// ReplayDLQWithInvocationKey is ReplayDLQ for a DLQ entry that carries a
+// persisted per-message invocation key. A named event rule key resolves the
+// exact rule identity (and therefore its current timeout and retry budget),
+// while an empty or historical "<app>/<handler>" key preserves the legacy
+// app/handler replay path used by schedules and pre-key entries.
+func (r *Runner) ReplayDLQWithInvocationKey(
+	ctx context.Context, fnName, handler, invocationKey string,
+	event []byte, lineage, sourceMessageID string,
+) (err error) {
+	return r.replayDLQ(ctx, fnName, handler, invocationKey, event, lineage, sourceMessageID)
+}
+
+func (r *Runner) replayDLQ(
+	ctx context.Context, fnName, handler, invocationKey string,
+	event []byte, lineage, sourceMessageID string,
+) (err error) {
 	// The replay operation is a new root worker span; its child function.invoke
 	// (started via InvokeHandler below) inherits this context. It is opened
 	// before validation and records the terminal outcome through the deferred
@@ -436,15 +461,57 @@ func (r *Runner) ReplayDLQ(
 	if pf.Prepared() == nil {
 		return fmt.Errorf("%w: %q", ErrAppUnavailable, fnName)
 	}
-	if !templateHasHandler(pf.fn.Template, handler) {
-		return fmt.Errorf("%w: app %q handler %q", ErrHandlerNotFound, fnName, handler)
+	desc, found := resolveReplayDescriptor(pf.fn.Template, fnName, handler, invocationKey)
+	if !found {
+		if invocationKey == "" || invocationKey == fnName+"/"+handler {
+			return fmt.Errorf("%w: app %q handler %q", ErrHandlerNotFound, fnName, handler)
+		}
+		return fmt.Errorf("%w: app %q handler %q invocation %q",
+			ErrHandlerNotFound, fnName, handler, invocationKey)
 	}
 	// Strip any inherited invocation state and run the state-free path: no
 	// TryStart/complete/retry/exhaustion, and no DLQ accounting. The opt-out
 	// makes the guarantee explicit even when the caller's context came from the
 	// stream delivery path.
 	ctx = invstate.WithoutState(opCtx)
-	return r.invokeHandler(ctx, "", fnName, "", handler, event, nil, sourceMessageID)
+	return r.invokeHandler(ctx, "", fnName, "", handler, event, nil, sourceMessageID, &desc)
+}
+
+// resolveReplayDescriptor validates a DLQ replay target against the current
+// template and returns the descriptor that governs it. Legacy entries (empty
+// invocation key or the historical app/handler key) keep the existing
+// handler-based validation and schedule-first resolution. A named event rule's
+// full invocation key resolves that exact rule so rules sharing one handler keep
+// their distinct timeout and retry budget and a removed named rule cannot replay
+// through a sibling rule.
+func resolveReplayDescriptor(
+	tmpl *app.Template, fnName, handler, invocationKey string,
+) (invstate.ScheduleDescriptor, bool) {
+	if invocationKey == "" || invocationKey == fnName+"/"+handler {
+		if !templateHasHandler(tmpl, handler) {
+			return invstate.ScheduleDescriptor{}, false
+		}
+		return resolveScheduleDescriptor(tmpl, "", handler), true
+	}
+	if tmpl == nil {
+		return invstate.ScheduleDescriptor{}, false
+	}
+	for _, rule := range tmpl.Events {
+		if rule.IsWorkflow() || fnName+"/"+rule.InvocationIdentity() != invocationKey {
+			continue
+		}
+		desc := invstate.ScheduleDescriptor{
+			Handler: rule.Handler,
+			Timeout: app.DefaultTimeout,
+			Retries: retry.DefaultRetries,
+		}
+		if rule.Timeout > 0 {
+			desc.Timeout = rule.Timeout
+		}
+		desc.Retries = rule.Retries
+		return desc, true
+	}
+	return invstate.ScheduleDescriptor{}, false
 }
 
 // templateHasHandler reports whether handler is present in the template's

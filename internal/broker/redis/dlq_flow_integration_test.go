@@ -312,3 +312,95 @@ func (e *testEnv) readPendingForEnv(t *testing.T, wantID string) redis.XMessage 
 	t.Helper()
 	return readPendingForConsumer(t, e.client, e.stream, e.group, e.consumer.consumer, wantID)
 }
+
+// TestIntegrationDLQNamedRuleIdentitiesPersistDistinctRows pins the Redis
+// settlement path for DISTINCT NAMED event rules that share one handler: both
+// invocations are claimed and exhausted under their own invocation-state
+// fields of the one message hash, routeDeliveryToDLQ validates each exhausted
+// marker under its own key, and PostgreSQL receives one row per rule — distinct
+// stable IDs carrying distinct invocation_key values — all settled by the
+// single confirmed ACK of the delivery. The shared app/handler must never
+// collapse the two rules into one dead letter.
+func TestIntegrationDLQNamedRuleIdentitiesPersistDistinctRows(t *testing.T) {
+	testutil.RequireRedis(t)
+	e := newEnv(t, ConsumerConfig{})
+	id := e.xadd(t, `{"type":"user"}`)
+	key := InvocationStateKey(e.stream, e.group, id)
+	msg := e.readOneIntoPEL(t)
+
+	const (
+		first  = "fn/event:handler:5:first"
+		second = "fn/event:handler:6:second"
+	)
+	e.consumer.processMessage(context.Background(), msg, 1,
+		func(ctx context.Context, _ string, _ map[string]any) error {
+			invState, ok := InvocationStateFrom(ctx)
+			if !ok {
+				return &HandlerExhaustedError{Invocations: []ExhaustedInvocation{
+					{App: "fn", Handler: "index.track", InvocationKey: first, Attempts: 1},
+					{App: "fn", Handler: "index.track", InvocationKey: second, Attempts: 1},
+				}}
+			}
+			ivs := make([]ExhaustedInvocation, 0, 2)
+			for _, invocation := range []string{first, second} {
+				started, claim, _, err := invState.TryStart(invocation, time.Hour)
+				if err != nil {
+					return err
+				}
+				if started {
+					invState.MarkExhausted(invocation, claim)
+				}
+				ivs = append(ivs, ExhaustedInvocation{
+					App:           "fn",
+					Handler:       "index.track",
+					InvocationKey: invocation,
+					Attempts:      claim.Attempt,
+					Err:           ErrInvocationExhausted,
+				})
+			}
+			return &HandlerExhaustedError{Invocations: ivs}
+		})
+
+	entries := e.dlqFor(id)
+	if len(entries) != 2 {
+		t.Fatalf("DLQ rows = %d, want one per distinct named rule", len(entries))
+	}
+	// Row listing order is not insertion-stable; address rows by identity.
+	rows := make(map[string]dlq.Entry, len(entries))
+	for _, entry := range entries {
+		rows[entry.InvocationKey] = entry
+	}
+	rowA, okA := rows[first]
+	rowB, okB := rows[second]
+	if !okA || !okB {
+		t.Fatalf("persisted invocation_key set = %v, want exactly {%q %q}",
+			len(entries), first, second)
+	}
+	if rowA.ID == rowB.ID {
+		t.Fatalf("named-rule rows share the ID %q; distinct InvocationKeys must yield distinct rows",
+			rowA.ID)
+	}
+	deliveryID := dlq.NewDeliveryID(e.stream, e.group, id)
+	if rowA.ID != dlq.NewIDForDelivery(deliveryID, first) ||
+		rowB.ID != dlq.NewIDForDelivery(deliveryID, second) {
+		t.Fatalf("row IDs = %q, %q, want derived from each named-rule key", rowA.ID, rowB.ID)
+	}
+	for _, row := range entries {
+		if row.App != "fn" || row.Handler != "index.track" || row.HandlerAttempts != 1 {
+			t.Fatalf("row attribution = %+v, want fn/index.track at attempt 1", row)
+		}
+		// The single confirmed ACK of the delivery settles every row it wrote.
+		if row.SettledAt == "" {
+			t.Fatalf("row %q must be settled by the confirmed ACK: %+v", row.InvocationKey, row)
+		}
+	}
+
+	// The message was ACKed (no longer pending) and its invocation state is
+	// terminal-retained, so a replay cannot re-execute either rule: the row
+	// writes above already proved routeDeliveryToDLQ validated an exhausted
+	// marker under EACH named key.
+	if pendingForClient(t, e.client, e.stream, e.group, id) {
+		t.Fatalf("message %s should be acked after both named rows persisted", id)
+	}
+	waitRetainedForClient(t, e.client, key)
+}

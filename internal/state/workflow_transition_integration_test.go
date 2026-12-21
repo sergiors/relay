@@ -30,18 +30,19 @@ func TestWorkflowExecutionLifecycleAndInspection(t *testing.T) {
 		t.Fatalf("created step = %q/count %d, want load/1",
 			pending.CurrentStep, pending.StepEntryCount)
 	}
+	// A pending execution is not claimable: readiness is an external decision.
 	setClock(workflowTestBase)
-	if _, err := st.MarkWorkflowExecutionReady(ctx, pending.ID); err != nil {
-		t.Fatalf("MarkWorkflowExecutionReady: %v", err)
-	}
-	unpublished, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
-		Owner: "worker", Instance: "inc", PublicationGeneration: 1, Limit: 1,
+	beforeReady, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
+		Owner: "worker", Instance: "inc", Limit: 1,
 	})
 	if err != nil {
-		t.Fatalf("claim unpublished: %v", err)
+		t.Fatalf("claim before ready: %v", err)
 	}
-	if len(unpublished) != 0 {
-		t.Fatalf("task claim before publication = %d, want 0", len(unpublished))
+	if len(beforeReady) != 0 {
+		t.Fatalf("task claim before ready = %d, want 0", len(beforeReady))
+	}
+	if _, err := st.MarkWorkflowExecutionReady(ctx, pending.ID); err != nil {
+		t.Fatalf("MarkWorkflowExecutionReady: %v", err)
 	}
 	claimed := claimWorkflowTestExecution(t, st, pending.ID, "worker", "inc")
 	fence := workflowFenceOf(claimed)
@@ -328,62 +329,5 @@ func TestWorkflowDeadlineHistoryCapAndStepLimit(t *testing.T) {
 	}
 	if stepExec.TerminalReason != WorkflowTerminalReasonStepEntryLimit {
 		t.Fatalf("step limit reason = %q, want %q", stepExec.TerminalReason, WorkflowTerminalReasonStepEntryLimit)
-	}
-}
-
-func TestWorkflowPublicationClaimOutcomeAndRecovery(t *testing.T) {
-	requireTestDB(t)
-	st := testOpenOrFail(t, newTestDSN(t))
-	ctx := context.Background()
-	setClock := installWorkflowClock(workflowTestBase, st)
-
-	pending := createWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "orders", "publish-1", workflowSucceedDefinition("orders")))
-	setClock(workflowTestBase)
-	if _, err := st.MarkWorkflowExecutionReady(ctx, pending.ID); err != nil {
-		t.Fatalf("MarkWorkflowExecutionReady: %v", err)
-	}
-	claims, err := st.ClaimWorkflowPublications(ctx, WorkflowPublicationRequest{
-		Owner: "publisher", Instance: "pub-1", Limit: 1,
-	})
-	if err != nil || len(claims) != 1 {
-		t.Fatalf("ClaimWorkflowPublications = %d/%v", len(claims), err)
-	}
-	claim := claims[0]
-	setClock(workflowTestBase.Add(time.Second))
-	if _, err := st.RecordWorkflowPublication(ctx, claim, WorkflowPublicationRetry); err != nil {
-		t.Fatalf("RecordWorkflowPublication(retry): %v", err)
-	}
-	setClock(workflowTestBase.Add(2 * time.Second))
-	claims, err = st.ClaimWorkflowPublications(ctx, WorkflowPublicationRequest{
-		Owner: "publisher", Instance: "pub-1", Limit: 1,
-	})
-	if err != nil || len(claims) != 1 {
-		t.Fatalf("reclaim publication = %d/%v", len(claims), err)
-	}
-	claim = claims[0]
-	setClock(workflowTestBase.Add(3 * time.Second))
-	conf, err := st.RecordWorkflowPublication(ctx, claim, WorkflowPublicationConfirmed)
-	if err != nil {
-		t.Fatalf("RecordWorkflowPublication(confirmed): %v", err)
-	}
-	if conf.Publication.State != WorkflowPublicationPublished ||
-		conf.Publication.PublishedAt.IsZero() {
-		t.Fatalf("published = %+v", conf.Publication)
-	}
-	setClock(workflowTestBase.Add(4 * time.Second))
-	replayed, err := st.RecordWorkflowPublication(ctx, claim, WorkflowPublicationConfirmed)
-	if err != nil {
-		t.Fatalf("duplicate confirmation = %v, want a readback", err)
-	}
-	if replayed.Publication.State != WorkflowPublicationPublished {
-		t.Fatalf("duplicate confirmation state = %q, want published",
-			replayed.Publication.State)
-	}
-	setClock(workflowTestBase.Add(5 * time.Second))
-	if _, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
-		Owner: "worker", Instance: "inc", PublicationGeneration: 1, Limit: 1,
-	}); err != nil {
-		t.Fatalf("task claim after publication: %v", err)
 	}
 }

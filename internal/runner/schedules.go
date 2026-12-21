@@ -180,7 +180,7 @@ func (r *Runner) rejectAppAbsent(invState invstate.State, fnName, scheduleName s
 func (r *Runner) InvokeHandler(
 	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
 ) error {
-	return r.invokeHandler(ctx, msgID, fnName, scheduleName, handler, payload, nil, msgID)
+	return r.invokeHandler(ctx, msgID, fnName, scheduleName, handler, payload, nil, msgID, nil)
 }
 
 // InvokeOccurrence executes one schedule occurrence routed through the stream.
@@ -205,7 +205,7 @@ func (r *Runner) InvokeOccurrence(
 	ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte,
 ) error {
 	return r.invokeHandler(ctx, msgID, occ.App, occ.Schedule, occ.Handler, payload,
-		func(tmpl *app.Template) error { return validateOccurrence(tmpl, occ) }, msgID)
+		func(tmpl *app.Template) error { return validateOccurrence(tmpl, occ) }, msgID, nil)
 }
 
 // invokeHandler is the shared implementation of InvokeHandler and
@@ -218,6 +218,7 @@ func (r *Runner) InvokeOccurrence(
 func (r *Runner) invokeHandler(
 	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
 	validate func(tmpl *app.Template) error, handlerMessageID string,
+	replayDesc *invstate.ScheduleDescriptor,
 ) error {
 	// Invocation state (when present) distinguishes the production stream path
 	// from direct callers/tests: obsolete-removal and descriptor pinning only
@@ -319,7 +320,12 @@ func (r *Runner) invokeHandler(
 				"schedule invocation: app %q schedule %q targets workflow %q; workflow execution is not available",
 				fnName, scheduleName, workflow)
 		}
-		desc := resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
+		var desc invstate.ScheduleDescriptor
+		if replayDesc != nil {
+			desc = *replayDesc
+		} else {
+			desc = resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
+		}
 		if cap := time.Duration(r.maxHandlerTimeout.Load()); cap > 0 && desc.Timeout > cap {
 			desc.Timeout = cap
 		}

@@ -274,20 +274,16 @@ func TestWorkflowExecutionChildLists(t *testing.T) {
 	}
 
 	// The history is complete and contiguous. The scheduled retry re-arms
-	// publication, so the second claim publishes again first.
+	// eligibility, so the second claim follows the retry_scheduled event.
 	events := workflowHistoryEvents(t, st, exec.ID)
 	wantKinds := []WorkflowHistoryEventKind{
 		WorkflowHistoryExecutionCreated,
 		WorkflowHistoryStepEntered, // load
 		WorkflowHistoryExecutionReady,
-		WorkflowHistoryPublicationClaimed,
-		WorkflowHistoryExecutionPublished,
 		WorkflowHistoryExecutionClaimed,
 		WorkflowHistoryAttemptStarted, // attempt 1
 		WorkflowHistoryAttemptFailed,
 		WorkflowHistoryRetryScheduled,
-		WorkflowHistoryPublicationClaimed,
-		WorkflowHistoryExecutionPublished,
 		WorkflowHistoryExecutionClaimed,
 		WorkflowHistoryAttemptStarted, // attempt 2
 		WorkflowHistoryAttemptSucceeded,
@@ -303,23 +299,23 @@ func TestWorkflowExecutionChildLists(t *testing.T) {
 				i, events[i].Event, events[i].Sequence, want, i+1)
 		}
 	}
-	if events[8].Message != "boom" {
-		t.Errorf("attempt_failed message = %q, want boom", events[5].Message)
+	if events[6].Message != "boom" {
+		t.Errorf("retry_scheduled message = %q, want boom", events[6].Message)
 	}
-	routeEvent := events[15]
+	routeEvent := events[11]
 	if routeEvent.StepName != "route" || routeEvent.StepKind != "switch" {
 		t.Errorf("route step_entered = %q/%q, want route/switch",
 			routeEvent.StepName, routeEvent.StepKind)
 	}
-	afterSix, err := st.ListWorkflowHistory(ctx, exec.ID, 8, MaxWorkflowListLimit)
+	afterEight, err := st.ListWorkflowHistory(ctx, exec.ID, 8, MaxWorkflowListLimit)
 	if err != nil {
 		t.Fatalf("ListWorkflowHistory(after): %v", err)
 	}
-	if len(afterSix) != 8 {
-		t.Fatalf("history after 8 = %d events, want 8", len(afterSix))
+	if len(afterEight) != 4 {
+		t.Fatalf("history after 8 = %d events, want 4", len(afterEight))
 	}
-	if afterSix[0].Sequence != 9 {
-		t.Errorf("history after 8 starts at sequence %d, want 9", afterSix[0].Sequence)
+	if afterEight[0].Sequence != 9 {
+		t.Errorf("history after 8 starts at sequence %d, want 9", afterEight[0].Sequence)
 	}
 	prefix, err := st.ListWorkflowHistory(ctx, exec.ID, 0, 3)
 	if err != nil {
@@ -375,8 +371,8 @@ func TestWorkflowExecutionPruneRetention(t *testing.T) {
 	if steps := mustListSteps(t, st, t1.ID); len(steps) != 1 {
 		t.Fatalf("t1 children (steps) = %d, want 1", len(steps))
 	}
-	if events := workflowHistoryEvents(t, st, t1.ID); len(events) != 7 {
-		t.Fatalf("t1 children (history) = %d, want 7", len(events))
+	if events := workflowHistoryEvents(t, st, t1.ID); len(events) != 5 {
+		t.Fatalf("t1 children (history) = %d, want 5", len(events))
 	}
 
 	livePending := createWorkflowTestExecution(t, st,
@@ -419,8 +415,8 @@ func TestWorkflowExecutionPruneRetention(t *testing.T) {
 	if steps := mustListSteps(t, st, t2.ID); len(steps) != 1 {
 		t.Errorf("t2 step children = %d, want 1", len(steps))
 	}
-	if events := workflowHistoryEvents(t, st, t2.ID); len(events) != 7 {
-		t.Errorf("t2 history children = %d, want 7", len(events))
+	if events := workflowHistoryEvents(t, st, t2.ID); len(events) != 5 {
+		t.Errorf("t2 history children = %d, want 5", len(events))
 	}
 	for _, live := range []WorkflowExecution{livePending, liveReady} {
 		if row := getWorkflowExecution(t, st, live.ID); row.ID != live.ID {

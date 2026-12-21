@@ -23,7 +23,9 @@ var workflowSchemaColumns = []struct {
 	want   bool
 }{
 	{"workflow_executions", "terminal_reason", true},
-	{"workflow_executions", "publication_generation", true},
+	{"workflow_executions", "payload", false},
+	{"workflow_executions", "publication_state", false},
+	{"workflow_executions", "publication_generation", false},
 	{"workflow_executions", "status", false},
 	{"workflow_executions", "definition_hash", false},
 	{"workflow_step_occurrences", "failure_count", true},
@@ -82,6 +84,17 @@ func assertWorkflowSchemaShape(t *testing.T, db *sql.DB) {
 	}
 	if !workflowIndexExists(t, db, "workflow_task_attempts_success") {
 		t.Error("workflow_task_attempts_success partial unique index is missing")
+	}
+	if !workflowIndexExists(t, db, "workflow_executions_claimable") {
+		t.Error("workflow_executions_claimable due-discovery index is missing")
+	}
+	for _, removed := range []string{
+		"workflow_executions_publication",
+		"workflow_executions_publication_due",
+	} {
+		if workflowIndexExists(t, db, removed) {
+			t.Errorf("removed index %s still exists", removed)
+		}
 	}
 }
 

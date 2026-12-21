@@ -607,8 +607,8 @@ func (st *State) MarkWorkflowExecutionReady(
 }
 
 // ClaimWorkflowExecutions leases up to Limit due executions. Due work is any
-// ready, waiting, or retrying execution whose eligibility instant has arrived,
-// plus a running execution whose lease expired. PostgreSQL row locks with SKIP
+// ready, waiting, retrying, or running execution whose eligibility instant has
+// arrived and whose lease is absent or expired. PostgreSQL row locks with SKIP
 // LOCKED partition concurrent claimants, and the execution row is the single
 // claim boundary: no broker delivery generation participates in the decision.
 // A reclaimed running execution has its in-flight task attempt abandoned and
@@ -839,7 +839,9 @@ func (st *State) ReleaseWorkflowClaim(
 }
 
 // ExpireWorkflowDeadlines terminalizes up to limit non-terminal executions whose
-// deadline has passed and returns how many were failed.
+// deadline has passed and returns how many were failed. Deadline expiry is
+// authoritative even while a running execution's lease is active; terminalizing
+// the row advances its fencing token so the former claimant cannot continue.
 func (st *State) ExpireWorkflowDeadlines(
 	ctx context.Context,
 	limit int,

@@ -98,9 +98,9 @@ func TestWorkflowExecutionDatabaseClockAuthority(t *testing.T) {
 		t.Errorf("started_at = %v, want the claim instant %v", claimed.StartedAt, claimed.UpdatedAt)
 	}
 	claimEvents := workflowHistoryEvents(t, st, exec.ID)
-	published := claimEvents[len(claimEvents)-2]
-	if published.Event != state.WorkflowHistoryExecutionPublished {
-		t.Errorf("penultimate event = %v, want execution_published", published.Event)
+	readyEvent := claimEvents[len(claimEvents)-2]
+	if readyEvent.Event != state.WorkflowHistoryExecutionReady {
+		t.Errorf("penultimate event = %v, want execution_ready", readyEvent.Event)
 	}
 	claimedEvent := claimEvents[len(claimEvents)-1]
 	if claimedEvent.Event != state.WorkflowHistoryExecutionClaimed {

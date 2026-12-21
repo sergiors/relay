@@ -344,9 +344,8 @@ func TestWorkflowDueCursorPassLocalRediscovery(t *testing.T) {
 		newWorkflowCreate("store", "quick", "due-deferred", def,
 			workflowTestBase))
 	due := createReadyWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "quick", "due-published", def,
+		newWorkflowCreate("store", "quick", "due-ready", def,
 			workflowTestBase.Add(time.Second)))
-	publishWorkflowTestExecution(t, st, "publisher", "pub-1")
 
 	// The due view compares deadline against the database clock while the
 	// fixture instants come from the deterministic test clock, so anchor both
@@ -392,7 +391,6 @@ func TestWorkflowDueCursorPassLocalRediscovery(t *testing.T) {
 	if _, err := st.MarkWorkflowExecutionReady(ctx, deferred.ID); err != nil {
 		t.Fatalf("MarkWorkflowExecutionReady: %v", err)
 	}
-	publishWorkflowTestExecution(t, st, "publisher", "pub-2")
 	behind := getWorkflowExecution(t, st, deferred.ID)
 	if !behind.EligibleAt.Before(cursor.EligibleAt) {
 		t.Fatalf("deferred eligible_at = %v, want a position behind cursor %v",

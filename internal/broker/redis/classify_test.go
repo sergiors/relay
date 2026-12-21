@@ -274,6 +274,78 @@ func TestDLQEntrySpecs(t *testing.T) {
 	})
 }
 
+// TestDLQEntrySpecsKeepsDistinctNamedRuleIdentities pins the settlement
+// attribution for DISTINCT NAMED event rules that share one handler: each
+// exhausted invocation carries its own InvocationKey, so the expansion emits
+// one spec per rule with the full key — the shared app/handler must never
+// collapse the two into a single dead letter. The stable row ID derived from
+// that key is distinct per rule (one PostgreSQL row each), a repeated key
+// still collapses, and a legacy invocation recorded without a key keeps the
+// historical "<app>/<handler>" identity.
+func TestDLQEntrySpecsKeepsDistinctNamedRuleIdentities(t *testing.T) {
+	const (
+		first  = "fn/event:handler:5:first"
+		second = "fn/event:handler:6:second"
+	)
+	err := &HandlerExhaustedError{Invocations: []ExhaustedInvocation{
+		{App: "fn", Handler: "index.track", InvocationKey: first, Attempts: 1},
+		{App: "fn", Handler: "index.track", InvocationKey: second, Attempts: 1},
+	}}
+	specs := dlqEntrySpecs(err)
+	if len(specs) != 2 {
+		t.Fatalf("specs = %d, want one per distinct named rule", len(specs))
+	}
+	if specs[0].invocation != first || specs[1].invocation != second {
+		t.Fatalf("spec identities = %q, %q, want the named-rule InvocationKeys",
+			specs[0].invocation, specs[1].invocation)
+	}
+	if specs[0].app != "fn" || specs[0].handler != "index.track" {
+		t.Fatalf("handler attribution lost: %+v", specs[0])
+	}
+	for _, spec := range specs {
+		if !strings.Contains(spec.reason, "index.track") {
+			t.Fatalf("reason %q must keep the exact handler attribution", spec.reason)
+		}
+	}
+
+	deliveryID := dlq.NewDeliveryID("events", "relay", "1-0")
+	at := time.Date(2026, 12, 21, 8, 30, 0, 0, time.UTC)
+	entry := dlqEntry(deliveryID, "events", "1-0", "relay", "worker-1",
+		"-", nil, specs[0], 1, at)
+	other := dlqEntry(deliveryID, "events", "1-0", "relay", "worker-1",
+		"-", nil, specs[1], 1, at)
+	if entry.ID == other.ID {
+		t.Fatalf("named-rule entries share the ID %q; distinct InvocationKeys must yield distinct rows",
+			entry.ID)
+	}
+	if entry.InvocationKey != first || other.InvocationKey != second {
+		t.Fatalf("persisted invocation_key = %q, %q, want %q, %q",
+			entry.InvocationKey, other.InvocationKey, first, second)
+	}
+	if entry.ID != dlq.NewIDForDelivery(deliveryID, first) {
+		t.Fatalf("entry ID = %q, want derived from the named-rule key", entry.ID)
+	}
+
+	t.Run("repeated identity collapses", func(t *testing.T) {
+		dup := dlqEntrySpecs(&HandlerExhaustedError{Invocations: []ExhaustedInvocation{
+			{App: "fn", Handler: "index.track", InvocationKey: first, Attempts: 1},
+			{App: "fn", Handler: "index.track", InvocationKey: first, Attempts: 1},
+		}})
+		if len(dup) != 1 {
+			t.Fatalf("specs = %d, want the same InvocationKey to collapse to one entry", len(dup))
+		}
+	})
+
+	t.Run("legacy identity falls back to app/handler", func(t *testing.T) {
+		legacy := dlqEntrySpecs(&HandlerExhaustedError{Invocations: []ExhaustedInvocation{
+			{App: "fn", Handler: "index.track", Attempts: 1},
+		}})
+		if len(legacy) != 1 || legacy[0].invocation != "fn/index.track" {
+			t.Fatalf("legacy spec = %+v, want the historical fn/index.track identity", legacy)
+		}
+	})
+}
+
 // TestHandlerExhaustedErrorUnwrap pins that the typed exhaustion error keeps
 // matching ErrInvocationExhausted through errors.Is (the DLQ routing predicate)
 // while also exposing each invocation's wrapped cause.

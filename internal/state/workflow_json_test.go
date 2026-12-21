@@ -8,7 +8,7 @@ import (
 
 // TestWorkflowModelJSONOmitsZeroOptionalTimesAndEmitsSetOnes pins the
 // optional-time serialization contract of the workflow model: the
-// omitzero-tagged fields (claim/publication leases, start/finish stamps,
+// omitzero-tagged fields (claim lease, start/finish stamps,
 // occurrence completion/wait/retry stamps) disappear while zero and appear
 // with their exact instant once set, while required time fields stay present
 // even when zero. A regression to plain omitempty cannot express this for
@@ -24,12 +24,6 @@ func TestWorkflowModelJSONOmitsZeroOptionalTimesAndEmitsSetOnes(t *testing.T) {
 		set      any
 		optional []string
 	}{
-		{
-			name:     "publication lease and publish stamps",
-			zero:     WorkflowPublication{},
-			set:      WorkflowPublication{LeaseUntil: instant, PublishedAt: instant},
-			optional: []string{"lease_until", "published_at"},
-		},
 		{
 			name:     "claim lease stamp",
 			zero:     WorkflowClaim{},

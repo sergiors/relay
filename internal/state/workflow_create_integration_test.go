@@ -43,10 +43,6 @@ func TestWorkflowExecutionCreateDefinitionRoundTrip(t *testing.T) {
 		t.Errorf("public status = %q, want %q (pending projects to RUNNING)",
 			exec.Status, WorkflowExecutionRunning)
 	}
-	if exec.Publication.State != WorkflowPublicationUnpublished {
-		t.Errorf("publication state = %q, want %q at creation",
-			exec.Publication.State, WorkflowPublicationUnpublished)
-	}
 	if exec.App != "store" || exec.Workflow != "orders" {
 		t.Errorf("app/workflow = %q/%q, want store/orders", exec.App, exec.Workflow)
 	}
@@ -168,8 +164,7 @@ func TestWorkflowExecutionCreateDefinitionRoundTrip(t *testing.T) {
 		t.Errorf("step_entered details = %v, want task/retries/step_kind facts", enteredDetails)
 	}
 
-	// Readiness promotion moves publication to pending, is idempotent, and
-	// appends exactly one event.
+	// Readiness promotion is idempotent and appends exactly one event.
 	ready, err := st.MarkWorkflowExecutionReady(ctx, exec.ID)
 	if err != nil {
 		t.Fatalf("MarkWorkflowExecutionReady: %v", err)
@@ -179,10 +174,6 @@ func TestWorkflowExecutionCreateDefinitionRoundTrip(t *testing.T) {
 	}
 	if ready.Status != WorkflowExecutionRunning {
 		t.Errorf("public status after ready = %q, want %q", ready.Status, WorkflowExecutionRunning)
-	}
-	if ready.Publication.State != WorkflowPublicationPending {
-		t.Errorf("publication state after ready = %q, want %q",
-			ready.Publication.State, WorkflowPublicationPending)
 	}
 	again, err := st.MarkWorkflowExecutionReady(ctx, exec.ID)
 	if err != nil {

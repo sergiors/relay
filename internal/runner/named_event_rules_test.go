@@ -23,9 +23,15 @@ type failFirstExecutor struct {
 	calls int
 }
 
-type alwaysFailExecutor struct{}
+// alwaysFailExecutor fails every execution and counts its dispatches, so a
+// terminal redelivery can prove no handler re-runs after both named rules
+// exhausted.
+type alwaysFailExecutor struct {
+	mu    sync.Mutex
+	calls int
+}
 
-func (*alwaysFailExecutor) Execute(
+func (e *alwaysFailExecutor) Execute(
 	context.Context,
 	*runtime.Prepared,
 	string,
@@ -33,7 +39,16 @@ func (*alwaysFailExecutor) Execute(
 	[]string,
 	bool,
 ) (runtime.ExecutionResult, error) {
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
 	return runtime.ExecutionResult{}, errors.New("boom")
+}
+
+func (e *alwaysFailExecutor) count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
 }
 
 func (e *failFirstExecutor) Execute(
@@ -235,7 +250,8 @@ events:
 `, exec)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
-	err := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil).Handle(ctx, "named-3", map[string]any{"type": "user"})
+	r := NewWithMetrics([]*PreparedApp{pf}, testutil.DiscardLogger(), nil)
+	err := r.Handle(ctx, "named-3", map[string]any{"type": "user"})
 	var exhausted *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &exhausted) {
 		t.Fatalf("Handle error = %v, want exhaustion", err)
@@ -252,10 +268,43 @@ events:
 			t.Errorf("unexpected invocation %q", invocation.Invocation())
 		}
 		want[invocation.Invocation()] = invocation.Handler == "index.track" && invocation.Attempts == 1
+		// The coordinated identity field must be recorded: settlement derives
+		// the durable dead-letter key from it, and an empty value would fall
+		// back to the shared app/handler and merge the two rules' rows.
+		if invocation.InvocationKey == "" {
+			t.Errorf("exhausted invocation %q carries no InvocationKey (settlement would lose the named identity)",
+				invocation.Invocation())
+		}
 	}
 	for invocation, found := range want {
 		if !found {
 			t.Errorf("missing correctly attributed exhaustion %q", invocation)
+		}
+	}
+
+	// A redelivery after both named invocations exhausted (a failed DLQ write
+	// or XACK replaying the message) re-reports the SAME per-rule identities
+	// from their terminal markers, and neither handler runs again: settlement
+	// rows stay idempotent per named rule.
+	redelivered := r.Handle(ctx, "named-3", map[string]any{"type": "user"})
+	var again *brokerredis.HandlerExhaustedError
+	if !errors.As(redelivered, &again) {
+		t.Fatalf("redelivery = %v, want exhaustion reported again", redelivered)
+	}
+	if exec.count() != 2 {
+		t.Fatalf("redelivery calls = %d, want 2 (terminal named invocations must not re-run)",
+			exec.count())
+	}
+	if len(again.Invocations) != 2 {
+		t.Fatalf("redelivery invocations = %d, want 2", len(again.Invocations))
+	}
+	seen := make(map[string]bool, len(again.Invocations))
+	for _, invocation := range again.Invocations {
+		seen[invocation.InvocationKey] = true
+	}
+	for key := range want {
+		if !seen[key] {
+			t.Errorf("redelivery lost the named-rule identity %q", key)
 		}
 	}
 }

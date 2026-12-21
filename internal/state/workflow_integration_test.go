@@ -3,7 +3,7 @@
 // Shared fixtures for the workflow persistence integration suite. Production
 // derives every scheduling instant from the database clock (workflowNowTx);
 // these tests install the documented State.nowFn seam so eligibility, lease,
-// wait, retry, deadline, and publication gating are exact. The database-clock
+// wait, retry, and deadline gating are exact. The database-clock
 // path itself is proven by the black-box suite in tests/integration/state.
 
 package state
@@ -158,7 +158,7 @@ func createWorkflowTestExecution(t *testing.T, st *State, in WorkflowExecutionCr
 }
 
 // createReadyWorkflowTestExecution creates an execution already promoted to
-// ready (publication pending).
+// ready.
 func createReadyWorkflowTestExecution(t *testing.T, st *State, in WorkflowExecutionCreate) WorkflowExecution {
 	t.Helper()
 	pending := createWorkflowTestExecution(t, st, in)
@@ -169,55 +169,17 @@ func createReadyWorkflowTestExecution(t *testing.T, st *State, in WorkflowExecut
 	return ready
 }
 
-// publishWorkflowTestExecution claims and confirms one broker publication.
-// Use it only when the execution is the sole ready, unpublished row: the
-// publication claim picks the earliest eligible ready row.
-func publishWorkflowTestExecution(t *testing.T, st *State, owner string, instance ...string) {
-	t.Helper()
-	ownerName, instanceName := owner, "publisher-1"
-	if len(instance) > 0 {
-		instanceName = instance[0]
-	} else {
-		ownerName = "publisher"
-	}
-	ctx := context.Background()
-	claims, err := st.ClaimWorkflowPublications(ctx, WorkflowPublicationRequest{
-		Owner: ownerName, Instance: instanceName, Limit: 1,
-	})
-	if err != nil {
-		t.Fatalf("ClaimWorkflowPublications: %v", err)
-	}
-	if len(claims) != 1 {
-		t.Fatalf("ClaimWorkflowPublications claimed %d rows, want exactly 1", len(claims))
-	}
-	confirmed, err := st.RecordWorkflowPublication(ctx, claims[0], WorkflowPublicationConfirmed)
-	if err != nil {
-		t.Fatalf("RecordWorkflowPublication(confirmed): %v", err)
-	}
-	if confirmed.Publication.State != WorkflowPublicationPublished {
-		t.Fatalf("publication state = %q, want %q",
-			confirmed.Publication.State, WorkflowPublicationPublished)
-	}
-}
-
-// claimWorkflowTestExecution publishes and then claims exactly one eligible
-// execution, verifying it is the row the caller expects. Execution claims are
-// gated on a confirmed publication, so every claim path publishes first. Use
-// it only when the execution is the sole ready row of its schema.
+// claimWorkflowTestExecution claims exactly one eligible execution, verifying
+// it is the row the caller expects. Use it only when the execution is the sole
+// ready row of its schema: the claim picks the earliest eligible ready row.
 func claimWorkflowTestExecution(t *testing.T, st *State, id, owner, instance string, times ...time.Time) WorkflowExecution {
 	t.Helper()
 	if len(times) > 0 {
 		workflowAt(st, times[0])
 	}
 	ctx := context.Background()
-	if current := getWorkflowExecution(t, st, id); current.Publication.State != WorkflowPublicationPublished {
-		publishWorkflowTestExecution(t, st, owner, instance)
-	}
-	current := getWorkflowExecution(t, st, id)
 	claimed, err := st.ClaimWorkflowExecutions(ctx, WorkflowClaimRequest{
-		Owner: owner, Instance: instance,
-		PublicationGeneration: current.Publication.Generation,
-		Limit:                 1,
+		Owner: owner, Instance: instance, Limit: 1,
 	})
 	if err != nil {
 		t.Fatalf("ClaimWorkflowExecutions: %v", err)

@@ -1,5 +1,12 @@
 //go:build integration
 
+// Deadline terminalization of a never-claimed, never-ready pending execution:
+// readiness is an external decision that may arrive after the absolute deadline
+// has already lapsed, yet both deadline paths still terminalize the row — the
+// sweep finds pending rows directly, and MarkWorkflowExecutionReady rejects the
+// promotion with ErrWorkflowDeadline while committing the terminalization in
+// the same transaction. Neither path claims the row first.
+
 package state
 
 import (
@@ -9,12 +16,11 @@ import (
 	"time"
 )
 
-// TestWorkflowExpiredUnpublishedPendingTerminalizes proves a never-armed
-// pending execution can terminalize while publication is still unpublished at
-// generation 0, both through the deadline sweep and through MarkReady's
-// deadline path. Terminal rows need no wake message, so the constraint must
-// allow this state.
-func TestWorkflowExpiredUnpublishedPendingTerminalizes(t *testing.T) {
+// TestWorkflowPendingRowDeadlineTerminalizes proves a pending execution whose
+// deadline lapses terminalizes exactly once through each available path: the
+// deadline sweep counts it, and a late MarkReady promotion reports
+// ErrWorkflowDeadline together with the committed TIMED_OUT outcome.
+func TestWorkflowPendingRowDeadlineTerminalizes(t *testing.T) {
 	requireTestDB(t)
 	st := testOpenOrFail(t, newTestDSN(t))
 	setClock := installWorkflowClock(workflowTestBase, st)
@@ -22,12 +28,9 @@ func TestWorkflowExpiredUnpublishedPendingTerminalizes(t *testing.T) {
 	def := workflowTestDefinition("orders", 1)
 
 	pending := createWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "orders", "expired-unpublished-sweep", def))
-	if pending.Activity != WorkflowActivityPending ||
-		pending.Publication.State != WorkflowPublicationUnpublished ||
-		pending.Publication.Generation != 0 {
-		t.Fatalf("created row = activity %q/publication %q/gen %d, want pending/unpublished/0",
-			pending.Activity, pending.Publication.State, pending.Publication.Generation)
+		newWorkflowCreate("store", "orders", "expired-sweep", def))
+	if pending.Activity != WorkflowActivityPending {
+		t.Fatalf("created activity = %q, want pending", pending.Activity)
 	}
 	if _, err := st.db.ExecContext(ctx,
 		`UPDATE workflow_executions SET deadline = $2 WHERE id = $1`,
@@ -49,19 +52,19 @@ func TestWorkflowExpiredUnpublishedPendingTerminalizes(t *testing.T) {
 		t.Errorf("swept terminal reason = %q, want %q",
 			expired.TerminalReason, WorkflowTerminalReasonDeadline)
 	}
-	if expired.Publication.State != WorkflowPublicationUnpublished ||
-		expired.Publication.Generation != 0 {
-		t.Errorf("swept publication = %q/gen %d, want unpublished/0",
-			expired.Publication.State, expired.Publication.Generation)
+	if expired.Claim.Token != 1 {
+		t.Errorf("swept claim token = %d, want 1 (the sweep's single terminalization)",
+			expired.Claim.Token)
 	}
 	events := workflowHistoryEvents(t, st, expired.ID)
-	if len(events) == 0 || events[len(events)-1].Event != WorkflowHistoryExecutionTimedOut {
-		t.Errorf("swept history last event = %+v, want execution_timed_out",
-			events[len(events)-1])
+	if len(events) == 0 {
+		t.Errorf("swept history = empty, want execution_timed_out as the last event")
+	} else if last := events[len(events)-1]; last.Event != WorkflowHistoryExecutionTimedOut {
+		t.Errorf("swept history last event = %+v, want execution_timed_out", last)
 	}
 
 	readyPending := createWorkflowTestExecution(t, st,
-		newWorkflowCreate("store", "orders", "expired-unpublished-ready", def,
+		newWorkflowCreate("store", "orders", "expired-ready", def,
 			workflowTestBase.Add(10*time.Second)))
 	if _, err := st.db.ExecContext(ctx,
 		`UPDATE workflow_executions SET deadline = $2 WHERE id = $1`,
@@ -81,9 +84,9 @@ func TestWorkflowExpiredUnpublishedPendingTerminalizes(t *testing.T) {
 			marked.Status, marked.Activity, marked.TerminalReason,
 			WorkflowTerminalReasonDeadline)
 	}
-	if marked.Publication.State != WorkflowPublicationUnpublished ||
-		marked.Publication.Generation != 0 {
-		t.Errorf("MarkReady publication = %q/gen %d, want unpublished/0",
-			marked.Publication.State, marked.Publication.Generation)
+	markedRow := getWorkflowExecution(t, st, readyPending.ID)
+	if !markedRow.Claim.LeaseUntil.IsZero() || markedRow.Claim.Token != 1 {
+		t.Errorf("MarkReady deadline claim = token %d/lease %v, want an unclaimed terminal row",
+			markedRow.Claim.Token, markedRow.Claim.LeaseUntil)
 	}
 }
