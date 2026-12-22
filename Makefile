@@ -3,7 +3,8 @@
 	test-e2e test-e2e-nats test-e2e-nats-cluster \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
-	benchmark-broker benchmark-storage benchmark-runtime \
+	benchmark-broker benchmark-storage benchmark-redis-settlement \
+	benchmark-runtime \
 	ci-local-benchmark-runtime \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
@@ -149,6 +150,18 @@ benchmark-storage:
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 90m -count=1 -tags=benchmark -run '^TestStorageLifecycleBenchmark$$' ./benchmarks
+
+# Opt-in Redis settlement-boundary benchmark. It compares the production
+# ack_and_retain_terminal script with full HGETALL Lua inspection, client
+# discovery, and maintained metadata across cardinalities 0..1000 and
+# sequential, concurrent independent, and same-delivery workloads. Requires
+# explicit TEST_REDIS_URI; no database or NATS is required.
+benchmark-redis-settlement:
+	@if [ -z "$$TEST_REDIS_URI" ]; then \
+		echo "TEST_REDIS_URI must be set explicitly" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 30m -count=1 -tags=benchmark -run '^TestRedisSettlementBenchmark$$' ./benchmarks
 
 # Opt-in real-worker runtime benchmark. It builds the Relay binary once,
 # provisions real Node 24 and Python 3.14 app containers, and runs identical
