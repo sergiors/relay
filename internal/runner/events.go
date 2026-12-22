@@ -177,7 +177,14 @@ func (r *Runner) runInvocation(
 // app is removed/invalidated) the pending entry is cleared atomically with the
 // registry mutation.
 //
-// Return contract (with invocation state, aggregated after the full rule loop):
+// Return contract (with invocation state, aggregated after the full rule loop),
+// in precedence order:
+//   - a wrapped invstate.ErrInvocationNotEligible containing
+//     invstate.ErrInvocationClaimUnconfirmed when any matched invocation's
+//     TryStart claim outcome was unknown (a store/transport error). The claim
+//     failure is surfaced ahead of every other outcome: the handler did not
+//     run, no retry accounting happened, and the message stays pending (never
+//     ACKed or DLQ'd).
 //   - a plain (retryable) error when any matched invocation had a retryable
 //     failure this delivery — regardless of other invocations' outcomes — so
 //     the message stays pending and is retried. The first such error is returned.
@@ -189,23 +196,33 @@ func (r *Runner) runInvocation(
 //     unavailability). No handler attempt is claimed and no handler counter is
 //     touched, because no handler ran. A later delivery — once the app is
 //     rebuilt and available again — completes the outstanding invocation.
-//   - a wrapped invstate.ErrInvocationExhausted when every invocation in the
-//     matched set is terminal (complete or exhausted), at least one of them is
-//     exhausted, and no retryable failure or unavailable match occurred this
-//     delivery. The whole message is terminal, so the stream layer routes it to
-//     the DLQ. This also fires on a redelivery where the exhausting invocation
-//     was already marked exhausted by an earlier delivery: the message may still
-//     be pending because its DLQ write (or the post-DLQ XACK) failed, so it must
-//     be re-routed rather than returned nil and ACKed without a DLQ entry.
-//   - a wrapped invstate.ErrInvocationNotEligible when no retryable failure
-//     occurred and the message is not all-terminal, but at least one matched
-//     invocation was skipped because it is protected (running or waiting out a
-//     retry backoff) or its concurrency slot timed out. This fires even when
-//     other invocations executed successfully in this same call: a protected
-//     or slot-timeout invocation is unresolved, so the message must stay pending
-//     and NOT be ACKed (this is what fixes the cross-replica ACK hazard — a
-//     replica that reclaims a message whose invocation is still in flight on
-//     another replica must not ACK it).
+//   - a wrapped invstate.ErrInvocationNotEligible when any matched invocation
+//     was skipped pending this delivery — protected (running or waiting out a
+//     retry backoff), rejected for capacity before TryStart (per-app slot
+//     timeout or saturated warm-container budget), superseded by a newer claim,
+//     or lifecycle-cancelled before claim — OR when exhaustion was observed but
+//     its terminal verification or metadata is incomplete (allMatchedTerminal
+//     could not confirm terminal state, or no complete exhaustion metadata was
+//     collected). A pending skip keeps the message pending even when other
+//     invocations executed successfully this same call: an unresolved
+//     invocation must never be ACKed or dead-lettered with partial metadata.
+//     The stream layer treats this as no ACK and no DLQ; leave the message
+//     pending so a later delivery can resolve every invocation.
+//   - a wrapped invstate.ErrInvocationExhausted (as
+//     *invstate.HandlerExhaustedError with non-empty Invocations) only when no
+//     claim failure, retryable failure, outstanding unavailable match, or
+//     pending skip occurred this delivery, EVERY invocation in the CURRENT
+//     matched set is terminal (complete or exhausted), and complete exhaustion
+//     metadata was collected for the exhausted invocations. The whole message
+//     is terminal, so the stream layer routes it to the DLQ with one
+//     correctly-attributed entry per exhausted invocation. This also covers a
+//     redelivery whose matched invocation is already marked exhausted by an
+//     earlier delivery (e.g. a failed DLQ write or post-DLQ XACK left the
+//     message pending): TryStart reports the terminal marker, its metadata is
+//     collected from the current match, and the message is re-routed rather
+//     than returned nil and ACKed without a DLQ entry. Exhaustion metadata is
+//     collected only from the CURRENT matched set; a prior marker for an app or
+//     handler no longer matched is not recovered here.
 //   - nil when every matched invocation is complete (or nothing matched), so the
 //     stream layer ACKs the message.
 //
@@ -955,22 +972,34 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 		if len(unresolvedUnavailable) > 0 {
 			return unavailableMatchError(unresolvedUnavailable)
 		}
-		// 3. Every matched invocation is terminal (complete or exhausted) AND at
+		// 3. Any matched invocation was skipped pending (protected, capacity
+		//    rejected, claim failure, or superseded transition) → the message
+		//    stays pending with NO retry accounting. This is checked BEFORE the
+		//    DLQ decision: a pending skip may have skipped an invocation whose
+		//    metadata was never collected (e.g. a capacity rejection before
+		//    TryStart of an already-exhausted invocation), so routing to the DLQ
+		//    now would return a partial aggregate and lose that invocation's
+		//    dead letter before the ACK. A later delivery with capacity free
+		//    collects every exhausted marker and routes the complete DLQ.
+		if skippedPending {
+			return invstate.ErrInvocationNotEligible
+		}
+		// 4. Every matched invocation is terminal (complete or exhausted) AND at
 		//    least one exhausted → the message is terminal; route it to the DLQ.
-		//    allMatchedTerminal fails open to false on a read error, keeping the
+		//    allMatchedTerminal fails open to false on a read error; an unresolved
+		//    terminal verification or missing exhaustion metadata must keep the
 		//    message pending rather than DLQ'ing it. The aggregate error carries
 		//    EVERY exhausted invocation's exact app/handler/attempt metadata
 		//    and wraps invstate.ErrInvocationExhausted, so the stream layer writes
 		//    one correctly-attributed DLQ entry per exhausted invocation.
-		if anyExhausted && allMatchedTerminal(invState, matched) {
-			return &invstate.HandlerExhaustedError{Invocations: dedupeExhausted(exhaustedInvocations)}
-		}
-		// 4. Any matched invocation was protected- or slot-timeout-skipped
-		//    (unresolved) → the message stays pending with NO retry accounting.
-		//    This fires even when other invocations executed successfully this
-		//    call: an unresolved invocation must not be ACKed away. A claim
-		//    failure was already surfaced at step 0.
-		if skippedPending {
+		if anyExhausted {
+			exhausted := dedupeExhausted(exhaustedInvocations)
+			if len(exhausted) > 0 && allMatchedTerminal(invState, matched) {
+				return &invstate.HandlerExhaustedError{Invocations: exhausted}
+			}
+			// A read error, an unresolved sibling, or empty exhaustion metadata
+			// cannot safely produce a terminal DLQ result (it could ACK with
+			// missing dead letters). Stay pending instead.
 			return invstate.ErrInvocationNotEligible
 		}
 		// 5. Every matched invocation is complete (or nothing matched) → ACK.

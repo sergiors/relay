@@ -146,15 +146,24 @@ type ScheduleAdmission struct {
 	ExhaustedInvocations []ExhaustedInvocation
 }
 
-// ErrInvocationNotEligible is returned (wrapped) by the runner's Handle when at
-// least one matched invocation was skipped because it is protected by an active
-// running deadline or a retry backoff (this or another replica), and no
-// invocation failed. The broker adapter treats it as "leave the message pending
-// without counting a retry or routing to the DLQ": the protected invocation may
-// still complete or fail on its own, so the message must not be acknowledged.
-// This is what fixes the cross-replica ACK hazard: a replica that reclaims a
-// message whose invocation is still in flight on another replica must not ACK
-// it.
+// ErrInvocationNotEligible is returned (wrapped) by the runner's Handle when the
+// message cannot be resolved this delivery and must stay pending: at least one
+// matched invocation was skipped pending because it is protected by an active
+// running deadline or retry backoff (this or another replica), rejected for
+// capacity before claiming an attempt (concurrency slot timeout or saturated
+// warm-container budget), superseded by a newer claim, or lifecycle-cancelled
+// before claim; or exhaustion was observed for a matched invocation but its
+// terminal verification or exhaustion metadata is incomplete (for example a
+// failed terminal-state read). The aggregate checks claim failures, retryable
+// failures, and outstanding unavailable matches before returning this pending
+// sentinel; a claim failure is surfaced ahead of it as an error wrapping both
+// ErrInvocationNotEligible and ErrInvocationClaimUnconfirmed. The broker adapter
+// treats ErrInvocationNotEligible as "leave the message pending without counting
+// a retry or routing to the DLQ": the protected or unresolved invocation may
+// still complete or fail on its own, and incomplete exhaustion metadata must not
+// be ACKed or dead-lettered, so the message must not be acknowledged. This is
+// what fixes the cross-replica ACK hazard: a replica that reclaims a message
+// whose invocation is still in flight on another replica must not ACK it.
 var ErrInvocationNotEligible = errors.New("invocation not eligible")
 
 // ErrInvocationClaimUnconfirmed is returned (wrapped together with

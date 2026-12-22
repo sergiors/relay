@@ -67,15 +67,25 @@
 //   - Outcome: each matching invocation gets its own independent attempt on
 //     every delivery — a failure in one handler never prevents the others from
 //     running. Handle then aggregates the per-invocation outcomes into a single
-//     message-level error: a retryable failure keeps the message pending; when
-//     every matched invocation is terminal (complete or exhausted) and at least
-//     one exhausted, the message is terminal and routed to the DLQ — the
-//     returned *invocation.HandlerExhaustedError carries EVERY exhausted invocation
+//     message-level error in precedence order: a claim failure (wrapping
+//     invocation.ErrInvocationNotEligible and ErrInvocationClaimUnconfirmed),
+//     then a retryable failure, then an outstanding matched-but-unavailable
+//     invocation each keep the message pending; next, any pending skip
+//     (protected, capacity/warm-budget rejection, superseded transition, or
+//     lifecycle-cancelled before claim) or observed exhaustion whose terminal
+//     verification or metadata is incomplete returns
+//     invocation.ErrInvocationNotEligible so the message stays pending (no ACK,
+//     no DLQ, never acked while another replica may still be processing it or
+//     while exhaustion metadata is partial); only when none of those applies,
+//     EVERY invocation in the CURRENT matched set is terminal (complete or
+//     exhausted), complete exhaustion metadata was collected, and at least one
+//     is exhausted is the message terminal and routed to the DLQ — the returned
+//     *invocation.HandlerExhaustedError carries EVERY exhausted invocation
 //     (exact app/handler and handler attempt), so the stream writes one
-//     correctly-attributed DLQ entry per invocation; a protected or slot-timeout
-//     skip returns invocation.ErrInvocationNotEligible so the message stays pending
-//     (never acked while another replica may still be processing it, even if
-//     other invocations succeeded this delivery)
+//     correctly-attributed DLQ entry per invocation; otherwise Handle returns
+//     nil (all matched invocations complete, or nothing matched) for ACK.
+//     Removed apps/handlers are outside the current matched set and their prior
+//     markers are not recovered here.
 //   - Panic boundary: each invocation's execution runs inside runInvocation,
 //     which recovers an executor/runtime panic and converts it into a normal
 //     failed attempt (metrics + recordFailure), so a panicking execution is

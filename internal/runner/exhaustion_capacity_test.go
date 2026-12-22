@@ -9,6 +9,7 @@ import (
 	"time"
 
 	brokerredis "relay/internal/broker/redis"
+	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
 
@@ -167,13 +168,11 @@ func TestHandleExhaustedWithSiblingPreTryStartCapacityRejectionStaysPending(t *t
 	}
 }
 
-// TestHandleBothExhaustedWithCapacityRejectedSiblingKeepsPending
-//
-// CLASSIFICATION: EXPECTED-FAILING defect reproduction. It asserts the desired
-// safety contract — a capacity-rejected exhausted sibling must keep the message
-// PENDING — and is expected to FAIL against the current aggregation, which
-// takes the all-terminal DLQ branch ahead of the pending guard and returns a
-// partial aggregate. It may only go green together with the fix.
+// TestHandleBothExhaustedWithCapacityRejectedSiblingKeepsPending pins the
+// partial-aggregate safety contract: a capacity-rejected exhausted sibling
+// must keep the message PENDING instead of routing a partial aggregate to the
+// DLQ. REGRESSION for the aggregation fix (the pending guard now runs ahead of
+// the all-terminal DLQ branch).
 //
 // Both matched invocations are ALREADY exhausted before this redelivery (the
 // re-route window where the message stayed pending because the DLQ write or the
@@ -181,13 +180,13 @@ func TestHandleExhaustedWithSiblingPreTryStartCapacityRejectionStaysPending(t *t
 // is admitted and TryStart reports its terminal exhausted marker (collecting
 // alpha's metadata), while beta is rejected for capacity at reserveSlots —
 // BEFORE TryStart — so the rule loop never reads beta's marker.
-// allMatchedTerminal nevertheless reports true (it consults the persisted
-// state, where beta IS terminal), so current code returns the typed
-// HandlerExhaustedError carrying ONLY alpha: the stream layer would persist
-// one row and ACK, permanently losing beta's dead letter. The safe outcome
-// while beta's metadata is uncollected is ErrInvocationNotEligible (pending):
-// a later delivery with capacity free collects both markers and routes the
-// complete DLQ.
+// allMatchedTerminal would nevertheless report true (it consults the persisted
+// state, where beta IS terminal), so without the guard the aggregation returned
+// the typed HandlerExhaustedError carrying ONLY alpha: the stream layer would
+// persist one row and ACK, permanently losing beta's dead letter. The safe
+// outcome while beta's metadata is uncollected is ErrInvocationNotEligible
+// (pending): a later delivery with capacity free collects both markers and
+// routes the complete DLQ (pinned by the settlement integration test).
 func TestHandleBothExhaustedWithCapacityRejectedSiblingKeepsPending(t *testing.T) {
 	alpha := &countingExecutor{}
 	beta := &countingExecutor{}
@@ -224,17 +223,17 @@ func TestHandleBothExhaustedWithCapacityRejectedSiblingKeepsPending(t *testing.T
 
 	t.Logf("actual Handle outcome: err = %v (%T)", err, err)
 
-	// Desired safety contract (expected to FAIL on current code): beta was
-	// rejected for capacity BEFORE TryStart, so its exhausted metadata was
-	// never collected. Taking the DLQ branch now would write only alpha's row
-	// and then ACK, permanently losing beta's dead letter — the message must
-	// stay PENDING until a later delivery can collect both markers.
+	// Safety contract: beta was rejected for capacity BEFORE TryStart, so its
+	// exhausted metadata was never collected. Routing to the DLQ now would
+	// write only alpha's row and then ACK, permanently losing beta's dead
+	// letter — the message must stay PENDING until a later delivery can
+	// collect both markers.
 	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
-		t.Errorf("DEFECT (expected-failing): Handle = %v (%T), want ErrInvocationNotEligible (keep pending; current code routes to the DLQ with a partial aggregate)", err, err)
+		t.Errorf("Handle = %v (%T), want ErrInvocationNotEligible (keep pending; a partial aggregate must not reach the DLQ branch)", err, err)
 	}
 	var he *brokerredis.HandlerExhaustedError
 	if errors.As(err, &he) {
-		t.Errorf("Handle must not be *HandlerExhaustedError while the capacity-skipped exhausted sibling's metadata is uncollected; current partial metadata = %+v (beta's dead-letter row would be missing before the ACK)", he.Invocations)
+		t.Errorf("Handle must not be *HandlerExhaustedError while the capacity-skipped exhausted sibling's metadata is uncollected; partial metadata = %+v (beta's dead-letter row would be missing before the ACK)", he.Invocations)
 	}
 	// Both markers survive untouched: neither executor re-runs on the redelivery.
 	if prog.exhausted["alpha/index.run"] != 3 || prog.exhausted["beta/index.run"] != 3 {
@@ -264,24 +263,23 @@ func (s *readErrorInvocationState) IsTerminal(invocation string) bool {
 	return s.fakeInvocationState.IsTerminal(invocation)
 }
 
-// TestHandleExhaustedMarkerWithFailedIsTerminalReadMustNotAck
-//
-// CLASSIFICATION: EXPECTED-FAILING defect reproduction. It asserts the
+// TestHandleExhaustedMarkerWithFailedIsTerminalReadMustNotAck pins the
 // documented conservative contract — a failed terminal read must leave the
-// message PENDING (never ACKed) — and is expected to FAIL against the current
-// aggregation, exposing the events.go fall-through to nil. It must go green
-// only when the aggregate honors the fail-closed read contract.
+// message PENDING (never ACKed). REGRESSION for the aggregation fix (an
+// exhausted aggregate whose terminal verification or metadata is unresolved
+// now stays pending instead of falling through to nil).
 //
 // Setup: alpha carries a persisted exhausted marker and is reached by TryStart
 // (collecting its metadata → anyExhausted=true); beta is already complete and
 // is skipped on the IsComplete fast path (so skippedPending stays false). The
 // wrapper makes IsTerminal(alpha) report false — the documented fail-closed
 // result of a read error — so allMatchedTerminal returns false while
-// anyExhausted is true. With no claim error, no retryable failure, no
-// unavailable match, and no pending skip, the aggregate currently falls
-// through to `return nil` at events.go:976, which the stream layer treats as
-// full success and ACKs — with alpha's dead-letter row never written, despite
-// allMatchedTerminal's contract that a read error keeps the message pending.
+// anyExhausted is true. Without the guard the aggregate fell through to
+// `return nil`, which the stream layer treats as full success and ACKs — with
+// alpha's dead-letter row never written, despite allMatchedTerminal's
+// contract that a read error keeps the message pending. The safe outcome is
+// ErrInvocationNotEligible: pending, no ACK, no DLQ row, until a later
+// delivery's terminal read succeeds.
 func TestHandleExhaustedMarkerWithFailedIsTerminalReadMustNotAck(t *testing.T) {
 	alpha := &countingExecutor{}
 	beta := &countingExecutor{}
@@ -314,15 +312,179 @@ func TestHandleExhaustedMarkerWithFailedIsTerminalReadMustNotAck(t *testing.T) {
 		t.Fatalf("markers: alpha exhausted=%d beta complete=%v, want 1/true (immutable)",
 			prog.exhausted["alpha/index.run"], prog.IsComplete("beta/index.run"))
 	}
-	// Desired safety contract (expected to FAIL on current code): with
-	// anyExhausted=true and a fail-closed terminal read, Handle must keep the
-	// message PENDING. Returning nil is an unconditional ACK with no DLQ row
-	// for alpha's persisted exhaustion; routing to the DLQ would also be wrong
-	// while the terminal read is unresolved.
+	// Safety contract: with anyExhausted=true and a fail-closed terminal read,
+	// Handle must keep the message PENDING. Returning nil is an unconditional
+	// ACK with no DLQ row for alpha's persisted exhaustion; routing to the DLQ
+	// would also be wrong while the terminal read is unresolved.
 	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
-		t.Errorf("DEFECT (expected-failing): Handle = %v (%T), want ErrInvocationNotEligible (keep pending on a failed IsTerminal read); current code falls through to nil at events.go:976, which ACKs with no DLQ row for alpha's exhausted marker", err, err)
+		t.Errorf("Handle = %v (%T), want ErrInvocationNotEligible (keep pending on a failed IsTerminal read; nil would ACK with no DLQ row for alpha's exhausted marker)", err, err)
 	}
 	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Errorf("Handle = %v, must not route to the DLQ while IsTerminal(alpha) fails closed", err)
+	}
+}
+
+// TestHandleBothExhaustedWithCapacityRejectedLeadingSiblingKeepsPending is
+// the reversed-traversal twin of
+// TestHandleBothExhaustedWithCapacityRejectedSiblingKeepsPending: the
+// capacity-rejected exhausted sibling now SORTS FIRST, so the rule loop hits
+// the pre-TryStart reservation timeout before it ever reaches the sibling that
+// would collect metadata. The registry snapshot is name-sorted, which is what
+// pins the opposite traversal order from the existing case (where the rejected
+// sibling sorts second).
+//
+// Setup mirrors the re-route window: both invocations already carry persisted
+// exhausted markers (attempt 3) while the message is still pending. Alpha's
+// per-app slots are held for the whole delivery, so alpha is rejected at
+// reserveSlots — before TryStart — and its marker is never read by the rule
+// loop; beta is admitted and TryStart reports its terminal exhausted marker
+// (collecting beta's metadata). The aggregate must still stay PENDING
+// (ErrInvocationNotEligible): routing now would persist only beta's row and
+// ACK, permanently losing alpha's dead letter. A later delivery with alpha's
+// capacity free collects both markers and routes the complete DLQ.
+func TestHandleBothExhaustedWithCapacityRejectedLeadingSiblingKeepsPending(t *testing.T) {
+	alpha := &countingExecutor{} // sorts first: capacity-rejected pre-claim
+	beta := &countingExecutor{}  // sorts second: admitted, marker collected
+	r := NewWithMetrics([]*PreparedApp{
+		fnWithRetries(t, "alpha", 0, alpha),
+		fnWithRetries(t, "beta", 0, beta),
+	}, testutil.DiscardLogger(), nil)
+	// Short slot wait so alpha's blocked per-app acquisition is rejected
+	// quickly (same test override the existing slot-timeout tests use).
+	r.slotWait = 50 * time.Millisecond
+
+	prog := newFakeInvocationState()
+	// Both invocations exhausted on earlier deliveries; the message is still
+	// pending (failed DLQ write / failed post-DLQ ACK), so both terminal
+	// markers remain present with their exhausted attempt counts.
+	prog.exhausted["alpha/index.run"] = 3
+	prog.exhausted["beta/index.run"] = 3
+
+	// Hold every per-app slot of alpha — the FIRST traversal entry — so its
+	// rule is rejected at reserveSlots, strictly before TryStart, leaving its
+	// persisted exhausted marker unread by the rule loop. The semaphore is
+	// created here at its resolved capacity and is not resized later.
+	_, alphaSem := r.concurrencySems("alpha", 0)
+	for i := 0; i < cap(alphaSem.slots); i++ {
+		alphaSem.slots <- struct{}{}
+	}
+
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
+	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
+
+	for i := 0; i < cap(alphaSem.slots); i++ {
+		<-alphaSem.slots
+	}
+
+	t.Logf("actual Handle outcome: err = %v (%T)", err, err)
+
+	// Safety contract (reversed order): alpha's exhausted metadata was never
+	// collected, so the message must stay PENDING even though beta's metadata
+	// was collected this delivery.
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+		t.Errorf("Handle = %v (%T), want ErrInvocationNotEligible (keep pending; a partial aggregate must not reach the DLQ branch)", err, err)
+	}
+	var he *brokerredis.HandlerExhaustedError
+	if errors.As(err, &he) {
+		t.Errorf("Handle must not be *HandlerExhaustedError while the leading capacity-skipped sibling's metadata is uncollected; partial metadata = %+v (alpha's dead-letter row would be missing before the ACK)", he.Invocations)
+	}
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
+		t.Errorf("Handle = %v, must not route to the DLQ while alpha's marker is unread", err)
+	}
+	// Both markers survive untouched: neither executor re-runs.
+	if prog.exhausted["alpha/index.run"] != 3 || prog.exhausted["beta/index.run"] != 3 {
+		t.Fatalf("exhausted markers: alpha=%d beta=%d, want 3/3 (terminal, immutable)",
+			prog.exhausted["alpha/index.run"], prog.exhausted["beta/index.run"])
+	}
+	if alpha.count() != 0 || beta.count() != 0 {
+		t.Fatalf("executor calls: alpha=%d beta=%d, want 0/0 (both terminal; alpha rejected pre-claim)", alpha.count(), beta.count())
+	}
+	if got := prog.attempts["alpha/index.run"]; got != 0 {
+		t.Fatalf("alpha persisted attempt = %d, want 0 (pre-claim rejection spends no attempt)", got)
+	}
+}
+
+// warmGateExecutor admits the FIRST warm-budget acquisition and rejects every
+// later one, modelling a worker-global warm budget that saturates after the
+// first matched invocation. The runner resolves the admitter once from the
+// registry (alpha's executor, which sorts first) and consults it per
+// invocation in rule order, so call 1 is alpha's admission and call 2 is
+// beta's — deterministically, in a strictly sequential loop.
+type warmGateExecutor struct {
+	countingExecutor
+	admits int
+}
+
+func (e *warmGateExecutor) AcquireWarmPermit(context.Context) (*runtime.WarmPermit, error) {
+	e.admits++
+	if e.admits > 1 {
+		return nil, errors.New("warm budget saturated")
+	}
+	return nil, nil
+}
+
+// TestHandleBothExhaustedWithWarmAdmissionRejectedSiblingKeepsPending pins
+// the same partial-aggregate safety contract through the OTHER pre-TryStart
+// admission gate: the warm-container budget (admitWarm) instead of the
+// concurrency-slot reservation (reserveSlots). A saturated warm admission is
+// backpressure that claims nothing, exactly like a slot timeout, so the
+// rejected invocation's persisted exhausted marker is never read by the rule
+// loop while the sibling's marker IS collected — and the aggregate must stay
+// PENDING (ErrInvocationNotEligible) rather than dead-letter the collected
+// half and ACK away the uncollected sibling's dead letter.
+//
+// Setup mirrors the re-route window: both invocations already carry persisted
+// exhausted markers (attempt 3) while the message is still pending. Alpha
+// (sorted first) passes warm admission on the gate's first call and reaches
+// TryStart, collecting its terminal marker; beta's admission is the gate's
+// second call and saturates — beta is skipped pre-claim, executor never runs.
+func TestHandleBothExhaustedWithWarmAdmissionRejectedSiblingKeepsPending(t *testing.T) {
+	gate := &warmGateExecutor{} // resolves the admitter; admits call 1 only
+	beta := &countingExecutor{}
+	r := NewWithMetrics([]*PreparedApp{
+		fnWithRetries(t, "alpha", 0, gate),
+		fnWithRetries(t, "beta", 0, beta),
+	}, testutil.DiscardLogger(), nil)
+
+	prog := newFakeInvocationState()
+	// Both invocations exhausted on earlier deliveries; the message is still
+	// pending (failed DLQ write / failed post-DLQ ACK), so both terminal
+	// markers remain present with their exhausted attempt counts.
+	prog.exhausted["alpha/index.run"] = 3
+	prog.exhausted["beta/index.run"] = 3
+
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
+	err := r.Handle(ctx, "1757-0", map[string]any{"status": "ok"})
+
+	t.Logf("actual Handle outcome: err = %v (%T)", err, err)
+
+	// Both invocations reached warm admission in rule order: alpha admitted,
+	// beta rejected — proving the skip came from the warm gate, not matching.
+	if gate.admits != 2 {
+		t.Fatalf("warm admission calls = %d, want 2 (alpha admitted, beta rejected at the warm gate)", gate.admits)
+	}
+	// Safety contract: beta was rejected at warm admission BEFORE TryStart, so
+	// its exhausted metadata was never collected. Routing now would write only
+	// alpha's row and then ACK, permanently losing beta's dead letter.
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+		t.Errorf("Handle = %v (%T), want ErrInvocationNotEligible (keep pending; a partial aggregate must not reach the DLQ branch)", err, err)
+	}
+	var he *brokerredis.HandlerExhaustedError
+	if errors.As(err, &he) {
+		t.Errorf("Handle must not be *HandlerExhaustedError while the warm-admission-skipped sibling's metadata is uncollected; partial metadata = %+v (beta's dead-letter row would be missing before the ACK)", he.Invocations)
+	}
+	if errors.Is(err, brokerredis.ErrInvocationExhausted) {
+		t.Errorf("Handle = %v, must not route to the DLQ while beta's marker is unread", err)
+	}
+	// Both markers survive untouched; no handler ran for either invocation.
+	if prog.exhausted["alpha/index.run"] != 3 || prog.exhausted["beta/index.run"] != 3 {
+		t.Fatalf("exhausted markers: alpha=%d beta=%d, want 3/3 (terminal, immutable)",
+			prog.exhausted["alpha/index.run"], prog.exhausted["beta/index.run"])
+	}
+	if gate.count() != 0 || beta.count() != 0 {
+		t.Fatalf("executor calls: alpha=%d beta=%d, want 0/0 (both terminal; beta rejected at warm admission)", gate.count(), beta.count())
+	}
+	if got := prog.attempts["beta/index.run"]; got != 0 {
+		t.Fatalf("beta persisted attempt = %d, want 0 (pre-claim warm rejection spends no attempt)", got)
 	}
 }
