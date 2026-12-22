@@ -81,6 +81,7 @@
 //	concurrent_schedule_admissions_single_winner
 //	protected_skip_reports_wait_not_terminal
 //	trace_lineage_recorded_and_read_back
+//	distinct_invocations_on_one_delivery_progress_independently
 //
 // RunSchedulePublisherConformance runs these subtests, in order:
 //

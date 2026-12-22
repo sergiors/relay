@@ -960,6 +960,216 @@ func RunInvocationStateConformance(t *testing.T, fx InvocationStateFixture) {
 				claim.Attempt)
 		}
 	})
+
+	t.Run("distinct_invocations_on_one_delivery_progress_independently",
+		func(t *testing.T) {
+			// Given ONE delivery holding two distinct "<app>/<handler>"
+			// invocation IDs, When both are claimed simultaneously behind a
+			// barrier, Then each distinct ID wins ITS OWN attempt-1 claim
+			// (attempts are per-invocation; distinct IDs never contend).
+			// When the outcomes are then applied concurrently — MarkComplete
+			// on one, RecordFailure on the other — Then each transition lands
+			// only on its own invocation: the completed ID reads
+			// terminal-complete, the failed ID reads backoff-gated
+			// (non-terminal, its own attempt, the exact recorded wait) from a
+			// fresh view of the same delivery. After the backoff elapses the
+			// failed ID reclaims as ITS next attempt with a fresh token and
+			// exhausts independently, while the completed ID stays complete.
+			// Concurrent trace lineage records on both IDs are each read back
+			// without disturbing that terminal split.
+			const (
+				invComplete = "conformance/alpha"
+				invFailure  = "conformance/beta"
+			)
+			stateA := fx.NewState(t, t.Name())
+			stateB := fx.NewState(t, t.Name())
+
+			// Phase 1: barrier-concurrent TryStart on the two distinct IDs.
+			var starts [2]claimOutcome
+			raceBehindBarrier(
+				func() {
+					started, claim, wait, err := stateA.TryStart(
+						invComplete, protectionHorizon)
+					starts[0] = claimOutcome{
+						started: started, claim: claim, wait: wait, err: err}
+				},
+				func() {
+					started, claim, wait, err := stateB.TryStart(
+						invFailure, protectionHorizon)
+					starts[1] = claimOutcome{
+						started: started, claim: claim, wait: wait, err: err}
+				},
+			)
+			var claims [2]invocation.Claim
+			for i, o := range starts {
+				if o.err != nil {
+					t.Fatalf(
+						"racing TryStart %d on a distinct ID: claim outcome "+
+							"must be determinate: %v", i, o.err)
+				}
+				if !o.started {
+					t.Fatalf(
+						"racing TryStart %d on a distinct invocation ID was "+
+							"refused; distinct IDs on one delivery must not "+
+							"contend", i)
+				}
+				if o.claim.Attempt != 1 {
+					t.Errorf(
+						"distinct ID %d attempt = %d, want 1 (attempts are "+
+							"per-invocation)", i, o.claim.Attempt)
+				}
+				if o.claim.Token == "" {
+					t.Errorf("distinct ID %d claim carries no token", i)
+				}
+				if o.wait != 0 {
+					t.Errorf("distinct ID %d wait = %s, want 0", i, o.wait)
+				}
+				claims[i] = o.claim
+			}
+
+			// Phase 2: barrier-concurrent outcomes — completion on one ID,
+			// a recorded retry failure on the other.
+			var completed, failed bool
+			raceBehindBarrier(
+				func() {
+					completed = stateA.MarkComplete(invComplete, claims[0])
+				},
+				func() {
+					failed = stateB.RecordFailure(
+						invFailure, claims[1], retryBackoff)
+				},
+			)
+			if !completed {
+				t.Fatal(
+					"MarkComplete refused the confirmed claim on the " +
+						"completing ID")
+			}
+			if !failed {
+				t.Fatal(
+					"RecordFailure refused the confirmed claim on the " +
+						"failing ID")
+			}
+
+			// Each outcome landed only on its own invocation: the completed
+			// ID is terminal-complete, the failed ID is backoff-gated with
+			// its own attempt, and a fresh view of the same delivery observes
+			// the same split.
+			if !stateA.IsComplete(invComplete) || !stateA.IsTerminal(invComplete) {
+				t.Error(
+					"completing ID does not read complete+terminal after " +
+						"its concurrent transition")
+			}
+			if stateA.IsComplete(invFailure) || stateA.IsTerminal(invFailure) {
+				t.Error(
+					"the concurrent completion leaked onto the failing ID")
+			}
+			started, refused, wait, err := stateA.TryStart(
+				invComplete, protectionHorizon)
+			if err != nil {
+				t.Fatalf("TryStart (completed ID): %v", err)
+			}
+			if started || refused.Attempt != 0 || wait != 0 {
+				t.Errorf(
+					"completed ID TryStart = (started %v, attempt %d, wait "+
+						"%s), want (false, 0, 0s): terminal complete",
+					started, refused.Attempt, wait)
+			}
+			started, refused, wait, err = stateA.TryStart(
+				invFailure, protectionHorizon)
+			if err != nil {
+				t.Fatalf("TryStart (failing ID): %v", err)
+			}
+			if started {
+				t.Error(
+					"failing ID was claimed while its recorded backoff gates " +
+						"it")
+			}
+			if refused.Attempt != 1 || wait != retryBackoff {
+				t.Errorf(
+					"failing ID refusal = (attempt %d, wait %s), want "+
+						"(1, %s): its own attempt and backoff",
+					refused.Attempt, wait, retryBackoff)
+			}
+			redelivery := fx.NewState(t, t.Name())
+			if !redelivery.IsComplete(invComplete) ||
+				redelivery.IsTerminal(invFailure) {
+				t.Error(
+					"a fresh view of the delivery does not observe the " +
+						"independent terminal split")
+			}
+
+			// Phase 3: the backoff elapses; the failed ID reclaims as ITS
+			// next attempt with a fresh token and exhausts independently.
+			fx.Advance(retryBackoff)
+			started, claim2, wait, err := stateB.TryStart(
+				invFailure, protectionHorizon)
+			if err != nil {
+				t.Fatalf("post-backoff TryStart (failing ID): %v", err)
+			}
+			if !started || claim2.Attempt != 2 || wait != 0 {
+				t.Errorf(
+					"post-backoff reclaim = (started %v, attempt %d, wait "+
+						"%s), want (true, 2, 0s)",
+					started, claim2.Attempt, wait)
+			}
+			if claim2.Token == claims[1].Token {
+				t.Error("post-backoff reclaim reused the failed claim's token")
+			}
+			if !stateB.MarkExhausted(invFailure, claim2) {
+				t.Fatal(
+					"MarkExhausted refused the reclaimed claim on the " +
+						"failing ID")
+			}
+			if !stateB.IsTerminal(invFailure) || stateB.IsComplete(invFailure) {
+				t.Error(
+					"failing ID does not read terminal-exhausted after " +
+						"MarkExhausted")
+			}
+			if !stateA.IsComplete(invComplete) || !stateA.IsTerminal(invComplete) {
+				t.Error(
+					"the sibling's exhaustion disturbed the completed ID")
+			}
+			started, refused, wait, err = stateB.TryStart(
+				invFailure, protectionHorizon)
+			if err != nil {
+				t.Fatalf("TryStart (exhausted ID): %v", err)
+			}
+			if started || refused.Attempt != 2 || wait != 0 {
+				t.Errorf(
+					"exhausted ID TryStart = (started %v, attempt %d, wait "+
+						"%s), want (false, 2, 0s): terminal exhausted",
+					started, refused.Attempt, wait)
+			}
+
+			// Phase 4: barrier-concurrent trace lineage records on both IDs,
+			// each read back from a fresh view, with the terminal split
+			// undisturbed.
+			const (
+				lineageA = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+				lineageB = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+			)
+			raceBehindBarrier(
+				func() { stateA.RecordTrace(invComplete, lineageA) },
+				func() { stateB.RecordTrace(invFailure, lineageB) },
+			)
+			finalView := fx.NewState(t, t.Name())
+			if got := finalView.TraceReference(invComplete); got != lineageA {
+				t.Errorf(
+					"completed ID lineage = %q, want %q (concurrent "+
+						"per-ID record)", got, lineageA)
+			}
+			if got := finalView.TraceReference(invFailure); got != lineageB {
+				t.Errorf(
+					"failing ID lineage = %q, want %q (concurrent per-ID "+
+						"record)", got, lineageB)
+			}
+			if !finalView.IsComplete(invComplete) ||
+				!finalView.IsTerminal(invFailure) ||
+				finalView.IsComplete(invFailure) {
+				t.Error(
+					"concurrent trace records disturbed the terminal split")
+			}
+		})
 }
 
 // mustStartClaim claims the conformance invocation for a fresh attempt and
