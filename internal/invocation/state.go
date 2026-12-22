@@ -27,7 +27,9 @@ import (
 // becomes eligible again. Terminal "ok" and exhausted markers are never
 // re-opened, and every transition that originates from an active claim CASes
 // BOTH the attempt and the token, so a stale owner can never overwrite a newer
-// claim's marker even if the attempt count happens to match.
+// claim's marker even if the attempt count happens to match. Malformed values
+// fail closed for event delivery claims; schedule admission keeps its own
+// unparseable-as-eligible semantics.
 //
 // Lifetime: none of these writes sets a TTL. While the message is recoverable
 // (still pending in its consumer group) the state is PERSISTENT, so a

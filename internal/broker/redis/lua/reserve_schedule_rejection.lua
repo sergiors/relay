@@ -19,19 +19,22 @@ local active = false
 local complete = false
 local exhausted = {}
 for i = 1, #all, 2 do
+  local field = all[i]
   local v = all[i+1]
-  if v == 'ok' then
-    complete = true
-  else
-    local dl = parse_active(v, 'running')
-    if not dl then dl = parse_active(v, 'next_attempt_at') end
-    if dl then
-      active = true
+  if string.sub(field, 1, 2) ~= '__' then
+    if v == 'ok' then
+      complete = true
     else
-      local a = parse_exhausted(v)
-      if a then
-        exhausted[#exhausted+1] = all[i]
-        exhausted[#exhausted+1] = a
+      local dl = parse_active(v, 'running')
+      if not dl then dl = parse_active(v, 'next_attempt_at') end
+      if dl then
+        active = true
+      else
+        local a = parse_exhausted(v)
+        if a then
+          exhausted[#exhausted+1] = field
+          exhausted[#exhausted+1] = a
+        end
       end
     end
   end

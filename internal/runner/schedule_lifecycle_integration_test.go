@@ -8,7 +8,7 @@
 // stream package) because the stream package cannot import the runner (an
 // import cycle).
 //
-// The admission-descriptor and legacy/pinned-marker cases stay here because
+// The admission-descriptor and descriptor-less/pinned-marker cases stay here because
 // they pin the PRIVATE schedule admission descriptor wire format (base64
 // descriptor values under the reserved __schedule field). The three aggregate
 // cases whose guarantees are stated purely in exported terms — the
@@ -1061,12 +1061,12 @@ func TestIntegrationScheduleInvalidOccurrenceReservesRejection(t *testing.T) {
 }
 
 // scheduleInvocationField is the "<app>/<handler>" invocation-state field the
-// runner integration apps record, used to seed legacy no-descriptor markers.
+// runner integration apps record, used to seed descriptor-less markers.
 const scheduleInvocationField = scheduleFnName + "/" + scheduleHandler
 
-// assertLegacyMarkerUntouched asserts the seeded legacy invocation marker is
+// assertMarkerUntouched asserts the seeded descriptor-less invocation marker is
 // unchanged and no rejection reservation was written over it.
-func assertLegacyMarkerUntouched(t *testing.T, e *scheduleEnv, id, marker string) {
+func assertMarkerUntouched(t *testing.T, e *scheduleEnv, id, marker string) {
 	t.Helper()
 	v, err := e.client.HGet(context.Background(), e.invocationKey(id), scheduleInvocationField).Result()
 	if err != nil || v != marker {
@@ -1094,12 +1094,12 @@ func (e *scheduleEnv) staysPending(t *testing.T, id string, window time.Duration
 	}
 }
 
-// TestIntegrationScheduleLegacyOKWithoutDescriptorAcked pins the app-absent
-// legacy success path: a no-descriptor "ok" marker (the pre-descriptor crash
+// TestIntegrationScheduleNoDescriptorOKAcked pins the app-absent
+// descriptor-less success path: a no-descriptor "ok" marker (the pre-descriptor crash
 // window where the invocation succeeded but its ACK never ran) is ACKed
 // idempotently when the app is absent — never left PEL-pending forever, never
 // DLQ'd — and the marker is never overwritten by a reservation.
-func TestIntegrationScheduleLegacyOKWithoutDescriptorAcked(t *testing.T) {
+func TestIntegrationScheduleNoDescriptorOKAcked(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
@@ -1114,28 +1114,28 @@ func TestIntegrationScheduleLegacyOKWithoutDescriptorAcked(t *testing.T) {
 
 	// Wait for the terminal-retained hash (only a real delivery + ACK produces
 	// it), so the assertion cannot race an undelivered message.
-	e.eventually("legacy ok occurrence acked and terminal-retained", func() bool {
+	e.eventually("descriptor-less ok occurrence acked and terminal-retained", func() bool {
 		return e.isRetained(id)
 	})
-	e.eventually("legacy ok occurrence not DLQ'd", func() bool {
+	e.eventually("descriptor-less ok occurrence not DLQ'd", func() bool {
 		if _, ok := e.pending(id); ok {
 			return false
 		}
 		return !e.inDlq(id)
 	})
 	if got := exec.count(); got != 0 {
-		t.Fatalf("executor calls = %d, want 0 (a legacy ok occurrence must never run)", got)
+		t.Fatalf("executor calls = %d, want 0 (a descriptor-less ok occurrence must never run)", got)
 	}
-	assertLegacyMarkerUntouched(t, e, id, "ok")
+	assertMarkerUntouched(t, e, id, "ok")
 }
 
-// TestIntegrationScheduleLegacyExhaustedWithoutDescriptorDLQOnce pins the
-// app-absent legacy exhaustion path: a no-descriptor exhausted marker still owes
+// TestIntegrationScheduleNoDescriptorExhaustedDLQOnce pins the app-absent
+// descriptor-less exhaustion path: a no-descriptor exhausted marker still owes
 // its per-invocation DLQ entry, so the occurrence is dead-lettered exactly once
 // (with the exact app/handler and the marker's attempt) and then ACKed. The
-// marker carries no persistence state, so it is left untouched: PostgreSQL
-// idempotency never needs a marker upgrade.
-func TestIntegrationScheduleLegacyExhaustedWithoutDescriptorDLQOnce(t *testing.T) {
+// marker is left untouched: PostgreSQL idempotency never needs a marker
+// upgrade.
+func TestIntegrationScheduleNoDescriptorExhaustedDLQOnce(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
@@ -1147,13 +1147,13 @@ func TestIntegrationScheduleLegacyExhaustedWithoutDescriptorDLQOnce(t *testing.T
 	r.Registry().Replace(scheduleFnName, nil)
 	e.start()
 
-	e.eventually("legacy exhausted occurrence DLQ'd", func() bool { return e.inDlq(id) })
-	e.eventually("legacy exhausted occurrence acked (gone from PEL)", func() bool {
+	e.eventually("descriptor-less exhausted occurrence DLQ'd", func() bool { return e.inDlq(id) })
+	e.eventually("descriptor-less exhausted occurrence acked (gone from PEL)", func() bool {
 		_, ok := e.pending(id)
 		return !ok
 	})
 	if got := exec.count(); got != 0 {
-		t.Fatalf("executor calls = %d, want 0 (a legacy exhausted occurrence must never run)", got)
+		t.Fatalf("executor calls = %d, want 0 (a descriptor-less exhausted occurrence must never run)", got)
 	}
 	if entries := listDLQEntriesFor(t, e.dlqStore, id); len(entries) != 1 {
 		t.Fatalf("DLQ entries for %s = %d, want exactly 1", id, len(entries))
@@ -1169,56 +1169,55 @@ func TestIntegrationScheduleLegacyExhaustedWithoutDescriptorDLQOnce(t *testing.T
 	if m.HandlerAttempts != 2 {
 		t.Fatalf("HandlerAttempts = %d, want 2 (the marker's retained attempt)", m.HandlerAttempts)
 	}
-	// The exhausted marker carries no persistence state: it is left verbatim.
-	assertLegacyMarkerUntouched(t, e, id, "exhausted:2:deadbeef")
+	// The exhausted marker is left verbatim.
+	assertMarkerUntouched(t, e, id, "exhausted:2:deadbeef")
 }
 
-// TestIntegrationScheduleRemovedSuffixMarkerIsEligible pins the end-to-end
-// consequence of dropping the read-only legacy exhaustion suffix: an occurrence
-// whose invocation hash still carries the OLD ":dlq" persistence record is NOT
-// read as the terminal exhaustion (no hidden legacy read path); the delivery is
-// eligible again, so the handler executes and the run then completes normally —
-// the occurrence is ACKed, terminal-retained, and never dead-lettered (the
-// marker was consumed by the fresh run).
-func TestIntegrationScheduleRemovedSuffixMarkerIsEligible(t *testing.T) {
+// TestIntegrationScheduleUnparseableMarkerIsEligible pins the schedule path's
+// unparseable-as-eligible semantics end to end: an occurrence whose invocation
+// hash carries a generic unparseable value is NOT read as a terminal
+// exhaustion; admission starts a fresh claim, so the handler executes and the
+// run completes normally — the occurrence is ACKed, terminal-retained, and
+// never dead-lettered (the fresh run consumed the value).
+func TestIntegrationScheduleUnparseableMarkerIsEligible(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
 	o := scheduleOcc(time.Date(2026, 9, 6, 9, 0, 0, 0, time.UTC))
 	id := e.xadd(o)
-	if err := e.hsetState(id, "exhausted:2:deadbeef:dlq"); err != nil {
-		t.Fatalf("seed removed-suffix exhausted marker: %v", err)
+	if err := e.hsetState(id, "not-a-canonical-marker"); err != nil {
+		t.Fatalf("seed unparseable marker: %v", err)
 	}
 	e.start()
 
-	// The occurrence RUNS (the marker is eligible, not the legacy terminal).
-	e.eventually("removed-suffix occurrence executed", func() bool { return exec.count() > 0 })
+	// The occurrence RUNS: the unparseable value is eligible, never terminal.
+	e.eventually("unparseable-marker occurrence executed", func() bool { return exec.count() > 0 })
 	if got := exec.count(); got != 1 {
 		t.Fatalf("executor calls = %d so far, want 1", got)
 	}
 	// The fresh run completes: acked, terminal-retained, never DLQ'd.
-	e.eventually("removed-suffix occurrence acked and terminal-retained", func() bool {
+	e.eventually("unparseable-marker occurrence acked and terminal-retained", func() bool {
 		_, ok := e.pending(id)
 		return !ok && e.isRetained(id)
 	})
-	e.eventually("removed-suffix occurrence never DLQ'd", func() bool { return !e.inDlq(id) })
+	e.eventually("unparseable-marker occurrence never DLQ'd", func() bool { return !e.inDlq(id) })
 	if got := exec.count(); got != 1 {
-		t.Fatalf("executor calls = %d, want exactly 1 (the legacy value was not a terminal skip)", got)
+		t.Fatalf("executor calls = %d, want exactly 1 (an unparseable value is not a terminal skip)", got)
 	}
 	field, err := e.stateField(id)
 	if err != nil {
 		t.Fatalf("read terminal marker: %v", err)
 	}
 	if field != "ok" {
-		t.Fatalf("terminal marker = %q, want the consumed fresh success (not the legacy value)", field)
+		t.Fatalf("terminal marker = %q, want the consumed fresh success", field)
 	}
 }
 
-// TestIntegrationScheduleLegacyActiveMarkerStaysPending pins the active-wins
+// TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending pins the active-wins
 // precedence end to end: an app-absent occurrence whose hash carries an ACTIVE
 // running marker AND a terminal "ok" marker stays PENDING — never ACKed, never
 // DLQ'd, no reservation written — because the active attempt may still complete.
-func TestIntegrationScheduleLegacyActiveMarkerStaysPending(t *testing.T) {
+func TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
@@ -1235,7 +1234,7 @@ func TestIntegrationScheduleLegacyActiveMarkerStaysPending(t *testing.T) {
 
 	// Wait for the first delivery (the active marker keeps it pending), then
 	// assert it stays pending and un-DLQed for a bounded window.
-	e.eventually("legacy active occurrence delivered (in PEL)", func() bool {
+	e.eventually("descriptor-less active occurrence delivered (in PEL)", func() bool {
 		_, ok := e.pending(id)
 		return ok
 	})
@@ -1296,7 +1295,7 @@ func TestIntegrationSchedulePinnedOKAcked(t *testing.T) {
 	if got := exec.count(); got != 0 {
 		t.Fatalf("executor calls = %d, want 0", got)
 	}
-	assertLegacyMarkerUntouched(t, e, id, "ok")
+	assertMarkerUntouched(t, e, id, "ok")
 }
 
 // TestIntegrationSchedulePinnedExhaustedMissingDLQDLQOnce pins the descriptor-
@@ -1336,8 +1335,8 @@ func TestIntegrationSchedulePinnedExhaustedMissingDLQDLQOnce(t *testing.T) {
 	if m.HandlerAttempts != 2 {
 		t.Fatalf("HandlerAttempts = %d, want 2 (the marker's retained attempt)", m.HandlerAttempts)
 	}
-	// The exhausted marker carries no persistence state: it is left verbatim.
-	assertLegacyMarkerUntouched(t, e, id, "exhausted:2:deadbeef")
+	// The exhausted marker is left verbatim.
+	assertMarkerUntouched(t, e, id, "exhausted:2:deadbeef")
 }
 
 // TestIntegrationSchedulePinnedActiveStaysPending pins the descriptor-pinned

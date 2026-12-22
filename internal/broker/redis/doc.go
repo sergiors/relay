@@ -17,7 +17,9 @@
 // imports go-redis.
 //
 // Lua script bodies, arguments, result shapes, key formats, and
-// lifecycle/settlement/retention semantics are preserved exactly.
+// lifecycle/settlement/retention semantics are owned here and versioned with
+// the invocation-state grammar. Settlement coverage is validated atomically
+// inside the ACK Lua script.
 //
 // The consumer manages the consumer-group lifecycle and message delivery:
 //   - Group creation: XGROUP CREATE with MKSTREAM and an opaque Redis
@@ -139,6 +141,23 @@
 //     already completed, are still
 //     within an active attempt deadline or retry backoff, or are exhausted; the
 //     message is acknowledged when all matching invocations are complete.
+//     Malformed event-path markers fail closed on TryStart instead of being
+//     overwritten; schedule admission retains its unparseable-as-eligible
+//     semantics.
+//     Complete atomic invocation coverage: the ACK Lua script scans every
+//     non-reserved invocation field before writing or XACKing. "ok" is complete;
+//     every canonical exhausted marker must match a supplied
+//     {invocation, attempt} obligation; unresolved running or retry markers
+//     (active or elapsed), noncanonical nonterminal values, malformed markers,
+//     and missing or mismatched covered obligations refuse with no write and no
+//     XACK. Reserved "__" sibling fields are skipped. When the only unmet
+//     obligations are uncovered canonical exhausted markers, the same atomic
+//     refusal returns bounded uncovered metadata without writing or XACKing so
+//     shared processing can persist their dead letters and revalidate settlement
+//     once; unresolved, noncanonical, or malformed state never yields recovery
+//     metadata and keeps the delivery pending. The missing-payload exceptional
+//     path clears dangling references without handler settlement. No handler is
+//     re-executed during recovery.
 //     While the message is recoverable the key is PERSISTENT (no TTL). The ACK
 //     script (ackAndRetainTerminal) stages terminal state persistently before
 //     XACK, then applies the configured invocation retention
@@ -254,6 +273,8 @@
 // A Redis/transport error on TryStart is NOT failed open: the claim outcome is
 // unknown, so the runner leaves the message pending and does not execute the
 // handler on that delivery (an ambiguous claim could race a replica that won).
+// A malformed event-path marker is likewise refused fail-closed (error, no
+// write); the schedule admission script keeps its established semantics.
 //
 // A refused (stale/terminal) transition result is likewise not an ACK: the
 // runner treats it as unresolved and leaves the message pending, so a superseded
@@ -285,7 +306,10 @@
 //     ACK): an ambiguous TryStart claim (Redis/transport error), because running
 //     a duplicate could race a replica that won the same claim, and a
 //     makeRecoverable failure, because a legacy-TTL hash that could not be made
-//     persistent may expire mid-delivery, so the state cannot be relied on.
+//     persistent may expire mid-delivery, so the state cannot be relied on. An
+//     event TryStart over a malformed marker also fails closed, and settlement
+//     refuses unresolved nonterminal (including expired running/retry) or
+//     malformed state without settling or re-executing a handler.
 //   - The terminal ACK and its retention are one atomic operation
 //     (ackAndRetainTerminal), so the message cannot leave the PEL before its
 //     hash carries the terminal marker; a failed ACK stages only a persistent

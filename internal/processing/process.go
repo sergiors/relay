@@ -21,15 +21,46 @@ type Handler = func(ctx context.Context, msgID string, event map[string]any) err
 
 // ScheduleHandler is the broker-neutral schedule handoff. It executes one
 // validated occurrence directly, bypassing event matching.
-type ScheduleHandler = func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error
+type ScheduleHandler = func(
+	ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error
 
 // Settlement is a broker adapter's confirmed outcome for one source
 // acknowledgement. Settled false means the delivery remains recoverable and
 // must be preserved. Disposition is the adapter's diagnostic classification;
 // Settled, never Disposition, is the control signal.
+//
+// UncoveredExhaustions is set only when the adapter's atomic settlement
+// boundary refused without writing or acknowledging because canonical
+// exhausted obligations were not covered by the caller's attributed set. The
+// list is bounded; the shared processing path persists those dead letters and
+// performs one revalidated settlement attempt. Unresolved, noncanonical, or
+// malformed state never populates this field and leaves the delivery pending.
 type Settlement struct {
-	Settled     bool
-	Disposition delivery.Disposition
+	Settled              bool
+	Disposition          delivery.Disposition
+	UncoveredExhaustions []invocation.ExhaustedInvocation
+}
+
+// deadLetterOutcome reports the terminal outcome of one dead-letter settlement
+// attempt. Only a confirmed settlement with no remaining uncovered obligations
+// may claim dlq; otherwise the delivery remains pending with the meaningful
+// reason error preserved for the span.
+func (p *Processor) deadLetterOutcome(
+	msgID string,
+	deliveryNum int64,
+	reason error,
+	settlement Settlement,
+) (outcome string, spanErr error) {
+	if !settlement.Settled || len(settlement.UncoveredExhaustions) > 0 {
+		p.log.Warn("Message: dead-letter settlement not confirmed; leaving pending",
+			"message_id", msgID,
+			"delivery_attempt", deliveryNum,
+			"disposition", settlement.Disposition,
+			"uncovered_exhaustions", len(settlement.UncoveredExhaustions),
+		)
+		return "pending", reason
+	}
+	return "dlq", reason
 }
 
 // Coordinator is the broker-specific half of one delivery's processing. Every
@@ -58,8 +89,10 @@ type Coordinator interface {
 
 	// DeadLetter persists every required dead-letter row BEFORE acknowledging the
 	// source delivery, then acknowledges it. A persistence or ACK failure leaves
-	// the source pending.
-	DeadLetter(ctx context.Context, msg delivery.Message, reason error, deliveries int64, replayPayload []byte)
+	// the source pending. The returned Settlement reports the settlement outcome,
+	// including bounded uncovered exhausted obligations returned by an atomic
+	// no-write/no-ACK refusal that requires one shared recovery pass.
+	DeadLetter(ctx context.Context, msg delivery.Message, reason error, deliveries int64, replayPayload []byte) Settlement
 
 	// DeadLetterSchedule is DeadLetter for a schedule occurrence, preserving the
 	// occurrence envelope as the diagnostic body.
@@ -102,6 +135,17 @@ func New(log *slog.Logger, meters *metrics.Registry, maxEventBytes int) *Process
 // This is defense in depth behind the runner's per-invocation boundary. A panic
 // AFTER a successful DLQ write but before the ACK repeats the DLQ write on the
 // retry cycle; that duplicate row is the normal at-least-once window.
+//
+// Historical exhaustion recovery (event deliveries only): the Coordinator's
+// mandatory Settlement contract may return bounded uncovered canonical exhausted
+// obligations from an atomic no-write/no-ACK settlement refusal. The processor
+// performs one recovery pass: it merges those obligations with any attributed
+// exhaustion, rejects conflicting attempts or an oversized aggregate, persists
+// the required dead letters, and performs one revalidated settlement attempt.
+// The first refusal writes nothing and never ACKs; the revalidation uses the
+// latest durable state, never the refusal snapshot. Unresolved, noncanonical,
+// or malformed state returns no recovery metadata and leaves the delivery
+// pending. No handler is re-executed during recovery.
 func (p *Processor) Deliver(
 	ctx context.Context,
 	msg delivery.Message,
@@ -137,8 +181,16 @@ func (p *Processor) Deliver(
 				"max_event_bytes", oversize.MaxBytes,
 				"error", err,
 			)
-			outcome, spanErr = "dlq", err
-			coord.DeadLetter(ctx, msg, err, deliveryNum, nil)
+			settlement := coord.DeadLetter(ctx, msg, err, deliveryNum, nil)
+			if len(settlement.UncoveredExhaustions) > 0 {
+				outcome, spanErr = p.recoverUncoveredExhaustions(
+					ctx, coord, msg, deliveryNum, nil,
+					err, nil, settlement.UncoveredExhaustions,
+				)
+				return
+			}
+			outcome, spanErr = p.deadLetterOutcome(
+				msg.ID, deliveryNum, err, settlement)
 			return
 		}
 		p.log.Error("Message: non-retryable failure; routing to DLQ",
@@ -146,8 +198,16 @@ func (p *Processor) Deliver(
 			"delivery_attempt", deliveryNum,
 			"error", err,
 		)
-		outcome, spanErr = "dlq", err
-		coord.DeadLetter(ctx, msg, err, deliveryNum, nil)
+		settlement := coord.DeadLetter(ctx, msg, err, deliveryNum, nil)
+		if len(settlement.UncoveredExhaustions) > 0 {
+			outcome, spanErr = p.recoverUncoveredExhaustions(
+				ctx, coord, msg, deliveryNum, nil,
+				err, nil, settlement.UncoveredExhaustions,
+			)
+			return
+		}
+		outcome, spanErr = p.deadLetterOutcome(
+			msg.ID, deliveryNum, err, settlement)
 		return
 	}
 
@@ -162,6 +222,13 @@ func (p *Processor) Deliver(
 			if !errors.Is(err, delivery.ErrSuperseded) {
 				outcome, spanErr = "pending", err
 			}
+			return
+		}
+		if len(result.UncoveredExhaustions) > 0 {
+			outcome, spanErr = p.recoverUncoveredExhaustions(
+				ctx, coord, msg, deliveryNum, decoded.Payload,
+				nil, nil, result.UncoveredExhaustions,
+			)
 			return
 		}
 		if !result.Settled {
@@ -217,13 +284,22 @@ func (p *Processor) Deliver(
 			return
 		}
 		if errors.Is(err, invocation.ErrInvocationExhausted) {
+			attributed := attributedExhaustions(err)
+			settlement := coord.DeadLetter(ctx, msg, err, deliveryNum, decoded.Payload)
+			if len(settlement.UncoveredExhaustions) > 0 {
+				outcome, spanErr = p.recoverUncoveredExhaustions(
+					ctx, coord, msg, deliveryNum, decoded.Payload,
+					err, attributed, settlement.UncoveredExhaustions,
+				)
+				return
+			}
 			p.log.Error("Message: invocation(s) exhausted; routing to DLQ",
 				"message_id", msg.ID,
 				"delivery_attempt", deliveryNum,
 				"reason", err,
 			)
-			outcome, spanErr = "dlq", err
-			coord.DeadLetter(ctx, msg, err, deliveryNum, decoded.Payload)
+			outcome, spanErr = p.deadLetterOutcome(
+				msg.ID, deliveryNum, err, settlement)
 			return
 		}
 		p.log.Warn("Message: retryable failure; leaving pending for a later reclaim",
@@ -238,10 +314,18 @@ func (p *Processor) Deliver(
 	if err != nil {
 		return
 	}
+	if len(result.UncoveredExhaustions) > 0 {
+		outcome, spanErr = p.recoverUncoveredExhaustions(
+			ctx, coord, msg, deliveryNum, decoded.Payload,
+			nil, nil, result.UncoveredExhaustions,
+		)
+		return
+	}
 	if !result.Settled {
 		p.log.Debug("Message: source delivery not settled; leaving pending",
 			"message_id", msg.ID,
-			"disposition", result.Disposition)
+			"disposition", result.Disposition,
+			"uncovered_exhaustions", len(result.UncoveredExhaustions))
 		return
 	}
 	outcome = "acked"

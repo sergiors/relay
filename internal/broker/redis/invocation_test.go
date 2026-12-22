@@ -117,8 +117,8 @@ func TestParseInvocationStateValueGrammar(t *testing.T) {
 		"exhausted:5",
 		"exhausted:abc:ab12",
 		"exhausted:5:",
-		"exhausted:05:ab12",    // non-canonical attempt (leading zero)
-		"exhausted:5:ef56:dlq", // removed legacy suffix is not accepted
+		"exhausted:05:ab12",      // non-canonical attempt (leading zero)
+		"exhausted:5:ef56:extra", // trailing garbage is not accepted
 		"bogus",
 	} {
 		if _, _, _, ok := parseInvocationState(v); ok {

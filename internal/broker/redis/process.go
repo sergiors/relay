@@ -11,6 +11,7 @@ import (
 
 	"relay/internal/delivery"
 	"relay/internal/dlq"
+	"relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/observability/tracing"
 	"relay/internal/processing"
@@ -150,10 +151,7 @@ func (d deliveryCoordinator) Acknowledge(
 		d.consumer.handleAckFailure(ctx, d.generation, msgID, err)
 		return processing.Settlement{}, err
 	}
-	return processing.Settlement{
-		Settled:     result.Settled,
-		Disposition: settlementDisposition(result.Disposition),
-	}, nil
+	return settlementFromAckResult(result), nil
 }
 
 // settlementDisposition maps the stream's diagnostic ACK classification onto
@@ -166,22 +164,37 @@ func settlementDisposition(d deliveryDisposition) delivery.Disposition {
 		return delivery.Settled
 	case dispositionUnread:
 		return delivery.Unread
-	case dispositionForeignOwner:
+	case dispositionForeignOwner, dispositionUnresolvedState, dispositionUncoveredExhaustions:
 		return delivery.Pending
 	default:
 		return delivery.Unknown
 	}
 }
 
-// DeadLetter persists the required dead-letter rows before the source ACK.
+// settlementFromAckResult translates one atomic Redis ACK result into the
+// broker-neutral settlement, preserving bounded uncovered obligations for
+// shared recovery.
+func settlementFromAckResult(result terminalAckResult) processing.Settlement {
+	return processing.Settlement{
+		Settled:              result.Settled,
+		Disposition:          settlementDisposition(result.Disposition),
+		UncoveredExhaustions: append([]invocation.ExhaustedInvocation(nil), result.UncoveredExhaustions...),
+	}
+}
+
+// DeadLetter persists the required dead-letter rows before the source ACK and
+// reports the settlement outcome, including bounded uncovered exhausted
+// obligations returned by an atomic no-write/no-ACK refusal.
 func (d deliveryCoordinator) DeadLetter(
 	ctx context.Context,
 	msg delivery.Message,
 	reason error,
 	deliveries int64,
 	replayPayload []byte,
-) {
-	d.consumer.routeDeliveryToDLQ(ctx, msg, reason, deliveries, d.generation, replayPayload)
+) processing.Settlement {
+	return d.consumer.routeDeliveryToDLQ(
+		ctx, msg, reason, deliveries, d.generation, replayPayload,
+	)
 }
 
 // DeadLetterSchedule preserves the occurrence envelope as the diagnostic body
@@ -195,7 +208,7 @@ func (d deliveryCoordinator) DeadLetterSchedule(
 	deliveries int64,
 	replayPayload []byte,
 ) {
-	d.consumer.routeDeliveryToDLQ(
+	_ = d.consumer.routeDeliveryToDLQ(
 		ctx, scheduleDLQMessage(msgID, occ, rawValue),
 		reason, deliveries, d.generation, replayPayload,
 	)
@@ -223,6 +236,17 @@ func (c *Consumer) acknowledgeMessage(
 	}
 	ackSpan.End()
 	return result, err
+}
+
+// logUnresolvedAckRefusal emits the actionable diagnostic for a status-5 ACK
+// refusal. It names only the fixed refusal code and the invocation field; the
+// marker value and claim token are never logged.
+func (c *Consumer) logUnresolvedAckRefusal(msgID string, result terminalAckResult) {
+	c.log.Warn("Message: settlement refused by incomplete invocation state; leaving pending",
+		"message_id", msgID,
+		"reason", result.RefusalCode,
+		"invocation", result.RefusalField,
+	)
 }
 
 // deliveryGenerationKey carries the consumer-group generation that produced a
@@ -275,12 +299,34 @@ func (c *Consumer) ackDelivery(
 	deliveryGen uint64,
 	trackReceipt bool,
 ) (terminalAckResult, error) {
+	return c.ackDeliveryWithCoverage(ctx, msgID, deliveryGen, trackReceipt, nil)
+}
+
+// ackDeliveryWithCoverage binds the complete exhausted-invocation coverage for
+// one ACK and performs the generation-fenced atomic settlement. The concrete
+// Redis store passes the coverage to the ACK Lua script, which revalidates it
+// atomically against the latest invocation hash before any write or XACK. A
+// status-5 refusal leaves the delivery pending and logs a bounded diagnostic.
+func (c *Consumer) ackDeliveryWithCoverage(
+	ctx context.Context,
+	msgID string,
+	deliveryGen uint64,
+	trackReceipt bool,
+	covered []ackCoveredInvocation,
+) (terminalAckResult, error) {
 	if deliveryGen != c.groupGeneration() {
 		return terminalAckResult{}, errDeliverySuperseded
 	}
-	return c.invStateStore.ackAndRetainTerminal(
+	if covered != nil {
+		ctx = withAckCoverage(ctx, covered)
+	}
+	result, err := c.invStateStore.ackAndRetainTerminal(
 		ctx, c.stream, c.group, msgID, c.invocationRetention, trackReceipt,
 	)
+	if err == nil && !result.Settled && result.Disposition == dispositionUnresolvedState {
+		c.logUnresolvedAckRefusal(msgID, result)
+	}
+	return result, err
 }
 
 // handleAckFailure feeds an ACK-script failure into health and, for a NOGROUP
@@ -425,7 +471,7 @@ func (c *Consumer) routeDeliveryToDLQ(
 	deliveries int64,
 	deliveryGen uint64,
 	replayPayload []byte,
-) {
+) processing.Settlement {
 	event := valueString(msg)
 	// An oversized-event rejection overrides the DLQ `event` field with a
 	// bounded diagnostic summary, so the oversized raw payload is never copied
@@ -455,10 +501,20 @@ func (c *Consumer) routeDeliveryToDLQ(
 			"delivery_attempt", deliveries,
 		)
 		c.noteOutcome(err, 0)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 
 	specs := dlqEntrySpecs(reason)
+	covered := make([]ackCoveredInvocation, 0, len(specs))
+	for _, spec := range specs {
+		if spec.invocation == "" || spec.attempts < 1 {
+			continue
+		}
+		covered = append(covered, ackCoveredInvocation{
+			invocation: spec.invocation,
+			attempt:    spec.attempts,
+		})
+	}
 	deliveryID := dlq.NewDeliveryID(c.stream, c.group, msg.ID)
 	for _, spec := range specs {
 		if spec.invocation != "" {
@@ -476,7 +532,7 @@ func (c *Consumer) routeDeliveryToDLQ(
 					"error", err,
 				)
 				c.noteOutcome(err, 0)
-				return
+				return processing.Settlement{Disposition: delivery.Unknown}
 			}
 			// A real invocation must still hold a well-formed exhausted marker
 			// whose retained attempt matches the runner's attribution. The token
@@ -495,7 +551,7 @@ func (c *Consumer) routeDeliveryToDLQ(
 					"exhausted", exhausted,
 				)
 				c.noteOutcome(err, 0)
-				return
+				return processing.Settlement{Disposition: delivery.Unknown}
 			}
 		}
 		// The compact lineage of the final failed invocation, read from the
@@ -519,7 +575,7 @@ func (c *Consumer) routeDeliveryToDLQ(
 				"error", err,
 			)
 			c.noteOutcome(err, 0)
-			return
+			return processing.Settlement{Disposition: delivery.Unknown}
 		}
 		if !inserted {
 			// The row was already committed (a redelivery after a failed ACK, or
@@ -544,14 +600,14 @@ func (c *Consumer) routeDeliveryToDLQ(
 			"reason", spec.reason,
 		)
 	}
-	result, err := c.ackDelivery(ctx, msg.ID, deliveryGen, true)
+	result, err := c.ackDeliveryWithCoverage(ctx, msg.ID, deliveryGen, true, covered)
 	if err != nil {
 		if !errors.Is(err, errDeliverySuperseded) {
 			dlqSpan.RecordError(err)
 			dlqSpan.SetStatus(codes.Error, err.Error())
 		}
 		c.handleAckFailure(ctx, deliveryGen, msg.ID, err)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	if !result.Settled {
 		// The committed DLQ rows stay unsettled; reconciliation preserves them
@@ -561,8 +617,11 @@ func (c *Consumer) routeDeliveryToDLQ(
 			"Message: DLQ source delivery not settled; leaving source pending",
 			"message_id", msg.ID,
 			"disposition", result.Disposition,
+			"refusal", result.RefusalCode,
+			"invocation", result.RefusalField,
+			"uncovered_exhaustions", len(result.UncoveredExhaustions),
 		)
-		return
+		return settlementFromAckResult(result)
 	}
 	// Every required row was committed before this call, so a failed or lost ACK
 	// can never lose a dead letter: the source stays pending (or the reply is
@@ -586,4 +645,5 @@ func (c *Consumer) routeDeliveryToDLQ(
 			"error", err,
 		)
 	}
+	return settlementFromAckResult(result)
 }

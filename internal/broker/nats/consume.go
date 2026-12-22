@@ -358,6 +358,12 @@ func (d deliveryCoordinator) Acknowledge(
 	authorized, err := d.backend.AuthorizeSettlement(
 		ctx, d.message, d.consumer.log, d.consumer.dlqStore, nil)
 	if err != nil {
+		if uncovered, ok := asUncoveredExhaustions(err); ok {
+			return processing.Settlement{
+				Disposition:          delivery.Pending,
+				UncoveredExhaustions: uncovered,
+			}, nil
+		}
 		return processing.Settlement{}, err
 	}
 	if !authorized {
@@ -386,7 +392,7 @@ func (d deliveryCoordinator) DeadLetter(
 	reason error,
 	deliveries int64,
 	replayPayload []byte,
-) {
+) processing.Settlement {
 	state, err := d.backend.InvocationState(ctx, d.message, d.consumer.log)
 	if err != nil {
 		d.consumer.log.Error(
@@ -395,7 +401,7 @@ func (d deliveryCoordinator) DeadLetter(
 			"delivery_attempt", deliveries,
 			"error", redactedError(err),
 		)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	if _, err := state.ClaimClassification(); err != nil {
 		d.consumer.log.Error(
@@ -404,7 +410,7 @@ func (d deliveryCoordinator) DeadLetter(
 			"delivery_attempt", deliveries,
 			"error", redactedError(err),
 		)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	entries, err := d.deadLetterEntries(state, msg, reason, deliveries, replayPayload)
 	if err != nil {
@@ -414,9 +420,9 @@ func (d deliveryCoordinator) DeadLetter(
 			"delivery_attempt", deliveries,
 			"error", redactedError(err),
 		)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
-	d.settleDeadLetter(ctx, entries, deliveries)
+	return d.settleDeadLetter(ctx, entries, deliveries)
 }
 
 func (d deliveryCoordinator) DeadLetterSchedule(
@@ -436,7 +442,7 @@ func (d deliveryCoordinator) DeadLetterSchedule(
 		)
 		return
 	}
-	d.DeadLetter(ctx, scheduleDeadLetterMessage(msgID, occ, rawValue),
+	_ = d.DeadLetter(ctx, scheduleDeadLetterMessage(msgID, occ, rawValue),
 		reason, deliveries, replayPayload)
 }
 
@@ -452,20 +458,26 @@ func (d deliveryCoordinator) ClearMissing(
 
 func (d deliveryCoordinator) settleDeadLetter(
 	ctx context.Context, entries []dlq.Entry, deliveries int64,
-) {
+) processing.Settlement {
 	authorized, err := d.backend.AuthorizeSettlement(
 		ctx, d.message, d.consumer.log, d.consumer.dlqStore, entries)
 	if err != nil {
+		if uncovered, ok := asUncoveredExhaustions(err); ok {
+			return processing.Settlement{
+				Disposition:          delivery.Pending,
+				UncoveredExhaustions: uncovered,
+			}
+		}
 		d.consumer.log.Error(
 			"NATS delivery: dead-letter authorization failed; leaving pending",
 			"delivery", d.message.Identity.String(),
 			"delivery_attempt", deliveries,
 			"error", redactedError(err),
 		)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	if !authorized {
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	result, err := d.backend.SettleDelivery(
 		ctx, d.message, d.consumer.dlqStore)
@@ -476,7 +488,7 @@ func (d deliveryCoordinator) settleDeadLetter(
 			"delivery_attempt", deliveries,
 			"error", redactedError(err),
 		)
-		return
+		return processing.Settlement{Disposition: delivery.Unknown}
 	}
 	if !result.Acknowledged || result.Evidence == SettlementEvidenceNone {
 		d.consumer.log.Warn(
@@ -485,6 +497,8 @@ func (d deliveryCoordinator) settleDeadLetter(
 			"delivery_attempt", deliveries,
 		)
 	}
+	settled, _ := settlementResult(result, nil)
+	return settled
 }
 
 func (d deliveryCoordinator) checkMessageID(msgID string) error {

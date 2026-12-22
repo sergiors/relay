@@ -160,7 +160,7 @@ func TestInvokeHandlerAppAbsentAdmissionWinsStaysPending(t *testing.T) {
 
 // TestInvokeHandlerAppAbsentAdmittedMarker pins the defensive admitted-marker
 // branch: an app-absent replica that finds an invocation marker with no pinned
-// descriptor (legacy/pre-pinning state) must complete the marker's REAL
+// descriptor (pre-pinning state) must complete the marker's REAL
 // disposition and reserve nothing:
 //
 //   - an ACTIVE marker (running/backoff) keeps the message pending;
@@ -209,7 +209,7 @@ func TestInvokeHandlerAppAbsentAdmittedMarker(t *testing.T) {
 		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		if err := r.InvokeHandler(ctx, "m-0", "ghost", "cleanup", "jobs.run", []byte(`{}`)); err != nil {
-			t.Fatalf("err = %v, want nil (legacy ok is ACKed)", err)
+			t.Fatalf("err = %v, want nil (descriptor-less ok is ACKed)", err)
 		}
 		if prog.rejection != brokerredis.ScheduleRejectionNone {
 			t.Fatalf("reserved rejection = %v, want none", prog.rejection)
@@ -227,7 +227,7 @@ func TestInvokeHandlerAppAbsentAdmittedMarker(t *testing.T) {
 
 		err := r.InvokeHandler(ctx, "m-0", "ghost", "cleanup", "jobs.run", []byte(`{}`))
 		if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
-			t.Fatalf("err = %v, want wrapped ErrInvocationExhausted (legacy exhausted is DLQed)", err)
+			t.Fatalf("err = %v, want wrapped ErrInvocationExhausted (descriptor-less exhausted is DLQed)", err)
 		}
 		var he *brokerredis.HandlerExhaustedError
 		if !errors.As(err, &he) || len(he.Invocations) != 1 {
@@ -296,7 +296,7 @@ func TestInvokeHandlerAppAbsentReservationErrorStaysPending(t *testing.T) {
 }
 
 // TestInvokeHandlerAppAbsentNoStateIsPlainError pins that the state-free path
-// (direct callers/tests, DLQ replay) keeps the legacy plain error: it neither
+// (direct callers/tests, DLQ replay) keeps the plain error: it neither
 // reserves a rejection nor reports obsolete.
 func TestInvokeHandlerAppAbsentNoStateIsPlainError(t *testing.T) {
 	exec := &countingExecutor{}
@@ -307,20 +307,20 @@ func TestInvokeHandlerAppAbsentNoStateIsPlainError(t *testing.T) {
 		t.Fatal("expected an error for an absent app on the state-free path")
 	}
 	if errors.Is(err, brokerredis.ErrInvocationObsolete) || errors.Is(err, brokerredis.ErrInvocationNotEligible) {
-		t.Fatalf("err = %v, the state-free path must keep the legacy plain error", err)
+		t.Fatalf("err = %v, the state-free path must keep the plain error", err)
 	}
 	if exec.count() != 0 {
 		t.Fatalf("executor calls = %d, want 0", exec.count())
 	}
 }
 
-// TestInvokeHandlerPresentAppRemovedScheduleLegacyExhaustedRoutesDLQ pins the
-// present-app rejection path's legacy terminal handling: the app is present but
-// its schedule NAME was removed, and the message carries a no-descriptor legacy
-// exhausted marker. The occurrence must be dead-lettered (never ACKed as
+// TestInvokeHandlerPresentAppRemovedScheduleNoDescriptorExhaustedRoutesDLQ pins the
+// present-app rejection path's descriptor-less terminal handling: the app is
+// present but its schedule NAME was removed, and the message carries a
+// no-descriptor exhausted marker. The occurrence must be dead-lettered (never ACKed as
 // obsolete, never left pending), so the exhausted invocation's DLQ entry is not
 // lost.
-func TestInvokeHandlerPresentAppRemovedScheduleLegacyExhaustedRoutesDLQ(t *testing.T) {
+func TestInvokeHandlerPresentAppRemovedScheduleNoDescriptorExhaustedRoutesDLQ(t *testing.T) {
 	exec := &countingExecutor{}
 	// App present, but the "cleanup" schedule NAME is gone (no schedules).
 	r := NewWithMetrics([]*PreparedApp{schedTmplFn(t, exec)}, testutil.DiscardLogger(), nil)
@@ -330,7 +330,7 @@ func TestInvokeHandlerPresentAppRemovedScheduleLegacyExhaustedRoutesDLQ(t *testi
 
 	err := r.InvokeHandler(ctx, "m-0", "fn", "cleanup", "jobs.old", []byte(`{}`))
 	if !errors.Is(err, brokerredis.ErrInvocationExhausted) {
-		t.Fatalf("err = %v, want wrapped ErrInvocationExhausted (a legacy exhausted marker is DLQed)", err)
+		t.Fatalf("err = %v, want wrapped ErrInvocationExhausted (a descriptor-less exhausted marker is DLQed)", err)
 	}
 	var he *brokerredis.HandlerExhaustedError
 	if !errors.As(err, &he) || len(he.Invocations) != 1 {

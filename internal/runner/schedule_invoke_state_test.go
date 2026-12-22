@@ -429,7 +429,7 @@ func TestInvokeHandlerClaimErrorLeavesPendingAndSkipsHandler(t *testing.T) {
 }
 
 // TestInvokeHandlerWithoutStateStillExecutes verifies that with no invocation
-// state in ctx, the legacy behavior is preserved: the executor runs, a success
+// state in ctx, the stateless behavior is preserved: the executor runs, a success
 // returns nil, and no state methods are touched.
 func TestInvokeHandlerWithoutStateStillExecutes(t *testing.T) {
 	exec := &countingExecutor{}

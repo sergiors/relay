@@ -3,11 +3,14 @@ package redis
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"relay/internal/invocation"
 )
 
 // newClaimToken returns a fresh opaque claim token. A failure is returned (never
@@ -188,8 +191,10 @@ func retentionTTLMillis(retention time.Duration) int64 {
 type invocationKind int
 
 const (
-	// kindEligible means the field is absent or unparseable: the invocation may
-	// execute.
+	// kindEligible means the field is absent or unparseable by the generic
+	// parser. Event TryStart fails closed on a present unparseable value instead
+	// of executing; schedule admission retains its unparseable-as-eligible
+	// semantics.
 	kindEligible invocationKind = iota
 	// kindComplete means the invocation succeeded on a previous delivery.
 	kindComplete
@@ -228,6 +233,16 @@ const (
 	// dispositionStaleGeneration means another process recreated the group after
 	// this delivery was read or claimed; it must not be ACKed.
 	dispositionStaleGeneration
+	// dispositionUnresolvedState means the ACK script refused complete atomic
+	// invocation coverage: the hash still holds unresolved nonterminal or
+	// malformed invocation state, or a supplied/missing covered obligation is
+	// inconsistent. No write or XACK occurred; the delivery remains pending.
+	dispositionUnresolvedState
+	// dispositionUncoveredExhaustions means the ACK script refused before any
+	// write or XACK because canonical exhausted markers were not covered by the
+	// supplied obligations. It returns those bounded uncovered obligations so the
+	// caller can persist their dead letters and revalidate settlement once.
+	dispositionUncoveredExhaustions
 )
 
 func (d deliveryDisposition) String() string {
@@ -240,6 +255,10 @@ func (d deliveryDisposition) String() string {
 		return "foreign_owner"
 	case dispositionStaleGeneration:
 		return "stale_generation"
+	case dispositionUnresolvedState:
+		return "unresolved_state"
+	case dispositionUncoveredExhaustions:
+		return "uncovered_exhaustions"
 	default:
 		return "unknown"
 	}
@@ -269,7 +288,19 @@ type terminalAckResult struct {
 	// Retained is true when the invocation-state hash carries terminal state;
 	// DLQ-tracked ACKs also retain their ACK receipt in that hash.
 	Retained bool
+	// RefusalCode and RefusalField describe a status-5 invocation-state refusal:
+	// a fixed low-cardinality reason and the invocation field (never a token or
+	// marker value) for an actionable diagnostic.
+	RefusalCode  string
+	RefusalField string
+	// UncoveredExhaustions lists bounded uncovered canonical exhausted
+	// obligations returned by a status-6 refusal. No write or XACK occurred.
+	UncoveredExhaustions []invocation.ExhaustedInvocation
 }
+
+// maxAckCoverageObligations bounds the uncovered obligations one atomic ACK
+// refusal may return for shared recovery; exceeding it refuses without metadata.
+const maxAckCoverageObligations = 1024
 
 // invocationStateStore is the per-message invocation-state persistence seam:
 // the concrete *invocationStore implements it against Redis; tests may
@@ -539,8 +570,9 @@ func traceField(invocation string) string {
 //	(absent)                                    → eligible to execute
 //
 // "ok" stays bare because attempts/identity are no longer needed after
-// completion. Any value that does not parse under this grammar is treated as
-// eligible.
+// completion. On the event path, any other value that does not parse under this
+// grammar fails closed (TryStart refuses instead of overwriting it); the
+// schedule admission path keeps its existing unparseable-as-eligible semantics.
 //
 // Dead-letter persistence is no longer recorded in this hash. routeDeliveryToDLQ writes
 // an idempotent PostgreSQL row keyed by the logical source delivery and
@@ -592,6 +624,37 @@ func (store *invocationStore) completed(
 		return false, err
 	}
 	return value == "ok", nil
+}
+
+// ackCoverageKey carries the complete exhausted-invocation coverage and the
+// exceptional missing-payload skip flag for one ACK. They travel with the
+// delivery context like the group generation so wrapped invocationStateStore
+// decorators preserve them without changing the store interface.
+type ackCoverageKey struct{}
+
+type ackCoverage struct {
+	skip        bool
+	invocations []ackCoveredInvocation
+}
+
+type ackCoveredInvocation struct {
+	invocation string
+	attempt    int
+}
+
+func withAckCoverage(ctx context.Context, covered []ackCoveredInvocation) context.Context {
+	return context.WithValue(ctx, ackCoverageKey{}, ackCoverage{
+		invocations: append([]ackCoveredInvocation(nil), covered...),
+	})
+}
+
+func withAckSkipCoverage(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ackCoverageKey{}, ackCoverage{skip: true})
+}
+
+func ackCoverageFrom(ctx context.Context) ackCoverage {
+	coverage, _ := ctx.Value(ackCoverageKey{}).(ackCoverage)
+	return coverage
 }
 
 // terminal reports whether the invocation is terminal (complete or exhausted);
@@ -676,8 +739,11 @@ func (store *invocationStore) markComplete(
 //	                             → a protected attempt is in flight or waiting
 //	                               out its backoff; not started, wait = dl-now (ms)
 //	terminal-retained hash       → not started (attempt 0, no wait)
-//	absent, deadline elapsed, or unparseable → eligible: claim with a fresh
-//	                               token at attempt n+1 (or 1) and report started
+//	absent or deadline elapsed   → eligible: claim with a fresh token at
+//	                               attempt n+1 (or 1) and report started
+//	malformed value (event path) → error, no write (fail closed); schedule
+//	                               admission retains its unparseable-as-eligible
+//	                               semantics.
 //
 // A new claim token is generated with crypto/rand; a generation failure is
 // returned (NOT failed open) so the runner leaves the message pending rather
@@ -1144,12 +1210,12 @@ func (store *invocationStore) ackAndRetainTerminal(
 	if trackReceipt {
 		trackReceiptArg = 1
 	}
-	res, err := ackAndRetainTerminalScript.Run(ctx, store.client,
-		[]string{
-			InvocationStateKey(stream, group, msgID),
-			stream,
-			GroupGenerationKey(stream, group),
-		},
+	coverage := ackCoverageFrom(ctx)
+	skipCoverageArg := int64(0)
+	if coverage.skip {
+		skipCoverageArg = 1
+	}
+	args := []any{
 		group,
 		msgID,
 		terminalField,
@@ -1158,6 +1224,18 @@ func (store *invocationStore) ackAndRetainTerminal(
 		AckReceiptField,
 		trackReceiptArg,
 		generation,
+		skipCoverageArg,
+	}
+	for _, covered := range coverage.invocations {
+		args = append(args, covered.invocation, strconv.Itoa(covered.attempt))
+	}
+	res, err := ackAndRetainTerminalScript.Run(ctx, store.client,
+		[]string{
+			InvocationStateKey(stream, group, msgID),
+			stream,
+			GroupGenerationKey(stream, group),
+		},
+		args...,
 	).Slice()
 	if err != nil {
 		return terminalAckResult{}, err
@@ -1180,15 +1258,77 @@ func (store *invocationStore) ackAndRetainTerminal(
 		disposition = dispositionUnknown
 	case 4:
 		disposition = dispositionStaleGeneration
+	case 5:
+		disposition = dispositionUnresolvedState
+	case 6:
+		disposition = dispositionUncoveredExhaustions
 	default:
 		return terminalAckResult{}, fmt.Errorf("ackAndRetainTerminal: unexpected status %d", status)
 	}
-	return terminalAckResult{
+	result := terminalAckResult{
 		Settled:     disposition == dispositionSettled,
 		Disposition: disposition,
 		Removed:     ToInt64(res[1]) == 1,
 		Retained:    ToInt64(res[2]) == 1,
-	}, nil
+	}
+	switch disposition {
+	case dispositionUnresolvedState:
+		if len(res) >= 4 {
+			result.RefusalCode, _ = res[3].(string)
+		}
+		if len(res) >= 5 {
+			result.RefusalField, _ = res[4].(string)
+		}
+	case dispositionUncoveredExhaustions:
+		uncovered, err := parseUncoveredExhaustions(res[3:])
+		if err != nil {
+			return terminalAckResult{}, err
+		}
+		result.UncoveredExhaustions = uncovered
+	}
+	return result, nil
+}
+
+// parseUncoveredExhaustions decodes the bounded {invocation, attempt} pairs of
+// a status-6 ACK refusal. Every pair must carry a canonical <app>/<handler>
+// field and a positive attempt; malformed or unbounded replies are protocol
+// errors rather than guessed results.
+func parseUncoveredExhaustions(rest []any) ([]invocation.ExhaustedInvocation, error) {
+	if len(rest) == 0 || len(rest)%2 != 0 {
+		return nil, fmt.Errorf("ackAndRetainTerminal: uncovered reply has %d trailing elements, want a positive even count", len(rest))
+	}
+	if len(rest)/2 > maxAckCoverageObligations {
+		return nil, fmt.Errorf("ackAndRetainTerminal: uncovered reply exceeds %d obligations", maxAckCoverageObligations)
+	}
+	out := make([]invocation.ExhaustedInvocation, 0, len(rest)/2)
+	seen := make(map[string]struct{}, len(rest)/2)
+	for i := 0; i < len(rest); i += 2 {
+		field, ok := rest[i].(string)
+		if !ok {
+			return nil, fmt.Errorf("ackAndRetainTerminal: uncovered invocation reply type %T", rest[i])
+		}
+		app, handler, valid := strings.Cut(field, "/")
+		if !valid || app == "" || handler == "" || strings.HasPrefix(field, "__") {
+			return nil, fmt.Errorf("ackAndRetainTerminal: uncovered invocation %q is not a canonical identity", field)
+		}
+		if _, duplicate := seen[field]; duplicate {
+			return nil, fmt.Errorf("ackAndRetainTerminal: duplicate uncovered invocation %q", field)
+		}
+		attempt := int(ToInt64(rest[i+1]))
+		if attempt < 1 {
+			return nil, fmt.Errorf("ackAndRetainTerminal: uncovered invocation %q has attempt %d, want >= 1", field, attempt)
+		}
+		seen[field] = struct{}{}
+		out = append(out, invocation.ExhaustedInvocation{
+			App:      app,
+			Handler:  handler,
+			Attempts: attempt,
+		})
+	}
+	slices.SortFunc(out, func(a, b invocation.ExhaustedInvocation) int {
+		return strings.Compare(a.Invocation(), b.Invocation())
+	})
+	return out, nil
 }
 
 // retainTerminal switches the message's invocation-state hash to terminal
@@ -1388,7 +1528,7 @@ func parseActiveValue(s string) (deadline time.Time, claim InvocationClaim, ok b
 	if !found {
 		return time.Time{}, InvocationClaim{}, false
 	}
-	if !canonicalUint(dlStr) {
+	if !canonicalUint(dlStr) || !canonicalUint(attemptStr) {
 		return time.Time{}, InvocationClaim{}, false
 	}
 	dlMs, err := strconv.ParseInt(dlStr, 10, 64)
@@ -1424,8 +1564,9 @@ func canonicalUint(s string) bool {
 
 // parseInvocationState decodes a field value into its kind, deadline (for
 // active markers), and the claim's attempt count. It returns ok=false for any
-// value that is not a well-formed marker (e.g. a corrupt marker), which the
-// caller treats as eligible.
+// value that is not a well-formed marker (e.g. a corrupt marker).
+// Event TryStart refuses such a present value; schedule admission retains its
+// existing unparseable-as-eligible semantics.
 func parseInvocationState(v string) (kind invocationKind, deadline time.Time, attempts int, ok bool) {
 	switch {
 	case v == "ok":

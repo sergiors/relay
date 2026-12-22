@@ -199,8 +199,10 @@ func (state *invocationState) MarkComplete(invocation string, claim InvocationCl
 // On a Redis error it returns the error (NOT failed open): the claim outcome is
 // unknown, so the runner must leave the message pending and not run the handler
 // on this delivery. Running an ambiguous duplicate could race another replica
-// that won the same claim. The returned claim is the zero value on the error
-// path and must not be used to advance handler-attempt accounting.
+// that won the same claim. A malformed event-path marker likewise returns an
+// error without writing: the runner leaves the message pending and never
+// executes the handler. The returned claim is the zero value on the error path
+// and must not be used to advance handler-attempt accounting.
 func (state *invocationState) TryStart(invocation string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
 	now := state.now()
 	started, claim, wait, err = state.store.tryStart(state.ctx, state.stream, state.group, state.msgID, invocation, now, now.Add(protectionHorizon))

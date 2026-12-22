@@ -248,7 +248,12 @@ func (c *Consumer) clearMissingValue(ctx context.Context, msg delivery.Message, 
 		if !captured {
 			deliveryGen = c.groupGeneration()
 		}
-		result, err := c.ackDelivery(ctx, msg.ID, deliveryGen, true)
+		// Missing-payload cleanup is data-loss handling, not handler settlement:
+		// the body is already gone, so preserve the exceptional path and clear
+		// the dangling PEL reference without requiring invocation coverage.
+		result, err := c.ackDelivery(
+			withAckSkipCoverage(ctx), msg.ID, deliveryGen, true,
+		)
 		if err != nil {
 			c.handleAckFailure(ctx, deliveryGen, msg.ID, err)
 			return

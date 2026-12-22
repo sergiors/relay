@@ -43,7 +43,7 @@ func TestScheduleRejectionCodecRoundTrip(t *testing.T) {
 			t.Fatalf("decode(%q) = (%v,%v), want (%v,true)", want, got, ok, kind)
 		}
 	}
-	for _, bad := range []string{"", "bogus", "Obsolete", "invalid:dlq"} {
+	for _, bad := range []string{"", "bogus", "Obsolete", "invalid!"} {
 		if _, ok := decodeScheduleRejection(bad); ok {
 			t.Fatalf("decode(%q) ok = true, want false", bad)
 		}
@@ -313,7 +313,7 @@ func TestReserveScheduleRejectionAdmittedElsewhereStaysPending(t *testing.T) {
 }
 
 // TestReserveScheduleRejectionAdmittedMarkerNoDescriptor pins the defensive
-// legacy branch: an invocation marker with no readable descriptor proves the
+// no-descriptor branch: an invocation marker with no readable descriptor proves the
 // occurrence was admitted, so the rejection is refused and NOTHING is written —
 // the marker is never overwritten. The disposition follows the marker:
 //
@@ -345,7 +345,7 @@ func TestReserveScheduleRejectionAdmittedMarkerNoDescriptor(t *testing.T) {
 			t.Fatalf("ReserveScheduleRejection: %v", err)
 		}
 		if adm.Rejected || adm.InFlight || len(adm.ExhaustedInvocations) > 0 {
-			t.Fatalf("admission = %+v, want a zero admission (legacy ok is an ACK)", adm)
+			t.Fatalf("admission = %+v, want a zero admission (descriptor-less ok is an ACK)", adm)
 		}
 		assertMarkerUntouched(t, store, "fn/jobs.old", "ok")
 	})

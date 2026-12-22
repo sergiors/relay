@@ -366,14 +366,13 @@ func TestExhaustedValueGrammar(t *testing.T) {
 		t.Fatalf("parseInvocationState(exhausted:3:ab12) = kind %v n %d ok %v", kind, n, ok)
 	}
 	// A malformed marker does not parse: a missing/short token, a non-numeric
-	// attempt, or a trailing legacy suffix (no compatibility is provided).
+	// attempt, or trailing garbage (no compatibility is provided).
 	for _, v := range []string{
 		"exhausted:",
 		"exhausted:0:ab12",
 		"exhausted:abc:ab12",
 		"exhausted:3:",
 		"exhausted:3:ZZZZ",
-		"exhausted:3:ab12:dlq",
 		"exhausted:3:ab12:extra",
 	} {
 		if _, _, _, ok := parseInvocationState(v); ok {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,18 +130,25 @@ func (f *fakeInvocationStore) tryStart(
 	attempt := 0
 	if v, ok := f.fields[invocation]; ok {
 		kind, dl, n, parsed := parseInvocationState(v)
-		if parsed {
-			switch kind {
-			case kindComplete:
-				return false, InvocationClaim{}, 0, nil
-			case kindExhausted:
-				return false, InvocationClaim{Attempt: n}, 0, nil
-			case kindRunning, kindNextAttempt:
-				if now.Before(dl) {
-					return false, InvocationClaim{Attempt: n}, dl.Sub(now), nil
-				}
-				attempt = n // deadline elapsed: eligible, carry the attempt forward
+		if !parsed {
+			// Present but unparseable: the event path fails closed exactly like
+			// try_start.lua — no write, no claim — preserving the ambiguous
+			// marker byte-for-byte instead of overwriting an obligation the
+			// grammar cannot interpret.
+			return false, InvocationClaim{}, 0, fmt.Errorf(
+				"tryStart: invocation %q has a malformed invocation-state marker; refusing to overwrite",
+				invocation)
+		}
+		switch kind {
+		case kindComplete:
+			return false, InvocationClaim{}, 0, nil
+		case kindExhausted:
+			return false, InvocationClaim{Attempt: n}, 0, nil
+		case kindRunning, kindNextAttempt:
+			if now.Before(dl) {
+				return false, InvocationClaim{Attempt: n}, dl.Sub(now), nil
 			}
+			attempt = n // deadline elapsed: eligible, carry the attempt forward
 		}
 	}
 	attempt++
@@ -455,13 +463,140 @@ func (f *fakeInvocationStore) retainTerminal(_ context.Context, _, _, _ string, 
 // as settled+removed so callers can distinguish a stateless message. (The
 // unread/foreign dispositions only exist against a real broker's group/PEL
 // state, so the fake always models the settled disposition.)
-func (f *fakeInvocationStore) ackAndRetainTerminal(_ context.Context, _, _, _ string, _ time.Duration, _ bool) (terminalAckResult, error) {
+//
+// Complete atomic invocation coverage is modelled like the script: unless the
+// skip flag is set, every non-reserved field must be terminal-complete or
+// covered by a supplied {invocation, attempt} obligation, and every supplied
+// obligation must be observed. When the only unmet obligations are uncovered
+// canonical exhausted markers, the call returns dispositionUncoveredExhaustions
+// (status 6: bounded uncovered pairs, no write, no XACK) so shared processing
+// can recover their dead letters and revalidate once. Unresolved, noncanonical,
+// or malformed state refuses with dispositionUnresolvedState (status 5: fixed
+// reason code, no write). Malformed or oversized coverage arguments surface as
+// errors, mirroring the script's error reply.
+func (f *fakeInvocationStore) ackAndRetainTerminal(ctx context.Context, _, _, _ string, _ time.Duration, _ bool) (terminalAckResult, error) {
 	f.ackRetainCalls++
+	coverage := ackCoverageFrom(ctx)
+	if !coverage.skip {
+		covered := make(map[string]int, len(coverage.invocations))
+		for _, iv := range coverage.invocations {
+			if iv.invocation == "" || strings.HasPrefix(iv.invocation, "__") ||
+				!strings.Contains(iv.invocation, "/") || iv.attempt < 1 {
+				return terminalAckResult{}, fmt.Errorf(
+					"ackAndRetainTerminal: malformed coverage argument")
+			}
+			if _, duplicate := covered[iv.invocation]; duplicate {
+				return terminalAckResult{}, fmt.Errorf(
+					"ackAndRetainTerminal: duplicate coverage invocation")
+			}
+			if len(covered)+1 > maxAckCoverageObligations {
+				return terminalAckResult{}, fmt.Errorf(
+					"ackAndRetainTerminal: too many coverage obligations")
+			}
+			covered[iv.invocation] = iv.attempt
+		}
+		uncovered, refusal, refused := f.validateAckCoverage(covered)
+		if refused {
+			return terminalAckResult{
+				Disposition:  dispositionUnresolvedState,
+				RefusalCode:  refusal.code,
+				RefusalField: refusal.field,
+			}, nil
+		}
+		if len(uncovered) > 0 {
+			return terminalAckResult{
+				Disposition:          dispositionUncoveredExhaustions,
+				UncoveredExhaustions: uncovered,
+			}, nil
+		}
+	}
 	if len(f.fields) == 0 && !f.retained {
 		return terminalAckResult{Settled: true, Removed: true, Retained: false}, nil
 	}
 	f.retained = true
 	return terminalAckResult{Settled: true, Removed: true, Retained: true}, nil
+}
+
+// ackRefusal is one status-5 refusal: a fixed reason code plus the invocation
+// field (never a marker value or token).
+type ackRefusal struct {
+	code  string
+	field string
+}
+
+// validateAckCoverage mirrors the ACK script's coverage scan over the in-memory
+// hash: reserved "__" fields are skipped, "ok" is terminal-complete, a canonical
+// exhausted marker must be covered with the exact attempt (otherwise it is
+// collected as a bounded uncovered obligation for the status-6 reply), and
+// anything else refuses with the script's fixed status-5 reason code. The
+// uncovered list is identity-sorted, matching how parseUncoveredExhaustions
+// orders a real status-6 reply.
+func (f *fakeInvocationStore) validateAckCoverage(
+	covered map[string]int,
+) ([]ExhaustedInvocation, ackRefusal, bool) {
+	if len(f.fields) == 0 {
+		for field := range covered {
+			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, true
+		}
+		return nil, ackRefusal{}, false
+	}
+	observed := make(map[string]bool, len(covered))
+	var uncovered []ExhaustedInvocation
+	for field, v := range f.fields {
+		if strings.HasPrefix(field, "__") {
+			continue
+		}
+		if field == "" || !strings.Contains(field, "/") ||
+			strings.HasPrefix(field, "/") || strings.HasSuffix(field, "/") {
+			return nil, ackRefusal{code: "malformed_invocation_field", field: field}, true
+		}
+		switch {
+		case v == "ok":
+		case parseExhaustedValueIsCanonical(v):
+			claim, _ := parseExhaustedValue(v)
+			want, coveredEntry := covered[field]
+			if !coveredEntry {
+				app, handler, _ := strings.Cut(field, "/")
+				uncovered = append(uncovered, ExhaustedInvocation{
+					App: app, Handler: handler, Attempts: claim.Attempt,
+				})
+				if len(uncovered) > maxAckCoverageObligations {
+					return nil, ackRefusal{code: "too_many_uncovered_exhausted"}, true
+				}
+				continue
+			}
+			if want != claim.Attempt {
+				return nil, ackRefusal{code: "exhausted_attempt_mismatch", field: field}, true
+			}
+			observed[field] = true
+		case strings.HasPrefix(v, "running:"), strings.HasPrefix(v, "next_attempt_at:"):
+			if _, _, ok := parseActiveValue(strings.TrimPrefix(strings.TrimPrefix(v, "running:"), "next_attempt_at:")); ok {
+				return nil, ackRefusal{code: "unresolved_invocation", field: field}, true
+			}
+			return nil, ackRefusal{code: "noncanonical_nonterminal", field: field}, true
+		default:
+			return nil, ackRefusal{code: "malformed_invocation", field: field}, true
+		}
+	}
+	for field := range covered {
+		if !observed[field] {
+			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, true
+		}
+	}
+	if len(uncovered) > 0 {
+		sort.Slice(uncovered, func(i, j int) bool {
+			return uncovered[i].Invocation() < uncovered[j].Invocation()
+		})
+		return uncovered, ackRefusal{}, false
+	}
+	return nil, ackRefusal{}, false
+}
+
+// parseExhaustedValueIsCanonical reports whether v parses as a canonical
+// exhausted marker.
+func parseExhaustedValueIsCanonical(v string) bool {
+	_, ok := parseExhaustedValue(v)
+	return ok
 }
 
 // makeRecoverable models makeRecoverableScript: it marks a pre-existing,
@@ -496,8 +631,10 @@ func consumerForStore(t *testing.T, store invocationStateStore) InvocationState 
 // eligibility matrix through the consumer's invocation-state seam: a complete or
 // exhausted field is terminal (started=false, wait=0), an in-flight running or
 // next_attempt_at marker is protected until its deadline (started=false,
-// wait>0), and an absent marker, one whose deadline has elapsed, or an
-// unparseable field is eligible (started=true).
+// wait>0), and an absent marker or one whose deadline has elapsed is eligible
+// (started=true). A present-but-unparseable field fails closed on the event
+// path — no claim, no write, the ambiguous marker preserved byte-for-byte —
+// mirroring try_start.lua.
 func TestInvocationTryStartEligibilityMatrix(t *testing.T) {
 	// The eligibility decisions below use the real clock (NewInvocationState
 	// defaults now to time.Now), so deadlines are computed from time.Now.
@@ -510,11 +647,15 @@ func TestInvocationTryStartEligibilityMatrix(t *testing.T) {
 		wantStarted bool
 		wantAttempt int
 		wantWaitPos bool // true => wait must be > 0
+		wantErr     bool // true => refused fail-closed with the field preserved
 	}{
-		{"complete is terminal", "ok", false, 0, false},
-		{"exhausted is terminal", exhaustedValue(InvocationClaim{Attempt: 5, Token: "ab"}), false, 5, false},
-		{"unparseable is eligible", "running:notanumber", true, 1, false},
-		{"absent is eligible", "", true, 1, false},
+		{"complete is terminal", "ok", false, 0, false, false},
+		{"exhausted is terminal", exhaustedValue(InvocationClaim{Attempt: 5, Token: "ab"}), false, 5, false, false},
+		{"unparseable fails closed", "running:notanumber", false, 0, false, true},
+		{"non-canonical deadline fails closed", "running:01757000000000:2:ab12", false, 0, false, true},
+		{"invalid exhausted shape fails closed", "exhausted:abc:ab12", false, 0, false, true},
+		{"unknown marker fails closed", "bogus", false, 0, false, true},
+		{"absent is eligible", "", true, 1, false, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -522,8 +663,27 @@ func TestInvocationTryStartEligibilityMatrix(t *testing.T) {
 			if tt.field != "" {
 				values["fn/h"] = tt.field
 			}
-			p := consumerForStore(t, newFakeInvocationStore(values))
+			store := newFakeInvocationStore(values)
+			p := consumerForStore(t, store)
 			started, claim, wait, err := p.TryStart("fn/h", timeout)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("TryStart over %q = nil error, want a fail-closed refusal", tt.field)
+				}
+				if started {
+					t.Fatal("started = true for a refused claim, want false (fail closed, no write)")
+				}
+				if claim.Attempt != 0 || claim.Token != "" {
+					t.Fatalf("claim = %+v, want the zero claim on refusal", claim)
+				}
+				if wait != 0 {
+					t.Fatalf("wait = %s, want 0 on refusal", wait)
+				}
+				if got := store.fields["fn/h"]; got != tt.field {
+					t.Fatalf("marker after refusal = %q, want %q preserved verbatim (never overwritten)", got, tt.field)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("TryStart error = %v, want nil", err)
 			}

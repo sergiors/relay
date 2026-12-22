@@ -67,6 +67,18 @@
 // merely terminal but not yet authorized still reaches the runner's normal skip
 // path.
 //
+// Shared processing performs one bounded historical exhaustion recovery pass for
+// an event delivery that would otherwise settle (handler success or terminal
+// exhaustion). Pre-persist authorization validation exposes uncovered canonical
+// exhausted obligations with their exact invocation identity and attempt (for
+// example a removed app or handler whose marker still owes a dead-letter row)
+// without persisting rows or authorizing settlement; the processor writes their
+// dead letters and reauthorizes against the latest compare-and-set revision.
+// Unresolved running or failed entries (including elapsed deadlines) and
+// malformed records refuse settlement and leave the delivery pending with no
+// handler re-execution. No read snapshot is final authorization: every supplied
+// row is validated pre-persist and revalidated inside the latest CAS.
+//
 // Retries use JetStream native redelivery. A retryable failure or a protected
 // claim leaves the delivery pending, and the server redelivers it after the ack
 // window; there is no application retry loop and no negative acknowledgement.

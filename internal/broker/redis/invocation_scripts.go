@@ -84,6 +84,9 @@ var (
 	// deadline string when protected (so Go computes the exact wait in ms), or
 	// "0" when terminal.
 	//
+	// A malformed event-path marker fails closed (error reply, no write); the
+	// schedule path uses tryStartScheduledScript and keeps its own semantics.
+	//
 	// A winning claim PERSISTs the key: while the message is recoverable its
 	// state must never expire (a legacy TTL is removed in the same atomic step).
 	tryStartScript = redis.NewScript(luaInvocationHelpers + tryStartLua)
@@ -92,7 +95,8 @@ var (
 	// the caller's ScheduleDescriptor (if none is pinned yet) and claims the
 	// invocation in the SAME script, so the descriptor, the attempt, and the
 	// claim token become visible together. It is used only by the schedule path;
-	// the event path uses tryStartScript unchanged.
+	// the event path uses tryStartScript unchanged. Unparseable schedule values
+	// keep their established unparseable-as-eligible semantics.
 	//
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = invocation field (the one derived from the descriptor the caller
@@ -244,8 +248,8 @@ var (
 	// markExhaustedScript atomically writes the terminal exhausted marker, but
 	// only when the current ACTIVE marker is owned by the caller's exact claim
 	// (attempt + token). The written value retains the claim identity
-	// ("exhausted:<attempt>:<token>") so the later DLQ-persistence upgrade can
-	// CAS the same exhausted claim. "ok"/exhausted/absent markers are preserved
+	// ("exhausted:<attempt>:<token>") so the DLQ-persistence step can validate
+	// the same exhausted claim. "ok"/exhausted/absent markers are preserved
 	// (returns 0).
 	//
 	// KEYS[1] = invocation-state hash;
@@ -359,6 +363,22 @@ var (
 	//             the body may have been trimmed before delivery or its PEL may
 	//             have been purged by XAUTOCLAIM, so nothing is written.
 	//
+	// Complete atomic invocation coverage: after the source disposition proves
+	// this call would settle, the script scans every non-reserved invocation
+	// field before any write or XACK. "ok" is complete; each canonical
+	// "exhausted:<attempt>:<token>" marker must match a supplied
+	// {invocation, attempt} obligation; every running/next_attempt_at marker
+	// (active or elapsed), noncanonical nonterminal value, malformed marker,
+	// malformed field identity, mismatched covered obligation, or missing
+	// supplied obligation returns refusal status 5 with a fixed reason code and
+	// invocation field, leaving the source pending and writing nothing. When the
+	// only unmet obligations are uncovered canonical exhausted markers, status 6
+	// returns their bounded {invocation, attempt} pairs with the same no-write,
+	// no-ACK refusal so shared processing can recover their dead letters and
+	// revalidate settlement once. Reserved sibling fields (leading "__") are
+	// skipped. The missing-payload exceptional path may pass the skip flag to
+	// retain its data-loss cleanup semantics.
+	//
 	// For a live PEL entry, stage existing terminal state persistently before
 	// XACK; a failed XACK must leave no expiring terminal state. Once XACK
 	// confirms removal, write a receipt when requested for DLQ settlement, or
@@ -371,9 +391,14 @@ var (
 	// ARGV[4] = retention TTL ms (>0) or <=0 for disabled,
 	// ARGV[5] = this consumer's name ("" skips the PEL owner check),
 	// ARGV[6] = ACK receipt field, ARGV[7] = whether this ACK needs a receipt,
-	// ARGV[8] = generation token captured before the source read/claim.
+	// ARGV[8] = generation token captured before the source read/claim,
+	// ARGV[9] = skip-coverage flag ("1" only for missing-payload cleanup),
+	// ARGV[10..] = repeated {invocation, attempt} coverage pairs.
 	// Returns {status, removed, retained}: status 0 settled, 1 unread, 2 foreign
-	// owner, 3 unknown, 4 stale generation; removed 1 when XACK removed a pending
-	// entry; retained 1 when the hash carries terminal state.
-	ackAndRetainTerminalScript = redis.NewScript(ackAndRetainTerminalLua)
+	// owner, 3 unknown, 4 stale generation, 5 invocation-state refusal, 6
+	// uncovered exhausted obligations; removed 1 when XACK removed a pending
+	// entry; retained 1 when the hash carries terminal state. Status 5 appends
+	// the fixed refusal reason code and invocation field; status 6 appends
+	// bounded {invocation, attempt} pairs.
+	ackAndRetainTerminalScript = redis.NewScript(luaInvocationHelpers + ackAndRetainTerminalLua)
 )

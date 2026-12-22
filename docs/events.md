@@ -178,6 +178,15 @@ Pending messages are reclaimed for recovery after about one minute; reclaim is a
 recovery backstop, not the retry timer. See [Configuration](configuration.md)
 for concurrency and buffer limits.
 
+Before acknowledging an event, Relay also checks durable invocation state for
+terminal exhausted work that is no longer matched by the current configuration,
+such as an app or handler removed while its message was pending. Those
+invocations still receive their own dead-letter rows with their recorded
+attempt counts, replay payload, and trace metadata before the source is
+acknowledged. Unresolved running or retry markers (including expired ones) and
+corrupt or malformed state are never treated as complete: the message remains
+pending until the state is resolved, and recovery never re-executes a handler.
+
 ## Size limit
 
 `MAX_EVENT_BYTES` (default `256KiB`, maximum `1MiB`) limits the raw `value` size.
@@ -189,11 +198,16 @@ body after Redis has delivered it; it does not limit Redis entry overhead. See
 ## Dead-letter queue
 
 Relay stores dead letters durably in PostgreSQL before acknowledging their
-source message. A row is written per exhausted invocation. Malformed and
-oversized messages cannot be replayed. Rows remain unsettled until Redis proves
-the source delivery is settled; a source that is still pending, unread after a
-group recreation, or unknown (its entry is gone with no proof it was delivered)
-keeps the row. Only settled rows can be removed or expired.
+source message. A row is written per exhausted invocation, including terminal
+exhausted invocations recovered from durable state after their app or handler
+was removed. Malformed and oversized messages cannot be replayed. Rows remain
+unsettled until Redis proves the source delivery is settled; a source that is
+still pending, unread after a group recreation, or unknown (its entry is gone
+with no proof it was delivered) keeps the row. Only settled rows can be removed
+or expired.
+
+Malformed invocation-state markers are refused fail-closed: the delivery
+remains pending and no handler is re-executed until the state is resolved.
 
 Inspection preserves the original Redis `value`. Replay uses the logical handler
 input: normalized Debezium event, unchanged raw event, or schedule handler

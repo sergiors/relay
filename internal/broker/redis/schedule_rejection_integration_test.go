@@ -352,7 +352,7 @@ func TestIntegrationScheduleReservedObsoleteAckedOnRetry(t *testing.T) {
 }
 
 // TestIntegrationReserveScheduleRejectionAdmittedMarkerWithoutDescriptor pins
-// the defensive legacy branch against real Redis: an invocation marker with no
+// the defensive no-descriptor branch against real Redis: an invocation marker with no
 // pinned descriptor means the occurrence was admitted, so the rejection
 // reservation scan writes NOTHING and never overwrites the marker. The reported
 // disposition follows the marker: ACTIVE (running/backoff) → in-flight (pending),
@@ -399,7 +399,7 @@ func TestIntegrationReserveScheduleRejectionAdmittedMarkerWithoutDescriptor(t *t
 			store := &invocationStore{client: cli}
 			key := InvocationStateKey(stream, group, msgID)
 
-			// Seed legacy invocation marker(s) with NO __schedule descriptor.
+			// Seed descriptor-less invocation marker(s) with NO __schedule descriptor.
 			for field, marker := range tc.fields {
 				if err := cli.HSet(ctx, key, field, marker).Err(); err != nil {
 					t.Fatalf("seed marker: %v", err)

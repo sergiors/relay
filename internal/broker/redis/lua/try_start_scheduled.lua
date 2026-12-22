@@ -25,6 +25,8 @@ if redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then
   return {2, 0, '0', redis.call('HGET', KEYS[1], ARGV[6]) or ''}
 end
 
+local currentMarker = redis.call('HGET', KEYS[1], ARGV[1])
+
 local rejected = redis.call('HGET', KEYS[1], ARGV[8])
 if rejected then
   -- A terminal pre-admission rejection was reserved by an earlier delivery (or a
@@ -54,7 +56,7 @@ elseif proposed == '' then
   return {4, 0, '0', ''}
 end
 
-local decision = claim(redis.call('HGET', KEYS[1], ARGV[1]), ARGV[2])
+local decision = claim(currentMarker, ARGV[2])
 if decision[1] == 'protected' then
   return {1, decision[2], decision[3], pinned or proposed}
 end

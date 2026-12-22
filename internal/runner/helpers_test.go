@@ -783,9 +783,9 @@ func (p *fakeInvocationState) TryStartScheduled(
 // pinned descriptor and no invocation marker, honors an existing reservation, and
 // reports the no-descriptor marker's disposition otherwise — InFlight (keep
 // pending) for an active marker or a pinned descriptor admitted by another
-// delivery, ExhaustedInvocations for a legacy exhausted marker (DLQ then ACK),
-// and a zero admission for a legacy "ok" marker (ACK). It never claims or starts
-// an invocation.
+// delivery, ExhaustedInvocations for a descriptor-less exhausted marker (DLQ
+// then ACK), and a zero admission for a descriptor-less "ok" marker (ACK). It
+// never claims or starts an invocation.
 func (p *fakeInvocationState) ReserveScheduleRejection(kind brokerredis.ScheduleRejection) (brokerredis.ScheduleAdmission, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -812,9 +812,9 @@ func (p *fakeInvocationState) ReserveScheduleRejection(kind brokerredis.Schedule
 
 // markerAdmission classifies the fake's no-descriptor invocation markers exactly
 // like the reserve scan: an ACTIVE marker (running / retry backoff) wins and keeps
-// the message pending; otherwise a legacy exhausted marker is reported as the
-// still-owed ExhaustedInvocations (sorted for determinism); otherwise a legacy
-// "ok" marker is a zero admission (ACK). ok=false means no marker exists.
+// the message pending; otherwise a descriptor-less exhausted marker is
+// reported as the still-owed ExhaustedInvocations (sorted for determinism);
+// otherwise a descriptor-less "ok" marker is a zero admission (ACK). ok=false means no marker exists.
 func (p *fakeInvocationState) markerAdmission() (brokerredis.ScheduleAdmission, bool) {
 	if len(p.running) > 0 || len(p.nextAt) > 0 {
 		return brokerredis.ScheduleAdmission{InFlight: true}, true

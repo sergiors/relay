@@ -92,7 +92,8 @@ func (r *Runner) runInvocation(
 	if pf != nil {
 		fnName = pf.fn.Name
 	}
-	spanCtx, span := startInvocationSpan(invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...)
+	spanCtx, span := startInvocationSpan(
+		invokeCtx, fnName, handler, runtimeName, trace.spanOpts()...)
 	trace.record(span.SpanContext())
 	defer func() {
 		if panicked {
@@ -109,7 +110,9 @@ func (r *Runner) runInvocation(
 			err = fmt.Errorf("executor panic: %v", pv)
 		}
 	}()
-	return false, nil, r.executeWithRefs(pf, spanCtx, handler, eventJSON, extraEnv, lease)
+
+	return false, nil, r.executeWithRefs(
+		pf, spanCtx, handler, eventJSON, extraEnv, lease)
 }
 
 // Handle evaluates the event against all loaded apps and executes every
@@ -222,7 +225,11 @@ func (r *Runner) runInvocation(
 //     collected from the current match, and the message is re-routed rather
 //     than returned nil and ACKed without a DLQ entry. Exhaustion metadata is
 //     collected only from the CURRENT matched set; a prior marker for an app or
-//     handler no longer matched is not recovered here.
+//     handler no longer matched is not enumerated here. The shared processing
+//     path performs one bounded historical exhaustion recovery pass over durable
+//     invocation state before settlement and merges uncovered terminal exhausted
+//     obligations into the dead-letter set; unresolved or malformed state keeps
+//     the delivery pending.
 //   - nil when every matched invocation is complete (or nothing matched), so the
 //     stream layer ACKs the message.
 //
@@ -234,7 +241,9 @@ func (r *Runner) runInvocation(
 // still released (executeWithRefs's defer runs during unwinding) and the
 // invocation's context cancel is deferred so no timer leaks. Panics elsewhere
 // (startup, reconciler, Redis client) are not recovered here and stay fatal.
-func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any) error {
+func (r *Runner) Handle(
+	ctx context.Context, msgID string, event map[string]any,
+) error {
 	// Best-effort delivery attempt, defaulting to 1 when the stream did not set
 	// it (e.g. when the runner is driven directly in tests). It is the delivery
 	// attempt used for logging; without invocation state the handler attempt is
@@ -887,7 +896,8 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				r.recordHandlerSuccess(pf.fn.Name, rule.Handler, elapsed)
 				r.log.Info("App handler: executed for event",
 					append(handlerLogFields(
-						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt, deliveryAttempt),
+						hasState, pf.fn.Name, rule.Handler, msgID, handlerAttempt,
+						deliveryAttempt),
 						"duration", elapsed,
 					)...,
 				)
@@ -919,7 +929,8 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// additionally remembered via its distinguishable error so the
 				// aggregate can surface its cause.
 				skippedPending = true
-				if err != nil && errors.Is(err, invstate.ErrInvocationClaimUnconfirmed) && claimErr == nil {
+				if err != nil && errors.Is(
+					err, invstate.ErrInvocationClaimUnconfirmed) && claimErr == nil {
 					claimErr = err
 				}
 			case outcomeRetryable:
@@ -934,9 +945,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 				// count. A non-typed error is ignored here (it cannot happen in
 				// production) and the terminal-skip metadata still drives the
 				// aggregate.
-				var typed *invstate.HandlerExhaustedError
-				if errors.As(err, &typed) {
-					exhaustedInvocations = append(exhaustedInvocations, typed.Invocations...)
+				if typed, ok := errors.AsType[*invstate.HandlerExhaustedError](err); ok {
+					exhaustedInvocations = append(
+						exhaustedInvocations, typed.Invocations...)
 				}
 			}
 		}
@@ -1032,7 +1043,9 @@ func (r *Runner) Handle(ctx context.Context, msgID string, event map[string]any)
 // treats this exactly like any other retryable failure. The invocation IDs are
 // included so the log line names the outstanding app/handler.
 func unavailableMatchError(invocations []string) error {
-	return fmt.Errorf("%w: matched but unavailable: %s", ErrAppUnavailable, strings.Join(invocations, ", "))
+	return fmt.Errorf(
+		"%w: matched but unavailable: %s",
+		ErrAppUnavailable, strings.Join(invocations, ", "))
 }
 
 // dedupeExhausted returns the exhausted invocations deduplicated by
@@ -1041,7 +1054,9 @@ func unavailableMatchError(invocations []string) error {
 // invocation should not appear twice in the aggregate, but hand-built
 // templates and legacy aggregates may still carry duplicate metadata; the DLQ
 // contract is one entry per exhausted invocation, so it is collapsed here.
-func dedupeExhausted(invocations []invstate.ExhaustedInvocation) []invstate.ExhaustedInvocation {
+func dedupeExhausted(
+	invocations []invstate.ExhaustedInvocation,
+) []invstate.ExhaustedInvocation {
 	if len(invocations) < 2 {
 		return invocations
 	}

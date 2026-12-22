@@ -38,7 +38,10 @@ type preparedStateKey struct{}
 // Each scenario supplies its handler; Dispatch and DispatchSchedule invoke it
 // and return its error unchanged. dlqWriteErr simulates an adapter whose
 // dead-letter persistence fails: per the contract the operation then leaves
-// the source pending and performs no settlement.
+// the source pending and performs no settlement. dlqResults scripts the typed
+// Settlement each DeadLetter call returns, in call order — including an atomic
+// refusal that surfaces bounded UncoveredExhaustions for the shared recovery
+// pass.
 type fakeCoordinator struct {
 	ops []string
 
@@ -46,6 +49,7 @@ type fakeCoordinator struct {
 	ackSettlement Settlement
 	ackErr        error
 	dlqWriteErr   error
+	dlqResults    []Settlement
 
 	preparedCtx        context.Context
 	prepareMsgID       string
@@ -116,16 +120,30 @@ func (f *fakeCoordinator) Acknowledge(
 func (f *fakeCoordinator) DeadLetter(
 	ctx context.Context, msg delivery.Message, reason error,
 	deliveries int64, replayPayload []byte,
-) {
+) Settlement {
 	f.dlqMsg = msg
 	f.dlqReason = reason
 	f.dlqDeliveries = deliveries
 	f.dlqReplay = replayPayload
+	// Scripted settlement results are consumed per DeadLetter call in order.
+	// With no script left the fake reports a confirmed dead-letter settlement
+	// (rows persisted and the source acknowledged — the ordinary success the
+	// outcome classification derives from); dlqWriteErr reports the zero
+	// Settlement (nothing persisted, nothing acknowledged) so the processor
+	// leaves the delivery pending.
+	var scripted Settlement
+	if len(f.dlqResults) > 0 {
+		scripted = f.dlqResults[0]
+		f.dlqResults = f.dlqResults[1:]
+	} else {
+		scripted = Settlement{Settled: true, Disposition: delivery.Settled}
+	}
 	f.ops = append(f.ops, opDLQPersist)
 	if f.dlqWriteErr != nil {
-		return
+		return Settlement{}
 	}
 	f.ops = append(f.ops, opDLQAck)
+	return scripted
 }
 
 func (f *fakeCoordinator) DeadLetterSchedule(

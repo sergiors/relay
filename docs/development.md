@@ -256,11 +256,24 @@ its
 dead-letter rows settled. If the evidence write cannot be confirmed and the
 consumer's acknowledgment floor does not yet cover the recorded attempt, the rows
 stay unsettled and the attempt reports the confirmed ACK without durable evidence.
+Shared processing performs one bounded historical exhaustion recovery pass after
+a settlement refusal: pre-persist validation exposes uncovered canonical
+exhausted obligations from the durable record without persisting rows or
+authorizing settlement, those dead letters are written, and one reauthorization
+pass validates the latest KV revision before authorization commits. Unresolved
+nonterminal or malformed records refuse settlement and leave the delivery
+pending without re-executing a handler.
 
 An embedding component can drive the shared processing path through `Consume`,
 which uses the broker-neutral processor for decode, dispatch ordering, and
-disposition. Retries use JetStream native redelivery: a retryable failure or a
-protected claim leaves the delivery pending, and no `Nak`/`NakWithDelay` is sent.
+disposition. Before an event settles, an atomic settlement refusal returns
+bounded uncovered terminal exhausted obligations (obligations that outlived the
+current matched set) without writing or acknowledging; the processor writes
+their dead letters and performs one revalidated settlement against the latest
+KV revision. Unresolved nonterminal (including expired) or malformed state keeps
+the delivery pending and recovery never re-executes a handler. Retries use
+JetStream native redelivery: a retryable failure or a protected claim leaves the
+delivery pending, and no `Nak`/`NakWithDelay` is sent.
 While a handler dispatch runs, `InProgress` extends the server ack window using
 the bound consumer's effective `AckWait` (or a shorter `BackOff`), stopped by
 ownership loss, context cancellation, or the dispatch bound (the supported

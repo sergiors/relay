@@ -153,6 +153,109 @@ if status ~= 0 then
   return {status, 0, 0}
 end
 
+-- Complete atomic invocation coverage. A settlement must account for every
+-- non-reserved invocation field in the hash: "ok" is terminal complete, a
+-- canonical exhausted marker must be covered by a supplied (invocation, attempt)
+-- obligation, and any unresolved nonterminal (even with an elapsed deadline),
+-- noncanonical, or malformed marker refuses BEFORE any write or ACK. Reserved
+-- sibling fields begin with "__" and are never invocation identities.
+--
+-- When the only unmet obligations are uncovered canonical exhausted markers,
+-- status 6 returns their bounded {invocation, attempt} pairs WITHOUT writing or
+-- ACKing, so the caller can persist dead letters and revalidate settlement once.
+-- Unresolved, noncanonical, or malformed state returns status 5 with no
+-- recovery metadata.
+local MAX_COVERAGE = 1024
+local skipCoverage = ARGV[9] == '1'
+if not skipCoverage then
+  if #ARGV > 9 and ((#ARGV - 9) % 2 ~= 0) then
+    return redis.error_reply('ackAndRetainTerminal: malformed coverage arguments')
+  end
+  local covered = {}
+  local coveredCount = 0
+  for i = 10, #ARGV, 2 do
+    local field = ARGV[i]
+    local attempt = ARGV[i + 1]
+    if type(field) ~= 'string' or field == '' or
+       string.sub(field, 1, 2) == '__' or
+       type(attempt) ~= 'string' or
+       not string.match(attempt, '^[1-9]%d*$') or
+       string.match(field, '^[^/]*$') or
+       string.match(field, '^/') or
+       string.match(field, '/$') then
+      return redis.error_reply('ackAndRetainTerminal: malformed coverage argument')
+    end
+    if covered[field] ~= nil then
+      return redis.error_reply('ackAndRetainTerminal: duplicate coverage invocation')
+    end
+    coveredCount = coveredCount + 1
+    if coveredCount > MAX_COVERAGE then
+      return redis.error_reply('ackAndRetainTerminal: too many coverage obligations')
+    end
+    covered[field] = attempt
+  end
+
+  if kind == 'none' then
+    for field, _ in pairs(covered) do
+      return {5, 0, 0, 'missing_covered_exhausted', field}
+    end
+  else
+    local all = redis.call('HGETALL', KEYS[1])
+    local observed = {}
+    local uncovered = {}
+    local uncoveredCount = 0
+    for i = 1, #all, 2 do
+      local field = all[i]
+      local v = all[i+1]
+      if string.sub(field, 1, 2) ~= '__' then
+        if string.match(field, '^[^/]*$') or
+           string.match(field, '^/') or string.match(field, '/$') then
+          return {5, 0, 0, 'malformed_invocation_field', field}
+        end
+        if v == 'ok' then
+          -- completed terminal marker; no dead-letter obligation.
+        elseif parse_exhausted(v) then
+          local attempt = parse_exhausted(v)
+          if covered[field] == nil then
+            uncoveredCount = uncoveredCount + 1
+            if uncoveredCount > MAX_COVERAGE then
+              return {5, 0, 0, 'too_many_uncovered_exhausted', ''}
+            end
+            uncovered[#uncovered+1] = field
+            uncovered[#uncovered+1] = attempt
+          elseif covered[field] ~= tostring(attempt) then
+            return {5, 0, 0, 'exhausted_attempt_mismatch', field}
+          else
+            observed[field] = true
+          end
+        else
+          local dl = parse_active(v, 'running')
+          if not dl then dl = parse_active(v, 'next_attempt_at') end
+          if dl then
+            return {5, 0, 0, 'unresolved_invocation', field}
+          end
+          if string.match(v, '^running:') or string.match(v, '^next_attempt_at:') then
+            return {5, 0, 0, 'noncanonical_nonterminal', field}
+          end
+          return {5, 0, 0, 'malformed_invocation', field}
+        end
+      end
+    end
+    for field, _ in pairs(covered) do
+      if not observed[field] then
+        return {5, 0, 0, 'missing_covered_exhausted', field}
+      end
+    end
+    if uncoveredCount > 0 then
+      local reply = {6, 0, 0}
+      for j = 1, #uncovered do
+        reply[#reply+1] = uncovered[j]
+      end
+      return reply
+    end
+  end
+end
+
 local hasHash = kind == 'hash'
 local alreadyTerminal = false
 if hasHash then

@@ -13,7 +13,7 @@
 // <app>/<handler> hash field): that grammar IS the claim wire format these
 // guarantees are stated in terms of, so the tests pin it against the real
 // server — a grammar change fails them instead of silently passing. The
-// package-local suite keeps the admission-descriptor and legacy/pinned-marker
+// package-local suite keeps the admission-descriptor and descriptor-less/pinned-marker
 // cases (a private descriptor wire format) plus the cases whose observable
 // behavior the physical stream schedule suite already owns with a scripted
 // runner.

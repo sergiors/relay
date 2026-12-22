@@ -452,6 +452,31 @@ consumer group has acknowledged. Relay checks that its own group still exists
 and issues the trim in one atomic step; while the group is absent it skips trims
 and keeps checking instead of trimming unprotected or recreating the group.
 
+Before an event is acknowledged, Relay revalidates complete invocation-state
+coverage atomically with the ACK. Terminal exhausted invocations whose app or
+handler is no longer matched are recovered and dead-lettered first. State that
+still has an unresolved running or retry marker (including an expired one) or
+corrupt or noncanonical markers is refused fail-closed: the delivery stays
+pending and no handler is re-executed during recovery. Unresolved nonterminal
+markers are not automatically dead-lettered or cleared in this release; they
+require a later resolution or operator handling.
+
+## Upgrades, drains, and rollbacks
+
+Drain pending work before any disruptive maintenance: stop accepting new
+events, let in-flight handlers and dead-letter writes finish, and confirm the
+source has no remaining pending deliveries whose state you intend to change.
+Stopping a worker leaves unacknowledged deliveries pending so another worker or
+a later start can reclaim them; it does not convert or delete invocation state.
+
+Upgrades and rollbacks do not rewrite invocation state. Completed and exhausted
+markers and PostgreSQL dead letters remain as written; pending deliveries left
+by unresolved or malformed state remain pending and require diagnosis. Do not
+delete unsettled DLQ rows during a drain, upgrade, or rollback, because they
+still protect source deliveries that may be replayed. For NATS resource
+replacement, follow the quiescence steps in
+[Development](development.md#replacing-nats-resources).
+
 ## NATS recovery and limitations
 
 With `BROKER=nats`, deliveries Relay has not acknowledged stay pending on the
@@ -541,6 +566,10 @@ handlers should be idempotent. See [CLI](cli.md#relay-dlq).
   without protection.
 - Event retry count is configured per rule; backoff and reclaim timing are not
   configurable. See [Events](events.md#execution-retries-and-delivery).
+- Event settlement recovers terminal exhausted obligations for removed apps and
+  handlers and dead-letters them before the ACK. Unresolved running or retry
+  markers (including expired ones) and malformed state keep the delivery
+  pending; recovery never re-executes handlers.
 - Schedule publication is deduplicated cluster-wide. Handler execution remains
   at least once, and publication recovery is bounded. See
   [Schedules](schedules.md#recovery-and-availability).

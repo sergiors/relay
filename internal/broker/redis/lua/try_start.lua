@@ -1,4 +1,3 @@
-
 if redis.call('HEXISTS', KEYS[1], ARGV[5]) == 1 then
   -- Terminal-retained (its message already left the PEL): never re-open it.
   return {0, 0, '0'}
@@ -26,8 +25,12 @@ if v then
     redis.call('PERSIST', KEYS[1])
     return {1, na, '0'}
   end
+  -- Malformed values fail closed on the event path: overwriting an ambiguous
+  -- marker would erase an obligation we cannot interpret. The schedule path
+  -- keeps its own admission semantics.
+  return redis.error_reply('tryStart: invocation "'..ARGV[1]..'" has a malformed invocation-state marker; refusing to overwrite')
 end
--- Absent/unparseable: a fresh claim starts at attempt 1.
+-- Absent: a fresh claim starts at attempt 1.
 redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':1:'..ARGV[4])
 redis.call('PERSIST', KEYS[1])
 return {1, 1, '0'}

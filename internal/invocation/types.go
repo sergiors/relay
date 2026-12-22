@@ -180,7 +180,20 @@ var ErrInvocationClaimUnconfirmed = errors.New("invocation claim unconfirmed")
 // is complete or also exhausted, so the message is terminal and must be routed
 // to the DLQ. The broker adapter routes the whole message to the DLQ; every
 // exhausted invocation gets its own DLQ entry (see HandlerExhaustedError).
+//
+// Historical exhausted markers for invocations that are no longer in the
+// current matched set are not recovered by Handle. Settlement refusal in the
+// shared processing path can return bounded uncovered terminal exhausted
+// obligations, which are dead-lettered before one revalidated settlement;
+// unresolved or malformed state refuses settlement and keeps the message
+// pending.
 var ErrInvocationExhausted = errors.New("invocation exhausted")
+
+// ErrMalformedInvocationState reports durable invocation state that does not
+// follow the canonical marker grammar or invocation identity shape. Settlement
+// refuses it fail-closed instead of silently ignoring or overwriting an
+// ambiguous historical obligation.
+var ErrMalformedInvocationState = errors.New("invocation state is malformed")
 
 // ExhaustedInvocation identifies one terminal exhausted invocation: the exact
 // app and handler, the handler attempt that exhausted (the 1+retries bound
@@ -190,6 +203,9 @@ var ErrInvocationExhausted = errors.New("invocation exhausted")
 // It is the unit of per-invocation DLQ attribution: the adapter writes one DLQ
 // entry per ExhaustedInvocation, so a message matching several apps or
 // handlers that all exhaust produces one entry each, with exact metadata.
+// Shared settlement recovery also builds these records from durable terminal
+// exhausted markers whose app or handler is no longer in the current matched
+// set, preserving the marker's exact attempt count.
 type ExhaustedInvocation struct {
 	// App is the exact app name.
 	App string
@@ -231,6 +247,11 @@ func (e ExhaustedInvocation) Reason() string {
 // already marked exhausted on a previous delivery), so a multi-app or
 // multi-handler message dead-letters each invocation individually with correct
 // metadata.
+//
+// The shared processing path may extend Invocations with historical exhausted
+// markers recovered from durable state before invoking the broker adapter's
+// dead-letter operation, so removed apps or handlers still receive their owed
+// dead letters before the source ACK.
 //
 // The broker adapter extracts Invocations when it dead-letters the message so
 // each DLQ entry's handler_attempts is attributed from the handler retry state,

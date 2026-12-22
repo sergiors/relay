@@ -14,4 +14,13 @@
 // them: it never settles a delivery before the handler succeeds or every
 // required dead letter is committed, and it leaves a delivery pending whenever
 // the outcome is unresolved.
+//
+// Event settlement uses a mandatory typed Settlement result: an adapter's
+// atomic settlement refusal returns bounded uncovered canonical exhausted
+// obligations (for example for removed apps or handlers) without writing or
+// acknowledging. The processor merges them with any attributed exhaustion,
+// persists the required dead letters, and performs one revalidated settlement
+// attempt using the latest durable state. Conflicting attempts or an oversized
+// aggregate are refused, unresolved noncanonical or malformed state keeps the
+// delivery pending, and recovery never executes a handler.
 package processing

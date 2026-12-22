@@ -193,10 +193,10 @@ func TestDeliverExhaustedHandlerDeadLettersBeforeAnySettlement(t *testing.T) {
 }
 
 // TestDeliverDeadLetterWriteFailureIssuesNoSettlement: when the dead-letter
-// operation cannot persist its rows it leaves the source pending itself; the
-// observable processor contract is that it never issues a separate
-// Acknowledge around that operation. Note the outcome label stays the DLQ
-// classification because Coordinator exposes no dead-letter result.
+// operation cannot persist its rows its typed settlement reports no confirmed
+// settlement, so the processor leaves the delivery pending — the exhaustion
+// reason is surfaced for the span, and no separate Acknowledge is ever issued
+// around that operation.
 func TestDeliverDeadLetterWriteFailureIssuesNoSettlement(t *testing.T) {
 	coord := &fakeCoordinator{dlqWriteErr: errors.New("dlq store down")}
 	proc, _ := newTestProcessor(t, 256)
@@ -214,8 +214,9 @@ func TestDeliverDeadLetterWriteFailureIssuesNoSettlement(t *testing.T) {
 		context.Background(), eventMessage(`{"a":1}`), 3, handler, nil, coord,
 	)
 
-	if outcome != "dlq" || !errors.Is(err, invocation.ErrInvocationExhausted) {
-		t.Fatalf("Deliver = (%q, %v), want (dlq, exhausted)", outcome, err)
+	if outcome != "pending" || !errors.Is(err, invocation.ErrInvocationExhausted) {
+		t.Fatalf("Deliver = (%q, %v), want (pending, exhausted) — unconfirmed dead-letter settlement must stay pending",
+			outcome, err)
 	}
 	assertOps(t, coord.ops, opPrepare, opDispatch, opDLQPersist)
 }

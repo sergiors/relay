@@ -851,41 +851,60 @@ func TestIntegrationAtomicCrashReclaimAfterDeadline(t *testing.T) {
 	}
 }
 
-// TestIntegrationAtomicNonCanonicalDeadlineIsEligible pins that a marker with a
-// non-canonical (leading-zero) deadline is treated as eligible rather than
-// compared inexactly by the script's length-then-lexicographic comparison.
-func TestIntegrationAtomicNonCanonicalDeadlineIsEligible(t *testing.T) {
+// TestIntegrationAtomicNonCanonicalDeadlineFailsClosed pins that a marker with
+// a non-canonical (leading-zero) deadline no longer parses as an active
+// marker: being a present unparseable value on the event path it fails closed
+// instead of being compared inexactly or silently overwritten — no claim is
+// started, nothing is written, and the ambiguous marker survives for
+// remediation.
+func TestIntegrationAtomicNonCanonicalDeadlineFailsClosed(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	store, stream, group, msgID := atomicStateStore(t, cli)
 	ctx := context.Background()
 
-	seedMarker(t, cli, stream, group, msgID, "fn/h", "running:01757000000000:2:ab12")
+	const corrupt = "running:01757000000000:2:ab12"
+	seedMarker(t, cli, stream, group, msgID, "fn/h", corrupt)
 	now := time.Now()
 	s, claim, w, err := store.tryStart(ctx, stream, group, msgID, "fn/h", now, now.Add(time.Hour))
-	if err != nil || !s || claim.Attempt != 1 || w != 0 {
-		t.Fatalf("non-canonical deadline claim = (%v,%+v,%s,%v), want (true, attempt 1, 0, nil)", s, claim, w, err)
+	if err == nil {
+		t.Fatal("non-canonical deadline claim = nil error, want a fail-closed refusal")
+	}
+	if s || claim.Attempt != 0 || claim.Token != "" || w != 0 {
+		t.Fatalf("non-canonical deadline claim = (%v,%+v,%s,%v), want (false, zero claim, 0, err)", s, claim, w, err)
+	}
+	if got := marker(t, cli, stream, group, msgID, "fn/h"); got != corrupt {
+		t.Fatalf("marker after the refused claim = %q, want %q preserved verbatim", got, corrupt)
 	}
 }
 
-// TestIntegrationAtomicUnparseableMarkerIsEligible pins that a corrupt or
-// legacy-grammar marker is treated as eligible (not a crash of the script) and
-// the claim overwrites it at attempt 1 with a fresh token.
-func TestIntegrationAtomicUnparseableMarkerIsEligible(t *testing.T) {
+// TestIntegrationAtomicUnparseableMarkerFailsClosed pins that a corrupt marker
+// on the event path is refused fail-closed instead of being treated as
+// eligible: no claim is started, nothing is written, and the ambiguous value
+// survives byte-for-byte — overwriting it would erase an obligation the script
+// cannot interpret.
+func TestIntegrationAtomicUnparseableMarkerFailsClosed(t *testing.T) {
 	cli := testutil.RequireRedis(t)
 	store, stream, group, msgID := atomicStateStore(t, cli)
 	ctx := context.Background()
 
 	for _, corrupt := range []string{
 		"running:notanumber",
-		"running:1757000000000:2",       // legacy/missing token
+		"running:1757000000000:2",       // missing token
 		"running:1757000000000000000#3", // old unix-nano grammar
+		"bogus",                         // unknown marker
 	} {
 		t.Run(corrupt, func(t *testing.T) {
 			seedMarker(t, cli, stream, group, msgID, "fn/h", corrupt)
 			now := time.Now()
 			s, claim, w, err := store.tryStart(ctx, stream, group, msgID, "fn/h", now, now.Add(time.Hour))
-			if err != nil || !s || claim.Attempt != 1 || w != 0 || claim.Token == "" {
-				t.Fatalf("corrupt-marker claim = (%v,%+v,%s,%v), want (true, attempt 1, 0, nil)", s, claim, w, err)
+			if err == nil {
+				t.Fatalf("tryStart over corrupt marker %q = nil error, want a fail-closed refusal", corrupt)
+			}
+			if s || claim.Attempt != 0 || claim.Token != "" || w != 0 {
+				t.Fatalf("corrupt-marker claim = (%v,%+v,%s,%v), want (false, zero claim, 0, err)", s, claim, w, err)
+			}
+			if got := marker(t, cli, stream, group, msgID, "fn/h"); got != corrupt {
+				t.Fatalf("marker after the refused claim = %q, want %q preserved verbatim", got, corrupt)
 			}
 		})
 	}

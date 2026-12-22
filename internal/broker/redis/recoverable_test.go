@@ -20,7 +20,7 @@ import (
 // reclaim, preserving at-least-once while a transient Redis fault self-heals.
 func TestProcessMessageMakeRecoverableFailureLeavesPending(t *testing.T) {
 	rec := withSpanRecorder(t)
-	// A pre-existing non-terminal hash: exactly the legacy/pre-persistence shape
+	// A pre-existing non-terminal hash: exactly the pre-persistence shape
 	// makeRecoverable is meant to migrate. The fake now fails the migration.
 	store := newFakeInvocationStore(map[string]string{"fn/h": "ok"})
 	store.recoverableErr = errors.New("redis down")

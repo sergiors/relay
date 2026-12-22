@@ -273,13 +273,13 @@ func TestInvokeOccurrenceAdmittedSkipsValidation(t *testing.T) {
 }
 
 // TestInvokeOccurrenceNoStateDoesNotValidate pins that the state-free path (DLQ
-// replay / direct callers) keeps its legacy single-attempt behavior and does not
+// replay / direct callers) keeps its stateless single-attempt behavior and does not
 // apply occurrence validation.
 func TestInvokeOccurrenceNoStateDoesNotValidate(t *testing.T) {
 	exec := &captureExecutor{}
 	r := New([]*PreparedApp{occApp(t, "fn", "cleanup", "jobs.run", "0 3 * * *", time.UTC, exec)}, testutil.DiscardLogger())
 
-	// No invocation state: a non-firing instant still executes (legacy behavior).
+	// No invocation state: a non-firing instant still executes (stateless behavior).
 	err := r.InvokeOccurrence(context.Background(), "m-0", occOcc("fn", "cleanup", "jobs.run", time.Date(2026, 7, 1, 3, 30, 0, 0, time.UTC)), []byte(`{}`))
 	if err != nil {
 		t.Fatalf("state-free InvokeOccurrence err = %v, want nil", err)

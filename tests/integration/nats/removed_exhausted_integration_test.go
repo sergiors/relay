@@ -1,20 +1,18 @@
 //go:build integration && nats
 
-// Real-broker characterization of the removed-exhausted scenario on
-// the NATS path: both invocations carry REAL terminal exhausted
-// markers (persisted through the production KV-backed state
-// transitions) while the delivery is still unacknowledged, and
-// alpha is removed from the registry before redelivery. The runner
-// re-reports only the still-matched beta's exhaustion, but NATS
-// settlement authorization validates exhausted-marker coverage
-// BEFORE persisting any dead-letter row and refuses when any
-// exhausted marker lacks a covered row — so the beta-only aggregate
-// persists ZERO rows, records no settlement authorization or
-// acknowledgment evidence, never ACKs, and the delivery repeats
-// across genuine JetStream redeliveries with both markers retained.
-// (Redis has no equivalent coverage gate: its partial aggregate
-// persists beta's row, settles it, and ACKs — see the Redis
-// counterpart in internal/runner.)
+// Real-broker characterization of the removed-exhausted scenario on the NATS
+// path through shared historical exhaustion recovery: both invocations carry
+// REAL terminal exhausted markers (persisted through the production
+// KV-backed state transitions) while the delivery is still unacknowledged, and
+// alpha is removed from the registry before redelivery. The runner re-reports
+// only the still-matched beta's exhaustion, so the alpha row that MUST appear
+// before settlement can only come from the processor's recovery pass over the
+// durable record: NATS settlement authorization validates the merged coverage
+// against the latest record revision, both dead-letter rows are persisted with
+// their exact retained attempts, durable authorization and acknowledgment
+// evidence are recorded, and the delivery settles exactly once. Requires
+// JetStream (TEST_NATS_URI) and PostgreSQL (TEST_DATABASE_URI); fails rather
+// than skips when they are absent.
 package nats_test
 
 import (
@@ -23,26 +21,34 @@ import (
 	"testing"
 
 	"relay/internal/delivery"
+	"relay/internal/dlq"
 	"relay/internal/runner"
 	"relay/internal/testutil"
 )
 
-// TestConsumeRunnerRemovedExhaustedSiblingStaysPendingWithoutRows
-// drives the removed-exhausted scenario end to end against real
-// JetStream and PostgreSQL:
+// TestConsumeRunnerRemovedExhaustedSiblingSettlesRecoveredBothRows drives the
+// removed-exhausted scenario end to end against real JetStream and
+// PostgreSQL:
 //
-//	Given one delivery matching two invocations that BOTH already
-//	carry terminal exhausted markers (attempt 1) while the delivery
-//	is still unacknowledged — the re-route window where an earlier
-//	settlement never confirmed and both dead-letter rows are owed —
+//	Given one delivery matching two invocations that BOTH already carry
+//	terminal exhausted markers (attempt 1) while the delivery is still
+//	unacknowledged — the re-route window where an earlier settlement never
+//	confirmed and both dead-letter rows are owed —
 //	and alpha is then removed from the registry,
-//	When the message is redelivered (only beta still matches),
-//	Then settlement authorization refuses the beta-only aggregate
-//	before any row is persisted: zero dead-letter rows, no
-//	settlement authorization, no acknowledgment evidence, the
-//	delivery stays AckPending across genuine native redeliveries,
-//	and the durable record retains BOTH exhausted markers.
-func TestConsumeRunnerRemovedExhaustedSiblingStaysPendingWithoutRows(t *testing.T) {
+//	When the message is redelivered (only beta still matches, so
+//	runner.Handle attributes only beta),
+//	Then shared processing's bounded recovery pass discovers alpha's
+//	uncovered obligation from the durable record, BOTH rows are
+//	persisted with exact attempt counts for this exact delivery,
+//	settlement authorization and acknowledgment evidence are
+//	committed, the source is ACKed and drained, and both rows are
+//	settled exactly once — with the durable markers retained and no
+//	handler ever executed.
+//
+// The alpha row is the recovery proof: the current matched set can no longer
+// produce it, and an uncovered exhausted marker must refuse settlement rather
+// than be ACKed away, so a beta-only aggregate can never settle.
+func TestConsumeRunnerRemovedExhaustedSiblingSettlesRecoveredBothRows(t *testing.T) {
 	alphaExec := &countingExecutor{}
 	betaExec := &countingExecutor{}
 	r := runner.NewWithMetrics([]*runner.PreparedApp{
@@ -53,10 +59,10 @@ func TestConsumeRunnerRemovedExhaustedSiblingStaysPendingWithoutRows(t *testing.
 	scope := newConsumeScope(t, nil)
 	identity := scope.publishEvent(t, `{"agg":"removed-exhausted"}`)
 
-	// Seed the re-route window through the production state
-	// transitions: claim each invocation once and persist its
-	// terminal exhausted marker, then drop the acquired handle
-	// WITHOUT acknowledging or authorizing anything.
+	// Seed the re-route window through the production state transitions:
+	// claim each invocation once and persist its terminal exhausted marker,
+	// then drop the acquired handle WITHOUT acknowledging or authorizing
+	// anything.
 	seedCtx, cancelSeed := context.WithTimeout(t.Context(), operationTimeout)
 	msg := scope.acquireDelivery(t, seedCtx)
 	state, err := scope.harness.backend.InvocationState(
@@ -80,7 +86,8 @@ func TestConsumeRunnerRemovedExhaustedSiblingStaysPendingWithoutRows(t *testing.
 	}
 	cancelSeed()
 
-	// Alpha is removed before the redelivery.
+	// Alpha is removed before the redelivery: the current matched set can no
+	// longer attribute its exhausted marker.
 	r.Registry().Replace("alpha", nil)
 
 	var dispatches atomic.Int64
@@ -91,67 +98,91 @@ func TestConsumeRunnerRemovedExhaustedSiblingStaysPendingWithoutRows(t *testing.
 	}
 	run := scope.run(t, handler)
 
-	// Wait until the disposition is observable one way or the
-	// other — a second pending dispatch (the refusal repeating
-	// across a genuine native redelivery) or the defect's
-	// signature (a row appearing, or the delivery ACKed).
 	testutil.WaitFor(t, operationTimeout,
-		"a second pending dispatch or an early defect signature", func() bool {
-			if dispatches.Load() < 1 {
+		"both dead-letter rows persisted (including the recovered sibling) "+
+			"and the delivery acknowledged", func() bool {
+			return len(scope.rows(t)) == 2 &&
+				scope.harness.consumerInfo().NumAckPending == 0 &&
+				scope.harness.streamInfo().State.Msgs == 0
+		})
+	testutil.WaitFor(t, operationTimeout,
+		"both rows settled from the confirmed acknowledgment", func() bool {
+			rows := scope.rows(t)
+			if len(rows) != 2 {
 				return false
 			}
-			if len(scope.rows(t)) > 0 {
-				return true
+			for _, row := range rows {
+				if row.SettledAt == "" {
+					return false
+				}
 			}
-			if scope.harness.consumerInfo().NumAckPending == 0 {
-				return true
-			}
-			return dispatches.Load() >= 2
+			return true
 		})
 
-	// Settlement coverage validation refuses before persisting:
-	// zero rows, still AckPending, stream message preserved.
-	if rows := scope.rows(t); len(rows) != 0 {
-		t.Fatalf("dead-letter rows = %+v, want none (the beta-only "+
-			"aggregate must be refused before SaveDLQEntry because "+
-			"alpha's exhausted marker has no covered row)", rows)
+	// Exactly one row per exhausted invocation — alpha's row recovered from
+	// durable state, beta's attributed by the runner — bound to THIS delivery
+	// and settled exactly once: the row count must stay at two across the
+	// settlement window.
+	rows := scope.rows(t)
+	if len(rows) != 2 {
+		t.Fatalf("dead-letter rows = %+v, want exactly 2 "+
+			"(alpha recovered before the ACK, beta attributed; a beta-only "+
+			"aggregate must refuse settlement instead)", rows)
 	}
-	if pending := scope.harness.consumerInfo().NumAckPending; pending != 1 {
-		t.Fatalf("pending acknowledgments = %d, want 1 (no ACK while "+
-			"settlement authorization is refused)", pending)
+	wantDeliveryID := dlq.NewDeliveryID(
+		identity.Stream, identity.Consumer, identity.String())
+	got := map[string]int{}
+	for _, row := range rows {
+		got[row.App+"/"+row.Handler] = row.HandlerAttempts
+		if row.Source != identity.Stream ||
+			row.SourceGroup != identity.Consumer ||
+			row.SourceMessageID != identity.String() ||
+			row.DeliveryID != wantDeliveryID {
+			t.Errorf("row %s/%s provenance = (source %q, group %q, message %q, "+
+				"delivery %q), want this delivery's own identity",
+				row.App, row.Handler, row.Source, row.SourceGroup,
+				row.SourceMessageID, row.DeliveryID)
+		}
+		if row.SettledAt == "" {
+			t.Errorf("row %s/%s settled_at = empty, want settled from the "+
+				"confirmed acknowledgment", row.App, row.Handler)
+		}
 	}
-	if msgs := scope.harness.streamInfo().State.Msgs; msgs != 1 {
-		t.Fatalf("stream messages = %d, want 1 (delivery preserved)", msgs)
+	want := map[string]int{
+		exhaustedAlpha: 1,
+		exhaustedBeta:  1,
 	}
-	if d := dispatches.Load(); d < 2 {
-		t.Fatalf("dispatches = %d, want >= 2 (the refusal must repeat "+
-			"across a genuine JetStream redelivery)", d)
+	if len(got) != len(want) {
+		t.Fatalf("row attribution = %+v, want exactly %+v", got, want)
 	}
-	info := scope.harness.consumerInfo()
-	if info.Delivered.Consumer < 2 && info.NumRedelivered < 1 {
-		t.Fatalf("consumer delivered = %+v with NumRedelivered = %d, want a "+
-			"genuine redelivery (consumer sequence >= 2 or NumRedelivered >= 1)",
-			info.Delivered, info.NumRedelivered)
+	for inv, attempts := range want {
+		if got[inv] != attempts {
+			t.Errorf("row %s attempts = %d, want %d (the marker's retained attempt, never the broker delivery count)",
+				inv, got[inv], attempts)
+		}
 	}
 
-	// The durable record retains BOTH exhausted markers and carries
-	// neither settlement authorization nor acknowledgment evidence.
+	// Durable settlement authorization and confirmed acknowledgment evidence
+	// are recorded; the exhausted markers themselves are retained verbatim.
 	record := scope.recordJSON(t)
-	if record.SettlementAuthorized || record.AckEvidence != nil {
-		t.Fatalf("record = %+v, want no settlement authorization or ack "+
-			"evidence while alpha's exhausted marker is uncovered", record)
+	if !record.SettlementAuthorized || record.AckEvidence == nil {
+		t.Fatalf("record = %+v, want durable authorization and acknowledgment "+
+			"evidence after the recovered settlement", record)
 	}
 	for _, inv := range []string{exhaustedAlpha, exhaustedBeta} {
-		entry := record.Invocations[inv]
-		if entry.Phase != "exhausted" || entry.Attempt != 1 {
+		if entry := record.Invocations[inv]; entry.Phase != "exhausted" ||
+			entry.Attempt != 1 {
 			t.Fatalf("marker %s = %+v, want a retained attempt-1 exhausted "+
 				"terminal marker", inv, entry)
 		}
 	}
+	scope.requireDisposition(t, identity, delivery.Settled)
+	if dispatches.Load() < 1 {
+		t.Fatalf("dispatches = %d, want >= 1", dispatches.Load())
+	}
 	if alphaExec.count() != 0 || betaExec.count() != 0 {
 		t.Fatalf("executor calls: alpha=%d beta=%d, want 0/0 (both terminal; "+
-			"terminal skips never execute)", alphaExec.count(), betaExec.count())
+			"recovery never executes a handler)", alphaExec.count(), betaExec.count())
 	}
-	scope.requireDisposition(t, identity, delivery.Unknown)
 	run.stop(t)
 }

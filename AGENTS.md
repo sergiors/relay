@@ -91,7 +91,12 @@ read persistent state.
   ACK only after every matched invocation is terminal and required DLQ rows
   are committed to PostgreSQL. Claim transitions are atomic and fenced: an
   ambiguous `TryStart` result must not execute. Rejecting work for capacity
-  before claim must not spend an attempt.
+  before claim must not spend an attempt. Event settlement validates complete
+  durable invocation coverage through a mandatory typed settlement result:
+  atomic refusal returns bounded uncovered terminal exhausted obligations for
+  one shared recovery and revalidation pass, while unresolved nonterminal or
+  malformed state keeps the delivery pending and is never re-executed during
+  recovery.
 - DLQ rows are inserted before the source ACK and marked settled only after a
   confirmed ACK (or reconciliation proves the source delivery is no longer
   pending). Admin removal and retention delete settled rows only.

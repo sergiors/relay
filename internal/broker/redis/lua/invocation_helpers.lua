@@ -15,9 +15,8 @@ local function parse_active(v, prefix)
   -- eligible rather than compared inexactly.
   local rest = string.match(v, '^'..prefix..':(.*)$')
   if not rest then return nil end
-  local dl, a, tok = string.match(rest, '^([1-9]%d*):(%d+):([0-9a-f]+)$')
+  local dl, a, tok = string.match(rest, '^([1-9]%d*):([1-9]%d*):([0-9a-f]+)$')
   if not dl then return nil end
-  if tonumber(a) < 1 then return nil end
   return dl, a, tok
 end
 

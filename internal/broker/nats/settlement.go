@@ -5,10 +5,38 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 
 	"relay/internal/dlq"
 	"relay/internal/invocation"
 )
+
+// maxUncoveredExhaustions bounds the uncovered obligations one settlement
+// refusal may surface to shared processing.
+const maxUncoveredExhaustions = 1024
+
+// uncoveredExhaustionsError reports that settlement authorization refused
+// before persisting rows or committing authorization because canonical
+// exhausted markers lacked required dead-letter rows. It carries the bounded
+// uncovered obligations so shared processing can recover them and reauthorize.
+type uncoveredExhaustionsError struct {
+	Invocations []invocation.ExhaustedInvocation
+}
+
+func (e *uncoveredExhaustionsError) Error() string {
+	return fmt.Sprintf(
+		"nats: settlement authorization refused: %d exhausted invocation(s) are missing required dead-letter rows",
+		len(e.Invocations))
+}
+
+func asUncoveredExhaustions(err error) ([]invocation.ExhaustedInvocation, bool) {
+	var uncovered *uncoveredExhaustionsError
+	if !errors.As(err, &uncovered) {
+		return nil, false
+	}
+	return append([]invocation.ExhaustedInvocation(nil), uncovered.Invocations...), true
+}
 
 // State is the durable per-delivery handle returned by NewInvocationState and
 // Backend.InvocationState. It embeds the broker-neutral invocation lifecycle
@@ -57,7 +85,11 @@ var _ State = (*invocationState)(nil)
 // flag is committed. A persistence failure returns an error and leaves the
 // terminal handler state untouched so a later attempt can retry the same
 // stable-ID rows idempotently. After authorization commits, no new claim can
-// start and the flag is never cleared.
+// start and the flag is never cleared. When validation finds terminal exhausted
+// markers without their required rows, it returns bounded uncovered obligations
+// before persisting rows or committing authorization, so shared processing can
+// recover them and reauthorize; this validation and the latest CAS remain
+// authoritative for every supplied row.
 func (s *invocationState) AuthorizeSettlement(
 	store dlq.Store, entries []dlq.Entry,
 ) (bool, error) {
@@ -252,16 +284,26 @@ func validateSettlementAuthorization(
 		)
 	}
 
+	var uncovered []invocation.ExhaustedInvocation
 	for name, marker := range record.Invocations {
 		switch marker.Phase {
 		case phaseComplete:
 			continue
 		case phaseExhausted:
-			if _, ok := covered[name]; !ok {
+			if _, ok := covered[name]; ok {
+				continue
+			}
+			app, handler, ok := strings.Cut(name, "/")
+			if !ok || app == "" || handler == "" || strings.HasPrefix(name, "__") {
 				return fmt.Errorf(
-					"nats: settlement authorization refused: exhausted invocation %q is missing a required dead-letter row",
+					"nats: settlement authorization refused: exhausted invocation %q is not a canonical identity",
 					name)
 			}
+			uncovered = append(uncovered, invocation.ExhaustedInvocation{
+				App:      app,
+				Handler:  handler,
+				Attempts: marker.Attempt,
+			})
 		case phaseRunning, phaseFailed:
 			return fmt.Errorf(
 				"nats: settlement authorization refused: invocation %q still has recoverable %s state",
@@ -269,6 +311,17 @@ func validateSettlementAuthorization(
 		default:
 			return errStateCorrupt(marker.Phase)
 		}
+	}
+	if len(uncovered) > 0 {
+		if len(uncovered) > maxUncoveredExhaustions {
+			return fmt.Errorf(
+				"nats: settlement authorization refused: %d uncovered exhausted invocations exceed bound %d",
+				len(uncovered), maxUncoveredExhaustions)
+		}
+		slices.SortFunc(uncovered, func(a, b invocation.ExhaustedInvocation) int {
+			return strings.Compare(a.Invocation(), b.Invocation())
+		})
+		return &uncoveredExhaustionsError{Invocations: uncovered}
 	}
 	return nil
 }

@@ -157,7 +157,8 @@ func TestProcessMessageInvalidScheduleEnvelopeNeverDispatched(t *testing.T) {
 			c := newConsumer(ConsumerConfig{
 				Client: noDialClient(),
 				Stream: "s", Group: "g", Consumer: "c",
-				Log: slog.New(slog.DiscardHandler),
+				Log:      slog.New(slog.DiscardHandler),
+				DLQStore: &fakeDLQStore{},
 			}, store)
 			scheduleCalls := 0
 			c.scheduleRunner = func(context.Context, string, schedule.Occurrence, []byte) error {
@@ -198,7 +199,8 @@ func TestProcessMessageValidScheduleEnvelopeRoutesToRunner(t *testing.T) {
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	// A retryable error keeps the message pending, so no Redis ACK round trip is
 	// needed; the routing itself is what this test asserts.
@@ -249,7 +251,8 @@ func TestProcessMessageScheduleClaimIgnoresStrayTransportFields(t *testing.T) {
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	scheduleCalls := 0
 	var gotOcc schedule.Occurrence
@@ -291,7 +294,8 @@ func TestProcessMessageNonzeroSecondClaimRoutesToRunner(t *testing.T) {
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 
 	var gotOcc schedule.Occurrence
@@ -325,7 +329,8 @@ func TestProcessMessageNormalEventUnchanged(t *testing.T) {
 	store := newFakeInvocationStore(nil)
 	c := newConsumer(ConsumerConfig{
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	scheduleCalls := 0
 	c.scheduleRunner = func(context.Context, string, schedule.Occurrence, []byte) error {
@@ -442,7 +447,8 @@ func TestProcessMessageValidClaimWithoutScheduleRunnerStaysPending(t *testing.T)
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	// No scheduleRunner wired.
 
@@ -474,7 +480,8 @@ func TestProcessMessageInvalidClaimWithoutScheduleRunnerStillDLQed(t *testing.T)
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	// No scheduleRunner wired.
 
@@ -504,7 +511,8 @@ func TestProcessScheduleMessageInvalidClaimRoutesToDLQ(t *testing.T) {
 	c := newConsumer(ConsumerConfig{
 		Client: noDialClient(),
 		Stream: "s", Group: "g", Consumer: "c",
-		Log: slog.New(slog.DiscardHandler),
+		Log:      slog.New(slog.DiscardHandler),
+		DLQStore: &fakeDLQStore{},
 	}, store)
 	c.scheduleRunner = func(context.Context, string, schedule.Occurrence, []byte) error {
 		return ErrScheduleInvalid

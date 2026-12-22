@@ -84,8 +84,12 @@
 //     (exact app/handler and handler attempt), so the stream writes one
 //     correctly-attributed DLQ entry per invocation; otherwise Handle returns
 //     nil (all matched invocations complete, or nothing matched) for ACK.
-//     Removed apps/handlers are outside the current matched set and their prior
-//     markers are not recovered here.
+//     Removed apps/handlers are outside the current matched set and are not
+//     enumerated here; the shared processing path performs one bounded
+//     historical exhaustion recovery pass before settlement so their persisted
+//     terminal exhausted markers still produce exact dead-letter rows before
+//     the source ACK. Handle preserves its per-delivery aggregation precedence
+//     and its no-state/schedule/manual behavior unchanged.
 //   - Panic boundary: each invocation's execution runs inside runInvocation,
 //     which recovers an executor/runtime panic and converts it into a normal
 //     failed attempt (metrics + recordFailure), so a panicking execution is
