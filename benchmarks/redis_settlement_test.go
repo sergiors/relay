@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,22 +33,39 @@ const (
 	redisSettlementMetadataClear   = "clear"
 	redisSettlementMetadataBlock   = "blocked"
 	redisSettlementRetentionMs     = int64(60 * time.Second / time.Millisecond)
-	redisSettlementSequentialOps   = 60
-	redisSettlementIndependentWrk  = 4
-	redisSettlementIndependentOps  = 15
-	redisSettlementSameWorkers     = 4
-	redisSettlementSameDeliveries  = 12
 	redisSettlementStateDeliveries = 8
-	redisSettlementPayload         = `{"bench":{"kind":"settlement","phase":"3.4.1"}}`
+	redisSettlementPayload         = `{"bench":{"kind":"settlement","phase":"3.4.2"}}`
+	// redisSettlementBaselineFile is the transient pre-Phase-3.4.2 ACK script
+	// that `make benchmark-redis-settlement` extracts from git and removes
+	// via trap; see readRedisSettlementBaseline.
+	redisSettlementBaselineFile = ".ack_and_retain_terminal_02ce31a.lua"
+)
+
+// Every run performs 1000 settlement calls (sequential: 1000 deliveries;
+// independent: 4 workers x 250 deliveries; same-delivery: 250 deliveries
+// x 4 workers), so each measured run yields at least 1000 latency samples
+// for a stable p99.
+const (
+	redisSettlementSequentialOps  = 1000
+	redisSettlementIndependentWrk = 4
+	redisSettlementIndependentOps = 250
+	redisSettlementSameWorkers    = 4
+	redisSettlementSameDeliveries = 250
 )
 
 var redisSettlementCardinalities = []int{0, 1, 3, 10, 100, 1000}
 
+// settlementVariantKind distinguishes the compared settlement boundaries:
+// the transiently extracted pre-Phase-3.4.2 production ACK script (no gate),
+// the Phase 3.4.1 experimental full-scan composition over that same script,
+// the actual current production script with coverage arguments, client-side
+// discovery, and the synthetic metadata gate.
 type settlementVariantKind int
 
 const (
 	settlementBaselineAck settlementVariantKind = iota
 	settlementFullHGetAllLua
+	settlementCurrentAck
 	settlementDiscoveryHGetAll
 	settlementMetadataHGet
 )
@@ -60,6 +78,7 @@ type settlementVariant struct {
 var redisSettlementVariants = []settlementVariant{
 	{name: "baseline_ack", kind: settlementBaselineAck},
 	{name: "full_hgetall_lua", kind: settlementFullHGetAllLua},
+	{name: "current_ack_coverage_lua", kind: settlementCurrentAck},
 	{name: "discovery_hgetall_client", kind: settlementDiscoveryHGetAll},
 	{name: "metadata_hget_ack", kind: settlementMetadataHGet},
 }
@@ -86,6 +105,7 @@ var redisSettlementWorkloads = []settlementWorkload{
 type redisSettlementScripts struct {
 	baseline *goredis.Script
 	full     *goredis.Script
+	current  *goredis.Script
 	metadata *goredis.Script
 }
 
@@ -94,21 +114,27 @@ type settlementProfile struct {
 	matched       []string
 	matchedSet    map[string]struct{}
 	seedFields    []any
+	coveragePairs []string
 	metadataValue string
 }
 
 type settlementFixture struct {
-	index      int
-	id         string
-	key        string
-	matched    []string
-	matchedSet map[string]struct{}
+	index         int
+	id            string
+	key           string
+	matched       []string
+	matchedSet    map[string]struct{}
+	coveragePairs []string
 }
 
 type settlementReply struct {
 	status   int64
 	removed  int64
 	retained int64
+	// tail holds reply elements beyond (status, removed, retained):
+	// status-6 (invocation, attempt) obligation pairs, or status-5
+	// refusal reason metadata.
+	tail []string
 }
 
 type settlementObservation struct {
@@ -175,6 +201,7 @@ type settlementStateScenario struct {
 	metadataValue   string
 	expectBaseline  bool
 	expectFull      bool
+	expectCurrent   bool
 	expectDiscovery bool
 	expectMetadata  bool
 }
@@ -192,15 +219,21 @@ type settlementStateVariantResult struct {
 
 // TestRedisSettlementBenchmark compares Redis settlement-boundary variants at
 // invocation-marker cardinalities 0, 1, 3, 10, 100, and 1000 against real
-// Redis, then exercises representative delivery-state fixtures. Cardinality 0
-// seeds the production-like __classification-only hash; it is not an absent
-// key. The cardinality matrix uses valid exhausted settlements covered by the
-// supplied matched set. Delivery-state fixtures separately cover completed,
-// mixed/exhausted, elapsed and future active markers, retryable markers,
-// malformed markers, legacy metadata, and uncovered/missing markers.
+// Redis, then exercises representative delivery-state fixtures. Variants are
+// the transiently extracted pre-Phase-3.4.2 production ACK script
+// (baseline_ack), the Phase 3.4.1 experimental full-scan composition over
+// that script (full_hgetall_lua), the actual current production script with
+// ARGV[9]='0' and (invocation, attempt) coverage pairs
+// (current_ack_coverage_lua), client-side discovery, and the synthetic
+// metadata gate. Cardinality 0 seeds the production-like
+// __classification-only hash; it is not an absent key. The cardinality
+// matrix uses valid exhausted settlements covered by the supplied matched
+// set. Delivery-state fixtures separately cover completed, mixed/exhausted,
+// elapsed and future active markers, malformed markers, missing metadata,
+// and uncovered/missing markers.
 func TestRedisSettlementBenchmark(t *testing.T) {
 	cli := testutil.RequireRedis(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	stream := testutil.UniqueName(t, "settlementrd")
@@ -263,7 +296,8 @@ func loadRedisSettlementScripts(t *testing.T) redisSettlementScripts {
 	if !ok {
 		t.Fatal("resolve benchmark source path")
 	}
-	luaDir := filepath.Join(filepath.Dir(file), "..",
+	benchDir := filepath.Dir(file)
+	luaDir := filepath.Join(benchDir, "..",
 		"internal", "broker", "redis", "lua")
 	read := func(name string) string {
 		t.Helper()
@@ -274,17 +308,44 @@ func loadRedisSettlementScripts(t *testing.T) redisSettlementScripts {
 		return string(b)
 	}
 	helpers := read("invocation_helpers.lua")
-	ack := read("ack_and_retain_terminal.lua")
+	current := read("ack_and_retain_terminal.lua")
+	baseline := readRedisSettlementBaseline(t, benchDir)
 	return redisSettlementScripts{
-		baseline: goredis.NewScript(ack),
-		full:     goredis.NewScript(helpers + "\n" + fullScanPrefix + ack),
-		metadata: goredis.NewScript(metadataPrefix + ack),
+		baseline: goredis.NewScript(baseline),
+		full:     goredis.NewScript(helpers + "\n" + fullScanPrefix + baseline),
+		current:  goredis.NewScript(helpers + "\n" + current),
+		metadata: goredis.NewScript(metadataPrefix + baseline),
 	}
 }
 
-// fullScanPrefix is the benchmark's full HGETALL settlement gate. It duplicates
-// reserve_schedule_rejection's marker classification, plus coverage checks,
-// liveness handling, and an explicit fail-closed policy for unknown markers.
+// readRedisSettlementBaseline loads the pre-Phase-3.4.2 production ACK
+// script from the transient file that `make benchmark-redis-settlement`
+// extracts with `git show 02ce31a^:...` and removes via trap. The obsolete
+// script is never retained in the repository, so running the benchmark
+// outside the make target fails fast and prints the extraction command.
+func readRedisSettlementBaseline(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, redisSettlementBaselineFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pre-Phase-3.4.2 baseline Lua %s: %v\n"+
+			"extract it first:\n"+
+			"  git show '02ce31a^:internal/broker/redis/lua/"+
+			"ack_and_retain_terminal.lua' > %s\n"+
+			"or run the benchmark via `make benchmark-redis-settlement`, "+
+			"which extracts and removes it automatically",
+			path, err, path)
+	}
+	return string(b)
+}
+
+// fullScanPrefix is the Phase 3.4.1 experimental full-inspection settlement
+// gate, composed ahead of the pre-Phase-3.4.2 baseline ACK script so the
+// variant is an independent old-baseline+scan composition rather than
+// current production. ARGV[9..] carry the supplied matched invocations. The
+// gate duplicates reserve_schedule_rejection's marker classification, plus
+// coverage checks, liveness handling, and an explicit fail-closed policy for
+// unknown markers.
 // A canonical running/next_attempt_at marker with a future deadline refuses;
 // an elapsed deadline permits settlement and marks a supplied match as seen.
 // Malformed or unknown non-reserved values refuse rather than silently
@@ -328,12 +389,14 @@ end
 `
 
 // metadataPrefix models a SYNTHETIC, IDEALIZED O(1) settlement gate backed by
-// externally maintained metadata. Maintenance writes on classification,
-// claim, retry, exhaustion, completion, removal, and legacy migration/fallback
-// are NOT measured here; fixtures seed the field directly. A present hash must
+// externally maintained metadata, composed ahead of the pre-Phase-3.4.2
+// baseline ACK script (which reads only ARGV[1..8]); the gate reads its field
+// name from ARGV[9]. Maintenance writes on classification, claim, retry,
+// exhaustion, completion, removal, and missing-field backfill are NOT
+// measured here; fixtures seed the field directly. A present hash must
 // advertise "clear" (an already-terminal replay is allowed when metadata is
-// absent and __terminal exists); a missing or blocked field refuses fail-closed
-// with no scan fallback.
+// absent and __terminal exists); a missing or blocked field refuses
+// fail-closed with no scan fallback.
 const metadataPrefix = `
 local ready = redis.call('HGET', KEYS[1], ARGV[9])
 if ready == false then
@@ -367,7 +430,71 @@ func newSettlementProfile(cardinality int) settlementProfile {
 		profile.seedFields = append(profile.seedFields,
 			name, "exhausted:3:"+token)
 	}
+	profile.coveragePairs = settlementCoveragePairs(
+		profile.matchedSet, profile.seedFields)
 	return profile
+}
+
+// settlementCoveragePairs derives the coverage obligations the current
+// production ACK script demands: a (invocation, attempt) pair for every
+// matched invocation whose seeded value is a canonical exhausted marker.
+// "ok", active, absent, and malformed values are not coverage obligations;
+// supplying a pair for them would be an unverifiable claim rather than
+// valid coverage.
+func settlementCoveragePairs(
+	matchedSet map[string]struct{}, fields []any,
+) []string {
+	var pairs []string
+	for i := 0; i+1 < len(fields); i += 2 {
+		field, fieldOK := fields[i].(string)
+		value, valueOK := fields[i+1].(string)
+		if !fieldOK || !valueOK {
+			continue
+		}
+		if _, matched := matchedSet[field]; !matched {
+			continue
+		}
+		matches := redisSettlementExhaustedPattern.FindStringSubmatch(value)
+		if matches == nil {
+			continue
+		}
+		pairs = append(pairs, field, matches[1])
+	}
+	return pairs
+}
+
+// settlementUncoveredObligations derives the bounded {invocation, attempt}
+// recovery pairs the current production ACK script must return when it refuses
+// with status 6: every seeded canonical exhausted marker outside the supplied
+// matched set. It is the complement of settlementCoveragePairs.
+func settlementUncoveredObligations(
+	matchedSet map[string]struct{}, fields []any,
+) []string {
+	var pairs []string
+	for i := 0; i+1 < len(fields); i += 2 {
+		field, fieldOK := fields[i].(string)
+		value, valueOK := fields[i+1].(string)
+		if !fieldOK || !valueOK {
+			continue
+		}
+		if _, matched := matchedSet[field]; matched {
+			continue
+		}
+		matches := redisSettlementExhaustedPattern.FindStringSubmatch(value)
+		if matches == nil {
+			continue
+		}
+		pairs = append(pairs, field, matches[1])
+	}
+	return pairs
+}
+
+func settlementMatchedSet(matched []string) map[string]struct{} {
+	matchedSet := make(map[string]struct{}, len(matched))
+	for _, invocation := range matched {
+		matchedSet[invocation] = struct{}{}
+	}
+	return matchedSet
 }
 
 func redisSettlementCell(
@@ -445,8 +572,9 @@ func provisionRedisSettlementFixtures(
 			id:    msg.ID,
 			key: redispkg.InvocationStateKey(
 				stream, redisSettlementGroup, msg.ID),
-			matched:    profile.matched,
-			matchedSet: profile.matchedSet,
+			matched:       profile.matched,
+			matchedSet:    profile.matchedSet,
+			coveragePairs: profile.coveragePairs,
 		}
 		fields := profile.seedFields
 		if variant.kind == settlementMetadataHGet &&
@@ -721,6 +849,11 @@ func executeRedisSettlement(
 	case settlementFullHGetAllLua:
 		args = append(args, settlementStringsToAny(fixture.matched)...)
 		return runSettlementScript(ctx, cli, scripts.full, keys, args)
+	case settlementCurrentAck:
+		args = append(args, int64(0))
+		args = append(args,
+			settlementStringsToAny(fixture.coveragePairs)...)
+		return runSettlementScript(ctx, cli, scripts.current, keys, args)
 	case settlementMetadataHGet:
 		args = append(args, redisSettlementMetadataField)
 		return runSettlementScript(ctx, cli, scripts.metadata, keys, args)
@@ -741,6 +874,10 @@ func executeRedisSettlement(
 	}
 }
 
+// settlementAckArgs supplies ARGV[1..8] shared by every variant. The full
+// gate then reads supplied matched identities from ARGV[9..], the metadata
+// gate reads its field name from ARGV[9], and the current production variant
+// appends ARGV[9]='0' plus alternating (invocation, attempt) coverage pairs.
 func settlementAckArgs(generation, msgID string) []any {
 	return []any{
 		redisSettlementGroup,
@@ -775,11 +912,15 @@ func runSettlementScript(
 			"settlement script returned %d elements, want at least 3",
 			len(res))
 	}
-	return settlementReply{
+	reply := settlementReply{
 		status:   redispkg.ToInt64(res[0]),
 		removed:  redispkg.ToInt64(res[1]),
 		retained: redispkg.ToInt64(res[2]),
-	}, nil
+	}
+	for _, element := range res[3:] {
+		reply.tail = append(reply.tail, fmt.Sprint(element))
+	}
+	return reply, nil
 }
 
 var (
@@ -994,10 +1135,7 @@ func runRedisSettlementStateFixtures(
 	results := make([]settlementStateVariantResult, 0,
 		len(scenarios)*len(redisSettlementVariants))
 	for _, scenario := range scenarios {
-		matchedSet := make(map[string]struct{}, len(scenario.matched))
-		for _, invocation := range scenario.matched {
-			matchedSet[invocation] = struct{}{}
-		}
+		matchedSet := settlementMatchedSet(scenario.matched)
 		seedFields := make([]any, 0, 2+len(scenario.fields))
 		seedFields = append(seedFields,
 			redisSettlementClassification, "1")
@@ -1007,6 +1145,7 @@ func runRedisSettlementStateFixtures(
 			matched:       scenario.matched,
 			matchedSet:    matchedSet,
 			seedFields:    seedFields,
+			coveragePairs: settlementCoveragePairs(matchedSet, scenario.fields),
 			metadataValue: scenario.metadataValue,
 		}
 		for _, variant := range redisSettlementVariants {
@@ -1080,8 +1219,27 @@ func validateSettlementStateRun(
 		}
 		return "settled"
 	}
-	refused := 0
+	// The production coverage block distinguishes uncovered canonical
+	// exhausted obligations (status 6 with bounded {invocation, attempt}
+	// recovery pairs) from unresolved, active, noncanonical, or malformed
+	// state (status 5 without recovery metadata); both are no-write
+	// refusals that keep the delivery pending. Only the
+	// uncovered_exhausted fixture may produce status 6, and only under the
+	// current production script: every other refusal fixture must observe
+	// the plain status-5 refusal. The gated experimental variants can only
+	// produce status 5.
+	allowed := []int{5}
+	expectObligations := false
+	var wantObligations []string
+	if variant.kind == settlementCurrentAck &&
+		scenario.name == settlementStateUncoveredExhausted {
+		allowed = []int{6}
+		expectObligations = true
+		wantObligations = settlementUncoveredObligations(
+			settlementMatchedSet(scenario.matched), scenario.fields)
+	}
 	validationRefused := 0
+	statusCounts := map[int]int{}
 	for _, observation := range observations {
 		if variant.kind == settlementDiscoveryHGetAll {
 			if observation.err == nil {
@@ -1095,18 +1253,69 @@ func validateSettlementStateRun(
 			t.Fatalf("state %s/%s: unexpected error on refusal: %v",
 				scenario.name, variant.name, observation.err)
 		}
-		if observation.reply.status != 5 ||
+		if !slices.Contains(allowed, int(observation.reply.status)) ||
 			observation.reply.removed != 0 ||
 			observation.reply.retained != 0 {
-			t.Fatalf("state %s/%s: reply=%+v, want refusal status=5",
-				scenario.name, variant.name, observation.reply)
+			t.Fatalf("state %s/%s: reply=%+v, want no-write refusal "+
+				"status in %v",
+				scenario.name, variant.name, observation.reply, allowed)
 		}
-		refused++
+		if expectObligations {
+			requireSettlementObligations(
+				t, scenario, variant, observation.reply, wantObligations)
+		}
+		statusCounts[int(observation.reply.status)]++
 	}
 	if validationRefused > 0 {
 		return fmt.Sprintf("refused(validation x%d)", validationRefused)
 	}
-	return fmt.Sprintf("refused(status=5 x%d)", refused)
+	return formatSettlementRefusals(statusCounts)
+}
+
+// requireSettlementObligations asserts that a status-6 refusal returns
+// exactly the fixture's uncovered {invocation, attempt} pairs. Pairs are
+// compared as an unordered set because the script reports them in
+// hash-scan order.
+func requireSettlementObligations(
+	t *testing.T, scenario settlementStateScenario,
+	variant settlementVariant, reply settlementReply, want []string,
+) {
+	t.Helper()
+	if len(reply.tail)%2 != 0 {
+		t.Fatalf("state %s/%s: status-6 obligations %v are not "+
+			"{invocation, attempt} pairs",
+			scenario.name, variant.name, reply.tail)
+	}
+	gotPairs := make([]string, 0, len(reply.tail)/2)
+	for i := 0; i < len(reply.tail); i += 2 {
+		gotPairs = append(gotPairs, reply.tail[i]+":"+reply.tail[i+1])
+	}
+	wantPairs := make([]string, 0, len(want)/2)
+	for i := 0; i+1 < len(want); i += 2 {
+		wantPairs = append(wantPairs, want[i]+":"+want[i+1])
+	}
+	slices.Sort(gotPairs)
+	slices.Sort(wantPairs)
+	if !slices.Equal(gotPairs, wantPairs) {
+		t.Fatalf("state %s/%s: status-6 obligations %v, want %v",
+			scenario.name, variant.name, gotPairs, wantPairs)
+	}
+}
+
+// formatSettlementRefusals renders observed refusal statuses, e.g.
+// refused(status=5 x8) or refused(status=5 x6,status=6 x2).
+func formatSettlementRefusals(counts map[int]int) string {
+	statuses := make([]int, 0, len(counts))
+	for status := range counts {
+		statuses = append(statuses, status)
+	}
+	sort.Ints(statuses)
+	parts := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		parts = append(parts,
+			fmt.Sprintf("status=%d x%d", status, counts[status]))
+	}
+	return "refused(" + strings.Join(parts, ",") + ")"
 }
 
 func expectedStateLabel(settle bool) string {
@@ -1124,6 +1333,8 @@ func (scenario settlementStateScenario) expectSettle(
 		return scenario.expectBaseline
 	case settlementFullHGetAllLua:
 		return scenario.expectFull
+	case settlementCurrentAck:
+		return scenario.expectCurrent
 	case settlementDiscoveryHGetAll:
 		return scenario.expectDiscovery
 	case settlementMetadataHGet:
@@ -1132,6 +1343,11 @@ func (scenario settlementStateScenario) expectSettle(
 		panic("unknown settlement variant")
 	}
 }
+
+// settlementStateUncoveredExhausted names the only delivery-state fixture
+// whose refusal under the current production script carries status-6
+// recovery obligations instead of the plain status-5 refusal.
+const settlementStateUncoveredExhausted = "uncovered_exhausted"
 
 func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 	exhausted := func(attempt int, token string) string {
@@ -1158,6 +1374,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   true,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
@@ -1169,6 +1386,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   true,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
@@ -1185,6 +1403,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   true,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
@@ -1200,6 +1419,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   true,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
@@ -1215,6 +1435,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   false,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
@@ -1230,18 +1451,20 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   false,
 			expectDiscovery: true,
 			expectMetadata:  true,
 		},
 		{
-			name: "legacy_missing_metadata",
+			name: "missing_metadata",
 			description: "matched alpha,beta; valid exhausted hash without " +
-				"__bench_settlement_ready",
+				"the benchmark metadata field __bench_settlement_ready",
 			matched:         []string{alpha, beta},
 			fields:          []any{alpha, "ok", beta, exhausted(3, tokenB)},
 			metadataValue:   "",
 			expectBaseline:  true,
 			expectFull:      true,
+			expectCurrent:   true,
 			expectDiscovery: true,
 			expectMetadata:  false,
 		},
@@ -1257,6 +1480,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataBlock,
 			expectBaseline:  true,
 			expectFull:      false,
+			expectCurrent:   false,
 			expectDiscovery: false,
 			expectMetadata:  false,
 		},
@@ -1272,6 +1496,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataBlock,
 			expectBaseline:  true,
 			expectFull:      false,
+			expectCurrent:   false,
 			expectDiscovery: false,
 			expectMetadata:  false,
 		},
@@ -1284,11 +1509,12 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataBlock,
 			expectBaseline:  true,
 			expectFull:      false,
+			expectCurrent:   false,
 			expectDiscovery: false,
 			expectMetadata:  false,
 		},
 		{
-			name: "uncovered_exhausted",
+			name: settlementStateUncoveredExhausted,
 			description: "matched beta only; alpha=exhausted:3 outside " +
 				"matched set, beta=exhausted:3",
 			matched: []string{beta},
@@ -1301,6 +1527,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      false,
+			expectCurrent:   false,
 			expectDiscovery: false,
 			expectMetadata:  true,
 		},
@@ -1312,6 +1539,7 @@ func newSettlementStateScenarios(now time.Time) []settlementStateScenario {
 			metadataValue:   redisSettlementMetadataClear,
 			expectBaseline:  true,
 			expectFull:      false,
+			expectCurrent:   true,
 			expectDiscovery: false,
 			expectMetadata:  true,
 		},

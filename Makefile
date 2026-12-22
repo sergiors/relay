@@ -151,17 +151,26 @@ benchmark-storage:
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 90m -count=1 -tags=benchmark -run '^TestStorageLifecycleBenchmark$$' ./benchmarks
 
-# Opt-in Redis settlement-boundary benchmark. It compares the production
-# ack_and_retain_terminal script with full HGETALL Lua inspection, client
-# discovery, and maintained metadata across cardinalities 0..1000 and
-# sequential, concurrent independent, and same-delivery workloads. Requires
-# explicit TEST_REDIS_URI; no database or NATS is required.
+# Opt-in Redis settlement-boundary benchmark. It compares the transiently
+# extracted pre-Phase-3.4.2 production ACK script, the Phase 3.4.1
+# experimental full-HGETALL inspection composition, the current production
+# ACK script with coverage arguments, client discovery, and maintained
+# metadata across cardinalities 0..1000 and sequential, concurrent
+# independent, and same-delivery workloads at 1000 calls per measured run.
+# The baseline script is extracted from git into a project-local temporary
+# file and removed via trap; it is never retained in the repository.
+# Requires explicit TEST_REDIS_URI and a git checkout; no database or NATS.
 benchmark-redis-settlement:
 	@if [ -z "$$TEST_REDIS_URI" ]; then \
 		echo "TEST_REDIS_URI must be set explicitly" >&2; \
 		exit 2; \
 	fi
-	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 30m -count=1 -tags=benchmark -run '^TestRedisSettlementBenchmark$$' ./benchmarks
+	@set -e; \
+	baseline='benchmarks/.ack_and_retain_terminal_02ce31a.lua'; \
+	trap 'rm -f "$$baseline"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	git show '02ce31a^:internal/broker/redis/lua/ack_and_retain_terminal.lua' > "$$baseline"; \
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 45m -count=1 -tags=benchmark -run '^TestRedisSettlementBenchmark$$' ./benchmarks
 
 # Opt-in real-worker runtime benchmark. It builds the Relay binary once,
 # provisions real Node 24 and Python 3.14 app containers, and runs identical

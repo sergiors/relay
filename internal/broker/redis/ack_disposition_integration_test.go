@@ -77,8 +77,27 @@ func seedRecoverableState(t *testing.T, e *ackDispositionEnv, stream, group, msg
 	return key, value
 }
 
+// seedTerminalState writes a completed invocation marker ("ok", persistent,
+// no TTL) for disposition tests whose contract expects settlement to proceed.
+// The production coverage block treats "ok" as terminal complete with no
+// dead-letter obligation; a recoverable running marker would now correctly
+// refuse settlement as unresolved invocation state. It returns the state key
+// and the exact seeded value for byte-equality assertions.
+func seedTerminalState(t *testing.T, e *ackDispositionEnv, stream, group, msgID string) (key, value string) {
+	t.Helper()
+	value = "ok"
+	key = InvocationStateKey(stream, group, msgID)
+	if err := e.cli.HSet(context.Background(), key, "fn/h", value).Err(); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if d, err := e.cli.PTTL(context.Background(), key).Result(); err != nil || d != -1 {
+		t.Fatalf("seeded PTTL = %s (err %v), want -1 (terminal state is persistent)", d, err)
+	}
+	return key, value
+}
+
 // requireStateUntouched asserts the state hash still carries exactly the
-// seeded recoverable marker: no terminal marker, no TTL, no mutation.
+// seeded invocation marker: no terminal marker, no TTL, no mutation.
 func requireStateUntouched(t *testing.T, e *ackDispositionEnv, key, want string) {
 	t.Helper()
 	ctx := context.Background()
@@ -169,7 +188,7 @@ func TestIntegrationAckUnreadAndForeignLeaveSourceAndStateUntouched(t *testing.T
 	if err != nil {
 		t.Fatalf("xadd: %v", err)
 	}
-	key, value := seedRecoverableState(t, e, e.stream, e.group, id)
+	key, value := seedTerminalState(t, e, e.stream, e.group, id)
 
 	// Unread: the group exists but has not delivered the entry yet (the shape
 	// after a recreation at ID 0). XACK would return 0; the script must refuse
@@ -254,7 +273,7 @@ func TestIntegrationAckComparesStreamIDsComponentWise(t *testing.T) {
 		if err := e.cli.XAck(ctx, e.stream, e.group, "999-0").Err(); err != nil {
 			t.Fatalf("xack: %v", err)
 		}
-		key, _ := seedRecoverableState(t, e, e.stream, e.group, "999-0")
+		key, _ := seedTerminalState(t, e, e.stream, e.group, "999-0")
 
 		// Numeric: last-delivered 1000-0 >= 999-0 → already acknowledged →
 		// settled. Whole-string compare ("1000-0" < "999-0") would say the
@@ -332,7 +351,7 @@ func TestIntegrationAckSettlesAckedAndTrimmedDeliveries(t *testing.T) {
 		if err := e.cli.XAck(ctx, e.stream, e.group, id).Err(); err != nil {
 			t.Fatalf("xack: %v", err)
 		}
-		key, _ := seedRecoverableState(t, e, e.stream, e.group, id)
+		key, _ := seedTerminalState(t, e, e.stream, e.group, id)
 
 		res, err := e.store.ackAndRetainTerminal(ctx, e.stream, e.group, id, DefaultInvocationRetention, false)
 		if err != nil {

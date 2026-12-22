@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	brokerredis "relay/internal/broker/redis"
+	"relay/internal/runtime"
 	"relay/internal/state"
 	"relay/internal/testutil"
 )
@@ -47,7 +49,10 @@ import (
 // in-flight handler is cancelled (its container removed), the message is left
 // pending (not acked) with no terminal invocation state, a replacement
 // incarnation of the same NODE_ID reacquires the identity, and the message is
-// recoverable through the normal reclaim path by a second consumer.
+// recoverable through the normal reclaim path by a second consumer, whose
+// settlement first refuses the unresolved running marker and then claims,
+// completes, and acknowledges the invocation through the real invocation-state
+// boundary.
 func TestIntegrationOwnershipLossMidHandler(t *testing.T) {
 	testutil.RequireStateDatabase(t)
 	testutil.RequireRedis(t)
@@ -74,21 +79,25 @@ func TestIntegrationOwnershipLossMidHandler(t *testing.T) {
 	stateDSN := testutil.NewStateDSN(t)
 	fnName := testutil.UniqueName(t, "ownership")
 
-	// The handler sleeps 30s while the rule timeout is 25s, so the running
-	// deadline (now+25s) comfortably exceeds the loss point — the handler is
-	// genuinely mid-execution when the lock is terminated.
+	// The handler sleeps 30s while the rule timeout is handlerTimeout, so the
+	// persisted claim-protection horizon (rule timeout plus Relay's fixed
+	// preparation/teardown allowance) comfortably exceeds the loss point — the
+	// handler is genuinely mid-execution when the lock is terminated, and the
+	// marker's deadline parsed below bounds how soon a second consumer may
+	// legitimately re-claim the invocation.
+	handlerTimeout := 25 * time.Second
 	fnDir := filepath.Join(fnRoot, fnName)
 	if err := os.MkdirAll(fnDir, 0o755); err != nil {
 		t.Fatalf("mkdir fn: %v", err)
 	}
-	writeTestFile(t, fnDir, "template.yaml", `
+	writeTestFile(t, fnDir, "template.yaml", fmt.Sprintf(`
 runtime: nodejs24.x
 events:
   - handler: index.slow
     pattern:
       event_name: [INSERT]
-    timeout: 25s
-`)
+    timeout: %s
+`, handlerTimeout))
 	writeTestFile(t, fnDir, "index.js", `
 export async function slow(event, context) {
   console.log("slow started " + event.event_id);
@@ -202,9 +211,10 @@ export async function slow(event, context) {
 	// hash is left intact (the stream layer only clears it after a terminal
 	// ACK).
 	invKey := "relay:invocation:" + streamName + ":" + groupName + ":" + msgID
-	invValue, err := env.client.HGet(context.Background(), invKey, fnName+"/index.slow").Result()
+	invocation := fnName + "/index.slow"
+	invValue, err := env.client.HGet(context.Background(), invKey, invocation).Result()
 	if err != nil {
-		t.Fatalf("invocation state field %q missing after ownership loss: %v", fnName+"/index.slow", err)
+		t.Fatalf("invocation state field %q missing after ownership loss: %v", invocation, err)
 	}
 	if invValue == "ok" {
 		t.Fatal("invocation state should NOT be 'ok' after an ownership loss")
@@ -212,12 +222,22 @@ export async function slow(event, context) {
 	if !strings.HasPrefix(invValue, "running:") {
 		t.Fatalf("invocation state = %q, want a recoverable running:<deadline_ms>:<attempt>:<token> marker", invValue)
 	}
+	// Parse the claim-protection deadline from the marker: TryStart is
+	// protected strictly while now < deadline, so no consumer can legitimately
+	// re-claim this invocation before it elapses — it bounds consumer B's
+	// recovery wait below.
+	markerFields := strings.SplitN(invValue, ":", 3)
+	deadlineMS, err := strconv.ParseInt(markerFields[1], 10, 64)
+	if err != nil {
+		t.Fatalf("running marker deadline %q is not a Unix-ms integer: %v", markerFields[1], err)
+	}
+	runningDeadline := time.UnixMilli(deadlineMS)
 
 	// The canceled event is NOT dead-lettered: the shutdown-cancel disposition is
 	// a pending skip (no retry/exhaustion transition), so no DLQ entry exists
 	// for the original message. The DLQ is the durable PostgreSQL rows the
-	// worker's consumer committed to; the replacement consumer's plain handler
-	// never dead-letters either.
+	// worker's consumer committed to; consumer B never fails or exhausts the
+	// invocation either, so no entry can appear for it.
 	entries, err := env.st.ListDLQEntries(context.Background())
 	if err != nil {
 		t.Fatalf("list DLQ entries: %v", err)
@@ -269,26 +289,36 @@ export async function slow(event, context) {
 	}
 
 	// Recovery: a SECOND consumer (new name, same stream/group) reclaims the
-	// idle pending message and acks it, proving the message is recoverable
-	// through the normal reclaim path after the loss.
+	// idle pending message and settles it through the production settlement
+	// path, proving the message is recoverable after the loss WITHOUT test-only
+	// mutation of invocation state (no DEL/HSET): every transition below uses
+	// the same invocation-state API the runner uses.
 	//
-	// No test-only DEL is needed: the cancellation leaves the running marker
-	// "running:<deadline_ms>:<attempt>:<token>" (now+25s), but per-invocation
-	// execution eligibility is decided by the RUNNER's TryStart, and consumer B
-	// here delivers to a plain callback that never claims the invocation. So the
-	// running deadline does not gate B's normal XAUTOCLAIM/reclaim, and the test
-	// exercises the real recovery path (a second consumer reclaims and acks)
-	// without test-only mutation of invocation state: B's production ACK does
-	// transition it to terminal retention.
+	// Complete atomic invocation coverage pins the order of that recovery. The
+	// cancelled attempt left the nonterminal marker
+	// "running:<deadline_ms>:<attempt>:<token>", so a plain success return can
+	// NEVER be acknowledged: the ACK script refuses before any write or XACK
+	// while any invocation field is unresolved (even with an elapsed deadline)
+	// and leaves the delivery pending. B therefore proves the refusal first —
+	// its first delivery returns nil without resolving the invocation — and
+	// then mirrors the runner on every later delivery: the IsComplete
+	// terminal-skip, then TryStart gated by the persisted running horizon
+	// (ErrInvocationNotEligible keeps the delivery pending, spending no
+	// attempt, until runningDeadline passes), and after a confirmed claim
+	// MarkComplete makes the state terminal, so the production ACK validates
+	// coverage, settles the message, and switches the hash to terminal
+	// retention.
 
-	var bCalls atomic.Int64
+	var bDeliveries, bExecutions atomic.Int64
+	// B's log is captured (not discarded) so the coverage refusal is assertable.
+	bLog := &testutil.SyncBuffer{}
 	bCtx, bCancel := context.WithCancel(context.Background())
 	bConsumer := brokerredis.NewConsumer(brokerredis.ConsumerConfig{
 		Client:   env.client,
 		Stream:   streamName,
 		Group:    groupName,
 		Consumer: consumerName + "-b",
-		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Log:      slog.New(slog.NewTextHandler(bLog, nil)),
 		// Match the harness (shutdown_integration_test.go): a short XREADGROUP
 		// BLOCK so the stop below is bounded well inside its 5s wait. The
 		// production default is 5s and go-redis's blocking read is not
@@ -304,28 +334,88 @@ export async function slow(event, context) {
 	bDone := make(chan error, 1)
 	go func() {
 		bDone <- bConsumer.Consume(bCtx, func(ctx context.Context, mid string, ev map[string]any) error {
-			if mid == msgID {
-				bCalls.Add(1)
+			if mid != msgID {
+				return nil
+			}
+			if bDeliveries.Add(1) == 1 {
+				// The refusal probe: success WITHOUT resolving the cancelled
+				// attempt's marker — settlement must refuse this delivery
+				// (asserted below) and leave the message pending.
+				return nil
+			}
+			invState, ok := brokerredis.InvocationStateFrom(ctx)
+			if !ok {
+				return fmt.Errorf("no invocation state in context")
+			}
+			if invState.IsComplete(invocation) {
+				return nil
+			}
+			started, claim, _, err := invState.TryStart(invocation, runtime.InvocationWallTimeout(handlerTimeout))
+			if err != nil {
+				return err
+			}
+			if !started {
+				// Still protected by the running horizon: mirror the runner's
+				// skip so the delivery stays pending.
+				return brokerredis.ErrInvocationNotEligible
+			}
+			bExecutions.Add(1)
+			if !invState.MarkComplete(invocation, claim) {
+				return fmt.Errorf("mark %s complete: completion refused", invocation)
 			}
 			return nil
 		})
 	}()
 
-	testutil.WaitFor(t, 8*time.Second, "message reclaimed and acked by consumer B", func() bool {
+	// Phase 1: the probe delivery must be refused by complete-coverage
+	// settlement while the marker is unresolved — the ownership-loss residue is
+	// never papered over by a plain ACK.
+	testutil.WaitFor(t, 10*time.Second,
+		"consumer B settlement refusal on the unresolved marker", func() bool {
+			return strings.Contains(bLog.String(), "settlement refused by incomplete invocation state")
+		})
+
+	// Phase 2: recovery is bounded by the marker's claim-protection deadline —
+	// B's TryStart succeeds only after runningDeadline, then claims, completes,
+	// and the production ACK settles. The budget is the remaining horizon plus
+	// reclaim/processing margin; WaitFor returns as soon as the message leaves
+	// the PEL.
+	budget := time.Until(runningDeadline) + 60*time.Second
+	if budget < 60*time.Second {
+		budget = 60 * time.Second
+	}
+	testutil.WaitFor(t, budget, "message reclaimed and acked by consumer B", func() bool {
 		_, ok := pendingEntry(env.client, streamName, groupName, msgID)
 		return !ok
 	})
-	if got := bCalls.Load(); got != 1 {
-		t.Fatalf("consumer B handler ran %d times, want exactly 1", got)
+	if got := bDeliveries.Load(); got < 2 {
+		t.Fatalf("consumer B deliveries = %d, want at least 2 (refusal probe + recovery)", got)
+	}
+	if got := bExecutions.Load(); got != 1 {
+		t.Fatalf("consumer B executed the invocation %d times, want exactly 1", got)
 	}
 
-	// Stop consumer B and clean up the stream/DLQ/invocation keys.
+	// Stop consumer B (its captured log is stable after the join), then assert
+	// the settlement semantics it proved: the unresolved refusal carried its
+	// fixed reason code, and the production ACK transitioned the hash to
+	// terminal retention.
 	bCancel()
 	select {
 	case <-bDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("consumer B did not stop")
 	}
+	if !strings.Contains(bLog.String(), "reason=unresolved_invocation") {
+		t.Errorf("expected the refusal to record reason=unresolved_invocation; log:\n%s", bLog.String())
+	}
+	if v, err := env.client.HGet(context.Background(), invKey, invocation).Result(); err != nil || v != "ok" {
+		t.Errorf("invocation state after settlement = %q (err %v), want terminal %q", v, err, "ok")
+	}
+	if ttl, err := env.client.PTTL(context.Background(), invKey).Result(); err != nil || ttl <= 0 {
+		t.Errorf("invocation-state PTTL = %s (err %v), want a positive terminal retention TTL", ttl, err)
+	}
+
+	// Clean up the stream/DLQ/invocation keys.
 	_ = env.client.Del(
 		context.Background(),
 		streamName,

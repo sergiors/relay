@@ -17,35 +17,69 @@ func renderRedisSettlementReport(
 	fmt.Fprintf(&b, "Environment: %s\n\n", environment)
 	b.WriteString("Scope: Redis settlement script boundary only, using a " +
 		"test-owned stream/group and invocation hashes, one excluded warm-up " +
-		"plus three measured runs per cell. Values in summary tables are " +
-		"medians over measured runs; SD columns are sample standard " +
-		"deviations across the three measured runs. Mean latency is the " +
-		"median of per-run call means. Per-run call latency SD is included " +
-		"in the per-run appendix. All measurements use trackReceipt=1 " +
-		"(DLQ-style ACK). PostgreSQL row persistence and per-invocation " +
-		"exhaustedClaim HGET validation are outside this benchmark.\n\n")
+		"plus three measured runs per cell. Every run performs 1000 " +
+		"settlement calls: sequential ACKs 1000 deliveries one at a time, " +
+		"concurrent_independent runs 4 workers x 250 deliveries, and " +
+		"concurrent_same waves 4 workers over 250 deliveries (1000 " +
+		"same-delivery calls), so each measured run yields >=1000 latency " +
+		"samples for p99. Calls/Deliv columns aggregate the three measured " +
+		"runs. Values in summary tables are medians over measured runs; SD " +
+		"columns are sample standard deviations across the three measured " +
+		"runs. Mean latency is the median of per-run call means. Per-run " +
+		"call latency SD is included in the per-run appendix. All " +
+		"measurements use trackReceipt=1 (DLQ-style ACK). PostgreSQL row " +
+		"persistence and per-invocation exhaustedClaim HGET validation are " +
+		"outside this benchmark.\n\n")
+	b.WriteString("Variants:\n" +
+		"- baseline_ack: the pre-Phase-3.4.2 production ACK script with no " +
+		"settlement-gate inspection. The make target extracts it transiently " +
+		"via `git show 02ce31a^:internal/broker/redis/lua/" +
+		"ack_and_retain_terminal.lua` into a project-local temporary file " +
+		"and removes it via trap; the obsolete script is not retained in " +
+		"the repository, and running the test outside the make target fails " +
+		"fast with the extraction command.\n" +
+		"- full_hgetall_lua: the Phase 3.4.1 experimental full-inspection " +
+		"gate (one HGETALL scan) composed ahead of the same pre-Phase-3.4.2 " +
+		"ACK script: an independent old-baseline+scan variant, not current " +
+		"production.\n" +
+		"- current_ack_coverage_lua: the actual current production script " +
+		"(invocation_helpers.lua + ack_and_retain_terminal.lua), invoked the " +
+		"way production settles covered exhaustion: ARGV[9]='0' plus " +
+		"alternating (invocation, attempt) coverage pairs for every " +
+		"exhausted marker in the fixture (at most 1024 obligations, the " +
+		"script's MAX_COVERAGE; cardinality 1000 fits).\n" +
+		"- discovery_hgetall_client: client-side HGETALL validation " +
+		"mirroring the full gate in Go (local wall time), then the baseline " +
+		"ACK script.\n" +
+		"- metadata_hget_ack: the synthetic O(1) metadata gate followed by " +
+		"the baseline ACK script.\n\n")
 	b.WriteString("Cardinality 0 seeds a production-like __classification-only " +
 		"hash (not an absent key); cardinality N seeds __classification plus " +
-		"N valid exhausted markers and supplies their matched set. The " +
-		"cardinality matrix therefore covers valid exhausted settlements, not " +
-		"every delivery state; delivery-state fixtures are reported " +
-		"separately below.\n\n")
+		"N valid exhausted markers and supplies their matched set: the full " +
+		"and discovery gates check coverage against it, and " +
+		"current_ack_coverage_lua converts it into (invocation, attempt) " +
+		"coverage pairs. The cardinality matrix therefore covers valid " +
+		"exhausted settlements, not every delivery state; delivery-state " +
+		"fixtures are reported separately below.\n\n")
 	b.WriteString("Policy and synthetic-variant caveats:\n" +
 		"- full_hgetall_lua and discovery_hgetall_client refuse malformed or " +
 		"unknown non-reserved markers fail-closed. This deliberately differs " +
 		"from the production lifecycle execution grammar, which treats " +
 		"unparseable values as eligible to execute; settlement must not " +
 		"silently ignore an ambiguous historical obligation.\n" +
-		"- Canonical running/next_attempt_at markers with a future deadline " +
-		"refuse; markers whose deadline has elapsed permit settlement. Lua " +
-		"uses Redis TIME; the Go discovery validator uses local wall time.\n" +
+		"- The experimental full/discovery gates let a canonical " +
+		"running/next_attempt_at marker with a future deadline refuse and " +
+		"permit settlement once its deadline has elapsed; Lua uses Redis " +
+		"TIME, the Go discovery validator uses local wall time. " +
+		"current_ack_coverage_lua is stricter: any active marker refuses " +
+		"with status 5 (unresolved), even with an elapsed deadline.\n" +
 		"- metadata_hget_ack is a SYNTHETIC, IDEALIZED O(1) gate. It reads a " +
 		"benchmark-only field seeded directly by the benchmark. Maintenance " +
 		"writes on classification, claim, backoff, retry, exhaustion, " +
-		"completion, removal, and legacy/missing-metadata migration or " +
-		"fallback are NOT implemented or measured. Its extra logical field " +
-		"size is 29 bytes (__bench_settlement_ready=clear) per hash; Redis " +
-		"MEMORY USAGE pre/post columns include hash overhead.\n" +
+		"completion, removal, and missing-field backfill or fallback are " +
+		"NOT implemented or measured. Its extra logical field size is 29 " +
+		"bytes (__bench_settlement_ready=clear) per hash; Redis MEMORY " +
+		"USAGE pre/post columns include hash overhead.\n" +
 		"- Redis commands/call are commandstats deltas (including Lua-internal " +
 		"redis.call commands) excluding benchmark INFO snapshots. Redis CPU " +
 		"ms/call is the server CPU delta divided by calls. Hash bytes are " +
@@ -155,10 +189,10 @@ func renderRedisSettlementStates(
 	b.WriteString("## Delivery-state fixtures\n\n")
 	b.WriteString("8 sequential deliveries per cell, one run per variant; " +
 		"these fixtures verify the settlement refusal/permit contract and " +
-		"are not warmed latency benchmarks. The raw baseline_ack script does " +
-		"not inspect markers, so it settles even refusal fixtures; gated " +
-		"variants must refuse while leaving the PEL pending and writing no " +
-		"terminal marker or ACK receipt.\n\n")
+		"are not warmed latency benchmarks. The pre-Phase-3.4.2 baseline_ack " +
+		"script does not inspect markers, so it settles even refusal " +
+		"fixtures; gated variants must refuse while leaving the PEL pending " +
+		"and writing no terminal marker or ACK receipt.\n\n")
 	seen := map[string]bool{}
 	for _, state := range states {
 		if seen[state.scenario] {
@@ -179,20 +213,28 @@ func renderRedisSettlementStates(
 			durationMicros(state.mean))
 	}
 	b.WriteString("\nState-fixture notes:\n" +
-		"- baseline_ack settling refusal fixtures is expected for the raw ACK " +
-		"script and demonstrates it relies on the caller for terminal-state " +
-		"validation.\n" +
-		"- legacy_missing_metadata leaves __bench_settlement_ready absent; " +
-		"the synthetic metadata gate refuses fail-closed. No legacy scan or " +
-		"migration fallback cost is measured.\n" +
+		"- baseline_ack settling refusal fixtures is expected for the " +
+		"pre-Phase-3.4.2 ACK script and demonstrates that it relies on the " +
+		"caller for terminal-state validation.\n" +
+		"- current_ack_coverage_lua settles completed, covered-exhausted, " +
+		"and missing-metadata fixtures. It refuses elapsed and future active " +
+		"markers and malformed markers with status 5 (unresolved), and " +
+		"uncovered exhausted markers with status 6 plus bounded " +
+		"{invocation, attempt} obligations, never writing or ACKing. It " +
+		"settles missing_matched_marker because an absent hash field carries " +
+		"no hash-side coverage obligation.\n" +
+		"- missing_metadata leaves __bench_settlement_ready absent; the " +
+		"synthetic metadata gate refuses fail-closed. No scan or backfill " +
+		"fallback cost is measured.\n" +
 		"- For uncovered_exhausted and missing_matched_marker, the metadata " +
 		"fixture seeds clear; metadata_hget_ack settles because it cannot " +
 		"inspect markers. This exposes the synthetic variant's dependency on " +
 		"complete maintenance and is not evidence that such metadata is safe.\n" +
-		"- Malformed/unparseable markers fail closed in the full and discovery " +
-		"gates, conflicting with the lifecycle execution grammar's fail-open " +
-		"eligibility rule; settlement intentionally chooses the conservative " +
-		"policy for ambiguous historical obligations.\n")
+		"- Malformed/unparseable markers fail closed in the full, discovery, " +
+		"and current-production coverage gates, conflicting with the " +
+		"lifecycle execution grammar's fail-open eligibility rule; " +
+		"settlement intentionally chooses the conservative policy for " +
+		"ambiguous historical obligations.\n")
 }
 
 func durationMicros(d time.Duration) float64 {

@@ -1747,7 +1747,8 @@ func TestIntegrationInvocationRunningUntilBlocksReexecution(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
-		if started, _, _, _ := p.TryStart("fn/h", 2*time.Second); !started {
+		started, claim, _, _ := p.TryStart("fn/h", 2*time.Second)
+		if !started {
 			// Protected by an active attempt deadline: skip (no execution) and
 			// keep the message pending (the protected invocation may still
 			// complete or fail on its own).
@@ -1755,6 +1756,11 @@ func TestIntegrationInvocationRunningUntilBlocksReexecution(t *testing.T) {
 		}
 		calls.Add(1)
 		<-release
+		// The claim must be completed before returning nil: settlement
+		// refuses the ACK while the hash still holds the running marker.
+		if !p.MarkComplete("fn/h", claim) {
+			return fmt.Errorf("mark fn/h complete: completion refused")
+		}
 		return nil
 	})
 
@@ -2139,18 +2145,26 @@ func TestIntegrationCrossReplicaNotEligibleKeepsPending(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
-		if started, _, _, _ := p.TryStart("fn/h", 5*time.Second); !started {
+		started, claimA, _, _ := p.TryStart("fn/h", 5*time.Second)
+		if !started {
 			return ErrInvocationNotEligible
 		}
 		close(deliveredA)
 		<-releaseA
+		// A's successful claim must be completed before returning nil:
+		// settlement refuses the ACK while the running marker is unresolved.
+		if !p.MarkComplete("fn/h", claimA) {
+			return fmt.Errorf("mark fn/h complete: completion refused")
+		}
 		return nil
 	})
 	<-deliveredA
 
 	// Consumer B: reclaims the idle message while A is in flight. Its handler
 	// returns ErrInvocationNotEligible (protected), so B must leave the message
-	// pending rather than ack it.
+	// pending rather than ack it. Once A's claim is complete, the terminal
+	// marker resolves B's aggregate like the runner's terminal skip, and B —
+	// as the PEL owner — settles the delivery.
 	envB := newEnv(t, ConsumerConfig{
 		Stream: stream, Group: group, Consumer: "ackhazard-B",
 		MinPendingIdle:  150 * time.Millisecond,
@@ -2164,8 +2178,17 @@ func TestIntegrationCrossReplicaNotEligibleKeepsPending(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("no invocation state in ctx")
 		}
-		if started, _, _, _ := p.TryStart("fn/h", 5*time.Second); !started {
-			return ErrInvocationNotEligible
+		started, claimB, _, _ := p.TryStart("fn/h", 5*time.Second)
+		if !started {
+			if !p.IsTerminal("fn/h") {
+				return ErrInvocationNotEligible
+			}
+			return nil
+		}
+		// Mirror the other successful paths: a claim this replica wins must
+		// be completed before returning nil, or settlement refuses the ACK.
+		if !p.MarkComplete("fn/h", claimB) {
+			return fmt.Errorf("mark fn/h complete: completion refused")
 		}
 		return nil
 	})
@@ -2178,9 +2201,11 @@ func TestIntegrationCrossReplicaNotEligibleKeepsPending(t *testing.T) {
 		return ok
 	})
 
-	// Release A; it acks and the message leaves the PEL.
+	// Release A; A persists completion, but its ACK stays foreign — B owns
+	// the reclaimed PEL entry, so B's redelivery performs the eventual ACK
+	// and the message leaves the PEL.
 	close(releaseA)
-	testutil.WaitFor(t, 8*time.Second, "message acked by A (gone from PEL)", func() bool {
+	testutil.WaitFor(t, 8*time.Second, "message acked by B (gone from PEL)", func() bool {
 		_, ok := envA.pending()[id]
 		return !ok
 	})
@@ -2390,6 +2415,11 @@ func TestIntegrationMultiHandlerIndependence(t *testing.T) {
 			if fnAExec.Add(1) == 1 {
 				p.RecordFailure("fnA/h", claimA, time.Millisecond) // simulate the runner's retry backoff
 				return fmt.Errorf("fnA first delivery failed")
+			}
+			// The second claim succeeds: complete it before the aggregate
+			// ACK so settlement sees terminal "ok", not a running marker.
+			if !p.MarkComplete("fnA/h", claimA) {
+				return fmt.Errorf("mark fnA/h complete: completion refused")
 			}
 		} else if !p.IsTerminal("fnA/h") {
 			// fnA is protected (waiting out its retry backoff) and not yet resolved:
