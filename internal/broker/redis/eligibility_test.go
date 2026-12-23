@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"relay/internal/invocation"
 )
 
 // fakeInvocationStore is an in-memory invocationStateStore that models the
@@ -23,9 +25,10 @@ import (
 // message-level terminal-retention marker (terminalField) that makes every
 // lifecycle transition inert once the message left the PEL.
 type fakeInvocationStore struct {
-	fields   map[string]string
-	readErr  error // when set, every read fails (fail-open paths)
-	tokenSeq int
+	fields      map[string]string
+	generations map[string]int64 // invocation -> admitting deployment generation
+	readErr     error            // when set, every read fails (fail-open paths)
+	tokenSeq    int
 	// retained tracks the message-level terminal-retention state. It mirrors the
 	// reserved terminalField being present in fields; a separate bool keeps the
 	// "repeated retain is monotonic" assertion easy.
@@ -61,7 +64,7 @@ func newFakeInvocationStore(values map[string]string) *fakeInvocationStore {
 	for k, v := range values {
 		m[k] = v
 	}
-	return &fakeInvocationStore{fields: m}
+	return &fakeInvocationStore{fields: m, generations: map[string]int64{}}
 }
 
 // nextToken returns a fresh unique token, mirroring the crypto-random hex claim
@@ -117,7 +120,7 @@ func (f *fakeInvocationStore) markComplete(_ context.Context, _, _, _, invocatio
 }
 
 func (f *fakeInvocationStore) tryStart(
-	_ context.Context,
+	ctx context.Context,
 	_, _, _, invocation string,
 	now, deadline time.Time,
 ) (bool, InvocationClaim, time.Duration, error) {
@@ -155,6 +158,14 @@ func (f *fakeInvocationStore) tryStart(
 	token := f.nextToken()
 	claim := InvocationClaim{Attempt: attempt, Token: token}
 	f.fields[invocation] = runningValue(deadline, claim)
+	if gen := claimGenerationFrom(ctx); gen > 0 {
+		if f.generations == nil {
+			f.generations = map[string]int64{}
+		}
+		f.generations[invocation] = gen
+	} else {
+		delete(f.generations, invocation)
+	}
 	return true, claim, 0, nil
 }
 
@@ -477,6 +488,9 @@ func (f *fakeInvocationStore) retainTerminal(_ context.Context, _, _, _ string, 
 func (f *fakeInvocationStore) ackAndRetainTerminal(ctx context.Context, _, _, _ string, _ time.Duration, _ bool) (terminalAckResult, error) {
 	f.ackRetainCalls++
 	coverage := ackCoverageFrom(ctx)
+	eligibility, hasEligibility, nowMillis := ackEligibility(ctx)
+	now := time.UnixMilli(nowMillis)
+	var retired []string
 	if !coverage.skip {
 		covered := make(map[string]int, len(coverage.invocations))
 		for _, iv := range coverage.invocations {
@@ -495,7 +509,11 @@ func (f *fakeInvocationStore) ackAndRetainTerminal(ctx context.Context, _, _, _ 
 			}
 			covered[iv.invocation] = iv.attempt
 		}
-		uncovered, refusal, refused := f.validateAckCoverage(covered)
+		var uncovered []ExhaustedInvocation
+		var refusal ackRefusal
+		var refused bool
+		uncovered, refusal, retired, refused = f.validateAckCoverage(
+			covered, eligibility, hasEligibility, now)
 		if refused {
 			return terminalAckResult{
 				Disposition:  dispositionUnresolvedState,
@@ -510,7 +528,12 @@ func (f *fakeInvocationStore) ackAndRetainTerminal(ctx context.Context, _, _, _ 
 			}, nil
 		}
 	}
-	if len(f.fields) == 0 && !f.retained {
+	hadHash := len(f.fields) > 0
+	for _, field := range retired {
+		delete(f.fields, field)
+		delete(f.generations, field)
+	}
+	if !hadHash && !f.retained {
 		return terminalAckResult{Settled: true, Removed: true, Retained: false}, nil
 	}
 	f.retained = true
@@ -533,25 +556,47 @@ type ackRefusal struct {
 // orders a real status-6 reply.
 func (f *fakeInvocationStore) validateAckCoverage(
 	covered map[string]int,
-) ([]ExhaustedInvocation, ackRefusal, bool) {
+	eligibility invocation.MatchingEligibility,
+	hasEligibility bool,
+	now time.Time,
+) ([]ExhaustedInvocation, ackRefusal, []string, bool) {
 	if len(f.fields) == 0 {
 		for field := range covered {
-			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, true
+			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, nil, true
 		}
-		return nil, ackRefusal{}, false
+		return nil, ackRefusal{}, nil, false
 	}
 	observed := make(map[string]bool, len(covered))
 	var uncovered []ExhaustedInvocation
+	var retired []string
+	canRetire := hasEligibility && eligibility.RetirementAuthorized()
+	retirementRefusal := func(field string) (ackRefusal, bool) {
+		markerGen := f.generations[field]
+		if eligibility.AllowsMarkerGeneration(markerGen) {
+			return ackRefusal{}, false
+		}
+		code := "newer_invocation_generation"
+		if eligibility.DeploymentGeneration > 0 && markerGen <= 0 {
+			code = "unproven_invocation_generation"
+		}
+		return ackRefusal{code: code, field: field}, true
+	}
 	for field, v := range f.fields {
 		if strings.HasPrefix(field, "__") {
 			continue
 		}
 		if field == "" || !strings.Contains(field, "/") ||
 			strings.HasPrefix(field, "/") || strings.HasSuffix(field, "/") {
-			return nil, ackRefusal{code: "malformed_invocation_field", field: field}, true
+			return nil, ackRefusal{code: "malformed_invocation_field", field: field}, nil, true
 		}
 		switch {
 		case v == "ok":
+			if canRetire && !eligibility.Contains(field) {
+				if refusal, refused := retirementRefusal(field); refused {
+					return nil, refusal, nil, true
+				}
+				retired = append(retired, field)
+			}
 		case parseExhaustedValueIsCanonical(v):
 			claim, _ := parseExhaustedValue(v)
 			want, coveredEntry := covered[field]
@@ -561,35 +606,43 @@ func (f *fakeInvocationStore) validateAckCoverage(
 					App: app, Handler: handler, Attempts: claim.Attempt,
 				})
 				if len(uncovered) > maxAckCoverageObligations {
-					return nil, ackRefusal{code: "too_many_uncovered_exhausted"}, true
+					return nil, ackRefusal{code: "too_many_uncovered_exhausted"}, nil, true
 				}
 				continue
 			}
 			if want != claim.Attempt {
-				return nil, ackRefusal{code: "exhausted_attempt_mismatch", field: field}, true
+				return nil, ackRefusal{code: "exhausted_attempt_mismatch", field: field}, nil, true
 			}
 			observed[field] = true
 		case strings.HasPrefix(v, "running:"), strings.HasPrefix(v, "next_attempt_at:"):
-			if _, _, ok := parseActiveValue(strings.TrimPrefix(strings.TrimPrefix(v, "running:"), "next_attempt_at:")); ok {
-				return nil, ackRefusal{code: "unresolved_invocation", field: field}, true
+			deadline, _, ok := parseActiveValue(strings.TrimPrefix(strings.TrimPrefix(v, "running:"), "next_attempt_at:"))
+			if !ok {
+				return nil, ackRefusal{code: "noncanonical_nonterminal", field: field}, nil, true
 			}
-			return nil, ackRefusal{code: "noncanonical_nonterminal", field: field}, true
+			if canRetire && !eligibility.Contains(field) && !deadline.After(now) {
+				if refusal, refused := retirementRefusal(field); refused {
+					return nil, refusal, nil, true
+				}
+				retired = append(retired, field)
+				continue
+			}
+			return nil, ackRefusal{code: "unresolved_invocation", field: field}, nil, true
 		default:
-			return nil, ackRefusal{code: "malformed_invocation", field: field}, true
+			return nil, ackRefusal{code: "malformed_invocation", field: field}, nil, true
 		}
 	}
 	for field := range covered {
 		if !observed[field] {
-			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, true
+			return nil, ackRefusal{code: "missing_covered_exhausted", field: field}, nil, true
 		}
 	}
 	if len(uncovered) > 0 {
 		sort.Slice(uncovered, func(i, j int) bool {
 			return uncovered[i].Invocation() < uncovered[j].Invocation()
 		})
-		return uncovered, ackRefusal{}, false
+		return uncovered, ackRefusal{}, nil, false
 	}
-	return nil, ackRefusal{}, false
+	return nil, ackRefusal{}, retired, false
 }
 
 // parseExhaustedValueIsCanonical reports whether v parses as a canonical

@@ -169,6 +169,11 @@ type stateInvocation struct {
 	Token          string     `json:"token,omitempty"`
 	Phase          statePhase `json:"phase"`
 	DeadlineMillis int64      `json:"deadline_ms,omitempty"`
+	// DeploymentGeneration records the deployment generation of the matching
+	// view that admitted this marker (0 for local/standalone or legacy state).
+	// Retirement refuses markers admitted by a generation newer than the
+	// settlement snapshot's attested generation.
+	DeploymentGeneration int64 `json:"deployment_generation,omitempty"`
 }
 
 type stateDescriptor struct {
@@ -374,6 +379,10 @@ func (record stateRecord) validate() error {
 	for name, entry := range record.Invocations {
 		if name == "" {
 			return fmt.Errorf("nats: invocation state has an empty invocation name")
+		}
+		if entry.DeploymentGeneration < 0 {
+			return fmt.Errorf(
+				"nats: invocation state %q has a negative deployment generation", name)
 		}
 		switch entry.Phase {
 		case phaseRunning, phaseFailed:

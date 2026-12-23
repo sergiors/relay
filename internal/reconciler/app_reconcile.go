@@ -231,6 +231,11 @@ func (r *Reconciler) reconcileApp(name string) {
 	deploymentInvalidMessage := authorization.invalidMessage
 	deploymentInvalid := authorization.invalid
 	deploymentCluster := authorization.cluster
+	matchingReady := func() {
+		if deploymentCluster && authorization.generation > 0 {
+			r.noteDeploymentMatchingReady(name, authorization.generation, authorization.epoch)
+		}
+	}
 	if deploymentCluster && !deploymentAuthorized && !deploymentRemovalOnly && !deploymentInvalid {
 		// A local-only app is not part of the materialized revision. Its bytes
 		// must never become a desired generation; the deployment coordinator
@@ -269,6 +274,9 @@ func (r *Reconciler) reconcileApp(name string) {
 			if r.knownLocally(name) {
 				r.remove(name)
 			}
+			if deploymentRemovalOnly {
+				matchingReady()
+			}
 			return
 		}
 	}
@@ -301,6 +309,9 @@ func (r *Reconciler) reconcileApp(name string) {
 				if r.knownLocally(name) {
 					r.remove(name)
 				}
+				if deploymentRemovalOnly {
+					matchingReady()
+				}
 				return
 			}
 		}
@@ -322,6 +333,9 @@ func (r *Reconciler) reconcileApp(name string) {
 			if r.knownLocally(name) {
 				r.remove(name)
 			}
+			if deploymentRemovalOnly {
+				matchingReady()
+			}
 			return
 		}
 		if errors.Is(err, app.ErrNotReady) {
@@ -335,6 +349,9 @@ func (r *Reconciler) reconcileApp(name string) {
 			}
 			if r.knownLocally(name) {
 				r.remove(name)
+			}
+			if deploymentRemovalOnly {
+				matchingReady()
 			}
 			return
 		}
@@ -359,6 +376,7 @@ func (r *Reconciler) reconcileApp(name string) {
 			// this failure stays retryable and clears any earlier identity.
 			if deploymentCluster && deploymentInvalid {
 				r.reportDeployment(name, state.DeploymentAppFailed, err.Error())
+				matchingReady()
 			}
 			r.recordInvalidDesired(name, "", err, observed)
 			return
@@ -375,6 +393,7 @@ func (r *Reconciler) reconcileApp(name string) {
 		)
 		if deploymentCluster && deploymentInvalid {
 			r.reportDeployment(name, state.DeploymentAppFailed, err.Error())
+			matchingReady()
 		}
 		r.recordInvalidDesired(name, "", err, observed)
 		return
@@ -418,6 +437,9 @@ func (r *Reconciler) reconcileApp(name string) {
 			current.Found && current.Detail.InvalidSource == templateSrc.Identity {
 			r.reg.ClearPending(name)
 			r.skipUnchangedInvalidDesired(name, current)
+			if deploymentInvalid {
+				matchingReady()
+			}
 			return
 		}
 	}
@@ -450,6 +472,7 @@ func (r *Reconciler) reconcileApp(name string) {
 		identity, _ := app.InvalidTemplateIdentity(err)
 		if deploymentCluster && deploymentInvalid {
 			r.reportDeployment(name, state.DeploymentAppFailed, err.Error())
+			matchingReady()
 		}
 		r.recordInvalidDesired(name, identity, err, observed)
 		return
@@ -459,6 +482,7 @@ func (r *Reconciler) reconcileApp(name string) {
 		// now parses successfully: treat that as local drift rather than activating
 		// locally introduced content.
 		r.reportDeploymentDrift(name, "desired invalid app changed locally")
+		matchingReady()
 		return
 	}
 	dir := fn.Dir
@@ -550,6 +574,11 @@ func (r *Reconciler) reconcileApp(name string) {
 		r.revertDeploymentPending(name, cur)
 		r.reportDeploymentDrift(name, "materialized content changed locally")
 		return
+	}
+	if deploymentCluster {
+		// The desired rules for this name are now represented (active/pending)
+		// or the name is desired-invalid with no authorized rules.
+		matchingReady()
 	}
 
 	if deploymentCluster && deploymentInvalid {
@@ -1368,6 +1397,7 @@ func (r *Reconciler) deploymentSourceGeneration() int64 {
 type deploymentAuthorization struct {
 	cluster               bool
 	epoch                 uint64
+	generation            int64
 	fingerprint           string
 	authorized            bool
 	removalOnly           bool
@@ -1385,8 +1415,9 @@ func (r *Reconciler) deploymentAuthorization(name string) deploymentAuthorizatio
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	authorization := deploymentAuthorization{
-		cluster: r.deploymentEnabled,
-		epoch:   r.deploymentEpoch,
+		cluster:    r.deploymentEnabled,
+		epoch:      r.deploymentEpoch,
+		generation: r.deploymentGeneration,
 	}
 	if !r.deploymentEnabled {
 		authorization.authorized = true

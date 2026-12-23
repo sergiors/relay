@@ -17,6 +17,13 @@ import (
 // delivery should be acknowledged.
 type Handler func(ctx context.Context, msgID string, event map[string]any) error
 
+// DeploymentSettlementFence serializes one broker settlement commit with
+// coordinated deployment publication. It runs commit while holding the shared
+// deployment desired lock only when generation is still the shared desired
+// generation, returning applied=false when the desired generation changed so
+// the caller leaves the delivery pending. Nil means local/standalone mode.
+type DeploymentSettlementFence func(ctx context.Context, generation int64, commit func() error) (applied bool, err error)
+
 // ConsumerConfig carries the broker-neutral settings the worker passes to a
 // backend consumer. Backend-specific transport settings (blocking reads, batch
 // sizes, reclaim intervals) stay in the backend's own configuration.
@@ -40,6 +47,9 @@ type ConsumerConfig struct {
 	// ScheduleRunner executes a validated schedule occurrence directly against
 	// the named app/schedule/handler, bypassing event matching.
 	ScheduleRunner func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error
+	// SettlementFence fences a settlement using a recorded deployment matching
+	// snapshot against the shared desired generation. Nil in standalone mode.
+	SettlementFence DeploymentSettlementFence
 }
 
 // Consumer owns one backend consumer's read/dispatch lifecycle and its live

@@ -153,6 +153,80 @@ if status ~= 0 then
   return {status, 0, 0}
 end
 
+-- Matching eligibility: the caller supplies the runner's current authoritative
+-- matching snapshot (ARGV[10] complete flag, ARGV[11] evaluation clock in unix
+-- ms, ARGV[12] deployment generation, ARGV[13] matched count, then the
+-- canonical matched invocation identities).
+-- Only a complete snapshot may retire markers for invocations absent from the
+-- matched set: complete "ok" markers and elapsed (unprotected) running/retry
+-- markers are retired in this same atomic step. Exhausted markers always remain
+-- dead-letter obligations, and a matching or still-protected active claim keeps
+-- refusing settlement. An incomplete snapshot (flag 0) retires nothing and
+-- preserves the previous coverage semantics exactly.
+if ARGV[10] ~= '0' and ARGV[10] ~= '1' then
+  return redis.error_reply('ackAndRetainTerminal: malformed eligibility flag')
+end
+local eligibleComplete = ARGV[10] == '1'
+local nowMs = ARGV[11]
+if type(nowMs) ~= 'string' or not string.match(nowMs, '^[1-9]%d*$') then
+  return redis.error_reply('ackAndRetainTerminal: malformed eligibility clock')
+end
+local snapshotGeneration = ARGV[12]
+if type(snapshotGeneration) ~= 'string' or
+   not (snapshotGeneration == '0' or string.match(snapshotGeneration, '^[1-9]%d*$')) then
+  return redis.error_reply('ackAndRetainTerminal: malformed eligibility generation')
+end
+local matchedCountArg = ARGV[13]
+if type(matchedCountArg) ~= 'string' or
+   not (matchedCountArg == '0' or string.match(matchedCountArg, '^[1-9]%d*$')) then
+  return redis.error_reply('ackAndRetainTerminal: malformed eligibility count')
+end
+local matchedCount = tonumber(matchedCountArg)
+if matchedCount == nil or #ARGV < 13 + matchedCount then
+  return redis.error_reply('ackAndRetainTerminal: malformed eligibility arguments')
+end
+local eligible = {}
+for i = 1, matchedCount do
+  local field = ARGV[13 + i]
+  if type(field) ~= 'string' or field == '' or
+     string.sub(field, 1, 2) == '__' or
+     string.match(field, '^[^/]*$') or
+     string.match(field, '^/') or string.match(field, '/$') then
+    return redis.error_reply('ackAndRetainTerminal: malformed eligibility invocation')
+  end
+  if eligible[field] ~= nil then
+    return redis.error_reply('ackAndRetainTerminal: duplicate eligibility invocation')
+  end
+  eligible[field] = true
+end
+local coverageStart = 14 + matchedCount
+
+-- A removed marker may be retired only when its admitting deployment generation
+-- is no newer than this attested snapshot. Legacy markers without a recorded
+-- generation are trusted only by local (generation 0) snapshots; a deployed
+-- snapshot fails closed on them because it cannot prove they are not newer.
+local function retirementStatus(field)
+  local value = redis.call('HGET', KEYS[1], '__generation:'..field)
+  if not value then value = '0' end
+  if type(value) ~= 'string' or
+     not (value == '0' or string.match(value, '^[1-9]%d*$')) then
+    return 'malformed'
+  end
+  if snapshotGeneration == '0' then
+    if value == '0' then return 'ok' end
+    return 'newer'
+  end
+  if value == '0' then return 'unproven' end
+  if value == snapshotGeneration or lt_uint(value, snapshotGeneration) then
+    return 'ok'
+  end
+  return 'newer'
+end
+local coverageArgCount = #ARGV - (coverageStart - 1)
+if coverageArgCount < 0 or (coverageArgCount % 2 ~= 0) then
+  return redis.error_reply('ackAndRetainTerminal: malformed coverage arguments')
+end
+
 -- Complete atomic invocation coverage. A settlement must account for every
 -- non-reserved invocation field in the hash: "ok" is terminal complete, a
 -- canonical exhausted marker must be covered by a supplied (invocation, attempt)
@@ -167,13 +241,12 @@ end
 -- recovery metadata.
 local MAX_COVERAGE = 1024
 local skipCoverage = ARGV[9] == '1'
+local retired = {}
+local retiredCount = 0
 if not skipCoverage then
-  if #ARGV > 9 and ((#ARGV - 9) % 2 ~= 0) then
-    return redis.error_reply('ackAndRetainTerminal: malformed coverage arguments')
-  end
   local covered = {}
   local coveredCount = 0
-  for i = 10, #ARGV, 2 do
+  for i = coverageStart, #ARGV, 2 do
     local field = ARGV[i]
     local attempt = ARGV[i + 1]
     if type(field) ~= 'string' or field == '' or
@@ -214,6 +287,18 @@ if not skipCoverage then
         end
         if v == 'ok' then
           -- completed terminal marker; no dead-letter obligation.
+          if eligibleComplete and not eligible[field] then
+            local status = retirementStatus(field)
+            if status == 'malformed' then
+              return {5, 0, 0, 'malformed_invocation_generation', field}
+            elseif status == 'unproven' then
+              return {5, 0, 0, 'unproven_invocation_generation', field}
+            elseif status == 'newer' then
+              return {5, 0, 0, 'newer_invocation_generation', field}
+            end
+            retiredCount = retiredCount + 1
+            retired[retiredCount] = field
+          end
         elseif parse_exhausted(v) then
           local attempt = parse_exhausted(v)
           if covered[field] == nil then
@@ -232,12 +317,28 @@ if not skipCoverage then
           local dl = parse_active(v, 'running')
           if not dl then dl = parse_active(v, 'next_attempt_at') end
           if dl then
-            return {5, 0, 0, 'unresolved_invocation', field}
-          end
-          if string.match(v, '^running:') or string.match(v, '^next_attempt_at:') then
+            -- An ineligible invocation whose claim deadline elapsed is
+            -- unprotected (removed-invocation convergence); an eligible one or
+            -- a still-protected claim keeps refusing settlement.
+            if eligibleComplete and not eligible[field] and not lt_uint(nowMs, dl) then
+              local status = retirementStatus(field)
+              if status == 'malformed' then
+                return {5, 0, 0, 'malformed_invocation_generation', field}
+              elseif status == 'unproven' then
+                return {5, 0, 0, 'unproven_invocation_generation', field}
+              elseif status == 'newer' then
+                return {5, 0, 0, 'newer_invocation_generation', field}
+              end
+              retiredCount = retiredCount + 1
+              retired[retiredCount] = field
+            else
+              return {5, 0, 0, 'unresolved_invocation', field}
+            end
+          elseif string.match(v, '^running:') or string.match(v, '^next_attempt_at:') then
             return {5, 0, 0, 'noncanonical_nonterminal', field}
+          else
+            return {5, 0, 0, 'malformed_invocation', field}
           end
-          return {5, 0, 0, 'malformed_invocation', field}
         end
       end
     end
@@ -315,6 +416,20 @@ else
     else
       redis.call('PERSIST', KEYS[1])
     end
+  end
+end
+
+if hasHash and retiredCount > 0 then
+  local i = 1
+  while i <= retiredCount do
+    local chunk = {}
+    local last = math.min(i + 199, retiredCount)
+    for j = i, last do
+      chunk[#chunk + 1] = retired[j]
+      chunk[#chunk + 1] = '__generation:'..retired[j]
+    end
+    redis.call('HDEL', KEYS[1], unpack(chunk))
+    i = last + 1
   end
 end
 

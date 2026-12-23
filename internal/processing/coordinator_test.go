@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"relay/internal/delivery"
+	"relay/internal/invocation"
 	"relay/internal/observability/metrics"
 	"relay/internal/schedule"
 )
@@ -61,6 +62,10 @@ type fakeCoordinator struct {
 	scheduleOcc        schedule.Occurrence
 	schedulePayload    []byte
 	ackMsgID           string
+	ackEligibility     invocation.MatchingEligibility
+	ackHasEligibility  bool
+	dlqEligibility     invocation.MatchingEligibility
+	dlqHasEligibility  bool
 	dlqMsg             delivery.Message
 	dlqReason          error
 	dlqDeliveries      int64
@@ -114,6 +119,7 @@ func (f *fakeCoordinator) Acknowledge(
 ) (Settlement, error) {
 	f.ops = append(f.ops, opAcknowledge)
 	f.ackMsgID = msgID
+	f.ackEligibility, f.ackHasEligibility = invocation.MatchingEligibilityFrom(ctx)
 	return f.ackSettlement, f.ackErr
 }
 
@@ -125,6 +131,7 @@ func (f *fakeCoordinator) DeadLetter(
 	f.dlqReason = reason
 	f.dlqDeliveries = deliveries
 	f.dlqReplay = replayPayload
+	f.dlqEligibility, f.dlqHasEligibility = invocation.MatchingEligibilityFrom(ctx)
 	// Scripted settlement results are consumed per DeadLetter call in order.
 	// With no script left the fake reports a confirmed dead-letter settlement
 	// (rows persisted and the source acknowledged — the ordinary success the

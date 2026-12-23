@@ -164,7 +164,8 @@ func settlementDisposition(d deliveryDisposition) delivery.Disposition {
 		return delivery.Settled
 	case dispositionUnread:
 		return delivery.Unread
-	case dispositionForeignOwner, dispositionUnresolvedState, dispositionUncoveredExhaustions:
+	case dispositionForeignOwner, dispositionUnresolvedState,
+		dispositionUncoveredExhaustions, dispositionDeploymentSuperseded:
 		return delivery.Pending
 	default:
 		return delivery.Unknown
@@ -320,13 +321,36 @@ func (c *Consumer) ackDeliveryWithCoverage(
 	if covered != nil {
 		ctx = withAckCoverage(ctx, covered)
 	}
-	result, err := c.invStateStore.ackAndRetainTerminal(
-		ctx, c.stream, c.group, msgID, c.invocationRetention, trackReceipt,
-	)
-	if err == nil && !result.Settled && result.Disposition == dispositionUnresolvedState {
+	var result terminalAckResult
+	commit := func() error {
+		var err error
+		result, err = c.invStateStore.ackAndRetainTerminal(
+			ctx, c.stream, c.group, msgID, c.invocationRetention, trackReceipt,
+		)
+		return err
+	}
+	eligibility, hasEligibility, _ := ackEligibility(ctx)
+	if c.settlementFence != nil && hasEligibility &&
+		(eligibility.DeploymentEnabled || eligibility.DeploymentGeneration > 0) {
+		applied, err := c.settlementFence(ctx, eligibility.DeploymentGeneration, commit)
+		if err != nil {
+			return terminalAckResult{}, err
+		}
+		if !applied {
+			c.log.Debug(
+				"Message: deployment desired generation changed; leaving settlement pending",
+				"message_id", msgID,
+				"snapshot_generation", eligibility.DeploymentGeneration,
+			)
+			return terminalAckResult{Disposition: dispositionDeploymentSuperseded}, nil
+		}
+	} else if err := commit(); err != nil {
+		return terminalAckResult{}, err
+	}
+	if !result.Settled && result.Disposition == dispositionUnresolvedState {
 		c.logUnresolvedAckRefusal(msgID, result)
 	}
-	return result, err
+	return result, nil
 }
 
 // handleAckFailure feeds an ACK-script failure into health and, for a NOGROUP

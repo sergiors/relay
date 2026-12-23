@@ -13,6 +13,7 @@ import (
 	natsio "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	broker "relay/internal/broker"
 	"relay/internal/delivery"
 	"relay/internal/dlq"
 	"relay/internal/observability/metrics"
@@ -42,6 +43,10 @@ type ConsumerConfig struct {
 	DLQStore dlq.Store
 	// ScheduleRunner executes a validated schedule occurrence directly.
 	ScheduleRunner processing.ScheduleHandler
+	// SettlementFence fences snapshot-based settlement authorization against
+	// the shared deployment desired generation while the CAS commits. Nil in
+	// standalone mode.
+	SettlementFence broker.DeploymentSettlementFence
 	// DispatchTimeout bounds how long one dispatch may extend the server ack
 	// window with InProgress. It must cover the longest handler execution plus
 	// Relay's infrastructure margin; zero selects DefaultDispatchTimeout. When it
@@ -165,6 +170,7 @@ type Consumer struct {
 	maxEventBytes   int
 	dlqStore        dlq.Store
 	scheduleRunner  processing.ScheduleHandler
+	settlementFence broker.DeploymentSettlementFence
 	dispatchTimeout time.Duration
 
 	mu       sync.Mutex
@@ -198,6 +204,7 @@ func newConsumer(backend *Backend, cfg ConsumerConfig) *Consumer {
 		maxEventBytes:   cfg.MaxEventBytes,
 		dlqStore:        cfg.DLQStore,
 		scheduleRunner:  cfg.ScheduleRunner,
+		settlementFence: cfg.SettlementFence,
 		dispatchTimeout: dispatchTimeout,
 	}
 }

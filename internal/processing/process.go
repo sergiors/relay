@@ -136,6 +136,18 @@ func New(log *slog.Logger, meters *metrics.Registry, maxEventBytes int) *Process
 // AFTER a successful DLQ write but before the ACK repeats the DLQ write on the
 // retry cycle; that duplicate row is the normal at-least-once window.
 //
+// settlementSnapshotIncomplete reports whether the runner recorded a matching
+// snapshot for this event delivery that is not an attested, complete view.
+// Such a view must neither retire durable markers nor settle fresh deliveries:
+// an incomplete or transitional deployment generation may be missing rules
+// that exist in the authoritative configuration, so the delivery stays pending
+// for a later redelivery. Paths that never run the runner (decode failures,
+// tombstones, schedules) carry no recorded snapshot and are unaffected.
+func settlementSnapshotIncomplete(ctx context.Context) bool {
+	snapshot, ok := invocation.MatchingEligibilityFrom(ctx)
+	return ok && !snapshot.RetirementAuthorized()
+}
+
 // Historical exhaustion recovery (event deliveries only): the Coordinator's
 // mandatory Settlement contract may return bounded uncovered canonical exhausted
 // obligations from an atomic no-write/no-ACK settlement refusal. The processor
@@ -146,6 +158,16 @@ func New(log *slog.Logger, meters *metrics.Registry, maxEventBytes int) *Process
 // latest durable state, never the refusal snapshot. Unresolved, noncanonical,
 // or malformed state returns no recovery metadata and leaves the delivery
 // pending. No handler is re-executed during recovery.
+//
+// Matching eligibility: the delivery context carries a per-delivery scope the
+// runner records its current matching snapshot into. Every later settlement
+// call (success, exhaustion, or recovery dead-letter) sees that snapshot so the
+// broker adapter can atomically retire markers for invocations no longer
+// matched. A path that never runs the runner (decode failure, tombstone,
+// schedule, or an early pending return) leaves the scope unrecorded, which the
+// adapter treats as incomplete and therefore never retires marker state. A
+// recorded snapshot that is incomplete or unattested also keeps the event
+// delivery pending without settlement, even with no durable markers.
 func (p *Processor) Deliver(
 	ctx context.Context,
 	msg delivery.Message,
@@ -154,6 +176,7 @@ func (p *Processor) Deliver(
 	scheduleHandler ScheduleHandler,
 	coord Coordinator,
 ) (outcome string, spanErr error) {
+	ctx = invocation.WithMatchingScope(ctx)
 	outcome = "pending"
 	defer func() {
 		if pv := recover(); pv != nil {
@@ -284,6 +307,14 @@ func (p *Processor) Deliver(
 			return
 		}
 		if errors.Is(err, invocation.ErrInvocationExhausted) {
+			if settlementSnapshotIncomplete(ctx) {
+				p.log.Debug(
+					"Message: matching snapshot incomplete/unattested; leaving exhausted delivery pending",
+					"message_id", msg.ID,
+					"delivery_attempt", deliveryNum,
+				)
+				return
+			}
 			attributed := attributedExhaustions(err)
 			settlement := coord.DeadLetter(ctx, msg, err, deliveryNum, decoded.Payload)
 			if len(settlement.UncoveredExhaustions) > 0 {
@@ -310,6 +341,14 @@ func (p *Processor) Deliver(
 		return
 	}
 
+	if settlementSnapshotIncomplete(ctx) {
+		p.log.Debug(
+			"Message: matching snapshot incomplete/unattested; leaving pending without settlement",
+			"message_id", msg.ID,
+			"delivery_attempt", deliveryNum,
+		)
+		return
+	}
 	result, err := coord.Acknowledge(ctx, msg.ID)
 	if err != nil {
 		return

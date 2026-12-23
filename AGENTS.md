@@ -96,7 +96,22 @@ read persistent state.
   atomic refusal returns bounded uncovered terminal exhausted obligations for
   one shared recovery and revalidation pass, while unresolved nonterminal or
   malformed state keeps the delivery pending and is never re-executed during
-  recovery.
+  recovery. The runner publishes its current matched invocation snapshot
+  (active, unavailable, and pending-desired rules); a complete snapshot is
+  applied atomically at the final broker settlement boundary to retire complete
+  or elapsed unprotected markers for invocations no longer matched, preserving
+  protected claims and exhausted obligations, while an incomplete or absent
+  snapshot retires nothing. Matching snapshots carry the registry deployment
+  generation and a reconciliation-convergence attestation; durable markers
+  record the generation that admitted them, and the atomic settlement boundary
+  refuses to retire any marker admitted by a newer generation (or an unproven
+  legacy marker in a deployed generation), so nodes from different deployment
+  generations never authorize each other's retirement. Coordinated deployments
+  additionally hold the shared deployment desired lock across the broker's
+  atomic ACK/settlement-authorization commit and verify the snapshot generation
+  still equals the shared desired generation, so a concurrent publication or
+  restoration leaves the delivery pending rather than settling from a stale
+  snapshot.
 - DLQ rows are inserted before the source ACK and marked settled only after a
   confirmed ACK (or reconciliation proves the source delivery is no longer
   pending). Admin removal and retention delete settled rows only.

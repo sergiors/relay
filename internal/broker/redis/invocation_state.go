@@ -203,12 +203,18 @@ func (state *invocationState) MarkComplete(invocation string, claim InvocationCl
 // error without writing: the runner leaves the message pending and never
 // executes the handler. The returned claim is the zero value on the error path
 // and must not be used to advance handler-attempt accounting.
-func (state *invocationState) TryStart(invocation string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
+func (state *invocationState) TryStart(invocationID string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
 	now := state.now()
-	started, claim, wait, err = state.store.tryStart(state.ctx, state.stream, state.group, state.msgID, invocation, now, now.Add(protectionHorizon))
+	generation := int64(0)
+	if snapshot, ok := invocation.MatchingEligibilityFrom(state.ctx); ok {
+		generation = snapshot.DeploymentGeneration
+	}
+	started, claim, wait, err = state.store.tryStart(
+		withClaimGeneration(state.ctx, generation),
+		state.stream, state.group, state.msgID, invocationID, now, now.Add(protectionHorizon))
 	if err != nil {
 		state.log.Debug("Invocation state: try-start failed; claim not confirmed; leaving pending",
-			"invocation", invocation, "error", err)
+			"invocation", invocationID, "error", err)
 		return false, InvocationClaim{}, 0, err
 	}
 	return started, claim, wait, nil

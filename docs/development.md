@@ -260,9 +260,18 @@ Shared processing performs one bounded historical exhaustion recovery pass after
 a settlement refusal: pre-persist validation exposes uncovered canonical
 exhausted obligations from the durable record without persisting rows or
 authorizing settlement, those dead letters are written, and one reauthorization
-pass validates the latest KV revision before authorization commits. Unresolved
-nonterminal or malformed records refuse settlement and leave the delivery
-pending without re-executing a handler.
+pass validates the latest KV revision before authorization commits. A complete,
+attested matching snapshot retires complete entries and elapsed unprotected
+running/failed entries for invocations no longer matched in that same CAS, but
+only when the entry's admitting deployment generation is no newer than the
+snapshot's; exhausted entries remain obligations, while still-protected claims,
+currently matched markers, malformed records, newer-generation markers, and
+incomplete, unattested, or absent snapshots refuse settlement and leave the
+delivery pending without re-executing a handler. In coordinated deployments the
+settlement adapter holds the shared deployment desired lock across the broker's
+atomic ACK or authorization CAS and commits only while the snapshot generation
+is still the shared desired generation, so publication or restoration ordering
+cannot authorize retirement from a stale snapshot.
 
 An embedding component can drive the shared processing path through `Consume`,
 which uses the broker-neutral processor for decode, dispatch ordering, and
@@ -270,8 +279,13 @@ disposition. Before an event settles, an atomic settlement refusal returns
 bounded uncovered terminal exhausted obligations (obligations that outlived the
 current matched set) without writing or acknowledging; the processor writes
 their dead letters and performs one revalidated settlement against the latest
-KV revision. Unresolved nonterminal (including expired) or malformed state keeps
-the delivery pending and recovery never re-executes a handler. Retries use
+KV revision. A complete, attested matching snapshot retires complete entries and
+elapsed unprotected running/failed entries for invocations no longer matched
+only when the marker's admitting deployment generation is no newer than the
+snapshot's; exhausted entries stay obligations, currently matched or
+still-protected claims are not retired, and newer-generation markers, incomplete
+or unattested snapshots, or malformed state keep the delivery pending without
+re-executing a handler. Retries use
 JetStream native redelivery: a retryable failure or a protected claim leaves the
 delivery pending, and no `Nak`/`NakWithDelay` is sent.
 While a handler dispatch runs, `InProgress` extends the server ack window using

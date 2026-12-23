@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 
 	"relay/internal/app"
@@ -72,6 +74,60 @@ func wireWorkerRunner(
 // ScheduleRunner seam can route schedule occurrences directly to the runner,
 // bypassing event matching. The backend owns the connection and consumer
 // construction; the worker only supplies its broker-neutral settings.
+// deploymentDesiredLocker is the narrow state seam the settlement fence needs.
+// *state.State implements it with the same transaction-scoped advisory lock
+// PublishDeploymentDesired takes, so a publication cannot commit while a
+// validated settlement commit is in progress.
+type deploymentDesiredLocker interface {
+	WithDeploymentDesiredLock(
+		ctx context.Context,
+		fn func(desired state.DeploymentDesired, found bool) error,
+	) error
+}
+
+var _ deploymentDesiredLocker = (*state.State)(nil)
+
+// newDeploymentSettlementFence builds the broker settlement generation fence.
+// Nil in standalone mode. For coordinated deployments it holds the shared
+// desired-publication lock across the broker's atomic settlement commit and
+// applies the commit only when the snapshot generation is still the shared
+// desired generation. The commit must not perform PostgreSQL work, so the
+// read-only lock transaction can never recursively wait on the pool.
+func newDeploymentSettlementFence(
+	locker deploymentDesiredLocker,
+	enabled bool,
+) broker.DeploymentSettlementFence {
+	if !enabled || locker == nil {
+		return nil
+	}
+	return func(
+		ctx context.Context,
+		generation int64,
+		commit func() error,
+	) (bool, error) {
+		if commit == nil {
+			return false, errors.New("deployment settlement fence: commit is nil")
+		}
+		if generation <= 0 {
+			return false, nil
+		}
+		applied := false
+		err := locker.WithDeploymentDesiredLock(ctx, func(
+			desired state.DeploymentDesired, found bool,
+		) error {
+			if !found || desired.Generation != generation {
+				return nil
+			}
+			applied = true
+			return commit()
+		})
+		if err != nil {
+			return false, err
+		}
+		return applied, nil
+	}
+}
+
 func newStreamConsumer(
 	backend broker.Backend,
 	logger *slog.Logger,
@@ -79,6 +135,7 @@ func newStreamConsumer(
 	metricsInstance *metrics.Registry,
 	st *state.State,
 	runWorker *runner.Runner,
+	deploymentEnabled bool,
 ) broker.Consumer {
 	return backend.NewConsumer(broker.ConsumerConfig{
 		Consumer:          cfg.NodeID,
@@ -102,5 +159,9 @@ func newStreamConsumer(
 		// template and resolves the handler timeout from it, and stamps the
 		// message's real source ID.
 		ScheduleRunner: runWorker.InvokeOccurrence,
+		// Coordinated deployments fence snapshot-based settlement with the shared
+		// desired revision while the broker's atomic ACK/settlement authorization
+		// commits; standalone mode has no deployment generation to verify.
+		SettlementFence: newDeploymentSettlementFence(st, deploymentEnabled),
 	})
 }

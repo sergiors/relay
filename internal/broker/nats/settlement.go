@@ -8,9 +8,26 @@ import (
 	"slices"
 	"strings"
 
+	broker "relay/internal/broker"
 	"relay/internal/dlq"
 	"relay/internal/invocation"
 )
+
+type settlementFenceKey struct{}
+
+func withSettlementFence(
+	ctx context.Context, fence broker.DeploymentSettlementFence,
+) context.Context {
+	if fence == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, settlementFenceKey{}, fence)
+}
+
+func settlementFenceFrom(ctx context.Context) broker.DeploymentSettlementFence {
+	fence, _ := ctx.Value(settlementFenceKey{}).(broker.DeploymentSettlementFence)
+	return fence
+}
 
 // maxUncoveredExhaustions bounds the uncovered obligations one settlement
 // refusal may surface to shared processing.
@@ -52,6 +69,9 @@ type State interface {
 	// durably in effect (including when an earlier call already recorded it). It
 	// never acknowledges the source delivery: authorization only proves the
 	// delivery is ready to be settled, while broker settlement remains separate.
+	// A complete matching snapshot on the state context retires complete and
+	// elapsed unprotected markers for unmatched invocations in the same CAS;
+	// incomplete snapshots retire nothing and exhausted obligations remain.
 	AuthorizeSettlement(store dlq.Store, entries []dlq.Entry) (bool, error)
 
 	// SettlementAuthorized reports whether the delivery has already recorded
@@ -90,6 +110,20 @@ var _ State = (*invocationState)(nil)
 // before persisting rows or committing authorization, so shared processing can
 // recover them and reauthorize; this validation and the latest CAS remain
 // authoritative for every supplied row.
+//
+// A complete, attested matching snapshot on the state context retires complete
+// entries and elapsed (unprotected) running/failed entries for invocations
+// absent from the matched set in the same CAS that records authorization, but
+// only when the entry's admitting deployment generation is no newer than the
+// snapshot's. Incomplete, absent, or unattested snapshots retire nothing;
+// exhausted entries remain obligations, and matching, still-protected, or
+// newer-generation claims keep refusing authorization. A configured settlement
+// fence holds the shared deployment desired lock across the authorization CAS
+// and applies it only while the snapshot generation still equals the shared
+// desired generation; otherwise authorization returns false and the delivery
+// stays pending. Authorization is the settlement linearization point: once the
+// CAS commits under the matching desired generation, later evidence/ack
+// handling remains idempotent if the desired revision advances afterward.
 func (s *invocationState) AuthorizeSettlement(
 	store dlq.Store, entries []dlq.Entry,
 ) (bool, error) {
@@ -102,23 +136,51 @@ func (s *invocationState) AuthorizeSettlement(
 	if len(entries) > 0 && store == nil {
 		return false, errors.New("nats: settlement authorization requires a dead-letter store")
 	}
+	eligibility, hasEligibility := invocation.MatchingEligibilityFrom(s.ctx)
+	fence := settlementFenceFrom(s.ctx)
+	fenceRequired := fence != nil && hasEligibility &&
+		(eligibility.DeploymentEnabled || eligibility.DeploymentGeneration > 0)
+	runCommit := func(commit func() error) (bool, error) {
+		if !fenceRequired {
+			return true, commit()
+		}
+		return fence(s.ctx, eligibility.DeploymentGeneration, commit)
+	}
+
 	if len(entries) == 0 {
-		authorized := false
-		err := s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
-			authorized = record.SettlementAuthorized
-			if authorized {
-				return false, nil
-			}
-			if err := validateSettlementAuthorization(*record, delivery, entries); err != nil {
-				return false, err
-			}
-			record.SettlementAuthorized = true
-			record.DLQPersistence = stateDLQNone
-			authorized = true
+		record, _, exists, err := s.readRecord(s.ctx)
+		if err != nil {
+			return false, err
+		}
+		if exists && record.SettlementAuthorized {
 			return true, nil
+		}
+		authorized := false
+		applied, err := runCommit(func() error {
+			return s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
+				authorized = record.SettlementAuthorized
+				if authorized {
+					return false, nil
+				}
+				retired, err := validateSettlementAuthorizationWithEligibility(
+					*record, delivery, entries, eligibility, s.now().UnixMilli())
+				if err != nil {
+					return false, err
+				}
+				for _, name := range retired {
+					delete(record.Invocations, name)
+				}
+				record.SettlementAuthorized = true
+				record.DLQPersistence = stateDLQNone
+				authorized = true
+				return true, nil
+			})
 		})
 		if err != nil {
 			return false, err
+		}
+		if !applied {
+			return false, nil
 		}
 		return authorized, nil
 	}
@@ -133,7 +195,8 @@ func (s *invocationState) AuthorizeSettlement(
 	if record.SettlementAuthorized {
 		return true, nil
 	}
-	if err := validateSettlementAuthorization(record, delivery, entries); err != nil {
+	if _, err := validateSettlementAuthorizationWithEligibility(
+		record, delivery, entries, eligibility, s.now().UnixMilli()); err != nil {
 		return false, err
 	}
 	for _, entry := range entries {
@@ -144,26 +207,36 @@ func (s *invocationState) AuthorizeSettlement(
 	}
 
 	authorized := false
-	err = s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
-		authorized = false
-		if record.SettlementAuthorized {
+	applied, err := runCommit(func() error {
+		return s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
+			authorized = false
+			if record.SettlementAuthorized {
+				authorized = true
+				return false, nil
+			}
+			retired, err := validateSettlementAuthorizationWithEligibility(
+				*record, delivery, entries, eligibility, s.now().UnixMilli())
+			if err != nil {
+				return false, err
+			}
+			for _, name := range retired {
+				delete(record.Invocations, name)
+			}
+			record.SettlementAuthorized = true
+			if len(entries) > 0 {
+				record.DLQPersistence = stateDLQRows
+			} else {
+				record.DLQPersistence = stateDLQNone
+			}
 			authorized = true
-			return false, nil
-		}
-		if err := validateSettlementAuthorization(*record, delivery, entries); err != nil {
-			return false, err
-		}
-		record.SettlementAuthorized = true
-		if len(entries) > 0 {
-			record.DLQPersistence = stateDLQRows
-		} else {
-			record.DLQPersistence = stateDLQNone
-		}
-		authorized = true
-		return true, nil
+			return true, nil
+		})
 	})
 	if err != nil {
 		return false, err
+	}
+	if !applied {
+		return false, nil
 	}
 	return authorized, nil
 }
@@ -206,18 +279,41 @@ func deadLetterIdentityFor(identity MessageIdentity) (deadLetterIdentity, error)
 }
 
 // validateSettlementAuthorization enforces the terminality and dead-letter
-// evidence requirements against one record. It is pure so both the preflight
-// read and the CAS revalidation apply the exact same rules.
+// evidence requirements against one record with no matching eligibility, so no
+// marker is retired. It is retained for callers that do not supply a matching
+// snapshot.
 func validateSettlementAuthorization(
 	record stateRecord, delivery deadLetterIdentity, entries []dlq.Entry,
 ) error {
+	_, err := validateSettlementAuthorizationWithEligibility(
+		record, delivery, entries, invocation.MatchingEligibility{}, 0)
+	return err
+}
+
+// validateSettlementAuthorizationWithEligibility enforces the terminality and
+// dead-letter evidence requirements against one record. It is pure so both the
+// preflight read and the CAS revalidation apply the exact same rules.
+//
+// When eligibility is complete, a complete marker or elapsed (unprotected)
+// running/retry marker for an invocation absent from the matched set is
+// returned in retired so the caller deletes it in the same CAS that records
+// authorization. Exhausted markers always remain obligations, and a matching or
+// still-protected claim refuses authorization. An incomplete or absent snapshot
+// retires nothing.
+func validateSettlementAuthorizationWithEligibility(
+	record stateRecord,
+	delivery deadLetterIdentity,
+	entries []dlq.Entry,
+	eligibility invocation.MatchingEligibility,
+	nowMillis int64,
+) ([]string, error) {
 	if record.Descriptor != nil && len(record.Invocations) == 0 {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"nats: settlement authorization refused: pinned schedule descriptor has no terminal invocation")
 	}
 	if len(record.Invocations) == 0 && !record.Classified &&
 		record.Rejection == invocation.ScheduleRejectionNone {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"nats: settlement authorization refused: unclassified empty invocation state has no schedule rejection evidence")
 	}
 
@@ -227,19 +323,19 @@ func validateSettlementAuthorization(
 	for _, entry := range entries {
 		invocationID, real, err := deadLetterInvocation(entry)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := validateDeadLetterIdentity(delivery, entry, invocationID); err != nil {
-			return err
+			return nil, err
 		}
 		if !real {
 			if hasInvocations {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"nats: settlement authorization refused: placeholder dead-letter entry %q targets an invoked delivery",
 					entry.ID)
 			}
 			if entry.HandlerAttempts != 0 {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"nats: settlement authorization refused: placeholder dead-letter entry %q has %d handler attempts, want 0",
 					entry.ID, entry.HandlerAttempts)
 			}
@@ -248,17 +344,17 @@ func validateSettlementAuthorization(
 		}
 		marker, ok := record.Invocations[invocationID]
 		if !ok {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: dead-letter entry %q has no invocation marker %q",
 				entry.ID, invocationID)
 		}
 		if marker.Phase != phaseExhausted {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: dead-letter entry %q targets %s invocation %q",
 				entry.ID, marker.Phase, invocationID)
 		}
 		if marker.Attempt != entry.HandlerAttempts {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: dead-letter entry %q attempt %d does not match exhausted attempt %d for %q",
 				entry.ID, entry.HandlerAttempts, marker.Attempt, invocationID)
 		}
@@ -269,25 +365,36 @@ func validateSettlementAuthorization(
 	case invocation.ScheduleRejectionNone:
 	case invocation.ScheduleRejectionInvalid:
 		if placeholderRows == 0 {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: invalid schedule rejection is missing its dead-letter row")
 		}
 	case invocation.ScheduleRejectionObsolete:
 		if len(entries) > 0 {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: obsolete schedule rejection has no dead-letter row")
 		}
 	default:
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"nats: settlement authorization refused: unknown schedule rejection %d",
 			record.Rejection,
 		)
 	}
 
 	var uncovered []invocation.ExhaustedInvocation
+	var retired []string
+	retireEligible := eligibility.RetirementAuthorized()
 	for name, marker := range record.Invocations {
+		canRetire := retireEligible && !eligibility.Contains(name) &&
+			canonicalInvocationName(name)
 		switch marker.Phase {
 		case phaseComplete:
+			if canRetire {
+				if err := validateRetirementGeneration(
+					name, marker.DeploymentGeneration, eligibility); err != nil {
+					return nil, err
+				}
+				retired = append(retired, name)
+			}
 			continue
 		case phaseExhausted:
 			if _, ok := covered[name]; ok {
@@ -295,7 +402,7 @@ func validateSettlementAuthorization(
 			}
 			app, handler, ok := strings.Cut(name, "/")
 			if !ok || app == "" || handler == "" || strings.HasPrefix(name, "__") {
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"nats: settlement authorization refused: exhausted invocation %q is not a canonical identity",
 					name)
 			}
@@ -305,25 +412,78 @@ func validateSettlementAuthorization(
 				Attempts: marker.Attempt,
 			})
 		case phaseRunning, phaseFailed:
-			return fmt.Errorf(
+			if canRetire && nowMillis >= marker.DeadlineMillis {
+				if err := validateRetirementGeneration(
+					name, marker.DeploymentGeneration, eligibility); err != nil {
+					return nil, err
+				}
+				retired = append(retired, name)
+				continue
+			}
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: invocation %q still has recoverable %s state",
 				name, marker.Phase)
 		default:
-			return errStateCorrupt(marker.Phase)
+			return nil, errStateCorrupt(marker.Phase)
 		}
 	}
 	if len(uncovered) > 0 {
 		if len(uncovered) > maxUncoveredExhaustions {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"nats: settlement authorization refused: %d uncovered exhausted invocations exceed bound %d",
 				len(uncovered), maxUncoveredExhaustions)
 		}
 		slices.SortFunc(uncovered, func(a, b invocation.ExhaustedInvocation) int {
 			return strings.Compare(a.Invocation(), b.Invocation())
 		})
-		return &uncoveredExhaustionsError{Invocations: uncovered}
+		return nil, &uncoveredExhaustionsError{Invocations: uncovered}
 	}
-	return nil
+	remaining := len(record.Invocations) - len(retired)
+	if record.Descriptor != nil && remaining == 0 {
+		return nil, fmt.Errorf(
+			"nats: settlement authorization refused: pinned schedule descriptor has no terminal invocation")
+	}
+	if remaining == 0 && !record.Classified &&
+		record.Rejection == invocation.ScheduleRejectionNone {
+		return nil, fmt.Errorf(
+			"nats: settlement authorization refused: unclassified empty invocation state has no schedule rejection evidence")
+	}
+	slices.Sort(retired)
+	return retired, nil
+}
+
+// validateRetirementGeneration refuses retiring a marker whose admitting
+// deployment generation is newer than the attested matching snapshot, and
+// fails closed on legacy/unknown markers from a deployed snapshot.
+func validateRetirementGeneration(
+	name string, markerGeneration int64, eligibility invocation.MatchingEligibility,
+) error {
+	if eligibility.AllowsMarkerGeneration(markerGeneration) {
+		return nil
+	}
+	if eligibility.DeploymentGeneration <= 0 {
+		return fmt.Errorf(
+			"nats: settlement authorization refused: invocation %q was admitted by deployment generation %d but the matching snapshot is local",
+			name, markerGeneration)
+	}
+	if markerGeneration <= 0 {
+		return fmt.Errorf(
+			"nats: settlement authorization refused: invocation %q has no proven deployment generation for matching generation %d",
+			name, eligibility.DeploymentGeneration)
+	}
+	return fmt.Errorf(
+		"nats: settlement authorization refused: invocation %q was admitted by newer deployment generation %d than matching generation %d",
+		name, markerGeneration, eligibility.DeploymentGeneration)
+}
+
+// canonicalInvocationName reports whether name is a well-formed
+// "<app>/<handler>" invocation identity that settlement may converge.
+func canonicalInvocationName(name string) bool {
+	if name == "" || strings.HasPrefix(name, "__") {
+		return false
+	}
+	app, handler, ok := strings.Cut(name, "/")
+	return ok && app != "" && handler != ""
 }
 
 // validateDeadLetterIdentity binds one row to this delivery and requires its

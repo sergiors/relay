@@ -358,6 +358,152 @@ func RunDeliverySettlementConformance(t *testing.T, fx SettlementFixture) {
 				}
 			}
 		})
+	// Removed-invocation convergence: the handler leaves an elapsed running
+	// marker for an invocation the current matching snapshot no longer
+	// includes, so settlement succeeds only by retiring that marker
+	// atomically inside the final settlement boundary.
+	t.Run("removed_invocation_converges_at_settlement",
+		func(t *testing.T) {
+			scope := fx.NewScope(t)
+			store := newSettlementStore()
+			ctx, cancel := context.WithTimeout(t.Context(), settlementTimeout)
+			defer cancel()
+
+			const payload = `{"settlement":"removed"}`
+			msgID := scope.Publish(t, ctx, payload)
+			outcomes := make(chan handlerOutcome, 1)
+			var calls mu64
+			handler := removedConvergenceHandler(outcomes, calls.inc,
+				func(ctx context.Context) {
+					invocation.RecordMatchingEligibility(ctx,
+						invocation.MatchingEligibility{Complete: true})
+				})
+
+			consumer := scope.NewConsumer(t, broker.ConsumerConfig{
+				Consumer:          "settlement-conformance",
+				Log:               discardLogger(),
+				MaxBufferedEvents: 4,
+				MaxEventBytes:     1 << 20,
+				DLQStore:          store,
+			})
+			stop := startSettlementConsumer(t, consumer, handler)
+			outcome := awaitHandlerOutcome(t, outcomes, msgID)
+			if outcome.err != nil {
+				t.Fatalf("handler returned %v", outcome.err)
+			}
+			waitForInspectSettled(t, scope, msgID)
+			stop()
+
+			if calls.load() == 0 {
+				t.Fatal("handler was never invoked")
+			}
+			if rows := store.rows(); len(rows) != 0 {
+				t.Fatalf("dead-letter rows = %d, want none for a removed "+
+					"invocation", len(rows))
+			}
+			for i, mark := range store.marks() {
+				if mark.hadRow {
+					t.Fatalf("settlement mark %d matched a dead-letter row for "+
+						"a removed invocation", i)
+				}
+			}
+		})
+
+	runRemovedConvergencePending(t, fx,
+		"absent_snapshot_keeps_removed_delivery_pending", nil)
+	runRemovedConvergencePending(t, fx,
+		"incomplete_snapshot_keeps_removed_delivery_pending",
+		func(ctx context.Context) {
+			invocation.RecordMatchingEligibility(ctx,
+				invocation.MatchingEligibility{Complete: false})
+		})
+}
+
+// removedConvergenceHandler claims the to-be-removed invocation with a zero
+// protection horizon — its running marker is already elapsed when settlement
+// runs — records the scenario's matching snapshot on the delivery context, and
+// succeeds without completing the invocation, so only retirement of the
+// unmatched marker can authorize the settlement that follows.
+func removedConvergenceHandler(
+	outcomes chan<- handlerOutcome, count func(), record func(context.Context),
+) broker.Handler {
+	return recordHandler(outcomes, count, func(
+		ctx context.Context, _ string, _ map[string]any,
+	) error {
+		if record != nil {
+			record(ctx)
+		}
+		state, ok := invocation.StateFrom(ctx)
+		if !ok {
+			return errors.New("delivery context carries no invocation state")
+		}
+		started, _, wait, err := state.TryStart(settlementInvocation, 0)
+		if err != nil {
+			return fmt.Errorf("TryStart: %w", err)
+		}
+		if !started {
+			return fmt.Errorf(
+				"TryStart = (started false, wait %s), want a claim", wait)
+		}
+		return nil
+	})
+}
+
+// runRemovedConvergencePending drives one delivery that succeeds with an
+// elapsed unmatched running marker under the given snapshot recorder (nil for
+// an unrecorded snapshot) and pins that settlement keeps refusing: the
+// delivery inspects unsettled with no dead-letter rows.
+func runRemovedConvergencePending(
+	t *testing.T, fx SettlementFixture, name string,
+	record func(context.Context),
+) {
+	t.Run(name, func(t *testing.T) {
+		scope := fx.NewScope(t)
+		store := newSettlementStore()
+		ctx, cancel := context.WithTimeout(t.Context(), settlementTimeout)
+		defer cancel()
+
+		const payload = `{"settlement":"removed-pending"}`
+		msgID := scope.Publish(t, ctx, payload)
+		outcomes := make(chan handlerOutcome, 1)
+		var calls mu64
+		handler := removedConvergenceHandler(outcomes, calls.inc, record)
+
+		consumer := scope.NewConsumer(t, broker.ConsumerConfig{
+			Consumer:          "settlement-conformance",
+			Log:               discardLogger(),
+			MaxBufferedEvents: 4,
+			MaxEventBytes:     1 << 20,
+			DLQStore:          store,
+		})
+		stop := startSettlementConsumer(t, consumer, handler)
+		outcome := awaitHandlerOutcome(t, outcomes, msgID)
+		if outcome.err != nil {
+			t.Fatalf("handler returned %v; the delivery must stay pending "+
+				"because settlement refuses, not because the handler failed",
+				outcome.err)
+		}
+		// Stopping joins every in-flight delivery so the final disposition is
+		// observed after the processing tail has left the source pending.
+		stop()
+
+		disposition, err := scope.Inspect(t, ctx, msgID)
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if disposition == delivery.Settled {
+			t.Fatal("settlement without a complete matching snapshot was " +
+				"reported settled")
+		}
+		if rows := store.rows(); len(rows) != 0 {
+			t.Fatalf("dead-letter rows = %d, want none", len(rows))
+		}
+		for i, mark := range store.marks() {
+			if mark.hadRow {
+				t.Fatalf("settlement mark %d matched a dead-letter row", i)
+			}
+		}
+	})
 }
 
 var errSimulatedHandlerFailure = errors.New(

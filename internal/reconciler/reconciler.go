@@ -273,8 +273,15 @@ type Reconciler struct {
 	// local-drift reports for one name in one generation. It is deliberately not
 	// touched by the desired-invalid re-verification path (see reverifyCooldown):
 	// an invalid re-verification must never delay a later genuine local drift.
-	deploymentEnabled          bool
-	deploymentGeneration       int64
+	deploymentEnabled    bool
+	deploymentGeneration int64
+	// deploymentRequired names the apps whose matching representation must be
+	// reconciled under the current authorization epoch before the registry may
+	// attest retirement eligibility for this generation. It is separate from the
+	// authorization maps so a stale epoch's completion can never clear a newer
+	// generation's requirements.
+	deploymentRequired         map[string]struct{}
+	deploymentRequiredEpoch    uint64
 	deploymentFingerprints     map[string]string
 	deploymentTemplates        map[string]string
 	deploymentInvalid          map[string]string
@@ -416,6 +423,7 @@ func New(cfg Config, reg *runner.Registry, builder Builder, logger *slog.Logger)
 		verified:                            map[string]verifiedContent{},
 		reverifyCooldown:                    map[string]reverifyCooldownEntry{},
 		fencingTokens:                       map[string]state.FencingToken{},
+		deploymentRequired:                  map[string]struct{}{},
 		deploymentFingerprints:              map[string]string{},
 		deploymentTemplates:                 map[string]string{},
 		deploymentInvalid:                   map[string]string{},
@@ -555,6 +563,71 @@ func (r *Reconciler) SetDeploymentAuthorizationWithInvalid(
 		r.deploymentRemoved[name] = true
 	}
 	r.deploymentDriftReported = map[string]bool{}
+	required := make(map[string]struct{}, len(fingerprints)+len(invalid)+len(removed))
+	for name := range fingerprints {
+		required[name] = struct{}{}
+	}
+	for name := range invalid {
+		required[name] = struct{}{}
+	}
+	for _, name := range removed {
+		if name != "" {
+			required[name] = struct{}{}
+		}
+	}
+	r.deploymentRequired = required
+	r.deploymentRequiredEpoch = r.deploymentEpoch
+	if r.reg != nil {
+		r.reg.SetDeploymentAuthorizationGeneration(generation)
+		if len(required) == 0 && generation > 0 {
+			r.reg.AttestDeploymentGenerationWhenEmpty(generation)
+		}
+	}
+}
+
+// MarkDeploymentMatchingReady attests the matching view for a generation whose
+// registry contents were already proven authoritative by startup validation.
+// Live generation transitions leave the attestation cleared until reconciling
+// every required name completes.
+func (r *Reconciler) MarkDeploymentMatchingReady(generation int64) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.deploymentEnabled || generation <= 0 ||
+		r.deploymentGeneration != generation {
+		return
+	}
+	r.deploymentRequired = map[string]struct{}{}
+	r.deploymentRequiredEpoch = r.deploymentEpoch
+	if r.reg != nil {
+		r.reg.AttestDeploymentGeneration(generation)
+	}
+}
+
+// noteDeploymentMatchingReady records that name's registry matching
+// representation now reflects the authorization captured by generation/epoch.
+// When every name required by that authorization is ready, the registry is
+// attested for retirement at that generation. A stale epoch/generation is
+// ignored so an old pass cannot attest a newer authorization.
+func (r *Reconciler) noteDeploymentMatchingReady(name string, generation int64, epoch uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.deploymentEnabled || generation <= 0 ||
+		r.deploymentEpoch != epoch || r.deploymentGeneration != generation {
+		return
+	}
+	if _, ok := r.deploymentRequired[name]; !ok {
+		return
+	}
+	delete(r.deploymentRequired, name)
+	if len(r.deploymentRequired) != 0 {
+		return
+	}
+	if r.reg != nil {
+		r.reg.AttestDeploymentGeneration(generation)
+	}
 }
 
 // SeedFencingToken records the PostgreSQL fencing token returned by the exact

@@ -179,13 +179,31 @@ recovery backstop, not the retry timer. See [Configuration](configuration.md)
 for concurrency and buffer limits.
 
 Before acknowledging an event, Relay also checks durable invocation state for
-terminal exhausted work that is no longer matched by the current configuration,
-such as an app or handler removed while its message was pending. Those
-invocations still receive their own dead-letter rows with their recorded
-attempt counts, replay payload, and trace metadata before the source is
-acknowledged. Unresolved running or retry markers (including expired ones) and
-corrupt or malformed state are never treated as complete: the message remains
-pending until the state is resolved, and recovery never re-executes a handler.
+work that is no longer matched by the current configuration, such as an app or
+handler removed while its message was pending. Terminal exhausted invocations
+still receive their own dead-letter rows with their recorded attempt counts,
+replay payload, and trace metadata before the source is acknowledged. A
+completed invocation or an elapsed, unprotected running/retry marker for an
+invocation no longer matched is retired as the delivery settles, provided the
+matching view is from the same or a newer deployment generation than the
+generation that admitted the marker. A node still serving an older deployment
+generation never retires a marker admitted by a newer generation. A still
+protected claim (its deadline has not elapsed), a running/retry marker for a
+currently matched invocation, corrupt or malformed state, a marker from a newer
+or unproven deployment generation, or an incomplete or unattested matching view
+is never treated as complete: the message remains pending until the state is
+resolved, and recovery never re-executes a handler. In coordinated deployments
+the settlement boundary also verifies that the matching snapshot is still the
+shared desired generation, so a concurrent deployment publication or restored
+handler makes the delivery stay pending rather than acknowledge from a stale
+configuration. If the shared desired row is absent or has generation zero, a
+snapshot-bearing settlement fails closed and leaves the delivery pending.
+
+An exhausted invocation is persisted to the DLQ only when the matching snapshot
+is complete and attested. If the snapshot is incomplete or unattested, DLQ
+persistence is deferred until reconciliation can provide a valid snapshot; Relay
+does not acknowledge the delivery or persist exhausted-invocation DLQ rows from
+that unproven view.
 
 ## Size limit
 

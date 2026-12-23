@@ -44,8 +44,10 @@ func renderRedisSettlementReport(
 		"production.\n" +
 		"- current_ack_coverage_lua: the actual current production script " +
 		"(invocation_helpers.lua + ack_and_retain_terminal.lua), invoked the " +
-		"way production settles covered exhaustion: ARGV[9]='0' plus " +
-		"alternating (invocation, attempt) coverage pairs for every " +
+		"way production settles covered exhaustion: ARGV[9]='0', the " +
+		"complete local retirement snapshot in ARGV[10..13+N] (flag, " +
+		"evaluation clock, deployment generation, matched identities), " +
+		"then alternating (invocation, attempt) coverage pairs for every " +
 		"exhausted marker in the fixture (at most 1024 obligations, the " +
 		"script's MAX_COVERAGE; cardinality 1000 fits).\n" +
 		"- discovery_hgetall_client: client-side HGETALL validation " +
@@ -57,7 +59,8 @@ func renderRedisSettlementReport(
 		"hash (not an absent key); cardinality N seeds __classification plus " +
 		"N valid exhausted markers and supplies their matched set: the full " +
 		"and discovery gates check coverage against it, and " +
-		"current_ack_coverage_lua converts it into (invocation, attempt) " +
+		"current_ack_coverage_lua sends it both as the retirement snapshot's " +
+		"matched set (local generation 0) and as (invocation, attempt) " +
 		"coverage pairs. The cardinality matrix therefore covers valid " +
 		"exhausted settlements, not every delivery state; delivery-state " +
 		"fixtures are reported separately below.\n\n")

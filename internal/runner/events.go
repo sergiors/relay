@@ -233,6 +233,17 @@ func (r *Runner) runInvocation(
 //   - nil when every matched invocation is complete (or nothing matched), so the
 //     stream layer ACKs the message.
 //
+// Matching eligibility: after matching, Handle records the current matched set
+// (active, unavailable, and pending-desired rules all included) on the delivery
+// context. The broker adapter applies this snapshot atomically at settlement to
+// retire elapsed complete or unprotected markers for invocations no longer
+// matched. Absence from the snapshot never infers removal from absent execution;
+// an entry without evaluable rules marks the snapshot incomplete so nothing is
+// retired, and protected claims plus exhausted obligations are preserved. The
+// snapshot also carries the registry deployment generation and its convergence
+// attestation; TryStart stamps the admitting generation into durable marker
+// state so settlement can refuse cross-generation retirement from a stale node.
+//
 // Panic boundary: each invocation's execution runs inside runInvocation, which
 // recovers an executor/runtime panic and converts it into a normal failed
 // attempt (see runInvocation). A panicking execution is therefore isolated and
@@ -322,8 +333,10 @@ func (r *Runner) Handle(
 	var matched []string
 	var matchedFns []string
 	var unavailableMatched []string
+	snapshotComplete := true
 	for _, pf := range snapshot {
-		if pf.fn.Template == nil {
+		if pf == nil || pf.fn.Template == nil {
+			snapshotComplete = false
 			continue
 		}
 		rules := snap.matchingRules(pf, event)
@@ -362,7 +375,8 @@ func (r *Runner) Handle(
 		matchedFnSet[fnName] = struct{}{}
 	}
 	for _, pf := range snap.pending {
-		if pf.fn.Template == nil {
+		if pf == nil || pf.fn.Template == nil {
+			snapshotComplete = false
 			continue
 		}
 		rules := snap.matchingPendingRules(pf, event)
@@ -389,6 +403,23 @@ func (r *Runner) Handle(
 			}
 		}
 	}
+
+	// Publish the authoritative matching snapshot for settlement convergence.
+	// Active, unavailable, and pending-desired matches are all included, so an
+	// invocation that matched but could not execute is never mistaken for a
+	// removed one. If any snapshot entry lacked rules, absence from the set
+	// proves nothing and Complete is false.
+	matchedInvocations := make([]string, 0, len(matchedSet))
+	for invocation := range matchedSet {
+		matchedInvocations = append(matchedInvocations, invocation)
+	}
+	invstate.RecordMatchingEligibility(ctx, invstate.MatchingEligibility{
+		Complete:             snapshotComplete,
+		Matched:              matchedInvocations,
+		DeploymentEnabled:    snap.deploymentEnabled,
+		DeploymentGeneration: snap.deploymentGeneration,
+		DeploymentAttested:   snap.deploymentAttested,
+	})
 
 	// An unavailable matched invocation is UNRESOLVED unless it already COMPLETED
 	// for this message: a complete marker means the invocation's work here is

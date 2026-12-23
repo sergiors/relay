@@ -567,9 +567,19 @@ handlers should be idempotent. See [CLI](cli.md#relay-dlq).
 - Event retry count is configured per rule; backoff and reclaim timing are not
   configurable. See [Events](events.md#execution-retries-and-delivery).
 - Event settlement recovers terminal exhausted obligations for removed apps and
-  handlers and dead-letters them before the ACK. Unresolved running or retry
-  markers (including expired ones) and malformed state keep the delivery
-  pending; recovery never re-executes handlers.
+  handlers and dead-letters them before the ACK. It also retires completed
+  invocations and elapsed unprotected running/retry markers no longer matched by
+  the current configuration, but only from an attested matching view at the same
+  or a newer deployment generation than the marker's admitting generation: a
+  stale node from an older deployment generation never retires a newer
+  generation's obligation. Still-protected claims, running/retry markers for
+  currently matched invocations, malformed state, newer/unproven generation
+  markers, and incomplete or unattested matching views keep the delivery pending;
+  coordinated deployments additionally require the snapshot generation to remain
+  the shared desired generation through the broker settlement commit, so a later
+  publication leaves the delivery pending. Recovery never re-executes handlers. In coordinated deployments, nonterminal
+  markers without a provable admitting generation stay pending until their
+  matching handler is restored and can resolve them.
 - Schedule publication is deduplicated cluster-wide. Handler execution remains
   at least once, and publication recovery is bounded. See
   [Schedules](schedules.md#recovery-and-availability).

@@ -176,6 +176,33 @@ func ttlMillis(d time.Duration) int64 {
 // invocation ID (a leading "__" is not a legal app name).
 const terminalField = "__terminal"
 
+// generationFieldPrefix is the reserved invocation-state hash field prefix
+// recording the deployment generation that admitted an invocation's marker.
+// It is a sibling of the lifecycle value so every existing marker grammar stays
+// unchanged; a leading "__" prevents collision with a real invocation ID.
+const generationFieldPrefix = "__generation:"
+
+func generationField(invocation string) string {
+	return generationFieldPrefix + invocation
+}
+
+// claimGenerationKey carries the deployment generation of the matching view
+// that admitted one claim, from the invocation state handle into the store's
+// tryStart script without widening the store interface.
+type claimGenerationKey struct{}
+
+func withClaimGeneration(ctx context.Context, generation int64) context.Context {
+	return context.WithValue(ctx, claimGenerationKey{}, generation)
+}
+
+func claimGenerationFrom(ctx context.Context) int64 {
+	generation, _ := ctx.Value(claimGenerationKey{}).(int64)
+	if generation < 0 {
+		return 0
+	}
+	return generation
+}
+
 // retentionTTLMillis returns the terminal retention TTL in integer milliseconds
 // for the PEXPIRE argument passed to the retain script. Zero means terminal
 // retention is DISABLED: the retain script still writes the terminal marker
@@ -243,6 +270,11 @@ const (
 	// supplied obligations. It returns those bounded uncovered obligations so the
 	// caller can persist their dead letters and revalidate settlement once.
 	dispositionUncoveredExhaustions
+	// dispositionDeploymentSuperseded means the settlement fence observed that
+	// the shared deployment desired generation advanced beyond the matching
+	// snapshot generation, so the ACK script was not run and the delivery stays
+	// pending.
+	dispositionDeploymentSuperseded
 )
 
 func (d deliveryDisposition) String() string {
@@ -259,6 +291,8 @@ func (d deliveryDisposition) String() string {
 		return "unresolved_state"
 	case dispositionUncoveredExhaustions:
 		return "uncovered_exhaustions"
+	case dispositionDeploymentSuperseded:
+		return "deployment_superseded"
 	default:
 		return "unknown"
 	}
@@ -329,6 +363,13 @@ type invocationStateStore interface {
 	// The delivery's shared consumer-group generation must be bound in ctx; the
 	// script compares it before any terminal-state write, receipt, or XACK.
 	// Missing or stale generation metadata resolves as unsettled, never success.
+	// A complete, attested matching snapshot on ctx retires complete and elapsed
+	// unprotected markers for unmatched invocations in the same script only when
+	// the marker's admitting deployment generation is no newer than the
+	// snapshot's; incomplete/unattested snapshots retire nothing and exhausted
+	// obligations remain. A configured settlement fence additionally holds the
+	// shared deployment desired lock across the atomic ACK script and verifies
+	// the snapshot generation is still the shared desired generation.
 	//
 	// The result's Settled distinguishes a resolved delivery from one that is
 	// still replayable: an entry that is not pending because the group was
@@ -626,15 +667,19 @@ func (store *invocationStore) completed(
 	return value == "ok", nil
 }
 
-// ackCoverageKey carries the complete exhausted-invocation coverage and the
-// exceptional missing-payload skip flag for one ACK. They travel with the
-// delivery context like the group generation so wrapped invocationStateStore
-// decorators preserve them without changing the store interface.
+// ackCoverageKey carries the complete exhausted-invocation coverage, the
+// exceptional missing-payload skip flag, and optional matching-eligibility
+// state for one ACK. They travel with the delivery context like the group
+// generation so wrapped invocationStateStore decorators preserve them without
+// changing the store interface.
 type ackCoverageKey struct{}
 
 type ackCoverage struct {
 	skip        bool
 	invocations []ackCoveredInvocation
+	eligibility invocation.MatchingEligibility
+	hasElig     bool
+	nowMillis   int64
 }
 
 type ackCoveredInvocation struct {
@@ -643,13 +688,53 @@ type ackCoveredInvocation struct {
 }
 
 func withAckCoverage(ctx context.Context, covered []ackCoveredInvocation) context.Context {
-	return context.WithValue(ctx, ackCoverageKey{}, ackCoverage{
-		invocations: append([]ackCoveredInvocation(nil), covered...),
-	})
+	coverage := ackCoverageFrom(ctx)
+	coverage.skip = false
+	coverage.invocations = append([]ackCoveredInvocation(nil), covered...)
+	return context.WithValue(ctx, ackCoverageKey{}, coverage)
 }
 
 func withAckSkipCoverage(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ackCoverageKey{}, ackCoverage{skip: true})
+	coverage := ackCoverageFrom(ctx)
+	coverage.skip = true
+	coverage.invocations = nil
+	return context.WithValue(ctx, ackCoverageKey{}, coverage)
+}
+
+// withAckEligibility carries a matching snapshot and its evaluation clock for
+// one ACK. Production reads the snapshot from the delivery context; this helper
+// lets deterministic tests pin the clock.
+func withAckEligibility(
+	ctx context.Context,
+	snapshot invocation.MatchingEligibility,
+	now time.Time,
+) context.Context {
+	coverage := ackCoverageFrom(ctx)
+	coverage.eligibility = snapshot.Normalized()
+	coverage.hasElig = true
+	if now.IsZero() {
+		now = time.Now()
+	}
+	coverage.nowMillis = now.UnixMilli()
+	return context.WithValue(ctx, ackCoverageKey{}, coverage)
+}
+
+// ackEligibility resolves the matching snapshot and evaluation clock for one
+// ACK, preferring the explicit test carriage when present and otherwise reading
+// the broker-neutral delivery context.
+func ackEligibility(ctx context.Context) (invocation.MatchingEligibility, bool, int64) {
+	coverage := ackCoverageFrom(ctx)
+	if coverage.hasElig {
+		now := coverage.nowMillis
+		if now <= 0 {
+			now = time.Now().UnixMilli()
+		}
+		return coverage.eligibility, true, now
+	}
+	if snapshot, ok := invocation.MatchingEligibilityFrom(ctx); ok {
+		return snapshot, true, time.Now().UnixMilli()
+	}
+	return invocation.MatchingEligibility{}, false, time.Now().UnixMilli()
 }
 
 func ackCoverageFrom(ctx context.Context) ackCoverage {
@@ -770,6 +855,8 @@ func (store *invocationStore) tryStart(
 		strconv.FormatInt(deadline.UnixMilli(), 10),
 		token,
 		terminalField,
+		generationField(invocation),
+		strconv.FormatInt(claimGenerationFrom(ctx), 10),
 	).Slice()
 	if err != nil {
 		return false, InvocationClaim{}, 0, err
@@ -1215,6 +1302,17 @@ func (store *invocationStore) ackAndRetainTerminal(
 	if coverage.skip {
 		skipCoverageArg = 1
 	}
+	eligibility, hasEligibility, nowMillis := ackEligibility(ctx)
+	eligibleCompleteArg := int64(0)
+	eligibleGeneration := int64(0)
+	matched := []string(nil)
+	if hasEligibility {
+		eligibleGeneration = eligibility.DeploymentGeneration
+		matched = eligibility.Matched
+		if eligibility.RetirementAuthorized() {
+			eligibleCompleteArg = 1
+		}
+	}
 	args := []any{
 		group,
 		msgID,
@@ -1225,6 +1323,13 @@ func (store *invocationStore) ackAndRetainTerminal(
 		trackReceiptArg,
 		generation,
 		skipCoverageArg,
+		eligibleCompleteArg,
+		strconv.FormatInt(nowMillis, 10),
+		strconv.FormatInt(eligibleGeneration, 10),
+		strconv.Itoa(len(matched)),
+	}
+	for _, invocationID := range matched {
+		args = append(args, invocationID)
 	}
 	for _, covered := range coverage.invocations {
 		args = append(args, covered.invocation, strconv.Itoa(covered.attempt))

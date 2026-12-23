@@ -129,6 +129,10 @@ type ConsumerConfig struct {
 	// wires the PostgreSQL state handle; direct callers and tests may supply a
 	// fake. The store is broker-neutral and never touches invocation state.
 	DLQStore dlq.Store
+	// SettlementFence fences snapshot-based settlement against the shared
+	// deployment desired generation while the atomic ACK script commits. Nil in
+	// standalone mode.
+	SettlementFence broker.DeploymentSettlementFence
 	// ScheduleRunner, when set, executes messages identified as schedule
 	// occurrences directly against the named app/schedule/handler,
 	// bypassing event matching. msgID is the message's real Redis stream ID, so
@@ -199,6 +203,9 @@ type Consumer struct {
 	// a schedule message is left pending rather than falling through to event
 	// matching; only the worker wires the runner.
 	scheduleRunner func(ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte) error
+	// settlementFence fences deployed-generation settlement against the shared
+	// desired revision while the atomic ACK script commits.
+	settlementFence broker.DeploymentSettlementFence
 	// maxEventBytes caps the raw `value` length (see
 	// ConsumerConfig.MaxEventBytes). It is always positive.
 	maxEventBytes int
@@ -294,6 +301,7 @@ func newConsumer(cfg ConsumerConfig, store invocationStateStore) *Consumer {
 			cfg.Metrics.SetGauge(metrics.MetricBufferedEvents, float64(occupancy))
 		}),
 		scheduleRunner:      cfg.ScheduleRunner,
+		settlementFence:     cfg.SettlementFence,
 		maxEventBytes:       maxEventBytes,
 		invocationRetention: invocationRetention,
 	}

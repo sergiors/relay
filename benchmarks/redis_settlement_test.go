@@ -223,7 +223,8 @@ type settlementStateVariantResult struct {
 // the transiently extracted pre-Phase-3.4.2 production ACK script
 // (baseline_ack), the Phase 3.4.1 experimental full-scan composition over
 // that script (full_hgetall_lua), the actual current production script with
-// ARGV[9]='0' and (invocation, attempt) coverage pairs
+// ARGV[9]='0', the ARGV[10..] retirement snapshot (flag, clock, deployment
+// generation, matched identities), and (invocation, attempt) coverage pairs
 // (current_ack_coverage_lua), client-side discovery, and the synthetic
 // metadata gate. Cardinality 0 seeds the production-like
 // __classification-only hash; it is not an absent key. The cardinality
@@ -237,9 +238,7 @@ func TestRedisSettlementBenchmark(t *testing.T) {
 	defer cancel()
 
 	stream := testutil.UniqueName(t, "settlementrd")
-	prefix := "relay:invocation:" +
-		redispkg.EncodeComponent(stream) + ":" +
-		redispkg.EncodeComponent(redisSettlementGroup) + ":"
+	prefix := redisSettlementStatePrefix(stream)
 	t.Cleanup(func() {
 		cctx, ccancel := context.WithTimeout(
 			context.Background(), 60*time.Second)
@@ -535,12 +534,66 @@ func redisSettlementDeliveryCount(kind settlementWorkloadKind) int {
 	}
 }
 
+// redisSettlementStatePrefix is the invocation-state key prefix every
+// settlement fixture hash shares for one benchmark stream/group.
+func redisSettlementStatePrefix(stream string) string {
+	return "relay:invocation:" +
+		redispkg.EncodeComponent(stream) + ":" +
+		redispkg.EncodeComponent(redisSettlementGroup) + ":"
+}
+
+// resetRedisSettlementState returns the benchmark's stream/group to a
+// pristine boundary before a cell provisions: a cell aborted by t.Fatalf can
+// leave PEL entries and partially settled hashes, which would otherwise leak
+// into the next cell's exact-count PEL and settled-fixture assertions. It
+// acks and deletes every leftover pending delivery together with its fixture
+// hash, then removes any orphaned hashes under the benchmark prefix. Cells
+// run sequentially on one stream/group, so this only ever observes state
+// from previously aborted cells, never an in-flight one.
+func resetRedisSettlementState(
+	t *testing.T, ctx context.Context, cli *goredis.Client, stream string,
+) {
+	t.Helper()
+	summary, err := cli.XPending(ctx, stream, redisSettlementGroup).Result()
+	if err != nil {
+		t.Fatalf("inspect pending settlement deliveries: %v", err)
+	}
+	if summary.Count > 0 {
+		entries, err := cli.XPendingExt(ctx, &goredis.XPendingExtArgs{
+			Stream: stream,
+			Group:  redisSettlementGroup,
+			Start:  "-",
+			End:    "+",
+			Count:  summary.Count,
+		}).Result()
+		if err != nil {
+			t.Fatalf("enumerate stale settlement deliveries: %v", err)
+		}
+		ids := make([]string, 0, len(entries))
+		keys := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			ids = append(ids, entry.ID)
+			keys = append(keys, redispkg.InvocationStateKey(
+				stream, redisSettlementGroup, entry.ID))
+		}
+		pipe := cli.Pipeline()
+		pipe.XAck(ctx, stream, redisSettlementGroup, ids...)
+		pipe.XDel(ctx, stream, ids...)
+		pipe.Del(ctx, keys...)
+		if _, err := pipe.Exec(ctx); err != nil {
+			t.Fatalf("drain stale settlement deliveries: %v", err)
+		}
+	}
+	deletePrefixKeys(ctx, cli, redisSettlementStatePrefix(stream))
+}
+
 func provisionRedisSettlementFixtures(
 	t *testing.T, ctx context.Context, cli *goredis.Client,
 	stream string, profile settlementProfile, variant settlementVariant,
 	count int,
 ) []settlementFixture {
 	t.Helper()
+	resetRedisSettlementState(t, ctx, cli, stream)
 	pipe := cli.Pipeline()
 	for i := 0; i < count; i++ {
 		pipe.XAdd(ctx, &goredis.XAddArgs{
@@ -565,7 +618,6 @@ func provisionRedisSettlementFixtures(
 			settlementMessageCount(streams), count)
 	}
 	fixtures := make([]settlementFixture, count)
-	seedPipe := cli.Pipeline()
 	for i, msg := range streams[0].Messages {
 		fixtures[i] = settlementFixture{
 			index: i,
@@ -576,7 +628,20 @@ func provisionRedisSettlementFixtures(
 			matchedSet:    profile.matchedSet,
 			coveragePairs: profile.coveragePairs,
 		}
-		fields := profile.seedFields
+	}
+	// A cell aborted by t.Fatalf never reaches the explicit cleanup below,
+	// so its fixtures must not outlive the cell; the registered cleanup is
+	// idempotent with the explicit call on the success path. Its own context
+	// survives the parent's deferred cancel.
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(
+			context.Background(), 60*time.Second)
+		defer ccancel()
+		cleanupRedisSettlementFixtures(t, cctx, cli, stream, fixtures)
+	})
+	seedPipe := cli.Pipeline()
+	fields := profile.seedFields
+	for i := range fixtures {
 		if variant.kind == settlementMetadataHGet &&
 			profile.metadataValue != "" {
 			fields = append(append([]any(nil), profile.seedFields...),
@@ -851,6 +916,7 @@ func executeRedisSettlement(
 		return runSettlementScript(ctx, cli, scripts.full, keys, args)
 	case settlementCurrentAck:
 		args = append(args, int64(0))
+		args = append(args, settlementCurrentAckEligibility(fixture)...)
 		args = append(args,
 			settlementStringsToAny(fixture.coveragePairs)...)
 		return runSettlementScript(ctx, cli, scripts.current, keys, args)
@@ -877,7 +943,10 @@ func executeRedisSettlement(
 // settlementAckArgs supplies ARGV[1..8] shared by every variant. The full
 // gate then reads supplied matched identities from ARGV[9..], the metadata
 // gate reads its field name from ARGV[9], and the current production variant
-// appends ARGV[9]='0' plus alternating (invocation, attempt) coverage pairs.
+// appends ARGV[9]='0' (skip-coverage flag), the ARGV[10..13+N] complete
+// matching snapshot (settlementCurrentAckEligibility: retirement flag,
+// evaluation clock, snapshot deployment generation, matched count, matched
+// identities), and alternating (invocation, attempt) coverage pairs after it.
 func settlementAckArgs(generation, msgID string) []any {
 	return []any{
 		redisSettlementGroup,
@@ -889,6 +958,25 @@ func settlementAckArgs(generation, msgID string) []any {
 		int64(1),
 		generation,
 	}
+}
+
+// settlementCurrentAckEligibility supplies ARGV[10..13+N] of the current
+// production ACK script: the retirement-authorized flag (ARGV[10]), its
+// evaluation clock as positive unix milliseconds (ARGV[11]), the snapshot
+// deployment generation (ARGV[12]), the matched invocation count (ARGV[13]),
+// and the matched identities (ARGV[14..]). Fixtures settle with the complete
+// local snapshot a standalone production records after a runner pass — every
+// seeded invocation is in the matched set — so no marker is retirement-
+// eligible, the generation gate is never consulted, and the benchmark's
+// existing refusal/permit expectations are unchanged.
+func settlementCurrentAckEligibility(fixture settlementFixture) []any {
+	args := []any{
+		int64(1),
+		strconv.FormatInt(time.Now().UnixMilli(), 10),
+		int64(0),
+		int64(len(fixture.matched)),
+	}
+	return append(args, settlementStringsToAny(fixture.matched)...)
 }
 
 func settlementStringsToAny(values []string) []any {

@@ -52,12 +52,13 @@ func (b *Backend) NewConsumer(cfg broker.ConsumerConfig) broker.Consumer {
 // transport core's acquisition settings.
 func transportConsumerConfig(cfg broker.ConsumerConfig) ConsumerConfig {
 	return ConsumerConfig{
-		Log:            cfg.Log,
-		MaxBuffered:    cfg.MaxBufferedEvents,
-		Metrics:        cfg.Metrics,
-		MaxEventBytes:  cfg.MaxEventBytes,
-		DLQStore:       cfg.DLQStore,
-		ScheduleRunner: cfg.ScheduleRunner,
+		Log:             cfg.Log,
+		MaxBuffered:     cfg.MaxBufferedEvents,
+		Metrics:         cfg.Metrics,
+		MaxEventBytes:   cfg.MaxEventBytes,
+		DLQStore:        cfg.DLQStore,
+		ScheduleRunner:  cfg.ScheduleRunner,
+		SettlementFence: cfg.SettlementFence,
 	}
 }
 

@@ -88,8 +88,17 @@
 //     enumerated here; the shared processing path performs one bounded
 //     historical exhaustion recovery pass before settlement so their persisted
 //     terminal exhausted markers still produce exact dead-letter rows before
-//     the source ACK. Handle preserves its per-delivery aggregation precedence
-//     and its no-state/schedule/manual behavior unchanged.
+//     the source ACK. Handle also publishes its matching snapshot (including
+//     active, unavailable, and pending-desired matches) on the delivery context
+//     so the broker adapter can atomically retire elapsed non-exhausted markers
+//     for invocations no longer matched; protected claims and exhausted
+//     obligations are preserved and an incomplete snapshot retires nothing.
+//     The snapshot carries the registry's deployment generation and
+//     reconciliation-convergence attestation, and TryStart stamps that
+//     generation on each newly admitted durable marker so an older-generation
+//     node can never retire a newer-generation obligation. Handle preserves its
+//     per-delivery aggregation precedence and its
+//     no-state/schedule/manual behavior unchanged.
 //   - Panic boundary: each invocation's execution runs inside runInvocation,
 //     which recovers an executor/runtime panic and converts it into a normal
 //     failed attempt (metrics + recordFailure), so a panicking execution is

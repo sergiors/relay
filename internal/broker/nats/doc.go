@@ -76,8 +76,21 @@
 // dead letters and reauthorizes against the latest compare-and-set revision.
 // Unresolved running or failed entries (including elapsed deadlines) and
 // malformed records refuse settlement and leave the delivery pending with no
-// handler re-execution. No read snapshot is final authorization: every supplied
-// row is validated pre-persist and revalidated inside the latest CAS.
+// handler re-execution. A complete current matching snapshot supplied on the
+// delivery context retires complete entries and elapsed (unprotected)
+// running/failed entries for invocations no longer matched in the same KV
+// revision CAS that records authorization; exhausted entries remain
+// obligations, matching or still-protected claims keep refusing, and an
+// incomplete, absent, or unattested snapshot retires nothing. Each entry
+// records the deployment generation that admitted it, and the CAS refuses to
+// retire an entry admitted by a generation newer than the snapshot's (failing
+// closed on unknown generation in a deployed snapshot). A configured settlement
+// fence holds the shared deployment desired lock across the authorization CAS
+// and verifies the snapshot generation still matches the shared desired
+// generation, so a publication or restoration advancing the desired revision
+// leaves the delivery pending. No read snapshot is final
+// authorization: every supplied row is validated pre-persist and revalidated
+// inside the latest CAS.
 //
 // Retries use JetStream native redelivery. A retryable failure or a protected
 // claim leaves the delivery pending, and the server redelivers it after the ack

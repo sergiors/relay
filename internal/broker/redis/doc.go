@@ -155,9 +155,23 @@
 //     refusal returns bounded uncovered metadata without writing or XACKing so
 //     shared processing can persist their dead letters and revalidate settlement
 //     once; unresolved, noncanonical, or malformed state never yields recovery
-//     metadata and keeps the delivery pending. The missing-payload exceptional
-//     path clears dangling references without handler settlement. No handler is
-//     re-executed during recovery.
+//     metadata and keeps the delivery pending. A complete current matching
+//     snapshot supplied on the delivery context retires complete markers and
+//     elapsed (unprotected) running/retry markers for invocations no longer
+//     matched inside the same ACK Lua script; exhausted markers remain
+//     obligations, matching or still-protected claims keep refusing, and an
+//     incomplete or absent snapshot retires nothing. Each claimed marker
+//     records the deployment generation from the matching view in a reserved
+//     sibling field; the Lua script retires a marker only when that generation
+//     is no newer than the attested snapshot (and fails closed on unknown
+//     generation in a deployed snapshot), so a stale node cannot retire a
+//     newer generation's obligation. A configured settlement fence holds the
+//     shared deployment desired lock while the ACK Lua script commits and
+//     verifies the snapshot generation still matches the shared desired
+//     generation; a concurrent publication makes the delivery stay pending.
+//     The missing-payload
+//     exceptional path clears dangling references without handler settlement.
+//     No handler is re-executed during recovery.
 //     While the message is recoverable the key is PERSISTENT (no TTL). The ACK
 //     script (ackAndRetainTerminal) stages terminal state persistently before
 //     XACK, then applies the configured invocation retention

@@ -341,6 +341,7 @@ func (d deliveryCoordinator) Acknowledge(
 	if err := d.checkMessageID(msgID); err != nil {
 		return processing.Settlement{}, err
 	}
+	ctx = withSettlementFence(ctx, d.consumer.settlementFence)
 	state, err := d.backend.InvocationState(
 		ctx, d.message, d.consumer.log)
 	if err != nil {
@@ -459,6 +460,7 @@ func (d deliveryCoordinator) ClearMissing(
 func (d deliveryCoordinator) settleDeadLetter(
 	ctx context.Context, entries []dlq.Entry, deliveries int64,
 ) processing.Settlement {
+	ctx = withSettlementFence(ctx, d.consumer.settlementFence)
 	authorized, err := d.backend.AuthorizeSettlement(
 		ctx, d.message, d.consumer.log, d.consumer.dlqStore, entries)
 	if err != nil {

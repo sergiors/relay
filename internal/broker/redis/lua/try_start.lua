@@ -22,6 +22,11 @@ if v then
     -- Deadline reached (now >= deadline): eligible. Carry the attempt forward.
     local na = tonumber(a) + 1
     redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':'..na..':'..ARGV[4])
+    if ARGV[7] == '0' then
+      redis.call('HDEL', KEYS[1], ARGV[6])
+    else
+      redis.call('HSET', KEYS[1], ARGV[6], ARGV[7])
+    end
     redis.call('PERSIST', KEYS[1])
     return {1, na, '0'}
   end
@@ -32,5 +37,10 @@ if v then
 end
 -- Absent: a fresh claim starts at attempt 1.
 redis.call('HSET', KEYS[1], ARGV[1], 'running:'..ARGV[3]..':1:'..ARGV[4])
+if ARGV[7] == '0' then
+  redis.call('HDEL', KEYS[1], ARGV[6])
+else
+  redis.call('HSET', KEYS[1], ARGV[6], ARGV[7])
+end
 redis.call('PERSIST', KEYS[1])
 return {1, 1, '0'}

@@ -77,7 +77,9 @@ var (
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = invocation field, ARGV[2] = now (unix-ms string),
 	// ARGV[3] = new running deadline (unix-ms string), ARGV[4] = new claim
-	// token, ARGV[5] = terminal marker field.
+	// token, ARGV[5] = terminal marker field, ARGV[6] = deployment-generation
+	// sibling field, ARGV[7] = admitting deployment generation ("0" removes the
+	// sibling for local mode).
 	// Returns {started, attempt, deadline_or_0}: started 1 when claimed and
 	// attempt is the new 1-based attempt; otherwise attempt describes the
 	// existing marker (0 for "ok") and the third element is the existing
@@ -379,6 +381,16 @@ var (
 	// skipped. The missing-payload exceptional path may pass the skip flag to
 	// retain its data-loss cleanup semantics.
 	//
+	// Matching eligibility (ARGV[10..]): a complete, attested snapshot retires
+	// complete "ok" markers and elapsed (unprotected) running/retry markers for
+	// invocations absent from the matched set in the same atomic settlement;
+	// exhausted markers always remain dead-letter obligations and a matching or
+	// still-protected claim keeps refusing settlement. An incomplete, absent, or
+	// unattested snapshot retires nothing. A candidate marker is retired only
+	// when its recorded deployment generation (the reserved "__generation:"
+	// sibling) is no newer than the snapshot generation; newer or unproven
+	// generations refuse and preserve the marker.
+	//
 	// For a live PEL entry, stage existing terminal state persistently before
 	// XACK; a failed XACK must leave no expiring terminal state. Once XACK
 	// confirms removal, write a receipt when requested for DLQ settlement, or
@@ -393,7 +405,11 @@ var (
 	// ARGV[6] = ACK receipt field, ARGV[7] = whether this ACK needs a receipt,
 	// ARGV[8] = generation token captured before the source read/claim,
 	// ARGV[9] = skip-coverage flag ("1" only for missing-payload cleanup),
-	// ARGV[10..] = repeated {invocation, attempt} coverage pairs.
+	// ARGV[10] = matching-snapshot retirement flag ("1" complete and attested,
+	// "0" incomplete/unattested), ARGV[11] = eligibility evaluation clock
+	// (canonical unix-ms string), ARGV[12] = matching-view deployment generation
+	// ("0" local mode), ARGV[13] = matched invocation count, ARGV[14..] = matched
+	// invocation IDs, followed by repeated {invocation, attempt} coverage pairs.
 	// Returns {status, removed, retained}: status 0 settled, 1 unread, 2 foreign
 	// owner, 3 unknown, 4 stale generation, 5 invocation-state refusal, 6
 	// uncovered exhausted obligations; removed 1 when XACK removed a pending

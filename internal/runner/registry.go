@@ -46,6 +46,15 @@ type Registry struct {
 	// pendingIdx maps each pending entry to its immutable candidate index, built
 	// from that entry's desired events in the SAME locked mutation as pending.
 	pendingIdx map[*PreparedApp]*eventmatch.RuleIndex
+	// deploymentEnabled reports coordinated-deployment participation;
+	// deploymentGeneration is the deployment generation of the current matching
+	// view (0 for local/standalone mode). deploymentAttested is true only when the
+	// view is proven to reflect that authorized generation; it is cleared as soon
+	// as a newer authorization is installed and restored once reconciliation has
+	// converged every authorized name.
+	deploymentEnabled    bool
+	deploymentGeneration int64
+	deploymentAttested   bool
 }
 
 // buildRuleIndex derives the per-app candidate index from the given prepared
@@ -113,6 +122,13 @@ type pinnedSnapshot struct {
 	// pendingIdx is the candidate index generation for pending, captured under
 	// the same read lock so pending and its index are coherent.
 	pendingIdx map[*PreparedApp]*eventmatch.RuleIndex
+	// deploymentEnabled, deploymentGeneration, and deploymentAttested are captured
+	// under the same read lock as the matching entries, so the runner's matching
+	// snapshot and its generation attestation come from one coherent registry
+	// state.
+	deploymentEnabled    bool
+	deploymentGeneration int64
+	deploymentAttested   bool
 }
 
 // rulesFor returns the immutable candidate index bound to pf in this snapshot's
@@ -195,11 +211,14 @@ func (r *Registry) snapshotPinned() *pinnedSnapshot {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := &pinnedSnapshot{
-		fns:        append([]*PreparedApp(nil), r.fns...),
-		pins:       make(map[*PreparedApp]*runtime.ImageLease, len(r.fns)),
-		ruleIdx:    r.ruleIdx,
-		pending:    append([]*PreparedApp(nil), r.pending...),
-		pendingIdx: r.pendingIdx,
+		fns:                  append([]*PreparedApp(nil), r.fns...),
+		pins:                 make(map[*PreparedApp]*runtime.ImageLease, len(r.fns)),
+		ruleIdx:              r.ruleIdx,
+		pending:              append([]*PreparedApp(nil), r.pending...),
+		pendingIdx:           r.pendingIdx,
+		deploymentEnabled:    r.deploymentEnabled,
+		deploymentGeneration: r.deploymentGeneration,
+		deploymentAttested:   r.deploymentAttested,
 	}
 	for _, pf := range out.fns {
 		if lease := pf.sharePublication(); lease != nil {
@@ -366,6 +385,53 @@ func (r *Registry) SetPending(name string, fn app.App) {
 	}
 	r.pendingIdx = buildRuleIndex(r.pending)
 	r.mu.Unlock()
+}
+
+// SetDeploymentAuthorizationGeneration records the coordinated deployment
+// generation of the current matching view and clears the convergence
+// attestation until reconciliation has reflected the authorized generation.
+// Generation 0 clears the deployment generation for local/standalone mode.
+func (r *Registry) SetDeploymentAuthorizationGeneration(generation int64) {
+	r.mu.Lock()
+	if generation < 0 {
+		generation = 0
+	}
+	r.deploymentEnabled = true
+	r.deploymentGeneration = generation
+	r.deploymentAttested = false
+	r.mu.Unlock()
+}
+
+// AttestDeploymentGeneration marks the matching view as fully converged for
+// generation. It is ignored when generation does not match the currently
+// installed authorization (or is non-positive), so a stale convergence pass
+// cannot attest a newer generation.
+func (r *Registry) AttestDeploymentGeneration(generation int64) {
+	r.mu.Lock()
+	if generation > 0 && r.deploymentGeneration == generation {
+		r.deploymentAttested = true
+	}
+	r.mu.Unlock()
+}
+
+// AttestDeploymentGenerationWhenEmpty attests generation only when the registry
+// holds no matching entries at all, so an empty authorization over an already
+// empty registry can converge without any per-app reconcile.
+func (r *Registry) AttestDeploymentGenerationWhenEmpty(generation int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if generation > 0 && r.deploymentGeneration == generation &&
+		len(r.fns) == 0 && len(r.pending) == 0 {
+		r.deploymentAttested = true
+	}
+}
+
+// DeploymentGeneration reports the matching view's deployment generation and
+// whether that view has been attested as converged for it.
+func (r *Registry) DeploymentGeneration() (generation int64, attested bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.deploymentGeneration, r.deploymentAttested
 }
 
 // ClearPending drops the pending desired entry for name, if any. It is used when

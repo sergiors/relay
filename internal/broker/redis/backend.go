@@ -80,6 +80,7 @@ func (b *Backend) NewConsumer(cfg broker.ConsumerConfig) broker.Consumer {
 		InvocationRetention: cfg.InvocationRetention,
 		DLQStore:            cfg.DLQStore,
 		ScheduleRunner:      cfg.ScheduleRunner,
+		SettlementFence:     cfg.SettlementFence,
 	})
 }
 

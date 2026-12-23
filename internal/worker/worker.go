@@ -793,7 +793,8 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	wireWorkerRunner(runWorker, cfg, secretProvider, rtSocket)
 
 	// Runner before consumer: the consumer wires it as its ScheduleRunner seam.
-	consumer := newStreamConsumer(backend, logger, cfg, metricsInstance, st, runWorker)
+	consumer := newStreamConsumer(
+		backend, logger, cfg, metricsInstance, st, runWorker, deploymentCoordinator != nil)
 	// The durable DLQ lives in PostgreSQL, so its depth gauge is sampled from
 	// the state handle on the consumer's existing periodic gauge refresher.
 	consumer.AddGaugeSource(&dlqDepthGauge{st: st, metrics: metricsInstance, log: logger})
@@ -847,6 +848,12 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 			deploymentSnapshot.InvalidTemplates,
 			deploymentSnapshot.Removed,
 		)
+		// Startup validation proved the loaded tree matches this materialized
+		// generation, and startup publication populated the registry from it, so
+		// the matching view may already be attested for retirement. Live
+		// generation transitions clear this again until their required apps
+		// reconcile.
+		rec.MarkDeploymentMatchingReady(deploymentSnapshot.Generation)
 	}
 	_, reconcilerSpan := tracing.Start(startupCtx, "reconciler.start")
 	startAppReconciler(

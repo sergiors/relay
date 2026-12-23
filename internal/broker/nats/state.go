@@ -140,6 +140,13 @@ func (s *invocationState) IsTerminal(invocationID string) bool {
 	return ok && (entry.Phase == phaseComplete || entry.Phase == phaseExhausted)
 }
 
+func (s *invocationState) matchingGeneration() int64 {
+	if snapshot, ok := invocation.MatchingEligibilityFrom(s.ctx); ok {
+		return snapshot.DeploymentGeneration
+	}
+	return 0
+}
+
 func (s *invocationState) TryStart(
 	invocationID string, protectionHorizon time.Duration,
 ) (started bool, claim invocation.Claim, wait time.Duration, err error) {
@@ -149,6 +156,7 @@ func (s *invocationState) TryStart(
 	}
 	nowMillis := s.now().UnixMilli()
 	deadlineMillis := addDeadline(nowMillis, protectionHorizon)
+	claimGeneration := s.matchingGeneration()
 
 	err = s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
 		started = false
@@ -178,10 +186,11 @@ func (s *invocationState) TryStart(
 				started = true
 				claim = invocation.Claim{Attempt: entry.Attempt + 1, Token: token}
 				record.Invocations[invocationID] = stateInvocation{
-					Attempt:        claim.Attempt,
-					Token:          token,
-					Phase:          phaseRunning,
-					DeadlineMillis: deadlineMillis,
+					Attempt:              claim.Attempt,
+					Token:                token,
+					Phase:                phaseRunning,
+					DeadlineMillis:       deadlineMillis,
+					DeploymentGeneration: claimGeneration,
 				}
 				return true, nil
 			}
@@ -189,10 +198,11 @@ func (s *invocationState) TryStart(
 		started = true
 		claim = invocation.Claim{Attempt: 1, Token: token}
 		record.Invocations[invocationID] = stateInvocation{
-			Attempt:        1,
-			Token:          token,
-			Phase:          phaseRunning,
-			DeadlineMillis: deadlineMillis,
+			Attempt:              1,
+			Token:                token,
+			Phase:                phaseRunning,
+			DeadlineMillis:       deadlineMillis,
+			DeploymentGeneration: claimGeneration,
 		}
 		return true, nil
 	})
@@ -225,7 +235,10 @@ func (s *invocationState) MarkComplete(invocationID string, claim invocation.Cla
 			if entry.Attempt != claim.Attempt || entry.Token != claim.Token {
 				return false, nil
 			}
-			record.Invocations[invocationID] = stateInvocation{Phase: phaseComplete}
+			record.Invocations[invocationID] = stateInvocation{
+				Phase:                phaseComplete,
+				DeploymentGeneration: entry.DeploymentGeneration,
+			}
 			completed = true
 			return true, nil
 		default:
