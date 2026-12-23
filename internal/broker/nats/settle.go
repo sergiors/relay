@@ -410,8 +410,8 @@ func (s *settlement) recordEvidence(
 // markSettled marks the delivery's dead-letter rows settled. It is called only
 // after durable evidence exists for the delivery. The mark is idempotent and
 // never rolls settlement back. The PostgreSQL mark is skipped only when the
-// delivery's durable record explicitly proves no rows were persisted; an
-// unproven legacy record and any record with rows still marks.
+// delivery's durable record explicitly proves no rows were persisted; any
+// record without that proof and any record with rows still marks.
 func (s *settlement) markSettled(
 	ctx context.Context, result Settlement, dlqPersistence stateDLQPersistence,
 ) (Settlement, error) {

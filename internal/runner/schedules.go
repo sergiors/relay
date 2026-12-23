@@ -203,6 +203,12 @@ func (r *Runner) InvokeHandler(
 func (r *Runner) InvokeOccurrence(
 	ctx context.Context, msgID string, occ schedule.Occurrence, payload []byte,
 ) error {
+	generation, attested := r.reg.DeploymentGeneration()
+	invstate.RecordMatchingEligibility(ctx, invstate.MatchingEligibility{
+		DeploymentEnabled:    generation > 0,
+		DeploymentGeneration: generation,
+		DeploymentAttested:   attested,
+	})
 	return r.invokeHandler(ctx, msgID, occ.App, occ.Schedule, occ.Handler, payload,
 		func(tmpl *app.Template) error { return validateOccurrence(tmpl, occ) }, msgID)
 }

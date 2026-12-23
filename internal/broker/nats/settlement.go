@@ -118,7 +118,7 @@ var _ State = (*invocationState)(nil)
 // snapshot's. Incomplete, absent, or unattested snapshots retire nothing;
 // exhausted entries remain obligations, and matching, still-protected, or
 // newer-generation claims keep refusing authorization. A configured settlement
-// fence holds the shared deployment desired lock across the authorization CAS
+// fence holds the shared-mode deployment desired lock across the authorization CAS
 // and applies it only while the snapshot generation still equals the shared
 // desired generation; otherwise authorization returns false and the delivery
 // stays pending. Authorization is the settlement linearization point: once the
@@ -384,6 +384,11 @@ func validateSettlementAuthorizationWithEligibility(
 	var retired []string
 	retireEligible := eligibility.RetirementAuthorized()
 	for name, marker := range record.Invocations {
+		if !eligibility.AllowsMarkerGeneration(marker.DeploymentGeneration) {
+			return nil, fmt.Errorf(
+				"nats: settlement authorization refused: invocation %q has invalid deployment generation %d",
+				name, marker.DeploymentGeneration)
+		}
 		canRetire := retireEligible && !eligibility.Contains(name) &&
 			canonicalInvocationName(name)
 		switch marker.Phase {
@@ -453,8 +458,7 @@ func validateSettlementAuthorizationWithEligibility(
 }
 
 // validateRetirementGeneration refuses retiring a marker whose admitting
-// deployment generation is newer than the attested matching snapshot, and
-// fails closed on legacy/unknown markers from a deployed snapshot.
+// deployment generation is newer than the attested matching snapshot.
 func validateRetirementGeneration(
 	name string, markerGeneration int64, eligibility invocation.MatchingEligibility,
 ) error {
@@ -468,7 +472,7 @@ func validateRetirementGeneration(
 	}
 	if markerGeneration <= 0 {
 		return fmt.Errorf(
-			"nats: settlement authorization refused: invocation %q has no proven deployment generation for matching generation %d",
+			"nats: settlement authorization refused: invocation %q has local generation but matching generation is %d",
 			name, eligibility.DeploymentGeneration)
 	}
 	return fmt.Errorf(

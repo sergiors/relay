@@ -84,7 +84,9 @@ func TestIntegrationEventSuccessAndExhaustionRoutesToDLQ(t *testing.T) {
 	// Expire B's retry backoff deterministically (the real backoff is 1m+),
 	// carrying its persisted attempt count (1) forward so the next execution is
 	// attempt 2, which exhausts (retries:1 → maxAttempts 2).
-	if err := e.client.HSet(context.Background(), e.invocationKey(id), "beta/index.run", pastNextAttempt(1)).Err(); err != nil {
+	if err := e.client.HSet(context.Background(), e.invocationKey(id),
+		"beta/index.run", pastNextAttempt(1),
+		"__generation:beta/index.run", "0").Err(); err != nil {
 		t.Fatalf("expire retry marker: %v", err)
 	}
 
@@ -174,7 +176,8 @@ func TestIntegrationCrashAfterClaimSpendsAttemptWithoutHandlerExecution(t *testi
 	// persisted as running with an already-elapsed deadline, and no transition ever
 	// followed.
 	if err := e.client.HSet(context.Background(), e.invocationKey(id),
-		"beta/index.run", runningValue(time.Now().Add(-time.Hour), 1)).Err(); err != nil {
+		"beta/index.run", runningValue(time.Now().Add(-time.Hour), 1),
+		"__generation:beta/index.run", "0").Err(); err != nil {
 		t.Fatalf("seed crash state: %v", err)
 	}
 
@@ -226,7 +229,8 @@ func TestIntegrationProtectedClaimStaysPendingWithoutAckOrDLQ(t *testing.T) {
 	// A future deadline (the crashed attempt's protected window): reclaims must not
 	// run the handler.
 	if err := e.client.HSet(context.Background(), e.invocationKey(id),
-		"beta/index.run", runningValue(time.Now().Add(time.Hour), 1)).Err(); err != nil {
+		"beta/index.run", runningValue(time.Now().Add(time.Hour), 1),
+		"__generation:beta/index.run", "0").Err(); err != nil {
 		t.Fatalf("seed protected state: %v", err)
 	}
 

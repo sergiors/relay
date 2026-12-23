@@ -268,8 +268,8 @@ func TestRemovedInvocationConvergenceRefusesUnprovenLegacyGenerationInDeployment
 		t.Fatalf("ackDeliveryWithCoverage: %v", err)
 	}
 	if res.Settled || res.Disposition != dispositionUnresolvedState ||
-		res.RefusalCode != "unproven_invocation_generation" {
-		t.Fatalf("result = %+v, want unproven_invocation_generation refusal", res)
+		res.RefusalCode != "malformed_invocation_generation" {
+		t.Fatalf("result = %+v, want malformed_invocation_generation refusal", res)
 	}
 	if store.fields[convRemoved] != marker {
 		t.Fatalf("legacy marker was mutated: %v", store.fields)

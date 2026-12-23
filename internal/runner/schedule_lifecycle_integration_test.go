@@ -313,11 +313,15 @@ func (e *scheduleEnv) stateField(msgID string) (string, error) {
 }
 
 func (e *scheduleEnv) hsetState(msgID, value string) error {
-	return e.client.HSet(context.Background(), e.invocationKey(msgID), scheduleFnName+"/"+scheduleHandler, value).Err()
+	invocation := scheduleFnName + "/" + scheduleHandler
+	return e.client.HSet(context.Background(), e.invocationKey(msgID),
+		invocation, value, "__generation:"+invocation, "0").Err()
 }
 
 func (e *scheduleEnv) hdelState(msgID string) error {
-	return e.client.HDel(context.Background(), e.invocationKey(msgID), scheduleFnName+"/"+scheduleHandler).Err()
+	invocation := scheduleFnName + "/" + scheduleHandler
+	return e.client.HDel(context.Background(), e.invocationKey(msgID),
+		invocation, "__generation:"+invocation).Err()
 }
 
 func (e *scheduleEnv) hasStateKey(msgID string) bool {
@@ -915,7 +919,8 @@ func TestIntegrationScheduleCrashAfterAdmissionSpendsAttempt(t *testing.T) {
 	// handler is running at attempt 1 with an already-elapsed deadline, and no
 	// transition ever followed.
 	if err := e.client.HSet(context.Background(), e.invocationKey(id),
-		scheduleFnName+"/"+scheduleHandler, runningValue(time.Now().Add(-time.Hour), 1)).Err(); err != nil {
+		scheduleFnName+"/"+scheduleHandler, runningValue(time.Now().Add(-time.Hour), 1),
+		"__generation:"+scheduleFnName+"/"+scheduleHandler, "0").Err(); err != nil {
 		t.Fatalf("seed crash state: %v", err)
 	}
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), "__schedule",
@@ -1094,12 +1099,14 @@ func (e *scheduleEnv) staysPending(t *testing.T, id string, window time.Duration
 	}
 }
 
-// TestIntegrationScheduleNoDescriptorOKAcked pins the app-absent
-// descriptor-less success path: a no-descriptor "ok" marker (the pre-descriptor crash
-// window where the invocation succeeded but its ACK never ran) is ACKed
-// idempotently when the app is absent — never left PEL-pending forever, never
-// DLQ'd — and the marker is never overwritten by a reservation.
-func TestIntegrationScheduleNoDescriptorOKAcked(t *testing.T) {
+// TestIntegrationScheduleNoDescriptorOKStaysPending pins the fail-closed
+// app-absent descriptor-less success path: a no-descriptor "ok" marker has
+// no pinned descriptor to prove admission, so schedule-rejection
+// reservation refuses it and the occurrence stays PENDING — never ACKed,
+// never DLQ'd, never executed, and the marker is never overwritten by a
+// reservation. (Descriptor-pinned "ok" ACK semantics are covered by
+// TestIntegrationSchedulePinnedOKAcked.)
+func TestIntegrationScheduleNoDescriptorOKStaysPending(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
@@ -1112,111 +1119,63 @@ func TestIntegrationScheduleNoDescriptorOKAcked(t *testing.T) {
 	r.Registry().Replace(scheduleFnName, nil)
 	e.start()
 
-	// Wait for the terminal-retained hash (only a real delivery + ACK produces
-	// it), so the assertion cannot race an undelivered message.
-	e.eventually("descriptor-less ok occurrence acked and terminal-retained", func() bool {
-		return e.isRetained(id)
+	e.eventually("descriptor-less ok occurrence delivered (in PEL)", func() bool {
+		_, ok := e.pending(id)
+		return ok
 	})
-	e.eventually("descriptor-less ok occurrence not DLQ'd", func() bool {
-		if _, ok := e.pending(id); ok {
-			return false
-		}
-		return !e.inDlq(id)
-	})
+	e.staysPending(t, id, time.Second)
 	if got := exec.count(); got != 0 {
 		t.Fatalf("executor calls = %d, want 0 (a descriptor-less ok occurrence must never run)", got)
+	}
+	if entries := listDLQEntriesFor(t, e.dlqStore, id); len(entries) != 0 {
+		t.Fatalf("DLQ entries = %d, want 0 (fail-closed pending, never DLQ'd)", len(entries))
 	}
 	assertMarkerUntouched(t, e, id, "ok")
 }
 
-// TestIntegrationScheduleNoDescriptorExhaustedDLQOnce pins the app-absent
-// descriptor-less exhaustion path: a no-descriptor exhausted marker still owes
-// its per-invocation DLQ entry, so the occurrence is dead-lettered exactly once
-// (with the exact app/handler and the marker's attempt) and then ACKed. The
-// marker is left untouched: PostgreSQL idempotency never needs a marker
-// upgrade.
-func TestIntegrationScheduleNoDescriptorExhaustedDLQOnce(t *testing.T) {
+// TestIntegrationScheduleNoDescriptorExhaustedStaysPending pins the
+// fail-closed app-absent descriptor-less exhaustion path: a canonical
+// no-descriptor exhausted marker has no pinned descriptor to prove
+// admission, so reservation refuses it and the occurrence stays PENDING —
+// never DLQ'd from this path, never ACKed, never executed, marker left
+// verbatim. Canonical exhausted DLQ-once semantics (exact app/handler and
+// retained attempt, exactly one row, then ACK) are preserved by the
+// descriptor-pinned path in
+// TestIntegrationSchedulePinnedExhaustedMissingDLQDLQOnce.
+func TestIntegrationScheduleNoDescriptorExhaustedStaysPending(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
 	e := newScheduleEnv(t, r)
 	o := scheduleOcc(time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC))
 	id := e.xadd(o)
-	if err := e.hsetState(id, "exhausted:2:deadbeef"); err != nil {
+	marker := exhaustedMarker(2)
+	if err := e.hsetState(id, marker); err != nil {
 		t.Fatalf("seed exhausted marker: %v", err)
 	}
 	r.Registry().Replace(scheduleFnName, nil)
 	e.start()
 
-	e.eventually("descriptor-less exhausted occurrence DLQ'd", func() bool { return e.inDlq(id) })
-	e.eventually("descriptor-less exhausted occurrence acked (gone from PEL)", func() bool {
+	e.eventually("descriptor-less exhausted occurrence delivered (in PEL)", func() bool {
 		_, ok := e.pending(id)
-		return !ok
+		return ok
 	})
+	e.staysPending(t, id, time.Second)
 	if got := exec.count(); got != 0 {
 		t.Fatalf("executor calls = %d, want 0 (a descriptor-less exhausted occurrence must never run)", got)
 	}
-	if entries := listDLQEntriesFor(t, e.dlqStore, id); len(entries) != 1 {
-		t.Fatalf("DLQ entries for %s = %d, want exactly 1", id, len(entries))
-	}
-	m, ok := e.dlqGet()[id]
-	if !ok {
-		t.Fatalf("expected a DLQ entry for %s", id)
-	}
-	if m.App != scheduleFnName || m.Handler != scheduleHandler {
-		t.Fatalf("DLQ app/handler = (%q,%q), want (%s,%s)",
-			m.App, m.Handler, scheduleFnName, scheduleHandler)
-	}
-	if m.HandlerAttempts != 2 {
-		t.Fatalf("HandlerAttempts = %d, want 2 (the marker's retained attempt)", m.HandlerAttempts)
+	if entries := listDLQEntriesFor(t, e.dlqStore, id); len(entries) != 0 {
+		t.Fatalf("DLQ entries = %d, want 0 (fail-closed pending; pinned exhausted DLQs exactly once)", len(entries))
 	}
 	// The exhausted marker is left verbatim.
-	assertMarkerUntouched(t, e, id, "exhausted:2:deadbeef")
+	assertMarkerUntouched(t, e, id, marker)
 }
 
-// TestIntegrationScheduleUnparseableMarkerIsEligible pins the schedule path's
-// unparseable-as-eligible semantics end to end: an occurrence whose invocation
-// hash carries a generic unparseable value is NOT read as a terminal
-// exhaustion; admission starts a fresh claim, so the handler executes and the
-// run completes normally — the occurrence is ACKed, terminal-retained, and
-// never dead-lettered (the fresh run consumed the value).
-func TestIntegrationScheduleUnparseableMarkerIsEligible(t *testing.T) {
-	exec := &stateAwareExecutor{}
-	r := registerScheduleFn(t, exec, 4)
-	e := newScheduleEnv(t, r)
-	o := scheduleOcc(time.Date(2026, 9, 6, 9, 0, 0, 0, time.UTC))
-	id := e.xadd(o)
-	if err := e.hsetState(id, "not-a-canonical-marker"); err != nil {
-		t.Fatalf("seed unparseable marker: %v", err)
-	}
-	e.start()
-
-	// The occurrence RUNS: the unparseable value is eligible, never terminal.
-	e.eventually("unparseable-marker occurrence executed", func() bool { return exec.count() > 0 })
-	if got := exec.count(); got != 1 {
-		t.Fatalf("executor calls = %d so far, want 1", got)
-	}
-	// The fresh run completes: acked, terminal-retained, never DLQ'd.
-	e.eventually("unparseable-marker occurrence acked and terminal-retained", func() bool {
-		_, ok := e.pending(id)
-		return !ok && e.isRetained(id)
-	})
-	e.eventually("unparseable-marker occurrence never DLQ'd", func() bool { return !e.inDlq(id) })
-	if got := exec.count(); got != 1 {
-		t.Fatalf("executor calls = %d, want exactly 1 (an unparseable value is not a terminal skip)", got)
-	}
-	field, err := e.stateField(id)
-	if err != nil {
-		t.Fatalf("read terminal marker: %v", err)
-	}
-	if field != "ok" {
-		t.Fatalf("terminal marker = %q, want the consumed fresh success", field)
-	}
-}
-
-// TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending pins the active-wins
-// precedence end to end: an app-absent occurrence whose hash carries an ACTIVE
-// running marker AND a terminal "ok" marker stays PENDING — never ACKed, never
-// DLQ'd, no reservation written — because the active attempt may still complete.
+// TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending pins the
+// fail-closed app-absent descriptor-less active path end to end: an
+// occurrence whose hash carries an ACTIVE running marker (and no pinned
+// descriptor) stays PENDING — never ACKed, never DLQ'd, no reservation
+// written — because the active attempt may still complete and admission
+// cannot be proven without a descriptor.
 func TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending(t *testing.T) {
 	exec := &stateAwareExecutor{}
 	r := registerScheduleFn(t, exec, 4)
@@ -1226,7 +1185,9 @@ func TestIntegrationScheduleNoDescriptorActiveMarkerStaysPending(t *testing.T) {
 	if err := e.hsetState(id, runningValue(time.Now().Add(time.Hour), 1)); err != nil {
 		t.Fatalf("seed active marker: %v", err)
 	}
-	if err := e.client.HSet(context.Background(), e.invocationKey(id), scheduleFnName+"/other.handler", "ok").Err(); err != nil {
+	if err := e.client.HSet(context.Background(), e.invocationKey(id),
+		scheduleFnName+"/other.handler", "ok",
+		"__generation:"+scheduleFnName+"/other.handler", "0").Err(); err != nil {
 		t.Fatalf("seed terminal marker: %v", err)
 	}
 	r.Registry().Replace(scheduleFnName, nil)

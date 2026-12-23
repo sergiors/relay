@@ -10,8 +10,6 @@ bin/
 coverage.out
 coverage.html
 benchmarks/artifacts/
-# Transient settlement-benchmark baseline extracted by make benchmark-redis-settlement
-benchmarks/.ack_and_retain_terminal_02ce31a.lua
 
 # Python
 __pycache__/

@@ -573,7 +573,7 @@ handlers should be idempotent. See [CLI](cli.md#relay-dlq).
   or a newer deployment generation than the marker's admitting generation: a
   stale node from an older deployment generation never retires a newer
   generation's obligation. Still-protected claims, running/retry markers for
-  currently matched invocations, malformed state, newer/unproven generation
+  currently matched invocations, malformed state, or invalid invocation generation
   markers, and incomplete or unattested matching views keep the delivery pending;
   coordinated deployments additionally require the snapshot generation to remain
   the shared desired generation through the broker settlement commit, so a later

@@ -1360,7 +1360,7 @@ func TestSettleDeliveryMarksLegacyUnprovenRecordToPreservePriorRows(t *testing.T
 		t.Fatalf("settle = (%+v, %v), want settled", result, err)
 	}
 	if marks.markCalls() != 1 {
-		t.Fatalf("settlement marks = %d, want 1 for an unproven legacy record", marks.markCalls())
+		t.Fatalf("settlement marks = %d, want 1 without durable no-rows proof", marks.markCalls())
 	}
 }
 

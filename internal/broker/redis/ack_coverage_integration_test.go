@@ -54,7 +54,32 @@ func newCoverageEnv(t *testing.T) *coverageEnv {
 	}
 }
 
+// seed writes valid current invocation state: every invocation marker
+// carries its explicit canonical standalone generation ("0") unless the
+// caller supplied an explicit generation for that invocation.
 func (e *coverageEnv) seed(fields map[string]any) {
+	e.t.Helper()
+	if len(fields) == 0 {
+		return
+	}
+	seeded := make(map[string]any, len(fields)*2)
+	for field, value := range fields {
+		seeded[field] = value
+		if strings.HasPrefix(field, "__") {
+			continue
+		}
+		if _, ok := fields[generationField(field)]; !ok {
+			seeded[generationField(field)] = "0"
+		}
+	}
+	if err := e.client.HSet(e.ctx, e.key, seeded).Err(); err != nil {
+		e.t.Fatalf("seed invocation state: %v", err)
+	}
+}
+
+// seedRaw writes fields verbatim, for deliberate missing/malformed
+// generation fixtures that must fail closed.
+func (e *coverageEnv) seedRaw(fields map[string]any) {
 	e.t.Helper()
 	if len(fields) == 0 {
 		return
@@ -279,7 +304,11 @@ func TestIntegrationAckCoverageReservedFieldsNeedNoObligation(t *testing.T) {
 
 func TestIntegrationAckCoverageMissingPayloadSkipClearsDanglingReference(t *testing.T) {
 	e := newCoverageEnv(t)
-	e.seed(map[string]any{coverageAlpha: "exhausted:3:feedfacefeedfacefeedfacefeedface"})
+	// A terminal-complete marker (no outstanding exhausted obligation) is
+	// cleared by the missing-payload skip path; an exhausted marker would
+	// fail closed and stay pending (see the skip-coverage preservation
+	// coverage in ack_retain_integration_test.go).
+	e.seed(map[string]any{coverageAlpha: "ok"})
 
 	res, err := e.store.ackAndRetainTerminal(
 		withAckSkipCoverage(e.ctx), e.stream, e.group, e.msgID,

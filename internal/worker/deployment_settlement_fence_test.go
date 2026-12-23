@@ -12,9 +12,10 @@ import (
 	"relay/internal/state"
 )
 
-// fakeDeploymentDesiredLocker models state.WithDeploymentDesiredLock with a
-// one-slot lock channel, so tests can deterministically observe publication
-// waiting behind an in-progress settlement commit.
+// fakeDeploymentDesiredLocker models state.WithDeploymentDesiredSharedLock with
+// a one-slot lock channel, so tests can deterministically observe publication
+// waiting behind an in-progress settlement commit. Concurrency between
+// independent shared holders is covered against real PostgreSQL.
 type fakeDeploymentDesiredLocker struct {
 	lock      chan struct{}
 	mu        sync.Mutex
@@ -32,7 +33,7 @@ func newFakeDeploymentDesiredLocker(generation int64, found bool) *fakeDeploymen
 	return l
 }
 
-func (l *fakeDeploymentDesiredLocker) WithDeploymentDesiredLock(
+func (l *fakeDeploymentDesiredLocker) WithDeploymentDesiredSharedLock(
 	ctx context.Context,
 	fn func(desired state.DeploymentDesired, found bool) error,
 ) error {

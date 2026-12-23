@@ -158,7 +158,8 @@ func TestIntegrationScheduleRejectionRaceAdmissionFirstStaysPending(t *testing.T
 		t.Fatalf("hkeys: %v", err)
 	}
 	for _, f := range fields {
-		if f != scheduleField && f != "fn/jobs.old" {
+		if f != scheduleField && f != "fn/jobs.old" &&
+			f != generationField("fn/jobs.old") {
 			t.Fatalf("unexpected invocation field %q (a parallel handler was claimed)", f)
 		}
 	}
@@ -351,87 +352,6 @@ func TestIntegrationScheduleReservedObsoleteAckedOnRetry(t *testing.T) {
 	}
 }
 
-// TestIntegrationReserveScheduleRejectionAdmittedMarkerWithoutDescriptor pins
-// the defensive no-descriptor branch against real Redis: an invocation marker with no
-// pinned descriptor means the occurrence was admitted, so the rejection
-// reservation scan writes NOTHING and never overwrites the marker. The reported
-// disposition follows the marker: ACTIVE (running/backoff) → in-flight (pending),
-// TERMINAL "ok" → complete (ACK), TERMINAL exhausted → exhausted with the
-// still-owed invocation, and an active marker wins over a terminal one.
-func TestIntegrationReserveScheduleRejectionAdmittedMarkerWithoutDescriptor(t *testing.T) {
-	type want struct {
-		outcome scheduleRejectionOutcome
-		markers int
-		inv     string
-		attempt int
-	}
-	active := runningValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "ab"})
-	cases := map[string]struct {
-		fields map[string]string
-		want   want
-	}{
-		"running": {
-			fields: map[string]string{"fn/jobs.old": active},
-			want:   want{outcome: scheduleRejectionInFlight},
-		},
-		"next_attempt": {
-			fields: map[string]string{"fn/jobs.old": nextAttemptValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "ab"})},
-			want:   want{outcome: scheduleRejectionInFlight},
-		},
-		"complete": {
-			fields: map[string]string{"fn/jobs.old": "ok"},
-			want:   want{outcome: scheduleRejectionComplete},
-		},
-		"exhausted": {
-			fields: map[string]string{"fn/jobs.old": exhaustedValue(InvocationClaim{Attempt: 2, Token: "ab"})},
-			want:   want{outcome: scheduleRejectionExhausted, markers: 1, inv: "fn/jobs.old", attempt: 2},
-		},
-		"active wins over terminal": {
-			fields: map[string]string{"fn/jobs.old": active, "fn/jobs.new": "ok"},
-			want:   want{outcome: scheduleRejectionInFlight},
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			cli := testutil.RequireRedis(t)
-			stream, group, msgID, _ := rejectionEnv(t, cli)
-			ctx := context.Background()
-			store := &invocationStore{client: cli}
-			key := InvocationStateKey(stream, group, msgID)
-
-			// Seed descriptor-less invocation marker(s) with NO __schedule descriptor.
-			for field, marker := range tc.fields {
-				if err := cli.HSet(ctx, key, field, marker).Err(); err != nil {
-					t.Fatalf("seed marker: %v", err)
-				}
-			}
-
-			res, err := store.reserveScheduleRejection(ctx, stream, group, msgID, ScheduleRejectionObsolete)
-			if err != nil {
-				t.Fatalf("reserve: %v", err)
-			}
-			if res.outcome != tc.want.outcome {
-				t.Fatalf("reserve = %+v, want outcome %v", res, tc.want.outcome)
-			}
-			if len(res.markers) != tc.want.markers {
-				t.Fatalf("reserve markers = %+v, want %d", res.markers, tc.want.markers)
-			}
-			if tc.want.markers == 1 && (res.markers[0].Invocation != tc.want.inv || res.markers[0].Attempt != tc.want.attempt) {
-				t.Fatalf("reserve marker = %+v, want %s attempt %d", res.markers[0], tc.want.inv, tc.want.attempt)
-			}
-			if n, err := cli.HExists(ctx, key, scheduleRejectionField).Result(); err != nil || n {
-				t.Fatalf("rejection field present = (%v,%v), want absent (an admitted marker must not be overwritten)", n, err)
-			}
-			// Every marker is untouched.
-			for field, marker := range tc.fields {
-				if v, err := cli.HGet(ctx, key, field).Result(); err != nil || v != marker {
-					t.Fatalf("marker %q = (%q,%v), want the seeded %q", field, v, err, marker)
-				}
-			}
-		})
-	}
-}
-
 // TestIntegrationReserveScheduleRejectionPinnedMarker pins the descriptor-pinned
 // branch against real Redis: a pinned descriptor (a current-version delivery that
 // pinned + claimed, then completed/exhausted but crashed before its ACK/DLQ) is
@@ -464,7 +384,8 @@ func TestIntegrationReserveScheduleRejectionPinnedMarker(t *testing.T) {
 				t.Fatalf("seed descriptor: %v", err)
 			}
 			if tc.marker != "" {
-				if err := cli.HSet(ctx, key, "fn/jobs.old", tc.marker).Err(); err != nil {
+				if err := cli.HSet(ctx, key, "fn/jobs.old", tc.marker,
+					generationField("fn/jobs.old"), "0").Err(); err != nil {
 					t.Fatalf("seed marker: %v", err)
 				}
 			}

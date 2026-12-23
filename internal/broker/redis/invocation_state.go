@@ -206,11 +206,13 @@ func (state *invocationState) MarkComplete(invocation string, claim InvocationCl
 func (state *invocationState) TryStart(invocationID string, protectionHorizon time.Duration) (started bool, claim InvocationClaim, wait time.Duration, err error) {
 	now := state.now()
 	generation := int64(0)
+	coordinated := false
 	if snapshot, ok := invocation.MatchingEligibilityFrom(state.ctx); ok {
 		generation = snapshot.DeploymentGeneration
+		coordinated = snapshot.DeploymentEnabled || generation > 0
 	}
 	started, claim, wait, err = state.store.tryStart(
-		withClaimGeneration(state.ctx, generation),
+		withClaimGeneration(state.ctx, generation, coordinated),
 		state.stream, state.group, state.msgID, invocationID, now, now.Add(protectionHorizon))
 	if err != nil {
 		state.log.Debug("Invocation state: try-start failed; claim not confirmed; leaving pending",
@@ -269,11 +271,6 @@ func (state *invocationState) TryStartScheduled(
 				// the PEL): nothing to reject. Report terminal so the stream ACKs
 				// idempotently.
 				return ScheduleAdmission{}, nil
-			case scheduleRejectionInFlight, scheduleRejectionComplete, scheduleRejectionExhausted:
-				// A no-descriptor admitted marker (legacy/pre-pinning state): an
-				// admitted invocation always beats a rejection, and there is no
-				// descriptor to adopt. Complete the marker's real disposition.
-				return markerAdmission(rr.markerKind, rr.markers), nil
 			case scheduleRejectionAdmitted:
 				// Admission-first: another delivery admitted the occurrence before
 				// this rejection. An active admission always beats a rejection, so
@@ -292,20 +289,26 @@ func (state *invocationState) TryStartScheduled(
 			}
 		}
 
-		invocation := invocationFor(desc)
+		invocationID := invocationFor(desc)
 		now := state.now()
 		// Derive the horizon from the descriptor that will actually execute
 		// (which an adoption may have replaced), so a pinned timeout change on
 		// another replica cannot leave the claim under-protected.
+		generation := int64(0)
+		coordinated := false
+		if snapshot, ok := invocation.MatchingEligibilityFrom(state.ctx); ok {
+			generation = snapshot.DeploymentGeneration
+			coordinated = snapshot.DeploymentEnabled || generation > 0
+		}
 		res, err := state.store.tryStartScheduled(
-			state.ctx, state.stream, state.group, state.msgID, invocation,
+			withClaimGeneration(state.ctx, generation, coordinated), state.stream, state.group, state.msgID, invocationID,
 			now, now.Add(saturatingDurationAdd(desc.Timeout, protectionMargin)), desc, true,
 		)
 		if err != nil {
 			// The claim outcome is unknown: do NOT execute and leave the message
 			// pending. No attempt was confirmed, so no retry/exhaustion accounting.
 			state.log.Debug("Invocation state: scheduled try-start failed; claim not confirmed; leaving pending",
-				"invocation", invocation, "error", err)
+				"invocation", invocationID, "error", err)
 			return ScheduleAdmission{}, err
 		}
 		switch res.outcome {
@@ -391,7 +394,7 @@ func (state *invocationState) ReserveScheduleRejection(kind ScheduleRejection) (
 		// PEL): nothing to reject. A zero admission tells the caller to ACK
 		// idempotently.
 		return ScheduleAdmission{}, nil
-	case scheduleRejectionAdmitted, scheduleRejectionInFlight, scheduleRejectionComplete, scheduleRejectionExhausted:
+	case scheduleRejectionAdmitted:
 		// An admitted invocation exists (a pinned descriptor and/or an invocation
 		// marker). This caller cannot execute an adopted descriptor (its app is
 		// absent), so complete the marker's real disposition: active/no marker →

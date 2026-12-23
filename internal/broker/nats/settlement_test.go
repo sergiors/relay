@@ -862,7 +862,7 @@ func TestStateRecordValidationOfSettlementAuthorization(t *testing.T) {
 			`"classified":true,"dlq_persistence":"none"}`,
 		`{"schema":2,"settlement_authorized":true,` +
 			`"classified":true,"invocations":{"fn/index.run":{` +
-			`"attempt":0,"phase":"complete"}}}`,
+			`"attempt":0,"phase":"complete","deployment_generation":0}}}`,
 	}
 	for _, data := range valid {
 		if _, err := decodeStateRecord([]byte(data)); err != nil {

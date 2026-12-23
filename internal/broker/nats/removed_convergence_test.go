@@ -209,32 +209,6 @@ func TestAuthorizeSettlementRefusesStaleGenerationRetirement(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy marker generation refuses deployed snapshot", func(t *testing.T) {
-		identity := settlementTestIdentity(202)
-		store := newFakeStateStore()
-		seedConvergenceRecord(t, store, identity, map[string]stateInvocation{
-			"removed/index.run": {
-				Attempt: 1, Token: "tok", Phase: phaseRunning,
-				DeadlineMillis: elapsed,
-			},
-		})
-		state := newConvergenceState(t, store, identity, invocation.MatchingEligibility{
-			Complete:             true,
-			DeploymentGeneration: 2,
-			DeploymentAttested:   true,
-		}, true, now)
-		if authorized, err := state.AuthorizeSettlement(nil, nil); err == nil || authorized {
-			t.Fatalf("AuthorizeSettlement = (%v, %v), want unproven-generation refusal", authorized, err)
-		}
-		record, _, _, err := state.readRecord(t.Context())
-		if err != nil {
-			t.Fatalf("readRecord: %v", err)
-		}
-		if _, ok := record.Invocations["removed/index.run"]; !ok {
-			t.Fatal("legacy marker was retired by a deployed snapshot")
-		}
-	})
-
 	t.Run("older marker generation retires under newer snapshot", func(t *testing.T) {
 		identity := settlementTestIdentity(203)
 		store := newFakeStateStore()
@@ -539,6 +513,47 @@ func TestTryStartRecordsDeploymentGeneration(t *testing.T) {
 	}
 	if got := record.Invocations["fn/index.run"].DeploymentGeneration; got != 3 {
 		t.Fatalf("complete marker generation = %d, want 3", got)
+	}
+}
+
+func TestCoordinatedZeroGenerationFailsClosedForExistingMarker(t *testing.T) {
+	now := settlementTestNow
+	identity := settlementTestIdentity(206)
+	store := newFakeStateStore()
+	seedConvergenceRecord(t, store, identity, map[string]stateInvocation{
+		"fn/index.run": {
+			Attempt: 1, Phase: phaseComplete, DeploymentGeneration: 0,
+		},
+	})
+	state := newConvergenceState(t, store, identity, invocation.MatchingEligibility{
+		Complete:          true,
+		DeploymentEnabled: true,
+	}, true, now)
+
+	if state.IsComplete("fn/index.run") {
+		t.Fatal("generation-0 marker was readable in coordinated mode")
+	}
+	if started, _, _, err := state.TryStart("fn/index.run", time.Minute); err == nil || started {
+		t.Fatalf("TryStart = (%v, %v), want coordinated-generation refusal", started, err)
+	}
+	record, _, _, err := state.readRecord(t.Context())
+	if err != nil {
+		t.Fatalf("readRecord: %v", err)
+	}
+	marker, ok := record.Invocations["fn/index.run"]
+	if !ok || marker.Phase != phaseComplete || marker.DeploymentGeneration != 0 {
+		t.Fatalf("invalid marker was changed: %+v (present %v)", marker, ok)
+	}
+	if authorized, err := state.AuthorizeSettlement(nil, nil); err == nil || authorized {
+		t.Fatalf("AuthorizeSettlement = (%v, %v), want coordinated-generation refusal", authorized, err)
+	}
+	record, _, _, err = state.readRecord(t.Context())
+	if err != nil {
+		t.Fatalf("readRecord after settlement refusal: %v", err)
+	}
+	marker, ok = record.Invocations["fn/index.run"]
+	if !ok || marker.Phase != phaseComplete || marker.DeploymentGeneration != 0 {
+		t.Fatalf("settlement refusal changed marker: %+v (present %v)", marker, ok)
 	}
 }
 

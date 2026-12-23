@@ -215,15 +215,16 @@ func TestIntegrationRemovedConvergenceGenerationFence(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy marker generation refuses deployed snapshot", func(t *testing.T) {
+	t.Run("missing marker generation refuses deployed snapshot", func(t *testing.T) {
 		e := newCoverageEnv(t)
-		e.seed(map[string]any{coverageAlpha: elapsed})
+		// Deliberate missing generation: raw seed, fail-closed refusal.
+		e.seedRaw(map[string]any{coverageAlpha: elapsed})
 		res, err := e.ackConvergence(invocation.MatchingEligibility{
 			Complete:             true,
 			DeploymentGeneration: 2,
 			DeploymentAttested:   true,
 		}, now)
-		e.requireRefused(t, res, err, "unproven_invocation_generation", coverageAlpha)
+		e.requireRefused(t, res, err, "malformed_invocation_generation", coverageAlpha)
 		if v := marker(t, e.client, e.stream, e.group, e.msgID, coverageAlpha); v != elapsed {
 			t.Fatalf("legacy marker = %q, want preserved", v)
 		}
@@ -276,7 +277,7 @@ func TestIntegrationTryStartRecordsDeploymentGeneration(t *testing.T) {
 	e := newCoverageEnv(t)
 	now := time.Now()
 	started, _, _, err := e.store.tryStart(
-		withClaimGeneration(e.ctx, 2),
+		withClaimGeneration(e.ctx, 2, true),
 		e.stream, e.group, e.msgID, coverageAlpha, now, now.Add(time.Minute))
 	if err != nil || !started {
 		t.Fatalf("tryStart = (%v, %v), want started", started, err)

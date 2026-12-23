@@ -104,14 +104,16 @@ read persistent state.
   snapshot retires nothing. Matching snapshots carry the registry deployment
   generation and a reconciliation-convergence attestation; durable markers
   record the generation that admitted them, and the atomic settlement boundary
-  refuses to retire any marker admitted by a newer generation (or an unproven
-  legacy marker in a deployed generation), so nodes from different deployment
-  generations never authorize each other's retirement. Coordinated deployments
-  additionally hold the shared deployment desired lock across the broker's
+  refuses to retire any marker admitted by a newer generation. Every durable
+  invocation marker explicitly records generation 0 in standalone mode or a
+  positive coordinated generation; missing or malformed generation is invalid
+  state, remains preserved, and cannot execute or retire. Coordinated deployments
+  additionally hold the shared-mode deployment desired lock across the broker's
   atomic ACK/settlement-authorization commit and verify the snapshot generation
-  still equals the shared desired generation, so a concurrent publication or
-  restoration leaves the delivery pending rather than settling from a stale
-  snapshot.
+  still equals the shared desired generation, so independent settlements remain
+  concurrent while a publication or restoration (which takes the exclusive mode,
+  like activation checks) leaves the delivery pending rather than settling from
+  a stale snapshot.
 - DLQ rows are inserted before the source ACK and marked settled only after a
   confirmed ACK (or reconciliation proves the source delivery is no longer
   pending). Admin removal and retention delete settled rows only.
@@ -160,6 +162,13 @@ read persistent state.
   invariants, not narrate code.
 - Prefer existing abstractions and seams over parallel frameworks. Internal APIs
   and persisted internal state have no compatibility promise unless documented.
+- Relay does not require backward compatibility with obsolete configuration,
+  storage formats, invocation markers, APIs, or internal protocols unless
+  explicitly requested. Remove superseded implementations; do not add legacy
+  parsers, compatibility aliases, fallback grammars, or migration logic without
+  approval. Keep production code, tests, and documentation aligned with the
+  current supported contract while preserving generic malformed-state
+  validation and durable delivery safety.
 - `relay apps` aliases `relay app ls`.
 
 ## Engineering and testability

@@ -34,9 +34,9 @@ const schemaLockKey int64 = 0x72656c6179 // "relay"
 // two-int form of pg_advisory_xact_lock.
 const appLockNamespace int32 = 1
 
-// deploymentLockNamespace is the high-order key of the single shared
-// transaction-scoped lock serializing desired-revision publication. It must not
-// alias app (1), dependency-image (2), or runtime-selection (3) locks.
+// deploymentLockNamespace is the high-order key of the single transaction-scoped
+// advisory lock coordinating desired-revision publication and settlement. It
+// must not alias app (1), dependency-image (2), or runtime-selection (3) locks.
 const deploymentLockNamespace int32 = 4
 
 // deploymentLockKey is the low-order half of the deployment publication lock.

@@ -28,7 +28,8 @@ func TestIntegrationRemovedElapsedInvocationConvergesOnSettlement(t *testing.T) 
 
 	deadline := strconv.FormatInt(time.Now().Add(-time.Minute).UnixMilli(), 10)
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": "running:" + deadline + ":2:feedfacefeedfacefeedfacefeedface",
+		"alpha/index.run":              "running:" + deadline + ":2:feedfacefeedfacefeedfacefeedface",
+		"__generation:alpha/index.run": "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed elapsed marker: %v", err)
 	}

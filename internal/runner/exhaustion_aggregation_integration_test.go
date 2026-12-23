@@ -79,8 +79,10 @@ func TestIntegrationExhaustedSiblingsWithCapacitySkipSettleBothRows(t *testing.T
 	// exact grammar the adapter parses: both invocations are terminal and owe
 	// a dead-letter row each, but the message was never ACKed.
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": exhaustedMarker(3),
-		"beta/index.run":  exhaustedMarker(3),
+		"alpha/index.run":              exhaustedMarker(3),
+		"__generation:alpha/index.run": "0",
+		"beta/index.run":               exhaustedMarker(3),
+		"__generation:beta/index.run":  "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed exhausted markers: %v", err)
 	}

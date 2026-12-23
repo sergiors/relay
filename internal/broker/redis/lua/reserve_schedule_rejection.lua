@@ -34,8 +34,15 @@ for i = 1, #all, 2 do
         if a then
           exhausted[#exhausted+1] = field
           exhausted[#exhausted+1] = a
+        else
+          return redis.error_reply('reserveScheduleRejection: malformed invocation-state marker; refusing to overwrite')
         end
       end
+    end
+    local generation = redis.call('HGET', KEYS[1], '__generation:'..field)
+    if not generation or
+       not (generation == '0' or string.match(generation, '^[1-9]%d*$')) then
+      return redis.error_reply('reserveScheduleRejection: malformed invocation-state generation; refusing to overwrite')
     end
   end
 end
@@ -69,10 +76,7 @@ if pinned then
 end
 local payload = marker_payload()
 if payload[1] ~= 'none' then
-  -- No descriptor, but an admitted marker exists: report its disposition.
-  local reply = {4}
-  for j = 1, #payload do reply[#reply+1] = payload[j] end
-  return reply
+  return redis.error_reply('reserveScheduleRejection: invocation marker without schedule descriptor')
 end
 redis.call('HSET', KEYS[1], ARGV[2], ARGV[4])
 redis.call('PERSIST', KEYS[1])

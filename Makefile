@@ -172,6 +172,16 @@ benchmark-redis-settlement:
 	git show '02ce31a^:internal/broker/redis/lua/ack_and_retain_terminal.lua' > "$$baseline"; \
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 45m -count=1 -tags=benchmark -run '^TestRedisSettlementBenchmark$$' ./benchmarks
 
+# Opt-in direct coordinated settlement benchmark: production Redis ACK Lua
+# under the PostgreSQL deployment shared lock, plus standalone and refusal
+# comparisons. Requires explicit TEST_REDIS_URI and TEST_DATABASE_URI.
+benchmark-coordinated-settlement:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_REDIS_URI and TEST_DATABASE_URI must be set explicitly" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 45m -count=1 -tags=benchmark -run '^TestCoordinatedSettlementBenchmark$$' ./benchmarks
+
 # Opt-in real-worker runtime benchmark. It builds the Relay binary once,
 # provisions real Node 24 and Python 3.14 app containers, and runs identical
 # scenarios against Redis Streams and NATS JetStream. It requires root with

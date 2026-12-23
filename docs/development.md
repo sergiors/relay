@@ -268,10 +268,12 @@ snapshot's; exhausted entries remain obligations, while still-protected claims,
 currently matched markers, malformed records, newer-generation markers, and
 incomplete, unattested, or absent snapshots refuse settlement and leave the
 delivery pending without re-executing a handler. In coordinated deployments the
-settlement adapter holds the shared deployment desired lock across the broker's
-atomic ACK or authorization CAS and commits only while the snapshot generation
-is still the shared desired generation, so publication or restoration ordering
-cannot authorize retirement from a stale snapshot.
+settlement adapter holds the shared-mode deployment desired lock across the
+broker's atomic ACK or authorization CAS and commits only while the snapshot
+generation is still the shared desired generation, so independent settlements
+remain concurrent while publication or restoration ordering (which take the
+exclusive mode, as activation checks do) cannot authorize retirement from a
+stale snapshot.
 
 An embedding component can drive the shared processing path through `Consume`,
 which uses the broker-neutral processor for decode, dispatch ordering, and
@@ -351,8 +353,8 @@ the next cycle rather than restarting at the oldest record every time. Delete an
 purge markers for valid Relay-owned delivery keys are reclaimed on a later pass
 by purging that exact key subject through the exclusive sequence immediately
 after the marker: the NATS server removes the marker and older revisions of that
-key while leaving any newer revision, other keys, operator keys,
-previous-grammar keys, and generationless keys untouched. Cleanup does not
+key while leaving any newer revision, other keys, operator keys, and malformed
+or noncanonical keys untouched. Cleanup does not
 create, recreate, or reconfigure the stream or bucket. A Relay-created bucket
 retains one revision per key, so deletion leaves only a delete marker until that
 marker is reclaimed; KV history greater than one retains prior revisions of live

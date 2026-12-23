@@ -85,7 +85,7 @@
 // records the deployment generation that admitted it, and the CAS refuses to
 // retire an entry admitted by a generation newer than the snapshot's (failing
 // closed on unknown generation in a deployed snapshot). A configured settlement
-// fence holds the shared deployment desired lock across the authorization CAS
+// fence holds the shared-mode deployment desired lock across the authorization CAS
 // and verifies the snapshot generation still matches the shared desired
 // generation, so a publication or restoration advancing the desired revision
 // leaves the delivery pending. No read snapshot is final
@@ -214,7 +214,7 @@
 // Relay-owned delivery key by purging that exact key subject through the
 // exclusive sequence immediately after the marker: the server removes the
 // marker and older revisions of that key while any newer revision, other keys,
-// operator keys, previous-grammar keys, and generationless keys stay untouched.
+// operator keys and noncanonical keys stay untouched.
 // Cleanup never recreates or reconfigures the stream or bucket, and with
 // per-key history above one a live key retains prior revisions until its
 // per-subject limit evicts them. If an individual record is missing, it cannot

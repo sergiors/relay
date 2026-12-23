@@ -202,7 +202,9 @@
 // global apps row is never repurposed as a shared desired state. Publishing is
 // serialized by a dedicated transaction-scoped advisory lock and performs only
 // PostgreSQL work, so no network, checkout, materialization, or build runs
-// inside the transaction. Repeated identical revisions are idempotent no-ops;
+// inside the transaction. Settlement readers take the same lock in shared mode,
+// so independent settlements run concurrently while publication and activation
+// checks take the exclusive mode. Repeated identical revisions are idempotent no-ops;
 // concurrent publishers serialize and exactly one advances a generation; a
 // pinned revision ignores automatic webhook publications. Automatic ordering is
 // anchored to a persisted branch tip: a push replaces the current revision only

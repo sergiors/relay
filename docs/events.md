@@ -190,7 +190,7 @@ generation that admitted the marker. A node still serving an older deployment
 generation never retires a marker admitted by a newer generation. A still
 protected claim (its deadline has not elapsed), a running/retry marker for a
 currently matched invocation, corrupt or malformed state, a marker from a newer
-or unproven deployment generation, or an incomplete or unattested matching view
+or invalid invocation generation, or an incomplete or unattested matching view
 is never treated as complete: the message remains pending until the state is
 resolved, and recovery never re-executes a handler. In coordinated deployments
 the settlement boundary also verifies that the matching snapshot is still the

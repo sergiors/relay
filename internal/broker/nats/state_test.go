@@ -175,6 +175,9 @@ func TestInvocationStateRejectsCorruptRecords(t *testing.T) {
 		{"negative schema", `{"schema":-1}`},
 		{"unknown field", `{"schema":2,"future":true}`},
 		{"trailing data", `{"schema":2}{}`},
+		{"missing invocation generation", `{"schema":2,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"running","deadline_ms":1}}}`},
+		{"null invocation generation", `{"schema":2,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"running","deadline_ms":1,"deployment_generation":null}}}`},
+		{"unknown invocation field", `{"schema":2,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"running","deployment_generation":0,"future":true}}}`},
 		{"unknown phase", `{"schema":2,"invocations":{"a/b":{"attempt":1,"token":"t","phase":"mystery"}}}`},
 		{"zero attempt active", `{"schema":2,"invocations":{"a/b":{"attempt":0,"token":"t","phase":"running"}}}`},
 	}
@@ -203,12 +206,59 @@ func TestInvocationStateRejectsCorruptRecords(t *testing.T) {
 			if _, _, _, err := state.TryStart("a/b", time.Second); err == nil {
 				t.Error("TryStart succeeded on a corrupt record")
 			}
+			store.mu.Lock()
+			got := append([]byte(nil), store.records[key].value...)
+			store.mu.Unlock()
+			if string(got) != tt.data {
+				t.Errorf("corrupt record changed to %s", got)
+			}
 			if _, err := state.ReserveScheduleRejection(
 				invocation.ScheduleRejectionInvalid); err == nil {
 				t.Error("rejection reservation succeeded on a corrupt record")
 			}
 		})
 	}
+}
+
+func TestTryStartScheduledRequiresCurrentDeploymentGeneration(t *testing.T) {
+	newState := func(ctx context.Context) (*invocationState, *fakeStateStore, string) {
+		store := newFakeStateStore()
+		key := "unit.schedule-generation"
+		return newInvocationState(ctx, store, key, testutil.DiscardLogger()), store, key
+	}
+	desc := invocation.ScheduleDescriptor{
+		Schedule: "daily", Handler: "run", Timeout: time.Second,
+	}
+	invoke := func(invocation.ScheduleDescriptor) string { return "app/run" }
+	t.Run("coordinated generation required", func(t *testing.T) {
+		state, _, _ := newState(invocation.WithMatchingEligibility(
+			context.Background(), invocation.MatchingEligibility{
+				Complete: true, DeploymentEnabled: true,
+			}))
+		if _, err := state.TryStartScheduled(
+			desc, 0, invocation.ScheduleRejectionNone, invoke); err == nil {
+			t.Fatal("TryStartScheduled accepted a coordinated snapshot without generation")
+		}
+	})
+	t.Run("newer existing marker preserved", func(t *testing.T) {
+		ctx := invocation.WithMatchingEligibility(context.Background(),
+			invocation.MatchingEligibility{
+				Complete: true, DeploymentEnabled: true, DeploymentGeneration: 2,
+			})
+		state, _, _ := newState(ctx)
+		if err := state.mutate(ctx, func(record *stateRecord) (bool, error) {
+			record.Invocations["app/run"] = stateInvocation{
+				Attempt: 1, Phase: phaseComplete, DeploymentGeneration: 3,
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.TryStartScheduled(
+			desc, 0, invocation.ScheduleRejectionNone, invoke); err == nil {
+			t.Fatal("TryStartScheduled accepted a marker from a newer generation")
+		}
+	})
 }
 
 func TestDecodeStateRecordValidatesSchema(t *testing.T) {

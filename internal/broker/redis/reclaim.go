@@ -196,9 +196,10 @@ const missingPayloadUnknownDeliveries = int64(-1)
 // payload to hand to a handler, so the entry is neither retried nor
 // dead-lettered, and no handler attempt, retry, or DLQ entry is fabricated. It
 // is surfaced explicitly with a high-signal Warn log and the missing_payload_total
-// counter, then (only when ack is true) the dangling PEL reference is cleared
-// with a single conservative atomic ack-and-retain so the recovery loop cannot
-// spin on it forever.
+// counter. When ack is true, the dangling PEL reference is cleared only if the
+// atomic settlement check finds no unresolved or malformed invocation state.
+// Otherwise it stays pending so cleanup cannot discard active work or an
+// outstanding exhausted-invocation obligation.
 //
 // ack is false for ids the server already purged from the PEL during the scan:
 // acking them is a no-op at best and misleading at worst, so it is skipped.

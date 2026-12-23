@@ -95,8 +95,8 @@ const (
 // claimed the invocation, whether the occurrence was terminally REJECTED before
 // admission (never admitted and never admissible), whether an admission exists
 // that this caller must NOT act on (InFlight: keep the message pending), and
-// whether a legacy no-descriptor admitted invocation still owes a DLQ
-// disposition (ExhaustedInvocations). A zero ScheduleAdmission with
+// whether an exhausted invocation still owes a DLQ disposition
+// (ExhaustedInvocations). A zero ScheduleAdmission with
 // Started/Rejected/InFlight all false and no ExhaustedInvocations means the
 // invocation is protected or terminal (Claim/Wait carry the marker details,
 // exactly like TryStart).
@@ -128,21 +128,18 @@ type ScheduleAdmission struct {
 	Rejection ScheduleRejection
 	// InFlight is true when the message is already ADMITTED but this caller must
 	// NOT act on the admission: a reserve-only caller whose app is absent and
-	// cannot execute the pinned descriptor, or a rejection arriving after an
-	// admission whose descriptor is not pinned and whose marker is ACTIVE
-	// (a legacy/pre-pinning running or retry-backoff claim that may still
-	// complete). The message must stay PENDING — never ACKed, never DLQ'd — so a
+	// cannot execute the pinned descriptor, or a pinned admission that has not
+	// reached a terminal marker. The message must stay PENDING — never ACKed, never DLQ'd — so a
 	// replica that can run the invocation completes it. It is mutually exclusive
 	// with Started, Rejected, and ExhaustedInvocations.
 	InFlight bool
-	// ExhaustedInvocations is set when a legacy/pre-pinning no-descriptor exhausted
-	// marker (or several, under different handler identities) owns the message:
+	// ExhaustedInvocations is set when an exhausted marker (or several, under
+	// different handler identities) still owns a DLQ obligation:
 	// every listed invocation is already exhausted and still owes a per-invocation
 	// DLQ entry. The runner returns a HandlerExhaustedError carrying them, so the
 	// broker adapter validates each marker and persists the missing PostgreSQL rows
 	// idempotently, then ACKs. It is mutually exclusive with Started, Rejected,
-	// and InFlight. A no-descriptor legacy "ok" marker instead yields a ZERO
-	// admission (nothing to do: the completion ACK is the normal success tail).
+	// and InFlight.
 	ExhaustedInvocations []ExhaustedInvocation
 }
 

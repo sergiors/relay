@@ -24,6 +24,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"relay/internal/invocation"
 	"relay/internal/testutil"
 )
 
@@ -83,11 +84,124 @@ func streamPending(t *testing.T, cli *redis.Client, stream, group, id string) bo
 func seedCompletedHash(t *testing.T, cli *redis.Client, key string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := cli.HSet(ctx, key, "fn/h", "ok").Err(); err != nil {
+	if err := cli.HSet(ctx, key, "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 	if d, err := cli.PTTL(ctx, key).Result(); err != nil || d != -1 {
 		t.Fatalf("seeded PTTL = %s (err %v), want -1 (recoverable state is persistent)", d, err)
+	}
+}
+
+func TestAtomicTerminalAckRefusesMatchedCompletedMarkerWithoutGeneration(t *testing.T) {
+	cli := testutil.RequireRedis(t)
+	store, stream, group, msgID := ackRetainEnv(t, cli)
+	ctx := context.Background()
+	key := InvocationStateKey(stream, group, msgID)
+	if err := cli.HSet(ctx, key, "fn/h", "ok").Err(); err != nil {
+		t.Fatalf("seed generationless completed marker: %v", err)
+	}
+	ctx = invocation.WithMatchingEligibility(ctx, invocation.MatchingEligibility{
+		Complete: true,
+		Matched:  []string{"fn/h"},
+	})
+
+	res, err := store.ackAndRetainTerminal(ctx, stream, group, msgID, DefaultInvocationRetention, false)
+	if err != nil || res.Settled ||
+		res.Disposition != dispositionUnresolvedState ||
+		res.RefusalCode != "malformed_invocation_generation" ||
+		res.RefusalField != "fn/h" {
+		t.Fatalf("ackAndRetainTerminal = (%+v, %v), want typed malformed generation refusal", res, err)
+	}
+	if !streamPending(t, cli, stream, group, msgID) {
+		t.Fatal("generationless completed marker was ACKed")
+	}
+	fields, err := cli.HGetAll(ctx, key).Result()
+	if err != nil {
+		t.Fatalf("read preserved marker: %v", err)
+	}
+	if len(fields) != 1 || fields["fn/h"] != "ok" {
+		t.Fatalf("generationless marker changed: %#v", fields)
+	}
+}
+
+func TestAtomicTerminalAckRefusesStandaloneMarkerInCoordinatedSnapshot(t *testing.T) {
+	cli := testutil.RequireRedis(t)
+	store, stream, group, msgID := ackRetainEnv(t, cli)
+	ctx := context.Background()
+	key := InvocationStateKey(stream, group, msgID)
+	if err := cli.HSet(ctx, key, "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
+		t.Fatalf("seed standalone completed marker: %v", err)
+	}
+	ctx = invocation.WithMatchingEligibility(ctx, invocation.MatchingEligibility{
+		Complete:             true,
+		Matched:              []string{"fn/h"},
+		DeploymentEnabled:    true,
+		DeploymentGeneration: 1,
+		DeploymentAttested:   true,
+	})
+
+	res, err := store.ackAndRetainTerminal(ctx, stream, group, msgID, DefaultInvocationRetention, false)
+	if err != nil || res.Settled ||
+		res.Disposition != dispositionUnresolvedState ||
+		res.RefusalCode != "malformed_invocation_generation" ||
+		res.RefusalField != "fn/h" {
+		t.Fatalf("ackAndRetainTerminal = (%+v, %v), want typed coordinated-generation refusal", res, err)
+	}
+	if !streamPending(t, cli, stream, group, msgID) {
+		t.Fatal("generation-0 completed marker was ACKed by a coordinated snapshot")
+	}
+	if got := cli.HGetAll(context.Background(), key).Val(); got["fn/h"] != "ok" || got[generationField("fn/h")] != "0" || len(got) != 2 {
+		t.Fatalf("generation-0 marker changed: %#v", got)
+	}
+}
+
+func TestAtomicTerminalAckSkipCoveragePreservesUnsettleableMarkers(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		marker     string
+		generation string
+		wantCode   string
+	}{
+		{name: "missing generation", marker: "ok",
+			wantCode: "malformed_invocation_generation"},
+		{name: "exhausted obligation",
+			marker: "exhausted:3:" + coverageToken, generation: "0",
+			wantCode: "uncovered_exhausted_invocation"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := testutil.RequireRedis(t)
+			store, stream, group, msgID := ackRetainEnv(t, cli)
+			ctx := withAckSkipCoverage(context.Background())
+			key := InvocationStateKey(stream, group, msgID)
+			fields := map[string]any{"fn/h": tt.marker}
+			if tt.generation != "" {
+				fields[generationField("fn/h")] = tt.generation
+			}
+			if err := cli.HSet(context.Background(), key, fields).Err(); err != nil {
+				t.Fatalf("seed marker: %v", err)
+			}
+
+			res, err := store.ackAndRetainTerminal(ctx, stream, group, msgID, DefaultInvocationRetention, false)
+			if err != nil || res.Settled ||
+				res.Disposition != dispositionUnresolvedState ||
+				res.RefusalCode != tt.wantCode ||
+				res.RefusalField != "fn/h" {
+				t.Fatalf("ackAndRetainTerminal = (%+v, %v), want typed %q refusal", res, err, tt.wantCode)
+			}
+			if !streamPending(t, cli, stream, group, msgID) {
+				t.Fatal("unsettleable marker was ACKed")
+			}
+			got, err := cli.HGetAll(context.Background(), key).Result()
+			if err != nil {
+				t.Fatalf("read preserved marker: %v", err)
+			}
+			if got["fn/h"] != tt.marker || got[generationField("fn/h")] != tt.generation {
+				t.Fatalf("marker changed: %#v", got)
+			}
+			if _, ok := got[terminalField]; ok {
+				t.Fatalf("refusal wrote terminal marker: %#v", got)
+			}
+		})
 	}
 }
 
@@ -186,7 +300,7 @@ func TestAtomicTerminalAckRetainsExistingPersistentTerminalHash(t *testing.T) {
 	ctx := context.Background()
 	key := InvocationStateKey(stream, group, msgID)
 
-	if err := cli.HSet(ctx, key, terminalField, "1", "fn/h", "ok").Err(); err != nil {
+	if err := cli.HSet(ctx, key, terminalField, "1", "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed terminal state: %v", err)
 	}
 	if err := cli.XAck(ctx, stream, group, msgID).Err(); err != nil {
@@ -220,7 +334,7 @@ func TestAtomicTerminalAckDisabledRetentionPersistsExistingTTL(t *testing.T) {
 	ctx := context.Background()
 	key := InvocationStateKey(stream, group, msgID)
 
-	if err := cli.HSet(ctx, key, terminalField, "1", "fn/h", "ok").Err(); err != nil {
+	if err := cli.HSet(ctx, key, terminalField, "1", "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed terminal state: %v", err)
 	}
 	if err := cli.PExpire(ctx, key, time.Hour).Err(); err != nil {
@@ -332,26 +446,10 @@ func TestAtomicTerminalReplayRearmsRetentionAfterConfirmedAck(t *testing.T) {
 	storeCli := auxRedisClient(t, inspect)
 	_, stream, group, id := ackRetainEnv(t, inspect)
 	key := InvocationStateKey(stream, group, id)
-	if err := inspect.HSet(ctx, key, terminalField, "1", "fn/h", "ok").Err(); err != nil {
+	if err := inspect.HSet(ctx, key, terminalField, "1", "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed terminal state: %v", err)
 	}
-	if err := inspect.PExpire(ctx, key, time.Hour).Err(); err != nil {
-		t.Fatalf("seed old retention: %v", err)
-	}
-	before, err := inspect.PTTL(ctx, key).Result()
-	if err != nil {
-		t.Fatalf("initial pttl: %v", err)
-	}
-
-	// The terminal hash is being replayed from the live PEL. Recovery must
-	// remove its old expiry before any handler/ACK operation.
 	realStore := &invocationStore{client: inspect, consumer: "c"}
-	if err := realStore.makeRecoverable(ctx, stream, group, id); err != nil {
-		t.Fatalf("makeRecoverable: %v", err)
-	}
-	if ttl, err := inspect.PTTL(ctx, key).Result(); err != nil || ttl != -1 {
-		t.Fatalf("PTTL after replay recovery = %s (err %v), want persistent", ttl, err)
-	}
 
 	// A transport failure at the ACK boundary leaves the message pending and
 	// the terminal state persistent, never expiring during a replay.
@@ -369,8 +467,7 @@ func TestAtomicTerminalReplayRearmsRetentionAfterConfirmedAck(t *testing.T) {
 		t.Fatalf("PTTL after failed replay ACK = %s (err %v), want persistent", ttl, err)
 	}
 
-	// Retrying the pending replay's ACK starts a fresh retention window even
-	// when the hash was already terminal and carried an old TTL.
+	// Retrying the pending replay's ACK starts a fresh retention window.
 	res, err := realStore.ackAndRetainTerminal(ctx, stream, group, id, 2*time.Hour, false)
 	if err != nil {
 		t.Fatalf("replay ACK: %v", err)
@@ -380,18 +477,7 @@ func TestAtomicTerminalReplayRearmsRetentionAfterConfirmedAck(t *testing.T) {
 	}
 	after, err := inspect.PTTL(ctx, key).Result()
 	if err != nil || after < time.Hour {
-		t.Fatalf("PTTL after replay ACK = %s (err %v), want fresh two-hour retention (old %s)", after, err, before)
-	}
-
-	// A stale in-memory delivery with no exact PEL entry must not revive the
-	// retained hash by making it persistent.
-	time.Sleep(40 * time.Millisecond)
-	if err := realStore.makeRecoverable(ctx, stream, group, id); err != nil {
-		t.Fatalf("makeRecoverable after ACK: %v", err)
-	}
-	staleTTL, err := inspect.PTTL(ctx, key).Result()
-	if err != nil || staleTTL <= 0 || staleTTL >= after {
-		t.Fatalf("PTTL after stale makeRecoverable = %s (err %v), want retained and decayed from %s", staleTTL, err, after)
+		t.Fatalf("PTTL after replay ACK = %s (err %v), want fresh two-hour retention", after, err)
 	}
 
 	// A non-pending idempotent ACK must not extend that fresh deadline either.
@@ -403,8 +489,8 @@ func TestAtomicTerminalReplayRearmsRetentionAfterConfirmedAck(t *testing.T) {
 		t.Fatalf("repeated no-op ACK removed a PEL entry: %+v", res)
 	}
 	repeated, err := inspect.PTTL(ctx, key).Result()
-	if err != nil || repeated >= after {
-		t.Fatalf("PTTL after no-op ACK = %s (err %v), want less than prior %s", repeated, err, after)
+	if err != nil || repeated > after {
+		t.Fatalf("PTTL after no-op ACK = %s (err %v), want no extension beyond prior %s", repeated, err, after)
 	}
 }
 
@@ -418,8 +504,7 @@ func TestAtomicTerminalReplayRearmsRetentionAfterConfirmedAck(t *testing.T) {
 //     stays persistent (PTTL -1, no terminal marker).
 //   - "in-script refusal": the stream key holds a WRONGTYPE value, so the
 //     script's disposition validation refuses BEFORE any write. The refusal is
-//     a complete no-op — no terminal marker, the recoverable value and its
-//     seeded legacy TTL are untouched — and it is a generic error, never
+//     a complete no-op — no terminal marker or state changes — and is a generic error, never
 //     NOGROUP (WRONGTYPE must not send the Go recovery path recreating a group
 //     that was not lost).
 func TestAtomicTerminalAckXACKFailureLeavesPendingPersistentState(t *testing.T) {
@@ -490,19 +575,9 @@ func TestAtomicTerminalAckXACKFailureLeavesPendingPersistentState(t *testing.T) 
 		if err := cli.Set(ctx, stream, "not-a-stream", 0).Err(); err != nil {
 			t.Fatalf("set wrong-type stream key: %v", err)
 		}
-		// Seed a recoverable hash that carries a LEGACY TTL, exactly the
-		// state a pre-persistence Relay could leave: a refusal must not
-		// touch it at all — no marker staged, no TTL migration, no value
-		// change — so the state is byte-identical after the failed ACK.
-		if err := cli.HSet(ctx, key, "fn/h", "ok").Err(); err != nil {
+		// A refusal must not touch state: no marker staged and no value change.
+		if err := cli.HSet(ctx, key, "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 			t.Fatalf("seed state: %v", err)
-		}
-		if err := cli.PExpire(ctx, key, time.Hour).Err(); err != nil {
-			t.Fatalf("seed legacy ttl: %v", err)
-		}
-		seededTTL, err := cli.PTTL(ctx, key).Result()
-		if err != nil || seededTTL <= 0 {
-			t.Fatalf("seeded PTTL = %s (err %v), want a positive legacy TTL", seededTTL, err)
 		}
 
 		store := &invocationStore{client: cli}
@@ -517,18 +592,15 @@ func TestAtomicTerminalAckXACKFailureLeavesPendingPersistentState(t *testing.T) 
 			t.Fatalf("result = %+v, want the zero value (a refusal resolves nothing)", res)
 		}
 
-		// The refusal wrote NOTHING: no terminal marker, the recoverable
-		// value is intact, and even the seeded legacy TTL is untouched (still
-		// expiring, never persisted away and never re-armed to the retention
-		// window; it may only have decayed by the sub-millisecond test runtime).
+		// The refusal wrote NOTHING: no terminal marker and the value is intact.
 		if exists, err := cli.HExists(ctx, key, terminalField).Result(); err != nil || exists {
 			t.Fatalf("terminal marker = (%v, %v), want absent (refusal must write nothing)", exists, err)
 		}
 		if v, err := cli.HGet(ctx, key, "fn/h").Result(); err != nil || v != "ok" {
 			t.Fatalf("marker = %q (err %v), want \"ok\" preserved", v, err)
 		}
-		if d, err := cli.PTTL(ctx, key).Result(); err != nil || d <= 0 || d > seededTTL {
-			t.Fatalf("PTTL = %s (err %v), want the seeded %s decayed but untouched", d, err, seededTTL)
+		if d, err := cli.PTTL(ctx, key).Result(); err != nil || d != -1 {
+			t.Fatalf("PTTL = %s (err %v), want unchanged persistent state", d, err)
 		}
 	})
 }

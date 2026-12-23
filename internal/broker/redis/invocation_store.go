@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -68,36 +69,15 @@ const (
 	// caller must adopt the pinned descriptor instead. This is the admission-first
 	// outcome that stops a rejection from cancelling a live admission.
 	scheduleRejectionAdmitted
-	// scheduleRejectionInFlight means an ACTIVE invocation marker (running / retry
-	// backoff) exists for the message but no descriptor is pinned: the occurrence
-	// WAS admitted by a delivery whose descriptor is not readable (a legacy/
-	// pre-pinning claim, or a hand-built hash) and that attempt may still complete.
-	// The rejection is refused and NO write happens; the caller keeps the message
-	// PENDING (never ACK/DLQ) so the in-flight attempt is not cancelled.
-	scheduleRejectionInFlight
-	// scheduleRejectionExhausted means a no-descriptor TERMINAL exhausted marker
-	// ("exhausted:<n>:<token>") owns the message: a legacy/pre-pinning
-	// admitted invocation already exhausted and its DLQ disposition is still owed.
-	// The rejection is refused and NO write happens; the caller validates each
-	// invocation's marker and persists its PostgreSQL DLQ row idempotently, then
-	// ACKs. It never overwrites the exhausted marker.
-	scheduleRejectionExhausted
-	// scheduleRejectionComplete means a no-descriptor TERMINAL "ok" marker owns the
-	// message: a legacy/pre-pinning admitted invocation already succeeded. The
-	// rejection is refused and NO write happens; the caller ACKs the message
-	// idempotently.
-	scheduleRejectionComplete
 	// scheduleRejectionTerminal means the message's hash is terminal-retained
 	// (its message already left the PEL): there is nothing to reject and no
 	// admission can follow.
 	scheduleRejectionTerminal
 )
 
-// scheduleMarker identifies ONE legacy/pre-pinning admitted invocation found by
-// the reserve-only rejection scan: the hash field it was recorded under (the
-// "<app>/<handler>" invocation ID) and, for an exhausted marker, its retained
-// attempt count. Only exhausted markers need this identity (to dead-letter the
-// invocation); active/complete markers carry no per-invocation attribution.
+// scheduleMarker identifies an invocation marker associated with a pinned
+// schedule descriptor and, for exhausted markers, its retained attempt count.
+// Only exhausted markers need this identity to create a dead-letter row.
 type scheduleMarker struct {
 	// Invocation is the "<app>/<handler>" hash field the marker was found under.
 	Invocation string
@@ -107,9 +87,7 @@ type scheduleMarker struct {
 
 // scheduleMarkerKind classifies the invocation marker(s) found by the reserve
 // scan, with the fixed precedence active > exhausted > complete > none. It is
-// the same classification for a pinned descriptor (a current-version delivery
-// pinned + claimed, then completed/exhausted) and for a no-descriptor legacy
-// marker, so both callers share one disposition.
+// the same classification for markers associated with a pinned descriptor.
 type scheduleMarkerKind int
 
 const (
@@ -131,8 +109,8 @@ const (
 // scheduleRejectionResult is the store-level result of one reserveScheduleRejection
 // evaluation. kind is the authoritative rejection (the stored one on
 // alreadyReserved, the requested one on reserved); pinned is set on admitted;
-// markerKind/markers classify the invocation marker(s) found by the scan (for the
-// admitted outcome and the no-descriptor marker outcomes).
+// markerKind/markers classify invocation markers associated with the pinned
+// descriptor on the admitted outcome.
 type scheduleRejectionResult struct {
 	outcome    scheduleRejectionOutcome
 	kind       ScheduleRejection
@@ -191,14 +169,22 @@ func generationField(invocation string) string {
 // tryStart script without widening the store interface.
 type claimGenerationKey struct{}
 
-func withClaimGeneration(ctx context.Context, generation int64) context.Context {
-	return context.WithValue(ctx, claimGenerationKey{}, generation)
+type claimGeneration struct {
+	generation  int64
+	coordinated bool
 }
 
-func claimGenerationFrom(ctx context.Context) int64 {
-	generation, _ := ctx.Value(claimGenerationKey{}).(int64)
-	if generation < 0 {
-		return 0
+func withClaimGeneration(ctx context.Context, generation int64, coordinated bool) context.Context {
+	return context.WithValue(ctx, claimGenerationKey{}, claimGeneration{
+		generation:  generation,
+		coordinated: coordinated,
+	})
+}
+
+func claimGenerationFrom(ctx context.Context) claimGeneration {
+	generation, _ := ctx.Value(claimGenerationKey{}).(claimGeneration)
+	if generation.generation < 0 {
+		generation.generation = 0
 	}
 	return generation
 }
@@ -219,9 +205,8 @@ type invocationKind int
 
 const (
 	// kindEligible means the field is absent or unparseable by the generic
-	// parser. Event TryStart fails closed on a present unparseable value instead
-	// of executing; schedule admission retains its unparseable-as-eligible
-	// semantics.
+	// parser. Event and schedule admission fail closed on a present unparseable
+	// value.
 	kindEligible invocationKind = iota
 	// kindComplete means the invocation succeeded on a previous delivery.
 	kindComplete
@@ -368,7 +353,7 @@ type invocationStateStore interface {
 	// the marker's admitting deployment generation is no newer than the
 	// snapshot's; incomplete/unattested snapshots retire nothing and exhausted
 	// obligations remain. A configured settlement fence additionally holds the
-	// shared deployment desired lock across the atomic ACK script and verifies
+	// shared-mode deployment desired lock across the atomic ACK script and verifies
 	// the snapshot generation is still the shared desired generation.
 	//
 	// The result's Settled distinguishes a resolved delivery from one that is
@@ -431,11 +416,9 @@ type invocationStateStore interface {
 	// the reservation (so every later admission refuses) or reports that the
 	// occurrence was ADMITTED first (so the caller adopts the pinned descriptor
 	// instead of rejecting). The invocation marker(s) are classified with a fixed
-	// precedence (active > exhausted > complete > none), for a pinned descriptor and
-	// a no-descriptor legacy marker alike: scheduleRejectionAdmitted carries the
-	// pinned descriptor plus the classification, scheduleRejectionInFlight keeps the
-	// message pending, scheduleRejectionExhausted carries each still-owed invocation
-	// (DLQ then ACK), and scheduleRejectionComplete is the success tail (ACK). A
+	// precedence (active > exhausted > complete > none). A pinned descriptor is
+	// returned with the classification so an app-absent caller can preserve active
+	// work or complete outstanding exhausted-invocation DLQ obligations. A
 	// store/transport error is returned (NOT failed open) so no rejection is
 	// dispositioned on an ambiguous outcome.
 	reserveScheduleRejection(
@@ -514,20 +497,6 @@ type invocationStateStore interface {
 	// ConsumerConfig.InvocationRetention), so an explicit operator disable is
 	// never silently replaced by a default.
 	retainTerminal(ctx context.Context, stream, group, msgID string, retention time.Duration) error
-	// makeRecoverable clears any legacy/recoverable-time TTL from an EXISTING
-	// invocation-state hash so it is PERSISTENT for as long as its message is
-	// pending. It is called at the start of processing a delivery, before the
-	// state is relied on, so a hash written by a pre-persistence Relay (with the
-	// old fixed TTL) cannot expire under a redelivery. It is a no-op for a
-	// missing hash and — critically — for an already terminal-retained hash (it
-	// must never remove terminal retention).
-	//
-	// An error is a Redis-state failure, not a best-effort migration: the hash
-	// may still carry its old TTL and could expire mid-delivery, so the caller
-	// must NOT rely on the state, dispatch the handler, or ACK the message. It
-	// leaves the message pending for a later reclaim instead, so a transient
-	// Redis fault self-heals without losing the message.
-	makeRecoverable(ctx context.Context, stream, group, msgID string) error
 }
 
 // classificationField is the reserved invocation-state hash field that records
@@ -612,8 +581,7 @@ func traceField(invocation string) string {
 //
 // "ok" stays bare because attempts/identity are no longer needed after
 // completion. On the event path, any other value that does not parse under this
-// grammar fails closed (TryStart refuses instead of overwriting it); the
-// schedule admission path keeps its existing unparseable-as-eligible semantics.
+// grammar fails closed (TryStart refuses instead of overwriting it).
 //
 // Dead-letter persistence is no longer recorded in this hash. routeDeliveryToDLQ writes
 // an idempotent PostgreSQL row keyed by the logical source delivery and
@@ -657,14 +625,81 @@ func (store *invocationStore) completed(
 	msgID,
 	invocation string,
 ) (bool, error) {
-	value, err := store.client.HGet(ctx, InvocationStateKey(stream, group, msgID), invocation).Result()
-	if err == redis.Nil {
-		return false, nil
-	}
+	value, present, err := store.readInvocationMarker(ctx, stream, group, msgID, invocation)
 	if err != nil {
 		return false, err
 	}
+	if !present {
+		return false, nil
+	}
 	return value == "ok", nil
+}
+
+func (store *invocationStore) readInvocationMarker(
+	ctx context.Context,
+	stream, group, msgID, invocationID string,
+) (string, bool, error) {
+	values, err := store.client.HMGet(ctx, InvocationStateKey(stream, group, msgID),
+		invocationID, generationField(invocationID)).Result()
+	if err != nil {
+		return "", false, err
+	}
+	if len(values) != 2 {
+		return "", false, fmt.Errorf("invocation %q state read returned %d fields", invocationID, len(values))
+	}
+	if values[0] == nil {
+		if values[1] != nil {
+			return "", false, fmt.Errorf("invocation %q has generation without marker", invocationID)
+		}
+		return "", false, nil
+	}
+	value, ok := values[0].(string)
+	if !ok {
+		return "", false, fmt.Errorf("invocation %q marker has type %T", invocationID, values[0])
+	}
+	if values[1] == nil {
+		return "", false, fmt.Errorf("invocation %q has no deployment generation", invocationID)
+	}
+	generation, ok := values[1].(string)
+	if !ok || !canonicalUint(generation) {
+		return "", false, fmt.Errorf("invocation %q has malformed deployment generation", invocationID)
+	}
+	snapshot, hasSnapshot := invocation.MatchingEligibilityFrom(ctx)
+	if !hasSnapshot {
+		snapshot.DeploymentGeneration = 0
+	}
+	if snapshot.DeploymentGeneration > 0 &&
+		(generation == "0" || compareCanonicalUint(generation, snapshot.DeploymentGeneration) > 0) {
+		return "", false, fmt.Errorf("invocation %q has invalid deployment generation for the matching snapshot", invocationID)
+	}
+	if snapshot.DeploymentGeneration == 0 && generation != "0" {
+		return "", false, fmt.Errorf("invocation %q has coordinated deployment generation in standalone mode", invocationID)
+	}
+	if hasSnapshot && snapshot.DeploymentEnabled && snapshot.DeploymentGeneration <= 0 {
+		return "", false, fmt.Errorf("invocation %q has no coordinated deployment generation", invocationID)
+	}
+	return value, true, nil
+}
+
+func snapshotGenerationString(generation int64) string {
+	return strconv.FormatInt(generation, 10)
+}
+
+func compareCanonicalUint(value string, generation int64) int {
+	target := snapshotGenerationString(generation)
+	if len(value) < len(target) {
+		return -1
+	}
+	if len(value) > len(target) {
+		return 1
+	}
+	if value < target {
+		return -1
+	}
+	if value > target {
+		return 1
+	}
+	return 0
 }
 
 // ackCoverageKey carries the complete exhausted-invocation coverage, the
@@ -751,12 +786,12 @@ func (store *invocationStore) terminal(
 	msgID,
 	invocation string,
 ) (bool, error) {
-	value, err := store.client.HGet(ctx, InvocationStateKey(stream, group, msgID), invocation).Result()
-	if err == redis.Nil {
-		return false, nil
-	}
+	value, present, err := store.readInvocationMarker(ctx, stream, group, msgID, invocation)
 	if err != nil {
 		return false, err
+	}
+	if !present {
+		return false, nil
 	}
 	kind, _, _, ok := parseInvocationState(value)
 	if !ok {
@@ -827,8 +862,7 @@ func (store *invocationStore) markComplete(
 //	absent or deadline elapsed   → eligible: claim with a fresh token at
 //	                               attempt n+1 (or 1) and report started
 //	malformed value (event path) → error, no write (fail closed); schedule
-//	                               admission retains its unparseable-as-eligible
-//	                               semantics.
+//	                               admission fails closed.
 //
 // A new claim token is generated with crypto/rand; a generation failure is
 // returned (NOT failed open) so the runner leaves the message pending rather
@@ -848,6 +882,14 @@ func (store *invocationStore) tryStart(
 	if err != nil {
 		return false, InvocationClaim{}, 0, err
 	}
+	generation := claimGenerationFrom(ctx)
+	if generation.coordinated && generation.generation <= 0 {
+		return false, InvocationClaim{}, 0, errors.New("tryStart: coordinated claim has no deployment generation")
+	}
+	strictGeneration := int64(0)
+	if generation.coordinated {
+		strictGeneration = 1
+	}
 	key := InvocationStateKey(stream, group, msgID)
 	res, err := tryStartScript.Run(ctx, store.client, []string{key},
 		invocation,
@@ -856,7 +898,8 @@ func (store *invocationStore) tryStart(
 		token,
 		terminalField,
 		generationField(invocation),
-		strconv.FormatInt(claimGenerationFrom(ctx), 10),
+		strconv.FormatInt(generation.generation, 10),
+		strictGeneration,
 	).Slice()
 	if err != nil {
 		return false, InvocationClaim{}, 0, err
@@ -924,6 +967,14 @@ func (store *invocationStore) tryStartScheduled(
 	if err != nil {
 		return scheduleStartResult{}, err
 	}
+	generation := claimGenerationFrom(ctx)
+	if generation.coordinated && generation.generation <= 0 {
+		return scheduleStartResult{}, errors.New("tryStartScheduled: coordinated claim has no deployment generation")
+	}
+	strictGeneration := int64(0)
+	if generation.coordinated {
+		strictGeneration = 1
+	}
 	encoded := ""
 	if known {
 		encoded = encodeScheduleDescriptor(desc)
@@ -938,6 +989,8 @@ func (store *invocationStore) tryStartScheduled(
 		scheduleField,
 		encoded,
 		scheduleRejectionField,
+		strconv.FormatInt(generation.generation, 10),
+		strictGeneration,
 	).Slice()
 	if err != nil {
 		return scheduleStartResult{}, err
@@ -1012,11 +1065,10 @@ func (store *invocationStore) tryStartScheduled(
 // reports scheduleRejectionAdmitted, carrying the pinned descriptor for adoption
 // AND the invocation marker's classification, so a reserve-only (app-absent)
 // caller can complete a terminal disposition while TryStartScheduled still adopts.
-// A no-descriptor marker reports scheduleRejectionInFlight (active → pending),
-// scheduleRejectionExhausted (each exhausted "<app>/<handler>" + attempt still
-// owed a DLQ entry), or scheduleRejectionComplete ("ok" → ACK). It never ACKs and
-// never writes a terminal marker, so an invalid reservation leaves the message
-// pending until its DLQ placeholder is persisted.
+// A pinned descriptor's markers remain subject to normal settlement: active work
+// stays pending, exhausted markers retain their DLQ obligations, and completed
+// markers may settle. A marker without a descriptor is invalid state and refuses
+// the reservation without changing the hash.
 func (store *invocationStore) reserveScheduleRejection(
 	ctx context.Context,
 	stream, group, msgID string,
@@ -1079,22 +1131,6 @@ func (store *invocationStore) reserveScheduleRejection(
 			out.kind = rej
 		} else {
 			out.kind = kind
-		}
-	case 4: // no-descriptor admitted marker: classify the terminal disposition
-		mk, markers, merr := decodeScheduleMarkerPayload(value, res[2:])
-		if merr != nil {
-			return scheduleRejectionResult{}, merr
-		}
-		out.markerKind, out.markers = mk, markers
-		switch mk {
-		case scheduleMarkerActive:
-			out.outcome = scheduleRejectionInFlight
-		case scheduleMarkerComplete:
-			out.outcome = scheduleRejectionComplete
-		case scheduleMarkerExhausted:
-			out.outcome = scheduleRejectionExhausted
-		default:
-			return scheduleRejectionResult{}, fmt.Errorf("reserveScheduleRejection: unexpected marker kind %q", value)
 		}
 	default:
 		return scheduleRejectionResult{}, fmt.Errorf("reserveScheduleRejection: unexpected outcome code %d", code)
@@ -1305,9 +1341,13 @@ func (store *invocationStore) ackAndRetainTerminal(
 	eligibility, hasEligibility, nowMillis := ackEligibility(ctx)
 	eligibleCompleteArg := int64(0)
 	eligibleGeneration := int64(0)
+	coordinatedArg := int64(0)
 	matched := []string(nil)
 	if hasEligibility {
 		eligibleGeneration = eligibility.DeploymentGeneration
+		if eligibility.DeploymentEnabled || eligibility.DeploymentGeneration > 0 {
+			coordinatedArg = 1
+		}
 		matched = eligibility.Matched
 		if eligibility.RetirementAuthorized() {
 			eligibleCompleteArg = 1
@@ -1326,6 +1366,7 @@ func (store *invocationStore) ackAndRetainTerminal(
 		eligibleCompleteArg,
 		strconv.FormatInt(nowMillis, 10),
 		strconv.FormatInt(eligibleGeneration, 10),
+		coordinatedArg,
 		strconv.Itoa(len(matched)),
 	}
 	for _, invocationID := range matched {
@@ -1456,29 +1497,6 @@ func (store *invocationStore) retainTerminal(ctx context.Context, stream, group,
 		[]string{InvocationStateKey(stream, group, msgID)},
 		terminalField,
 		retentionTTLMillis(retention),
-	).Int64()
-	return err
-}
-
-// makeRecoverable clears any TTL from the message's invocation-state hash so it
-// is PERSISTENT while the message is pending. It is the migration hook for a
-// hash written by a pre-persistence Relay (or any legacy fixed-TTL write): a
-// message that sat pending longer than the old TTL would otherwise lose its
-// attempt/reclaim accounting on redelivery. It is a no-op for a missing hash and
-// for an already terminal-retained hash unless the exact message is currently
-// in the PEL; a replayed terminal hash must be persistent until its ACK resolves.
-// A stale in-memory delivery with no PEL entry never revives terminal retention.
-//
-// An error is returned to the caller as a Redis-state failure, never swallowed:
-// the hash may still carry its old TTL and could expire mid-delivery, so the
-// caller must not rely on it, run the handler, or ACK the message. The caller
-// leaves the message pending so a later reclaim retries it.
-func (store *invocationStore) makeRecoverable(ctx context.Context, stream, group, msgID string) error {
-	_, err := makeRecoverableScript.Run(ctx, store.client,
-		[]string{InvocationStateKey(stream, group, msgID), stream},
-		group,
-		msgID,
-		terminalField,
 	).Int64()
 	return err
 }
@@ -1670,8 +1688,7 @@ func canonicalUint(s string) bool {
 // parseInvocationState decodes a field value into its kind, deadline (for
 // active markers), and the claim's attempt count. It returns ok=false for any
 // value that is not a well-formed marker (e.g. a corrupt marker).
-// Event TryStart refuses such a present value; schedule admission retains its
-// existing unparseable-as-eligible semantics.
+// Event and schedule admission refuse such a present value.
 func parseInvocationState(v string) (kind invocationKind, deadline time.Time, attempts int, ok bool) {
 	switch {
 	case v == "ok":

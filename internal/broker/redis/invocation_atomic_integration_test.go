@@ -23,6 +23,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"relay/internal/invocation"
 	"relay/internal/testutil"
 )
 
@@ -44,7 +45,8 @@ func atomicStateStore(t *testing.T, cli *redis.Client) (invocationStateStore, st
 // the exact deadline and claim identity it exercises.
 func seedMarker(t *testing.T, cli *redis.Client, stream, group, msgID, invocation, value string) {
 	t.Helper()
-	if err := cli.HSet(context.Background(), InvocationStateKey(stream, group, msgID), invocation, value).Err(); err != nil {
+	if err := cli.HSet(context.Background(), InvocationStateKey(stream, group, msgID),
+		invocation, value, generationField(invocation), "0").Err(); err != nil {
 		t.Fatalf("seed marker: %v", err)
 	}
 }
@@ -774,55 +776,6 @@ func TestIntegrationAtomicRetentionTTLExpiresHash(t *testing.T) {
 	})
 }
 
-// TestIntegrationAtomicMakeRecoverableMigratesLegacyTTL pins the migration path:
-// a hash written with a legacy TTL (as a pre-persistence Relay would) becomes
-// persistent when makeRecoverable runs at the start of a delivery, but an
-// already terminal-retained hash is left untouched (its retention TTL is never
-// removed).
-func TestIntegrationAtomicMakeRecoverableMigratesLegacyTTL(t *testing.T) {
-	cli := testutil.RequireRedis(t)
-	store, stream, group, msgID := atomicStateStore(t, cli)
-	ctx := context.Background()
-	key := InvocationStateKey(stream, group, msgID)
-
-	// Seed a running marker with a legacy TTL, as an old Relay would.
-	if err := cli.HSet(ctx, key, "fn/h", runningValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "aabbccdd"})).Err(); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if err := cli.PExpire(ctx, key, time.Hour).Err(); err != nil {
-		t.Fatalf("pexpire: %v", err)
-	}
-	if d, err := cli.PTTL(ctx, key).Result(); err != nil || d <= 0 {
-		t.Fatalf("seeded PTTL = %s (err %v), want a positive legacy TTL", d, err)
-	}
-
-	if err := store.makeRecoverable(ctx, stream, group, msgID); err != nil {
-		t.Fatalf("makeRecoverable: %v", err)
-	}
-	if d, err := cli.PTTL(ctx, key).Result(); err != nil || d != -1 {
-		t.Fatalf("PTTL after makeRecoverable = %s (err %v), want -1 (persistent)", d, err)
-	}
-
-	// Retain, then assert makeRecoverable never removes terminal retention.
-	if err := store.retainTerminal(ctx, stream, group, msgID, DefaultInvocationRetention); err != nil {
-		t.Fatalf("retainTerminal: %v", err)
-	}
-	if err := store.makeRecoverable(ctx, stream, group, msgID); err != nil {
-		t.Fatalf("makeRecoverable after retain: %v", err)
-	}
-	if d, err := cli.PTTL(ctx, key).Result(); err != nil || d <= 0 {
-		t.Fatalf("PTTL after makeRecoverable on a terminal hash = %s (err %v), want retention TTL preserved", d, err)
-	}
-
-	// A missing key is a no-op.
-	if err := cli.Del(ctx, key).Err(); err != nil {
-		t.Fatalf("del: %v", err)
-	}
-	if err := store.makeRecoverable(ctx, stream, group, msgID); err != nil {
-		t.Fatalf("makeRecoverable on a missing key: %v", err)
-	}
-}
-
 // TestIntegrationAtomicCrashReclaimAfterDeadline pins crash recovery: a running
 // marker that is never renewed does not expire out of Redis (its hash is
 // persistent), but its deadline simply elapses, after which a reclaim starts the
@@ -1139,12 +1092,63 @@ func TestIntegrationAtomicScheduleAdmissionExactlyOneWinner(t *testing.T) {
 	}
 	var invocationFields []string
 	for _, f := range fields {
-		if f != scheduleField {
+		if f != scheduleField && !strings.HasPrefix(f, generationFieldPrefix) {
 			invocationFields = append(invocationFields, f)
 		}
 	}
 	if len(invocationFields) != 1 || invocationFields[0] != winnerField {
 		t.Fatalf("claimed invocation fields = %v, want [%s]", invocationFields, winnerField)
+	}
+}
+
+func TestIntegrationScheduledClaimRefusesMalformedMarkerAndGeneration(t *testing.T) {
+	cli := testutil.RequireRedis(t)
+	store, stream, group, msgID := atomicStateStore(t, cli)
+	key := InvocationStateKey(stream, group, msgID)
+	for _, tt := range []struct {
+		name        string
+		marker      string
+		generation  string
+		coordinated bool
+	}{
+		{name: "malformed marker", marker: "running:not-a-deadline", generation: "0"},
+		{name: "missing generation", marker: "running:9999999999999:1:token"},
+		{name: "standalone generation in coordinated mode", marker: "ok", generation: "0", coordinated: true},
+		{name: "stale snapshot cannot overwrite newer generation", marker: "running:1:1:token", generation: "2", coordinated: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_ = cli.Del(context.Background(), key).Err()
+			fields := map[string]interface{}{"fn/jobs.run": tt.marker}
+			if tt.generation != "" {
+				fields[generationField("fn/jobs.run")] = tt.generation
+			}
+			if err := cli.HSet(context.Background(), key, fields).Err(); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if tt.coordinated {
+				ctx = invocation.WithMatchingEligibility(ctx, invocation.MatchingEligibility{
+					DeploymentEnabled: true, DeploymentGeneration: 1, DeploymentAttested: true,
+				})
+				ctx = withClaimGeneration(ctx, 1, true)
+			}
+			_, err := store.tryStartScheduled(
+				ctx, stream, group, msgID, "fn/jobs.run", time.Now(),
+				time.Now().Add(time.Minute),
+				ScheduleDescriptor{Schedule: "nightly", Handler: "jobs.run", Timeout: time.Minute},
+				true,
+			)
+			if err == nil {
+				t.Fatal("scheduled claim accepted malformed durable state")
+			}
+			got := cli.HGetAll(context.Background(), key).Val()
+			if got["fn/jobs.run"] != tt.marker || got[generationField("fn/jobs.run")] != tt.generation {
+				t.Fatalf("malformed state changed: %#v", got)
+			}
+			if _, ok := got[scheduleField]; ok {
+				t.Fatalf("malformed state pinned a descriptor: %#v", got)
+			}
+		})
 	}
 }
 
@@ -1190,7 +1194,8 @@ func TestIntegrationAtomicScheduleAdmissionAdoptsPinnedWithoutReclaim(t *testing
 		t.Fatalf("hkeys: %v", err)
 	}
 	for _, f := range fields {
-		if f != scheduleField && f != "fn/jobs.old" {
+		if f != scheduleField && f != "fn/jobs.old" &&
+			f != generationField("fn/jobs.old") {
 			t.Fatalf("unexpected invocation field %q (parallel handler claimed)", f)
 		}
 	}

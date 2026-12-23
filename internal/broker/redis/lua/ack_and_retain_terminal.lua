@@ -155,7 +155,8 @@ end
 
 -- Matching eligibility: the caller supplies the runner's current authoritative
 -- matching snapshot (ARGV[10] complete flag, ARGV[11] evaluation clock in unix
--- ms, ARGV[12] deployment generation, ARGV[13] matched count, then the
+-- ms, ARGV[12] deployment generation, ARGV[13] coordinated flag,
+-- ARGV[14] matched count, then the
 -- canonical matched invocation identities).
 -- Only a complete snapshot may retire markers for invocations absent from the
 -- matched set: complete "ok" markers and elapsed (unprotected) running/retry
@@ -176,18 +177,22 @@ if type(snapshotGeneration) ~= 'string' or
    not (snapshotGeneration == '0' or string.match(snapshotGeneration, '^[1-9]%d*$')) then
   return redis.error_reply('ackAndRetainTerminal: malformed eligibility generation')
 end
-local matchedCountArg = ARGV[13]
+local coordinatedSnapshot = ARGV[13]
+if coordinatedSnapshot ~= '0' and coordinatedSnapshot ~= '1' then
+  return redis.error_reply('ackAndRetainTerminal: malformed coordinated flag')
+end
+local matchedCountArg = ARGV[14]
 if type(matchedCountArg) ~= 'string' or
    not (matchedCountArg == '0' or string.match(matchedCountArg, '^[1-9]%d*$')) then
   return redis.error_reply('ackAndRetainTerminal: malformed eligibility count')
 end
 local matchedCount = tonumber(matchedCountArg)
-if matchedCount == nil or #ARGV < 13 + matchedCount then
+if matchedCount == nil or #ARGV < 14 + matchedCount then
   return redis.error_reply('ackAndRetainTerminal: malformed eligibility arguments')
 end
 local eligible = {}
 for i = 1, matchedCount do
-  local field = ARGV[13 + i]
+  local field = ARGV[14 + i]
   if type(field) ~= 'string' or field == '' or
      string.sub(field, 1, 2) == '__' or
      string.match(field, '^[^/]*$') or
@@ -199,15 +204,50 @@ for i = 1, matchedCount do
   end
   eligible[field] = true
 end
-local coverageStart = 14 + matchedCount
+local coverageStart = 15 + matchedCount
+
+-- Every invocation marker must carry a canonical admitting generation before
+-- settlement, including markers still present in the matched set.
+if kind == 'hash' then
+  local all = redis.call('HGETALL', KEYS[1])
+  for i = 1, #all, 2 do
+    local field = all[i]
+    if string.sub(field, 1, 2) ~= '__' then
+      if string.match(field, '^[^/]*$') or
+         string.match(field, '^/') or string.match(field, '/$') then
+        return {5, 0, 0, 'malformed_invocation_field', field}
+      end
+      local generation = redis.call('HGET', KEYS[1], '__generation:'..field)
+      if type(generation) ~= 'string' or
+         not (generation == '0' or string.match(generation, '^[1-9]%d*$')) then
+        return {5, 0, 0, 'malformed_invocation_generation', field}
+      end
+      if (coordinatedSnapshot == '1' or snapshotGeneration ~= '0') and generation == '0' then
+        return {5, 0, 0, 'malformed_invocation_generation', field}
+      end
+      local value = all[i+1]
+      if ARGV[9] == '1' then
+        if value ~= 'ok' then
+          local active = parse_active(value, 'running') or parse_active(value, 'next_attempt_at')
+          if active then
+            return {5, 0, 0, 'unresolved_invocation', field}
+          end
+          if parse_exhausted(value) then
+            return {5, 0, 0, 'uncovered_exhausted_invocation', field}
+          end
+          return {5, 0, 0, 'malformed_invocation', field}
+        end
+      end
+    end
+  end
+end
 
 -- A removed marker may be retired only when its admitting deployment generation
--- is no newer than this attested snapshot. Legacy markers without a recorded
--- generation are trusted only by local (generation 0) snapshots; a deployed
--- snapshot fails closed on them because it cannot prove they are not newer.
+-- is no newer than this attested snapshot. Missing or malformed generations are
+-- invalid state and fail closed.
 local function retirementStatus(field)
   local value = redis.call('HGET', KEYS[1], '__generation:'..field)
-  if not value then value = '0' end
+  if not value then return 'malformed' end
   if type(value) ~= 'string' or
      not (value == '0' or string.match(value, '^[1-9]%d*$')) then
     return 'malformed'
@@ -216,7 +256,7 @@ local function retirementStatus(field)
     if value == '0' then return 'ok' end
     return 'newer'
   end
-  if value == '0' then return 'unproven' end
+  if value == '0' then return 'malformed' end
   if value == snapshotGeneration or lt_uint(value, snapshotGeneration) then
     return 'ok'
   end
@@ -291,8 +331,6 @@ if not skipCoverage then
             local status = retirementStatus(field)
             if status == 'malformed' then
               return {5, 0, 0, 'malformed_invocation_generation', field}
-            elseif status == 'unproven' then
-              return {5, 0, 0, 'unproven_invocation_generation', field}
             elseif status == 'newer' then
               return {5, 0, 0, 'newer_invocation_generation', field}
             end
@@ -324,8 +362,6 @@ if not skipCoverage then
               local status = retirementStatus(field)
               if status == 'malformed' then
                 return {5, 0, 0, 'malformed_invocation_generation', field}
-              elseif status == 'unproven' then
-                return {5, 0, 0, 'unproven_invocation_generation', field}
               elseif status == 'newer' then
                 return {5, 0, 0, 'newer_invocation_generation', field}
               end

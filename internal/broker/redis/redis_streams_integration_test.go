@@ -686,7 +686,7 @@ func TestIntegrationDLQDeliveriesExceedHandlerAttempts(t *testing.T) {
 	// Put the retry backoff's deadline in the past by rewriting the marker with
 	// the persisted attempt count (1), so the next delivery carries the attempt
 	// forward and executes handler attempt 2, which exhausts.
-	if err := e.client.HSet(context.Background(), key, "fn/h", nextAttemptValue(time.Now().Add(-time.Hour), InvocationClaim{Attempt: 1, Token: "aabbccdd"})).Err(); err != nil {
+	if err := e.client.HSet(context.Background(), key, "fn/h", nextAttemptValue(time.Now().Add(-time.Hour), InvocationClaim{Attempt: 1, Token: "aabbccdd"}), generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("rewrite retry marker with elapsed deadline: %v", err)
 	}
 
@@ -890,7 +890,7 @@ func TestIntegrationProcessMessageRetainsStateOnlyAfterAck(t *testing.T) {
 	// Mark invocation state, then process with a succeeding handler: the message
 	// is acked and the invocation-state key switched to terminal retention.
 	key := InvocationStateKey(e.stream, e.group, id)
-	if err := e.client.HSet(context.Background(), key, "fn/h", "ok").Err(); err != nil {
+	if err := e.client.HSet(context.Background(), key, "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("hset invocation state: %v", err)
 	}
 	e.consumer.processMessage(context.Background(), msg, 1,
@@ -1074,7 +1074,7 @@ func TestIntegrationDLQWriteFailureLeavesPendingAndRetainsState(t *testing.T) {
 	}
 	msg := msgs[0].Messages[0]
 	key := InvocationStateKey(e.stream, e.group, id)
-	if err := e.client.HSet(context.Background(), key, "fn/h", "ok").Err(); err != nil {
+	if err := e.client.HSet(context.Background(), key, "fn/h", "ok", generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("hset invocation state: %v", err)
 	}
 
@@ -1151,7 +1151,8 @@ func TestIntegrationReclaimMissingPayloadSurfacedAndCleared(t *testing.T) {
 	// a persistent (no-TTL) hash would leak forever.
 	key := InvocationStateKey(e.stream, e.group, id)
 	if err := e.client.HSet(context.Background(), key, "fn/h",
-		runningValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "aabbccdd"})).Err(); err != nil {
+		runningValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "aabbccdd"}),
+		generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed invocation state: %v", err)
 	}
 	// A second, live entry so the stream is not empty and the reclaim loop has
@@ -1330,7 +1331,9 @@ func TestIntegrationPerInvocationDLQPartialWriteResumes(t *testing.T) {
 	seeded := e.seedDLQEntry(t, id, "fnA/h", `{"a":1}`, "seeded fnA exhaustion", 1, 1)
 	if err := e.client.HSet(context.Background(), key,
 		"fnA/h", exhaustedValue(InvocationClaim{Attempt: 1, Token: "aa"}),
+		generationField("fnA/h"), "0",
 		"fnB/h", exhaustedValue(InvocationClaim{Attempt: 1, Token: "bb"}),
+		generationField("fnB/h"), "0",
 	).Err(); err != nil {
 		t.Fatalf("seed invocation state: %v", err)
 	}
@@ -1389,7 +1392,9 @@ func TestIntegrationPerInvocationDLQXACKFailureRetryIsIdempotent(t *testing.T) {
 	seedB := e.seedDLQEntry(t, id, "fnB/h", `{"a":1}`, "fnB exhausted", 2, 1)
 	if err := e.client.HSet(context.Background(), key,
 		"fnA/h", exhaustedValue(InvocationClaim{Attempt: 1, Token: "aa"}),
+		generationField("fnA/h"), "0",
 		"fnB/h", exhaustedValue(InvocationClaim{Attempt: 1, Token: "bb"}),
+		generationField("fnB/h"), "0",
 	).Err(); err != nil {
 		t.Fatalf("seed invocation state: %v", err)
 	}
@@ -1818,7 +1823,7 @@ func TestIntegrationInvocationStateSurvivesRestart(t *testing.T) {
 	// Mark running with a comfortable deadline (env construction and the first
 	// reclaim must both land inside it), then stop A.
 	deadline := time.Now().Add(3 * time.Second)
-	if err := envA.client.HSet(context.Background(), key, "fn/h", runningValue(deadline, InvocationClaim{Attempt: 1, Token: "aabbccdd"})).Err(); err != nil {
+	if err := envA.client.HSet(context.Background(), key, "fn/h", runningValue(deadline, InvocationClaim{Attempt: 1, Token: "aabbccdd"}), generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("hset running marker: %v", err)
 	}
 	envA.stop(t)
@@ -2225,7 +2230,7 @@ func TestIntegrationNextAttemptAtGatesExecution(t *testing.T) {
 
 	// Pre-write a next_attempt_at marker ~1s in the future.
 	future := time.Now().Add(time.Second)
-	if err := e.client.HSet(context.Background(), key, "fn/h", nextAttemptValue(future, InvocationClaim{Attempt: 2, Token: "aabbccdd"})).Err(); err != nil {
+	if err := e.client.HSet(context.Background(), key, "fn/h", nextAttemptValue(future, InvocationClaim{Attempt: 2, Token: "aabbccdd"}), generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("hset next_attempt_at marker: %v", err)
 	}
 
@@ -2271,7 +2276,7 @@ func TestIntegrationExhaustedSkipsWithoutRerun(t *testing.T) {
 	key := InvocationStateKey(e.stream, e.group, id)
 
 	// Pre-write an exhausted marker.
-	if err := e.client.HSet(context.Background(), key, "fn/h", exhaustedValue(InvocationClaim{Attempt: 5, Token: "aabbccdd"})).Err(); err != nil {
+	if err := e.client.HSet(context.Background(), key, "fn/h", exhaustedValue(InvocationClaim{Attempt: 5, Token: "aabbccdd"}), generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("hset exhausted marker: %v", err)
 	}
 

@@ -231,7 +231,7 @@ func decodeDeploymentDesired(
 
 // PublishDeploymentDesired validates and commits one desired revision.
 //
-// Semantics under the single publication advisory lock:
+// Semantics under the single EXCLUSIVE publication advisory lock:
 //   - Repeated identical revisions (same commit/repository/ref/path/pin policy)
 //     are idempotent no-ops: no generation advance, no error.
 //   - A pinned current revision is not replaced by an automatic publication
@@ -429,20 +429,54 @@ func (st *State) PublishDeploymentDesired(
 	return result, nil
 }
 
-// WithDeploymentDesiredLock runs fn while holding the SAME transaction-scoped
-// advisory lock PublishDeploymentDesired takes, and passes fn the current
-// desired revision (found=false when none is published). It is the
+// WithDeploymentDesiredLock runs fn while holding the EXCLUSIVE
+// transaction-scoped advisory lock PublishDeploymentDesired takes, and passes fn
+// the current desired revision (found=false when none is published). It is the
 // check-and-publish seam for registry activation: a caller that validates the
 // generation inside fn and then performs its in-process swap/add inside the same
-// callback cannot race a concurrent publisher commit. The transaction is held
-// only around that tiny callback — never around a build, fetch, checkout, or
-// materialization.
+// callback cannot race a concurrent publisher commit. Because the lock is
+// exclusive, it also excludes every shared settlement reader; callers that only
+// need to read the desired revision and commit a broker settlement concurrently
+// with independent settlements use WithDeploymentDesiredSharedLock instead. The
+// transaction is held only around that tiny callback — never around a build,
+// fetch, checkout, or materialization.
 //
 // Lock order: runtime image selection publication may take this lock inside its
 // own per-runtime selection lock, but this package never takes a runtime
 // selection lock, and a publisher of the desired revision takes only this lock.
 func (st *State) WithDeploymentDesiredLock(
 	ctx context.Context,
+	fn func(desired DeploymentDesired, found bool) error,
+) error {
+	return st.withDeploymentDesiredLock(ctx, false, fn)
+}
+
+// WithDeploymentDesiredSharedLock runs fn while holding a SHARED
+// transaction-scoped advisory lock on the same desired-revision key as
+// PublishDeploymentDesired and WithDeploymentDesiredLock, and passes fn the
+// current desired revision (found=false when none is published). It is the
+// broker settlement seam: independent settlement readers run concurrently, while
+// an exclusive desired publication or activation check waits for every shared
+// holder to finish. A publication that committed before the shared lock was
+// acquired is visible to the authoritative read; a publication attempting to
+// commit while the shared lock is held waits until the callback and transaction
+// end.
+//
+// Each shared holder retains one pool connection for the callback's duration,
+// so fn must be small and perform only broker work — never PostgreSQL work or
+// another acquisition from this handle's pool. Concurrent settlements can still
+// occupy every pooled connection; bounded contexts and a short callback are
+// required to limit pressure on unrelated PostgreSQL work.
+func (st *State) WithDeploymentDesiredSharedLock(
+	ctx context.Context,
+	fn func(desired DeploymentDesired, found bool) error,
+) error {
+	return st.withDeploymentDesiredLock(ctx, true, fn)
+}
+
+func (st *State) withDeploymentDesiredLock(
+	ctx context.Context,
+	shared bool,
 	fn func(desired DeploymentDesired, found bool) error,
 ) error {
 	if fn == nil {
@@ -453,9 +487,12 @@ func (st *State) WithDeploymentDesiredLock(
 		return fmt.Errorf("begin deployment desired lock: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	lockQuery := `SELECT pg_advisory_xact_lock($1, $2)`
+	if shared {
+		lockQuery = `SELECT pg_advisory_xact_lock_shared($1, $2)`
+	}
 	if _, err := tx.ExecContext(ctx,
-		`SELECT pg_advisory_xact_lock($1, $2)`,
-		deploymentLockNamespace, deploymentLockKey); err != nil {
+		lockQuery, deploymentLockNamespace, deploymentLockKey); err != nil {
 		return fmt.Errorf("lock deployment state: %w", err)
 	}
 	// The advisory lock, not a row lock, serializes writers. FOR UPDATE is
@@ -469,23 +506,30 @@ func (st *State) WithDeploymentDesiredLock(
 	if err := fn(desired, found); err != nil {
 		return err
 	}
-	// The transaction is READ-ONLY: its only job is to hold the advisory lock
-	// across the authoritative read and the tiny in-process publication
-	// callback. Rolling back (rather than committing) releases that lock without
-	// inventing a commit failure AFTER the registry mutation has already
-	// happened. A rollback error still releases the lock when the connection
-	// closes and cannot change any persisted row, so the validated publication
-	// outcome stands.
-	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-		st.log.Debug("Deployment desired lock release failed", "error", err)
+	// The transaction is READ-ONLY, so rollback releases the advisory lock
+	// without persisting anything. Activation callbacks mutate only in-process
+	// state, so their established outcome is independent of rollback. A shared
+	// settlement callback may already have applied a broker command; a failed
+	// rollback cannot undo it, but must be surfaced because the fence is unproven.
+	rollbackErr := tx.Rollback()
+	if shared {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("deployment desired shared lock context ended after callback: %w", ctxErr)
+		}
+		if rollbackErr != nil {
+			return fmt.Errorf("release deployment desired shared lock: %w", rollbackErr)
+		}
+	} else if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+		st.log.Debug("Deployment desired lock release failed", "error", rollbackErr)
 	}
 	return nil
 }
 
 // readDeploymentDesiredSnapshotTx reads the desired revision inside the
-// read-only publication-check transaction. Unlike readDeploymentDesiredTx it
-// deliberately omits FOR UPDATE; the transaction-scoped advisory lock already
-// serializes this read against PublishDeploymentDesired's CAS write.
+// read-only lock transaction. Unlike readDeploymentDesiredTx it deliberately
+// omits FOR UPDATE; the transaction-scoped advisory lock (exclusive for
+// activation checks, shared for concurrent settlements) already orders this
+// read against PublishDeploymentDesired's exclusive CAS write.
 func readDeploymentDesiredSnapshotTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -684,9 +728,9 @@ func notifyDeploymentDesiredTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// deploymentTx runs fn under the shared publication advisory lock. The lock
+// deploymentTx runs fn under the EXCLUSIVE publication advisory lock. The lock
 // covers both row-present and row-absent CAS decisions, which a row lock alone
-// cannot guard.
+// cannot guard, and excludes shared settlement readers while the write runs.
 func (st *State) deploymentTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	tx, err := st.db.BeginTx(ctx, nil)
 	if err != nil {

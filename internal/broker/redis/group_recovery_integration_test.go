@@ -614,8 +614,8 @@ func TestIntegrationPartialMultiHandlerStateSurvivesGroupRecreation(t *testing.T
 	}
 	after := snapshotValues()
 	if err := e.client.HSet(ctx, key,
-		"fn/b", elapsedMarker(after[1]),
-		"fn/c", elapsedMarker(after[2]),
+		"fn/b", elapsedMarker(after[1]), generationField("fn/b"), "0",
+		"fn/c", elapsedMarker(after[2]), generationField("fn/c"), "0",
 	).Err(); err != nil {
 		t.Fatalf("rewrite deadlines: %v", err)
 	}

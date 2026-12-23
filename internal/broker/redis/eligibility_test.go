@@ -39,14 +39,8 @@ type fakeInvocationStore struct {
 	// ackRetainCalls counts ackAndRetainTerminal invocations, so tests can assert
 	// the production ACK boundary (atomic ack + terminal retention) was used and
 	// the former split XAck + retainTerminal path was not.
-	ackRetainCalls int
-	// recoverableCalls counts makeRecoverable invocations for non-terminal
-	// hashes, so tests can assert the legacy-TTL migration ran.
+	ackRetainCalls   int
 	recoverableCalls int
-	// recoverableErr, when set, makes makeRecoverable fail like an unreachable
-	// Redis: the delivery must then leave the message pending (no handler, no
-	// ACK/DLQ) because the state hash may still carry its old TTL.
-	recoverableErr error
 	// rejection models the reserved scheduleRejectionField: a terminal
 	// pre-admission rejection recorded by reserveScheduleRejection. A non-none
 	// value makes the message un-admittable, mirroring the real reservation.
@@ -158,7 +152,7 @@ func (f *fakeInvocationStore) tryStart(
 	token := f.nextToken()
 	claim := InvocationClaim{Attempt: attempt, Token: token}
 	f.fields[invocation] = runningValue(deadline, claim)
-	if gen := claimGenerationFrom(ctx); gen > 0 {
+	if gen := claimGenerationFrom(ctx).generation; gen > 0 {
 		if f.generations == nil {
 			f.generations = map[string]int64{}
 		}
@@ -179,11 +173,16 @@ func (f *fakeInvocationStore) scheduleDescriptor(_ context.Context, _, _, _ stri
 	return desc, ok, nil
 }
 
-// tryStartScheduled models tryStartScheduledScript: it pins the supplied
-// descriptor only when none is pinned (atomically with the claim) and hands back
-// a pinned descriptor for adoption when the caller supplies a different one or
-// none. It mirrors the exact outcome codes so the InvocationState adoption loop
-// is exercised against the in-memory seam.
+// tryStartScheduled models the descriptor-pinning and adoption outcomes of
+// tryStartScheduledScript so the InvocationState adoption loop is exercised
+// against the in-memory seam. Scope limit: it does NOT model the script's
+// generation guard (missing/malformed generation, a standalone marker under
+// a coordinated claim, or a newer marker generation than the caller's) or
+// its unparseable-marker refusal; the fake has no reliable generation
+// presence for directly seeded markers. Those Lua behaviors are covered
+// authoritatively by
+// TestIntegrationScheduledClaimRefusesMalformedMarkerAndGeneration against
+// a real Redis server.
 func (f *fakeInvocationStore) tryStartScheduled(
 	_ context.Context,
 	_, _, _, invocation string,
@@ -225,7 +224,9 @@ func (f *fakeInvocationStore) tryStartScheduled(
 	} else if proposed == "" {
 		return scheduleStartResult{outcome: scheduleStartNoAdmission}, nil
 	}
-	// Eligibility mirrors tryStart.
+	// Eligibility follows tryStart's parsed-marker classification.
+	// Unparseable markers fall through here; the script's fail-closed
+	// refusal for them is Lua-only coverage (see the scope note above).
 	attempt := 0
 	if v, ok := f.fields[invocation]; ok {
 		kind, dl, n, parsed := parseInvocationState(v)
@@ -298,11 +299,9 @@ func (f *fakeInvocationStore) reserveScheduleRejection(
 	}
 	switch mk {
 	case scheduleMarkerActive:
-		return scheduleRejectionResult{outcome: scheduleRejectionInFlight, markerKind: mk}, nil
 	case scheduleMarkerExhausted:
-		return scheduleRejectionResult{outcome: scheduleRejectionExhausted, markerKind: mk, markers: markers}, nil
 	case scheduleMarkerComplete:
-		return scheduleRejectionResult{outcome: scheduleRejectionComplete, markerKind: mk}, nil
+		return scheduleRejectionResult{}, fmt.Errorf("invocation marker without schedule descriptor")
 	}
 	f.rejection = kind
 	return scheduleRejectionResult{outcome: scheduleRejectionReserved, kind: kind}, nil
@@ -577,7 +576,7 @@ func (f *fakeInvocationStore) validateAckCoverage(
 		}
 		code := "newer_invocation_generation"
 		if eligibility.DeploymentGeneration > 0 && markerGen <= 0 {
-			code = "unproven_invocation_generation"
+			code = "malformed_invocation_generation"
 		}
 		return ackRefusal{code: code, field: field}, true
 	}
@@ -650,23 +649,6 @@ func (f *fakeInvocationStore) validateAckCoverage(
 func parseExhaustedValueIsCanonical(v string) bool {
 	_, ok := parseExhaustedValue(v)
 	return ok
-}
-
-// makeRecoverable models makeRecoverableScript: it marks a pre-existing,
-// non-terminal hash recoverable. The in-memory fake does not model TTLs, so it
-// only records that the migration was requested; it never clears terminal
-// retention. It is a no-op for a missing hash. When recoverableErr is set it
-// fails like an unreachable Redis, so the caller's fail-closed path (leave the
-// message pending, do not dispatch) can be exercised.
-func (f *fakeInvocationStore) makeRecoverable(_ context.Context, _, _, _ string) error {
-	if f.recoverableErr != nil {
-		return f.recoverableErr
-	}
-	if len(f.fields) == 0 || f.retained {
-		return nil
-	}
-	f.recoverableCalls++
-	return nil
 }
 
 // consumerForStore builds a Consumer wired to store via the newConsumer seam,
@@ -1142,45 +1124,5 @@ func TestInvocationRetentionIsMonotonicAndNoopWhenAbsent(t *testing.T) {
 	}
 	if got := store.retainCalls; got != 2 {
 		t.Fatalf("retainCalls = %d, want 2", got)
-	}
-}
-
-// TestInvocationMakeRecoverableMigratesNonTerminalOnly pins the legacy-TTL
-// migration seam: makeRecoverable is a no-op for an absent hash and for an
-// already terminal-retained hash (it must never remove terminal retention), and
-// it records a migration for a live, non-terminal hash.
-func TestInvocationMakeRecoverableMigratesNonTerminalOnly(t *testing.T) {
-	ctx := context.Background()
-	store := newFakeInvocationStore(nil)
-
-	// Absent: no-op.
-	if err := store.makeRecoverable(ctx, "s", "g", "m-0"); err != nil {
-		t.Fatalf("makeRecoverable(absent): %v", err)
-	}
-	if store.recoverableCalls != 0 {
-		t.Fatalf("recoverableCalls = %d for an absent hash, want 0", store.recoverableCalls)
-	}
-
-	// Live, non-terminal hash: migrated.
-	store.fields["fn/h"] = "ok"
-	if err := store.makeRecoverable(ctx, "s", "g", "m-0"); err != nil {
-		t.Fatalf("makeRecoverable: %v", err)
-	}
-	if store.recoverableCalls != 1 {
-		t.Fatalf("recoverableCalls = %d, want 1", store.recoverableCalls)
-	}
-
-	// Terminal-retained: never migrated again.
-	if err := store.retainTerminal(ctx, "s", "g", "m-0", DefaultInvocationRetention); err != nil {
-		t.Fatalf("retainTerminal: %v", err)
-	}
-	if err := store.makeRecoverable(ctx, "s", "g", "m-0"); err != nil {
-		t.Fatalf("makeRecoverable(retained): %v", err)
-	}
-	if store.recoverableCalls != 1 {
-		t.Fatalf("recoverableCalls = %d after a retained hash, want 1 (never migrated)", store.recoverableCalls)
-	}
-	if !store.terminalRetained() {
-		t.Fatal("makeRecoverable cleared terminal retention")
 	}
 }

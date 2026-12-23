@@ -312,65 +312,6 @@ func TestReserveScheduleRejectionAdmittedElsewhereStaysPending(t *testing.T) {
 	}
 }
 
-// TestReserveScheduleRejectionAdmittedMarkerNoDescriptor pins the defensive
-// no-descriptor branch: an invocation marker with no readable descriptor proves the
-// occurrence was admitted, so the rejection is refused and NOTHING is written —
-// the marker is never overwritten. The disposition follows the marker:
-//
-//   - an ACTIVE marker (running/backoff) keeps the message PENDING (InFlight);
-//   - a TERMINAL "ok" marker yields a zero admission (ACK);
-//   - a TERMINAL exhausted marker reports the still-owed invocation(s) so the
-//     caller DLQs them;
-//   - an active marker WINS over a coexisting terminal marker (still pending).
-func TestReserveScheduleRejectionAdmittedMarkerNoDescriptor(t *testing.T) {
-	active := runningValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "ab"})
-	pending := nextAttemptValue(time.Now().Add(time.Hour), InvocationClaim{Attempt: 1, Token: "ab"})
-	exhausted := exhaustedValue(InvocationClaim{Attempt: 2, Token: "ab"})
-
-	t.Run("active running", func(t *testing.T) {
-		assertReserveInFlight(t, map[string]string{"fn/jobs.old": active})
-	})
-	t.Run("active next_attempt", func(t *testing.T) {
-		assertReserveInFlight(t, map[string]string{"fn/jobs.old": pending})
-	})
-	t.Run("active wins over terminal", func(t *testing.T) {
-		assertReserveInFlight(t, map[string]string{"fn/jobs.old": active, "fn/jobs.new": "ok"})
-	})
-	t.Run("complete", func(t *testing.T) {
-		store := newFakeInvocationStore(map[string]string{"fn/jobs.old": "ok"})
-		p := consumerForStore(t, store)
-
-		adm, err := p.ReserveScheduleRejection(ScheduleRejectionObsolete)
-		if err != nil {
-			t.Fatalf("ReserveScheduleRejection: %v", err)
-		}
-		if adm.Rejected || adm.InFlight || len(adm.ExhaustedInvocations) > 0 {
-			t.Fatalf("admission = %+v, want a zero admission (descriptor-less ok is an ACK)", adm)
-		}
-		assertMarkerUntouched(t, store, "fn/jobs.old", "ok")
-	})
-	t.Run("exhausted", func(t *testing.T) {
-		store := newFakeInvocationStore(map[string]string{"fn/jobs.old": exhausted})
-		p := consumerForStore(t, store)
-
-		adm, err := p.ReserveScheduleRejection(ScheduleRejectionObsolete)
-		if err != nil {
-			t.Fatalf("ReserveScheduleRejection: %v", err)
-		}
-		if adm.Rejected || adm.InFlight {
-			t.Fatalf("admission = %+v, want the exhausted invocations, not a rejection/in-flight", adm)
-		}
-		if len(adm.ExhaustedInvocations) != 1 {
-			t.Fatalf("admission = %+v, want exactly one exhausted invocation", adm)
-		}
-		got := adm.ExhaustedInvocations[0]
-		if got.App != "fn" || got.Handler != "jobs.old" || got.Attempts != 2 {
-			t.Fatalf("exhausted invocation = %+v, want fn/jobs.old attempt 2", got)
-		}
-		assertMarkerUntouched(t, store, "fn/jobs.old", exhausted)
-	})
-}
-
 func assertReserveInFlight(t *testing.T, fields map[string]string) {
 	t.Helper()
 	store := newFakeInvocationStore(fields)

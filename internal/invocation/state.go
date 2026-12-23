@@ -28,8 +28,7 @@ import (
 // re-opened, and every transition that originates from an active claim CASes
 // BOTH the attempt and the token, so a stale owner can never overwrite a newer
 // claim's marker even if the attempt count happens to match. Malformed values
-// fail closed for event delivery claims; schedule admission keeps its own
-// unparseable-as-eligible semantics.
+// fail closed for event delivery claims and schedule admission.
 //
 // Lifetime: none of these writes sets a TTL. While the message is recoverable
 // (still pending in its consumer group) the state is PERSISTENT, so a
@@ -120,10 +119,9 @@ type State interface {
 	// It returns a ScheduleAdmission. Rejected is true only when the occurrence was
 	// terminally rejected before admission (nothing was ever pinned and nothing
 	// ever will be); Rejection distinguishes obsolete (ACK) from invalid (DLQ).
-	// InFlight is true when an ACTIVE no-descriptor admission exists but this
-	// caller must not act on it (keep the message pending), and
-	// ExhaustedInvocations is set when a legacy no-descriptor exhausted marker
-	// must be dead-lettered (the caller routes the missing DLQ entries then the
+	// InFlight is true when an admitted invocation is still pending, and
+	// ExhaustedInvocations is set when an exhausted marker must be dead-lettered
+	// (the caller routes the missing DLQ entries then the
 	// broker adapter ACKs). An error is a store/transport failure (or token-
 	// generation failure): the claim outcome is unknown, so the caller leaves the
 	// message pending and does not execute.
@@ -143,8 +141,7 @@ type State interface {
 	// when an ACTIVE marker exists, or when a descriptor is pinned with no
 	// terminal marker (another replica admitted and may still be running it), so
 	// the caller keeps the message PENDING; and ExhaustedInvocations set when an
-	// exhausted marker owns the message (pinned descriptor or legacy no-descriptor
-	// alike), so the caller routes each listed invocation's missing DLQ entry
+	// exhausted marker owns the message, so the caller routes each listed invocation's missing DLQ entry
 	// (idempotently) and the message is then ACKed. An error means the reservation
 	// outcome is UNKNOWN: the caller leaves the message pending and dispositions
 	// nothing.

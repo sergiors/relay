@@ -18,10 +18,12 @@ import (
 type Handler func(ctx context.Context, msgID string, event map[string]any) error
 
 // DeploymentSettlementFence serializes one broker settlement commit with
-// coordinated deployment publication. It runs commit while holding the shared
-// deployment desired lock only when generation is still the shared desired
-// generation, returning applied=false when the desired generation changed so
-// the caller leaves the delivery pending. Nil means local/standalone mode.
+// coordinated deployment publication. It runs commit while holding the
+// shared-mode deployment desired lock only when generation is still the shared
+// desired generation, returning applied=false when the desired generation
+// changed so the caller leaves the delivery pending. Independent settlements
+// may hold the shared lock concurrently; publication takes the exclusive mode.
+// Nil means local/standalone mode.
 type DeploymentSettlementFence func(ctx context.Context, generation int64, commit func() error) (applied bool, err error)
 
 // ConsumerConfig carries the broker-neutral settings the worker passes to a

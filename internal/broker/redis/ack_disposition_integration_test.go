@@ -68,7 +68,8 @@ func seedRecoverableState(t *testing.T, e *ackDispositionEnv, stream, group, msg
 	deadline := strconv.FormatInt(time.Now().Add(time.Hour).UnixMilli(), 10)
 	value = "running:" + deadline + ":1:abcdef"
 	key = InvocationStateKey(stream, group, msgID)
-	if err := e.cli.HSet(context.Background(), key, "fn/h", value).Err(); err != nil {
+	if err := e.cli.HSet(context.Background(), key, "fn/h", value,
+		generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 	if d, err := e.cli.PTTL(context.Background(), key).Result(); err != nil || d != -1 {
@@ -87,7 +88,8 @@ func seedTerminalState(t *testing.T, e *ackDispositionEnv, stream, group, msgID 
 	t.Helper()
 	value = "ok"
 	key = InvocationStateKey(stream, group, msgID)
-	if err := e.cli.HSet(context.Background(), key, "fn/h", value).Err(); err != nil {
+	if err := e.cli.HSet(context.Background(), key, "fn/h", value,
+		generationField("fn/h"), "0").Err(); err != nil {
 		t.Fatalf("seed state: %v", err)
 	}
 	if d, err := e.cli.PTTL(context.Background(), key).Result(); err != nil || d != -1 {

@@ -67,7 +67,7 @@ type stateRecord struct {
 	// DLQPersistence records whether settlement must mark PostgreSQL dead-letter
 	// rows. "rows" means rows were persisted for this delivery; "none" proves no
 	// rows were persisted and lets settlement skip the mark. Empty is an
-	// unproven legacy record, so settlement still marks conservatively.
+	// record without that proof, so settlement still marks conservatively.
 	DLQPersistence stateDLQPersistence `json:"dlq_persistence,omitempty"`
 	// AckIntent records the exact delivery attempt Relay is about to
 	// acknowledge. It is written before the ACK is sent, so a lost
@@ -173,7 +173,36 @@ type stateInvocation struct {
 	// view that admitted this marker (0 for local/standalone or legacy state).
 	// Retirement refuses markers admitted by a generation newer than the
 	// settlement snapshot's attested generation.
-	DeploymentGeneration int64 `json:"deployment_generation,omitempty"`
+	DeploymentGeneration        int64 `json:"deployment_generation"`
+	deploymentGenerationPresent bool
+}
+
+func (entry *stateInvocation) UnmarshalJSON(data []byte) error {
+	type wire stateInvocation
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var decoded wire
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing invocation data")
+		}
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	generation, ok := fields["deployment_generation"]
+	if !ok || bytes.Equal(bytes.TrimSpace(generation), []byte("null")) {
+		return errors.New("deployment_generation is required")
+	}
+	*entry = stateInvocation(decoded)
+	entry.deploymentGenerationPresent = true
+	return nil
 }
 
 type stateDescriptor struct {
@@ -380,9 +409,9 @@ func (record stateRecord) validate() error {
 		if name == "" {
 			return fmt.Errorf("nats: invocation state has an empty invocation name")
 		}
-		if entry.DeploymentGeneration < 0 {
+		if !entry.deploymentGenerationPresent || entry.DeploymentGeneration < 0 {
 			return fmt.Errorf(
-				"nats: invocation state %q has a negative deployment generation", name)
+				"nats: invocation state %q has an invalid deployment generation", name)
 		}
 		switch entry.Phase {
 		case phaseRunning, phaseFailed:

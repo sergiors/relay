@@ -82,20 +82,12 @@ type deliveryCoordinator struct {
 	generation uint64
 }
 
-// PrepareState makes the invocation-state hash recoverable and injects the
-// per-message handle the runner consumes. A failure leaves the delivery pending:
-// a legacy hash that could not be made persistent might expire mid-delivery, so
-// its state cannot be relied on.
+// PrepareState injects the per-message handle the runner consumes.
 func (d deliveryCoordinator) PrepareState(
 	ctx context.Context,
 	msgID string,
 	deliveryNum int64,
 ) (context.Context, error) {
-	if err := d.consumer.invStateStore.makeRecoverable(
-		ctx, d.consumer.stream, d.consumer.group, msgID,
-	); err != nil {
-		return nil, err
-	}
 	handlerCtx := WithDeliveryAttempt(ctx, deliveryNum)
 	return WithInvocationState(handlerCtx,
 		NewInvocationState(ctx, d.consumer.invStateStore,

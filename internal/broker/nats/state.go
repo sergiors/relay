@@ -123,7 +123,7 @@ func (s *invocationState) IsComplete(invocationID string) bool {
 		return false
 	}
 	entry, ok := record.Invocations[invocationID]
-	return ok && entry.Phase == phaseComplete
+	return ok && s.markerGenerationReadable(entry) && entry.Phase == phaseComplete
 }
 
 func (s *invocationState) IsTerminal(invocationID string) bool {
@@ -137,7 +137,8 @@ func (s *invocationState) IsTerminal(invocationID string) bool {
 		return false
 	}
 	entry, ok := record.Invocations[invocationID]
-	return ok && (entry.Phase == phaseComplete || entry.Phase == phaseExhausted)
+	return ok && s.markerGenerationReadable(entry) &&
+		(entry.Phase == phaseComplete || entry.Phase == phaseExhausted)
 }
 
 func (s *invocationState) matchingGeneration() int64 {
@@ -145,6 +146,18 @@ func (s *invocationState) matchingGeneration() int64 {
 		return snapshot.DeploymentGeneration
 	}
 	return 0
+}
+
+func (s *invocationState) markerGenerationReadable(entry stateInvocation) bool {
+	snapshot, recorded := invocation.MatchingEligibilityFrom(s.ctx)
+	if recorded && snapshot.DeploymentEnabled && snapshot.DeploymentGeneration <= 0 {
+		return false
+	}
+	generation := s.matchingGeneration()
+	if generation == 0 {
+		return entry.DeploymentGeneration == 0
+	}
+	return entry.DeploymentGeneration > 0 && entry.DeploymentGeneration <= generation
 }
 
 func (s *invocationState) TryStart(
@@ -156,6 +169,11 @@ func (s *invocationState) TryStart(
 	}
 	nowMillis := s.now().UnixMilli()
 	deadlineMillis := addDeadline(nowMillis, protectionHorizon)
+	if snapshot, recorded := invocation.MatchingEligibilityFrom(s.ctx); recorded &&
+		snapshot.DeploymentEnabled && snapshot.DeploymentGeneration <= 0 {
+		return false, invocation.Claim{}, 0,
+			errors.New("nats: coordinated invocation claim has no deployment generation")
+	}
 	claimGeneration := s.matchingGeneration()
 
 	err = s.mutate(s.ctx, func(record *stateRecord) (bool, error) {
@@ -171,6 +189,9 @@ func (s *invocationState) TryStart(
 		}
 		entry, exists := record.Invocations[invocationID]
 		if exists {
+			if !s.markerGenerationReadable(entry) {
+				return false, fmt.Errorf("nats: invocation %q has an unproven or newer deployment generation", invocationID)
+			}
 			switch markerOf(entry, nowMillis) {
 			case markerProtected:
 				claim = invocation.Claim{Attempt: entry.Attempt}
@@ -406,6 +427,11 @@ func (s *invocationState) TryStartScheduled(
 		return invocation.ScheduleAdmission{}, fmt.Errorf(
 			"nats: unknown schedule rejection %d", rejection)
 	}
+	if snapshot, recorded := invocation.MatchingEligibilityFrom(s.ctx); recorded &&
+		snapshot.DeploymentEnabled && snapshot.DeploymentGeneration <= 0 {
+		return invocation.ScheduleAdmission{}, errors.New(
+			"nats: coordinated schedule claim has no deployment generation")
+	}
 	token, err := newStateToken()
 	if err != nil {
 		return invocation.ScheduleAdmission{}, err
@@ -454,6 +480,11 @@ func (s *invocationState) TryStartScheduled(
 		}
 		entry, exists := record.Invocations[invocationID]
 		if exists {
+			if !s.markerGenerationReadable(entry) {
+				return false, fmt.Errorf(
+					"nats: invocation %q has an unproven or newer deployment generation",
+					invocationID)
+			}
 			switch markerOf(entry, nowMillis) {
 			case markerProtected:
 				admission = invocation.ScheduleAdmission{
@@ -477,10 +508,11 @@ func (s *invocationState) TryStartScheduled(
 					record.Descriptor = stateDescriptorFromInvocation(proposed)
 				}
 				record.Invocations[invocationID] = stateInvocation{
-					Attempt:        attempt,
-					Token:          token,
-					Phase:          phaseRunning,
-					DeadlineMillis: addDeadline(nowMillis, saturatingAdd(proposed.Timeout, protectionMargin)),
+					Attempt:              attempt,
+					Token:                token,
+					Phase:                phaseRunning,
+					DeadlineMillis:       addDeadline(nowMillis, saturatingAdd(proposed.Timeout, protectionMargin)),
+					DeploymentGeneration: s.matchingGeneration(),
 				}
 				admission = invocation.ScheduleAdmission{
 					Started:    true,
@@ -494,10 +526,11 @@ func (s *invocationState) TryStartScheduled(
 			record.Descriptor = stateDescriptorFromInvocation(proposed)
 		}
 		record.Invocations[invocationID] = stateInvocation{
-			Attempt:        1,
-			Token:          token,
-			Phase:          phaseRunning,
-			DeadlineMillis: addDeadline(nowMillis, saturatingAdd(proposed.Timeout, protectionMargin)),
+			Attempt:              1,
+			Token:                token,
+			Phase:                phaseRunning,
+			DeadlineMillis:       addDeadline(nowMillis, saturatingAdd(proposed.Timeout, protectionMargin)),
+			DeploymentGeneration: s.matchingGeneration(),
 		}
 		admission = invocation.ScheduleAdmission{
 			Started:    true,

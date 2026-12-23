@@ -53,8 +53,10 @@ func TestIntegrationRemovedExhaustedSiblingSettlesBothRows(t *testing.T) {
 	// Seed the re-route window directly in the invocation-state hash,
 	// in the exact grammar the adapter parses.
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": exhaustedMarker(3),
-		"beta/index.run":  exhaustedMarker(3),
+		"alpha/index.run":              exhaustedMarker(3),
+		"__generation:alpha/index.run": "0",
+		"beta/index.run":               exhaustedMarker(3),
+		"__generation:beta/index.run":  "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed exhausted markers: %v", err)
 	}
@@ -151,7 +153,8 @@ func TestIntegrationSoleRemovedExhaustedRecoversRowBeforeAck(t *testing.T) {
 	id := e.xadd(`{"agg":"removed-sole"}`)
 
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": exhaustedMarker(3),
+		"alpha/index.run":              exhaustedMarker(3),
+		"__generation:alpha/index.run": "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed exhausted marker: %v", err)
 	}
@@ -257,8 +260,10 @@ func TestIntegrationRemovedExhaustedDLQPersistenceFailureKeepsPending(t *testing
 	id := e.xadd(`{"agg":"pg-outage"}`)
 
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": exhaustedMarker(3),
-		"beta/index.run":  exhaustedMarker(3),
+		"alpha/index.run":              exhaustedMarker(3),
+		"__generation:alpha/index.run": "0",
+		"beta/index.run":               exhaustedMarker(3),
+		"__generation:beta/index.run":  "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed exhausted markers: %v", err)
 	}
@@ -345,8 +350,10 @@ func TestIntegrationRemovedExhaustedPartialRowsIdempotent(t *testing.T) {
 	id := e.xadd(`{"agg":"partial-rows"}`)
 
 	if err := e.client.HSet(context.Background(), e.invocationKey(id), map[string]any{
-		"alpha/index.run": exhaustedMarker(3),
-		"beta/index.run":  exhaustedMarker(3),
+		"alpha/index.run":              exhaustedMarker(3),
+		"__generation:alpha/index.run": "0",
+		"beta/index.run":               exhaustedMarker(3),
+		"__generation:beta/index.run":  "0",
 	}).Err(); err != nil {
 		t.Fatalf("seed exhausted markers: %v", err)
 	}

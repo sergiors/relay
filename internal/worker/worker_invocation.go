@@ -75,11 +75,11 @@ func wireWorkerRunner(
 // bypassing event matching. The backend owns the connection and consumer
 // construction; the worker only supplies its broker-neutral settings.
 // deploymentDesiredLocker is the narrow state seam the settlement fence needs.
-// *state.State implements it with the same transaction-scoped advisory lock
-// PublishDeploymentDesired takes, so a publication cannot commit while a
-// validated settlement commit is in progress.
+// *state.State implements it with the SHARED transaction-scoped advisory lock on
+// the desired revision, so independent settlements commit concurrently while an
+// exclusive desired publication cannot commit during a validated settlement.
 type deploymentDesiredLocker interface {
-	WithDeploymentDesiredLock(
+	WithDeploymentDesiredSharedLock(
 		ctx context.Context,
 		fn func(desired state.DeploymentDesired, found bool) error,
 	) error
@@ -88,11 +88,12 @@ type deploymentDesiredLocker interface {
 var _ deploymentDesiredLocker = (*state.State)(nil)
 
 // newDeploymentSettlementFence builds the broker settlement generation fence.
-// Nil in standalone mode. For coordinated deployments it holds the shared
-// desired-publication lock across the broker's atomic settlement commit and
-// applies the commit only when the snapshot generation is still the shared
-// desired generation. The commit must not perform PostgreSQL work, so the
-// read-only lock transaction can never recursively wait on the pool.
+// Nil in standalone mode. For coordinated deployments it holds the shared-mode
+// desired-revision advisory lock across the broker's atomic settlement commit
+// and applies the commit only when the snapshot generation is still the shared
+// desired generation. The commit must not perform PostgreSQL work: each shared
+// holder retains a pool connection across the callback, so another PostgreSQL
+// acquisition could starve a waiting publisher or deadlock the pool.
 func newDeploymentSettlementFence(
 	locker deploymentDesiredLocker,
 	enabled bool,
@@ -112,7 +113,7 @@ func newDeploymentSettlementFence(
 			return false, nil
 		}
 		applied := false
-		err := locker.WithDeploymentDesiredLock(ctx, func(
+		err := locker.WithDeploymentDesiredSharedLock(ctx, func(
 			desired state.DeploymentDesired, found bool,
 		) error {
 			if !found || desired.Generation != generation {

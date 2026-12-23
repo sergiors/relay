@@ -55,6 +55,9 @@ func (m MatchingEligibility) RetirementAuthorized() bool {
 // from the same or an older generation and fails closed on unknown markers.
 func (m MatchingEligibility) AllowsMarkerGeneration(markerGen int64) bool {
 	if m.DeploymentGeneration <= 0 {
+		if m.DeploymentEnabled {
+			return false
+		}
 		return markerGen == 0
 	}
 	if markerGen <= 0 {

@@ -87,9 +87,8 @@ const stateKeyFilter = stateKeyPrefix + ".>"
 // a valid record, settlement is authorized, and confirmed acknowledgment
 // evidence is older than the retention window. The key and the evidence must
 // name the same resource generation, so cleanup never removes or rewards state
-// that crosses a replacement boundary, and a key without a known generation —
-// such as one written by an earlier version of this key grammar — is preserved
-// untouched. Every other record is preserved: unresolved, unsettled,
+// that crosses a replacement boundary. Noncanonical or malformed keys are
+// preserved untouched. Every other record is preserved: unresolved, unsettled,
 // unauthorized, intent-only, malformed, foreign, or unreadable records stay
 // authoritative for native JetStream redelivery and dead-letter reconciliation.
 // Pending state therefore remains durable indefinitely; only confirmed terminal
@@ -115,8 +114,8 @@ const stateKeyFilter = stateKeyPrefix + ".>"
 // pass or writer still conflict and re-evaluate. Delete and purge tombstones for
 // valid Relay-owned delivery keys are reclaimed with a stream purge filtered to
 // that exact key subject and bounded by the exclusive sequence immediately after
-// the marker; newer revisions of the key, other keys, operator keys, previous
-// grammar keys, and generationless keys are left untouched. The bucket stream is
+// the marker; newer revisions of the key, other keys, operator keys, and
+// malformed keys are left untouched. The bucket stream is
 // used as-is and never recreated or reconfigured.
 //
 // Retention resolves to Config.InvocationRetention (DefaultInvocationRetention

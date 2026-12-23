@@ -223,7 +223,7 @@ type settlementStateVariantResult struct {
 // the transiently extracted pre-Phase-3.4.2 production ACK script
 // (baseline_ack), the Phase 3.4.1 experimental full-scan composition over
 // that script (full_hgetall_lua), the actual current production script with
-// ARGV[9]='0', the ARGV[10..] retirement snapshot (flag, clock, deployment
+// ARGV[9]='0' disables retirement; when enabled, the ARGV[10..] retirement snapshot (flag, clock, deployment
 // generation, matched identities), and (invocation, attempt) coverage pairs
 // (current_ack_coverage_lua), client-side discovery, and the synthetic
 // metadata gate. Cardinality 0 seeds the production-like
@@ -234,7 +234,7 @@ type settlementStateVariantResult struct {
 // and uncovered/missing markers.
 func TestRedisSettlementBenchmark(t *testing.T) {
 	cli := testutil.RequireRedis(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Minute)
 	defer cancel()
 
 	stream := testutil.UniqueName(t, "settlementrd")
@@ -427,7 +427,8 @@ func newSettlementProfile(cardinality int) settlementProfile {
 		profile.matched = append(profile.matched, name)
 		profile.matchedSet[name] = struct{}{}
 		profile.seedFields = append(profile.seedFields,
-			name, "exhausted:3:"+token)
+			name, "exhausted:3:"+token,
+			"__generation:"+name, "0")
 	}
 	profile.coveragePairs = settlementCoveragePairs(
 		profile.matchedSet, profile.seedFields)
@@ -974,6 +975,7 @@ func settlementCurrentAckEligibility(fixture settlementFixture) []any {
 		int64(1),
 		strconv.FormatInt(time.Now().UnixMilli(), 10),
 		int64(0),
+		int64(0),
 		int64(len(fixture.matched)),
 	}
 	return append(args, settlementStringsToAny(fixture.matched)...)
@@ -1227,7 +1229,8 @@ func runRedisSettlementStateFixtures(
 		seedFields := make([]any, 0, 2+len(scenario.fields))
 		seedFields = append(seedFields,
 			redisSettlementClassification, "1")
-		seedFields = append(seedFields, scenario.fields...)
+		seedFields = append(
+			seedFields, settlementFieldsWithGeneration(scenario.fields, 0)...)
 		profile := settlementProfile{
 			cardinality:   len(scenario.matched),
 			matched:       scenario.matched,
@@ -1283,6 +1286,24 @@ func runRedisSettlementStateFixtures(
 		}
 	}
 	return results
+}
+
+func settlementFieldsWithGeneration(fields []any, generation int64) []any {
+	out := make([]any, 0, len(fields)*2)
+	generationText := strconv.FormatInt(generation, 10)
+	for i := 0; i+1 < len(fields); i += 2 {
+		field, fieldOK := fields[i].(string)
+		value, valueOK := fields[i+1].(string)
+		if !fieldOK || !valueOK {
+			out = append(out, fields[i], fields[i+1])
+			continue
+		}
+		out = append(out, field, value)
+		if !strings.HasPrefix(field, "__") {
+			out = append(out, "__generation:"+field, generationText)
+		}
+	}
+	return out
 }
 
 func validateSettlementStateRun(

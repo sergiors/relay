@@ -58,9 +58,6 @@ var claimClassificationLua string
 //go:embed lua/record_trace.lua
 var recordTraceLua string
 
-//go:embed lua/make_recoverable.lua
-var makeRecoverableLua string
-
 //go:embed lua/retain_terminal.lua
 var retainTerminalLua string
 
@@ -86,19 +83,17 @@ var (
 	// deadline string when protected (so Go computes the exact wait in ms), or
 	// "0" when terminal.
 	//
-	// A malformed event-path marker fails closed (error reply, no write); the
-	// schedule path uses tryStartScheduledScript and keeps its own semantics.
+	// Malformed markers fail closed (error reply, no write).
 	//
-	// A winning claim PERSISTs the key: while the message is recoverable its
-	// state must never expire (a legacy TTL is removed in the same atomic step).
+	// A winning claim PERSISTs the key while the message is recoverable.
 	tryStartScript = redis.NewScript(luaInvocationHelpers + tryStartLua)
 
 	// tryStartScheduledScript atomically performs the SCHEDULE admission: it pins
 	// the caller's ScheduleDescriptor (if none is pinned yet) and claims the
 	// invocation in the SAME script, so the descriptor, the attempt, and the
 	// claim token become visible together. It is used only by the schedule path;
-	// the event path uses tryStartScript unchanged. Unparseable schedule values
-	// keep their established unparseable-as-eligible semantics.
+	// the event path uses tryStartScript unchanged. Malformed marker values fail
+	// closed rather than being treated as fresh claims.
 	//
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = invocation field (the one derived from the descriptor the caller
@@ -165,22 +160,8 @@ var (
 	//     marker — a current-version delivery pinned + claimed, then marked "ok" or
 	//     exhausted, then crashed before its ACK/DLQ — so the pinned branch must
 	//     still classify markers rather than blindly report "admitted".
-	//   - an ACTIVE invocation marker (running / retry backoff) exists with no
-	//     descriptor: the occurrence was admitted by a delivery whose descriptor
-	//     is not readable (a legacy/pre-pinning claim, or a hand-built hash) and
-	//     that attempt may still complete. The rejection is REFUSED and NO write
-	//     happens; the caller keeps the message PENDING.
-	//   - a TERMINAL invocation marker exists with no descriptor: a legacy/
-	//     pre-pinning admitted invocation already reached success ("ok") or
-	//     exhaustion ("exhausted:<n>:<token>"). The rejection is REFUSED and
-	//     NO write happens, because a reservation would cancel the owed disposition
-	//     and silently drop a DLQ entry. Instead the scan reports the terminal
-	//     outcome so the caller completes it: "exhausted" returns each exhausted
-	//     "<app>/<handler>" + attempt (so the stream can persist the missing DLQ
-	//     entry and ACK), and "ok" reports success (so the caller ACKs). An ACTIVE
-	//     marker always wins over a terminal one: if any active marker exists the
-	//     scan reports only "active", because the message cannot be terminalized
-	//     while an attempt may still complete.
+	//   - invocation markers exist without a pinned descriptor: this is invalid
+	//     state, so the script refuses to reserve or disposition it.
 	//   - otherwise the reservation is written and PERSISTed. Every later
 	//     tryStartScheduledScript then reports outcome 5 (rejected) and can never
 	//     pin or claim, so a rejection that wins the race permanently prevents
@@ -226,7 +207,7 @@ var (
 	// marker field.
 	// Returns 1 when the marker was written, 0 otherwise.
 	//
-	// A recorded failure keeps the key PERSISTENT (removing any legacy TTL): the
+	// A recorded failure keeps the key PERSISTENT: the
 	// message is still recoverable and its retry accounting must survive.
 	finishFailureScript = redis.NewScript(luaInvocationHelpers + finishFailureLua)
 
@@ -266,7 +247,7 @@ var (
 
 	// claimClassificationScript atomically claims the one-time event
 	// classification with HSETNX and, only when it actually wrote the field,
-	// clears any legacy TTL (the message is still recoverable, so its state must
+	// persists the key (the message is still recoverable, so its state must
 	// be persistent).
 	//
 	// KEYS[1] = invocation-state hash;
@@ -274,27 +255,13 @@ var (
 	claimClassificationScript = redis.NewScript(claimClassificationLua)
 
 	// recordTraceScript atomically persists the compact trace lineage sibling
-	// field and clears any legacy TTL in the same step. A terminal-retained hash
+	// field and persists the key in the same step. A terminal-retained hash
 	// is left untouched: retention only runs after the message left the PEL, so a
 	// stale in-memory delivery must not extend or re-open it.
 	//
 	// KEYS[1] = invocation-state hash;
 	// ARGV[1] = trace field, ARGV[2] = lineage, ARGV[3] = terminal marker field.
 	recordTraceScript = redis.NewScript(recordTraceLua)
-
-	// makeRecoverableScript clears any TTL from an existing recoverable hash.
-	// For a terminal hash, it only clears the TTL when the exact message is
-	// currently in the PEL; a stale in-memory delivery cannot revive terminal
-	// retention after the PEL entry is gone.
-	// A missing key is a no-op. It is the legacy/pre-persistence migration hook:
-	// a hash written with the old fixed TTL becomes persistent as soon as its
-	// message is processed again.
-	//
-	// KEYS[1] = invocation-state hash, KEYS[2] = stream;
-	// ARGV[1] = group, ARGV[2] = message ID, ARGV[3] = terminal marker field.
-	// Returns 1 when the key is now persistent, 0 when it is terminal-retained
-	// without a matching PEL entry or absent.
-	makeRecoverableScript = redis.NewScript(makeRecoverableLua)
 
 	// retainTerminalScript switches a message's invocation-state hash to TERMINAL
 	// retention: it writes the reserved terminal marker and applies the retention

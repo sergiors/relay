@@ -141,9 +141,8 @@
 //     already completed, are still
 //     within an active attempt deadline or retry backoff, or are exhausted; the
 //     message is acknowledged when all matching invocations are complete.
-//     Malformed event-path markers fail closed on TryStart instead of being
-//     overwritten; schedule admission retains its unparseable-as-eligible
-//     semantics.
+//     Malformed markers fail closed on both event and schedule admission instead
+//     of being overwritten.
 //     Complete atomic invocation coverage: the ACK Lua script scans every
 //     non-reserved invocation field before writing or XACKing. "ok" is complete;
 //     every canonical exhausted marker must match a supplied
@@ -166,7 +165,7 @@
 //     is no newer than the attested snapshot (and fails closed on unknown
 //     generation in a deployed snapshot), so a stale node cannot retire a
 //     newer generation's obligation. A configured settlement fence holds the
-//     shared deployment desired lock while the ACK Lua script commits and
+//     shared-mode deployment desired lock while the ACK Lua script commits and
 //     verifies the snapshot generation still matches the shared desired
 //     generation; a concurrent publication makes the delivery stay pending.
 //     The missing-payload
@@ -319,9 +318,7 @@
 //     exceptions fail closed and leave the message pending (no handler run, no
 //     ACK): an ambiguous TryStart claim (Redis/transport error), because running
 //     a duplicate could race a replica that won the same claim, and a
-//     makeRecoverable failure, because a legacy-TTL hash that could not be made
-//     persistent may expire mid-delivery, so the state cannot be relied on. An
-//     event TryStart over a malformed marker also fails closed, and settlement
+//     Malformed invocation state also fails closed, and settlement
 //     refuses unresolved nonterminal (including expired running/retry) or
 //     malformed state without settling or re-executing a handler.
 //   - The terminal ACK and its retention are one atomic operation
