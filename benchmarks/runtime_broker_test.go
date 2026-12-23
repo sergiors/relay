@@ -21,15 +21,17 @@ import (
 )
 
 type runtimeBrokerHarness struct {
-	env       runtimeBenchmarkEnv
-	broker    string
-	appName   string
-	scenario  runtimeScenario
-	dsn       string
-	db        *sql.DB
-	callbacks *runtimeCallbackServer
-	workers   []*runtimeWorker
-	nodeIDs   []string
+	env           runtimeBenchmarkEnv
+	broker        string
+	apps          []runtimeAppFixture
+	scenario      runtimeScenario
+	workload      string
+	brokerVersion string
+	dsn           string
+	db            *sql.DB
+	callbacks     *runtimeCallbackServer
+	workers       []*runtimeWorker
+	nodeIDs       []string
 
 	redis       *goredis.Client
 	redisStream string
@@ -45,16 +47,43 @@ type runtimeBrokerHarness struct {
 	natsProbe          *varzProbe
 }
 
+func (h *runtimeBrokerHarness) callbackIdentities() []runtimeCallbackIdentity {
+	identities := make([]runtimeCallbackIdentity, 0)
+	for _, appFixture := range h.apps {
+		for _, handler := range appFixture.spec.handlers {
+			identities = append(identities, runtimeCallbackIdentity{
+				app: appFixture.name, handler: "handler." + handler.tag,
+			})
+		}
+	}
+	return identities
+}
+
+func (h *runtimeBrokerHarness) handlerExpectations() []runtimeHandlerExpectation {
+	expected := make([]runtimeHandlerExpectation, 0)
+	for _, appFixture := range h.apps {
+		for _, handler := range appFixture.spec.handlers {
+			expected = append(expected, runtimeHandlerExpectation{
+				app: appFixture.name, handler: "handler." + handler.tag,
+			})
+		}
+	}
+	return expected
+}
+
 func runRuntimeBrokerScenario(
 	t *testing.T, env runtimeBenchmarkEnv, binary string,
-	callbacks *runtimeCallbackServer, appName string, sc runtimeScenario,
-	broker string, size int, runSeq *atomic.Int64,
-) runtimeScenarioResult {
+	callbacks *runtimeCallbackServer, apps []runtimeAppFixture,
+	sc runtimeScenario, broker, workload string, size, samples int,
+	runSeq *atomic.Int64,
+) (runtimeScenarioResult, error) {
 	t.Helper()
 	result := runtimeScenarioResult{
-		broker: broker, scenario: sc.name, size: size, workers: sc.workers,
-		handlersPerEv: len(sc.tags),
-		runtimeID:     sc.runtimeID, runtimeBase: sc.baseImage,
+		broker: broker, scenario: sc.name, workload: workload, size: size,
+		workers: sc.workers, handlersPerEv: runtimeScenarioInvocationCount(sc),
+		profile: sc.profile, topology: sc.topology,
+		apps:      runtimeScenarioAppsOutput(sc),
+		runtimeID: sc.runtimeID, runtimeBase: sc.baseImage,
 	}
 	if sc.note != "" {
 		result.notes = append(result.notes, sc.note)
@@ -63,13 +92,13 @@ func runRuntimeBrokerScenario(
 	dsn := testutil.NewStateDSN(t)
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		t.Fatalf("open persistence probe: %v", err)
+		return result, fmt.Errorf("open persistence probe: %w", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
 	h := &runtimeBrokerHarness{
-		env: env, broker: broker, appName: appName, scenario: sc,
-		dsn: dsn, db: db, callbacks: callbacks,
+		env: env, broker: broker, apps: apps, scenario: sc,
+		workload: workload, dsn: dsn, db: db, callbacks: callbacks,
 	}
 	switch broker {
 	case "redis":
@@ -77,6 +106,7 @@ func runRuntimeBrokerScenario(
 		h.redis = cli
 		h.redisStream = testutil.UniqueName(t, "benchrt-"+sc.appPrefix)
 		h.redisGroup = "workers"
+		h.brokerVersion = runtimeRedisServerVersion(t, cli)
 		prefix := "relay:invocation:" +
 			redispkg.EncodeComponent(h.redisStream) + ":" +
 			redispkg.EncodeComponent(h.redisGroup) + ":"
@@ -94,17 +124,17 @@ func runRuntimeBrokerScenario(
 			natsio.NoReconnect(),
 		)
 		if err != nil {
-			t.Fatalf("connect test-owned NATS connection: %v", err)
+			return result, fmt.Errorf("connect test-owned NATS connection: %w", err)
 		}
 		t.Cleanup(conn.Close)
 		js, err := jetstream.New(conn)
 		if err != nil {
-			t.Fatalf("jetstream context: %v", err)
+			return result, fmt.Errorf("jetstream context: %w", err)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		if _, err := js.AccountInfo(ctx); err != nil {
 			cancel()
-			t.Fatalf("TEST_NATS_URI does not expose JetStream: %v", err)
+			return result, fmt.Errorf("NATS test endpoint does not expose JetStream: %w", err)
 		}
 		cancel()
 		h.natsJS = js
@@ -113,6 +143,9 @@ func runRuntimeBrokerScenario(
 		h.natsConsumer = uniqueNATSName(t, "benchrt_workers")
 		h.natsBucket = uniqueNATSName(t, "benchrt_state")
 		h.natsProbe = newVarzProbe(t, env.natsURI)
+		if sample, ok := h.natsProbe.fetch(); ok {
+			h.brokerVersion = sample.version
+		}
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -120,7 +153,7 @@ func runRuntimeBrokerScenario(
 			_ = js.DeleteStream(ctx, h.natsStream)
 		})
 	default:
-		t.Fatalf("unsupported broker %q", broker)
+		return result, fmt.Errorf("unsupported broker %q", broker)
 	}
 
 	ports := allocateRuntimePorts(t, sc.workers)
@@ -134,15 +167,15 @@ func runRuntimeBrokerScenario(
 	}
 	settings, err := readRuntimeWorkerSettings(h.workers[0].logPath)
 	if err != nil {
-		t.Fatalf("read worker settings: %v", err)
+		return result, fmt.Errorf("read worker settings: %w", err)
 	}
 	for _, w := range h.workers[1:] {
 		other, err := readRuntimeWorkerSettings(w.logPath)
 		if err != nil {
-			t.Fatalf("read worker %s settings: %v", w.nodeID, err)
+			return result, fmt.Errorf("read worker %s settings: %w", w.nodeID, err)
 		}
 		if other != settings {
-			t.Fatalf("worker %s settings %+v differ from %+v",
+			return result, fmt.Errorf("worker %s settings %+v differ from %+v",
 				w.nodeID, other, settings)
 		}
 	}
@@ -153,38 +186,45 @@ func runRuntimeBrokerScenario(
 		streamHandle, err := h.natsJS.Stream(ctx, h.natsStream)
 		if err != nil {
 			cancel()
-			t.Fatalf("bind NATS stream handle: %v", err)
+			return result, fmt.Errorf("bind NATS stream handle: %w", err)
 		}
 		consumerHandle, err := streamHandle.Consumer(ctx, h.natsConsumer)
 		if err != nil {
 			cancel()
-			t.Fatalf("bind NATS consumer handle: %v", err)
+			return result, fmt.Errorf("bind NATS consumer handle: %w", err)
 		}
 		cancel()
 		h.natsStreamHandle = streamHandle
 		h.natsConsumerHandle = consumerHandle
 	}
-	runtimeID, base, version := runtimeImageVersion(t, env.docker, appName, sc)
+	runtimeID, base, version := runtimeImageVersion(t, env.docker, apps[0].name, sc)
 	result.runtimeID = runtimeID
 	result.runtimeBase = base
 	result.runtimeVer = version
+	result.brokerVersion = h.brokerVersion
 
 	warmupSize := size
-	if warmupSize > runtimeBenchmarkWarmupCap {
+	if workload == runtimeWorkloadThroughput && warmupSize > runtimeBenchmarkWarmupCap {
 		warmupSize = runtimeBenchmarkWarmupCap
 	}
 	if _, err := executeRuntimeRun(t, h, runSeq, warmupSize, 0, true); err != nil {
-		t.Fatalf("warm-up %s/%s size=%d failed: %v", broker, sc.name, warmupSize, err)
+		return finalizeRuntimeScenario(result), fmt.Errorf(
+			"warm-up %s/%s/%s size=%d failed: %w",
+			broker, sc.name, workload, warmupSize, err)
 	}
-	for run := 1; run <= measuredRuns; run++ {
+	for run := 1; run <= samples; run++ {
 		runResult, err := executeRuntimeRun(t, h, runSeq, size, run, false)
 		if err != nil {
-			t.Fatalf("%s/%s size=%d run=%d failed: %v",
-				broker, sc.name, size, run, err)
+			if runResult.scenario != "" {
+				result.runs = append(result.runs, runResult)
+			}
+			return finalizeRuntimeScenario(result), fmt.Errorf(
+				"%s/%s/%s size=%d run=%d failed: %w",
+				broker, sc.name, workload, size, run, err)
 		}
 		result.runs = append(result.runs, runResult)
 	}
-	return finalizeRuntimeScenario(result)
+	return finalizeRuntimeScenario(result), nil
 }
 
 func runtimeWorkerOverrides(
@@ -378,4 +418,19 @@ func (h *runtimeBrokerHarness) publishBatch(
 		}
 	}
 	return nil
+}
+
+func runtimeRedisServerVersion(t *testing.T, cli *goredis.Client) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	info, err := cli.Info(ctx, "server").Result()
+	if err != nil {
+		t.Logf("Redis server version unavailable: %v", err)
+		return ""
+	}
+	if version, ok := infoValue(info, "redis_version"); ok {
+		return version
+	}
+	return ""
 }

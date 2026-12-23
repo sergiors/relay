@@ -14,7 +14,8 @@ var errRuntimeBenchmarkUnsupported = errors.New("runtime benchmark requires Linu
 
 func requireRuntimeBenchmarkPlatform(t *testing.T) {
 	t.Helper()
-	t.Fatal("runtime benchmark requires Linux root with /apps and /run/relay; " +
+	t.Fatal("runtime benchmark requires Linux root with writable /apps and /run/relay paths " +
+		"(per-worker private tmpfs mount for control-socket isolation); " +
 		"run it through make ci-local-benchmark-runtime")
 }
 

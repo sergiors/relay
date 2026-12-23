@@ -169,16 +169,13 @@ run_e2e_nats_cluster() {
 
 # The real-worker runtime benchmark uses Relay's fixed /apps and /run/relay
 # paths and the nested dockerd (DOCKER_HOST), exactly like the real-worker NATS
-# E2E. It runs as root inside this disposable CI container; Compose supplies the
-# Redis, NATS, and PostgreSQL TEST_* URIs.
+# E2E. Child workers create private tmpfs mounts, so benchmark setup must run as
+# root. Compose supplies the Redis, NATS, and PostgreSQL TEST_* URIs.
 run_benchmark_runtime() {
     start_docker
     ensure_go_cache_ownership
-    export HOME=/root
-    export GOCACHE=/tmp/relay-benchmark-gocache
-    go vet -tags=benchmark ./benchmarks
-    mkdir -p /apps /run/relay
-    make benchmark-runtime
+    GOCACHE=/tmp/relay-benchmark-gocache go vet -tags=benchmark ./benchmarks
+    GOCACHE=/tmp/relay-benchmark-gocache make benchmark-runtime
 }
 
 run_python() {

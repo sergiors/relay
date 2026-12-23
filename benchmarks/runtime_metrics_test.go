@@ -140,8 +140,17 @@ func sumPromAcross(snapshots map[string]promSnapshot, name string, match func(ma
 	return total
 }
 
+type runtimeHandlerExpectation struct {
+	app     string
+	handler string
+}
+
+func (e runtimeHandlerExpectation) key() string {
+	return e.app + "/" + e.handler
+}
+
 type runtimeMetricsVerification struct {
-	successByHandler     map[string]int64
+	successByIdentity    map[string]int64
 	failedInvocations    int64
 	completedInvocations int64
 	handlerDurationSum   float64
@@ -155,20 +164,24 @@ type runtimeMetricsVerification struct {
 }
 
 func runtimeMetricsDelta(
-	before, after map[string]promSnapshot, appName string,
-	tags []string, workers []*runtimeWorker,
+	before, after map[string]promSnapshot,
+	expected []runtimeHandlerExpectation, workers []*runtimeWorker,
 ) runtimeMetricsVerification {
-	matchAppOutcome := func(outcome string) func(map[string]string) bool {
+	appSet := make(map[string]bool)
+	for _, exp := range expected {
+		appSet[exp.app] = true
+	}
+	matchOutcome := func(outcome string) func(map[string]string) bool {
 		return func(labels map[string]string) bool {
-			return labels["app"] == appName && labels["outcome"] == outcome
+			return appSet[labels["app"]] && labels["outcome"] == outcome
 		}
 	}
 	matchApp := func(labels map[string]string) bool {
-		return labels["app"] == appName
+		return appSet[labels["app"]]
 	}
 	out := runtimeMetricsVerification{
-		successByHandler: make(map[string]int64),
-		perWorkerSuccess: make(map[string]int64),
+		successByIdentity: make(map[string]int64),
+		perWorkerSuccess:  make(map[string]int64),
 	}
 	beforeAll := func(name string, match func(map[string]string) bool) float64 {
 		return sumPromAcross(before, name, match)
@@ -176,32 +189,30 @@ func runtimeMetricsDelta(
 	afterAll := func(name string, match func(map[string]string) bool) float64 {
 		return sumPromAcross(after, name, match)
 	}
-	for _, tag := range tags {
-		handlerName := "handler." + tag
-		handlerMatch := func(labels map[string]string) bool {
-			return labels["app"] == appName &&
+	for _, exp := range expected {
+		identityMatch := func(labels map[string]string) bool {
+			return labels["app"] == exp.app &&
 				labels["outcome"] == "success" &&
-				labels["handler"] == handlerName
+				labels["handler"] == exp.handler
 		}
-		out.successByHandler[handlerName] = int64(math.Round(
-			afterAll("relay_handler_invocations_total", handlerMatch) -
-				beforeAll("relay_handler_invocations_total", handlerMatch)))
+		out.successByIdentity[exp.key()] = int64(math.Round(
+			afterAll("relay_handler_invocations_total", identityMatch) -
+				beforeAll("relay_handler_invocations_total", identityMatch)))
 	}
-	failMatch := matchAppOutcome("failure")
+	failMatch := matchOutcome("failure")
 	out.failedInvocations = int64(math.Round(
 		afterAll("relay_handler_invocations_total", failMatch) -
 			beforeAll("relay_handler_invocations_total", failMatch)))
-	successMatch := matchAppOutcome("success")
+	successMatch := matchOutcome("success")
 	out.completedInvocations = int64(math.Round(
 		afterAll("relay_handler_invocations_total", successMatch) -
 			beforeAll("relay_handler_invocations_total", successMatch)))
-	handlerDurMatch := matchApp
 	out.handlerDurationSum =
-		afterAll("relay_handler_duration_seconds_sum", handlerDurMatch) -
-			beforeAll("relay_handler_duration_seconds_sum", handlerDurMatch)
+		afterAll("relay_handler_duration_seconds_sum", matchApp) -
+			beforeAll("relay_handler_duration_seconds_sum", matchApp)
 	out.handlerDurationCount = int64(math.Round(
-		afterAll("relay_handler_duration_seconds_count", handlerDurMatch) -
-			beforeAll("relay_handler_duration_seconds_count", handlerDurMatch)))
+		afterAll("relay_handler_duration_seconds_count", matchApp) -
+			beforeAll("relay_handler_duration_seconds_count", matchApp)))
 	out.retries = int64(math.Round(
 		afterAll("relay_retries_total", nil) - beforeAll("relay_retries_total", nil)))
 	out.dlqEntries = int64(math.Round(
@@ -226,18 +237,18 @@ func runtimeMetricsDelta(
 }
 
 func verifyRuntimeMetrics(
-	delta runtimeMetricsVerification, size int, tags []string,
-	workers []*runtimeWorker, requireAllWorkers bool,
+	delta runtimeMetricsVerification, size int,
+	expected []runtimeHandlerExpectation, workers []*runtimeWorker,
+	requireAllWorkers bool,
 ) []error {
 	var errs []error
-	expectedInvocations := int64(size * len(tags))
+	expectedInvocations := int64(size * len(expected))
 	expectedPerHandler := int64(size)
-	for _, tag := range tags {
-		handlerName := "handler." + tag
-		if got := delta.successByHandler[handlerName]; got != expectedPerHandler {
+	for _, exp := range expected {
+		if got := delta.successByIdentity[exp.key()]; got != expectedPerHandler {
 			errs = append(errs, fmt.Errorf(
 				"handler %s success = %d, want %d",
-				handlerName, got, expectedPerHandler))
+				exp.key(), got, expectedPerHandler))
 		}
 	}
 	if delta.completedInvocations != expectedInvocations {

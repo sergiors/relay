@@ -63,11 +63,21 @@ func snapshotRedis(t *testing.T, cli *goredis.Client) redisServerInfo {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	info, err := snapshotRedisInfo(ctx, cli)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	return info
+}
+
+func snapshotRedisInfo(
+	ctx context.Context, cli *goredis.Client,
+) (redisServerInfo, error) {
 	info := redisServerInfo{cmds: map[string]int64{}}
 
 	commandStats, err := cli.Info(ctx, "commandstats").Result()
 	if err != nil {
-		t.Fatalf("INFO commandstats: %v", err)
+		return redisServerInfo{}, fmt.Errorf("INFO commandstats: %w", err)
 	}
 	for _, line := range strings.Split(commandStats, "\n") {
 		body, ok := strings.CutPrefix(strings.TrimSpace(line), "cmdstat_")
@@ -88,17 +98,40 @@ func snapshotRedis(t *testing.T, cli *goredis.Client) redisServerInfo {
 
 	cpuInfo, err := cli.Info(ctx, "cpu").Result()
 	if err != nil {
-		t.Fatalf("INFO cpu: %v", err)
+		return redisServerInfo{}, fmt.Errorf("INFO cpu: %w", err)
 	}
-	info.cpuSec = infoFloat(t, cpuInfo, "used_cpu_user") +
-		infoFloat(t, cpuInfo, "used_cpu_sys")
+	cpuUser, err := infoFloatValue(cpuInfo, "used_cpu_user")
+	if err != nil {
+		return redisServerInfo{}, err
+	}
+	cpuSys, err := infoFloatValue(cpuInfo, "used_cpu_sys")
+	if err != nil {
+		return redisServerInfo{}, err
+	}
+	info.cpuSec = cpuUser + cpuSys
 
 	memInfo, err := cli.Info(ctx, "memory").Result()
 	if err != nil {
-		t.Fatalf("INFO memory: %v", err)
+		return redisServerInfo{}, fmt.Errorf("INFO memory: %w", err)
 	}
-	info.mem = int64(infoFloat(t, memInfo, "used_memory"))
-	return info
+	mem, err := infoFloatValue(memInfo, "used_memory")
+	if err != nil {
+		return redisServerInfo{}, err
+	}
+	info.mem = int64(mem)
+	return info, nil
+}
+
+func infoFloatValue(section, key string) (float64, error) {
+	v, ok := infoValue(section, key)
+	if !ok {
+		return 0, fmt.Errorf("INFO section missing %s", key)
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, fmt.Errorf("INFO %s=%q: %w", key, v, err)
+	}
+	return f, nil
 }
 
 func redisUsedMemory(t *testing.T, cli *goredis.Client) int64 {

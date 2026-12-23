@@ -115,8 +115,10 @@ or Redis. Integration commands start PostgreSQL and Redis; E2E commands start
 PostgreSQL. The opt-in NATS targets additionally start NATS.
 `ci-local-benchmark-runtime` starts PostgreSQL, Redis, and NATS, then runs the
 opt-in runtime benchmark as root inside the scoped CI container against its
-private Docker daemon. Complete CI commands start both services. The runner
-starts its private Docker daemon only for Docker-backed suites. The standard
+private Docker-in-Docker daemon. Linux root is required for child workers'
+private mount namespaces and `/run/relay` tmpfs isolation. Complete CI commands
+start both services. The runner starts its private Docker daemon only for
+Docker-backed suites. The standard
 `ci-local`
 mirrors pull-request CI, including
 unit race tests and normal integration/E2E tests. `ci-local-full` additionally
@@ -458,139 +460,11 @@ handlers must be idempotent. Initial startup can create missing application
 resources, but Relay does not recreate resources lost after startup or repair
 incompatible resources.
 
-## Broker benchmark
+## Benchmarks
 
-`make benchmark-broker` runs an opt-in microbenchmark of the broker delivery
-path from `benchmarks/`. It publishes one identical unmatched JSON event through
-the real Redis and NATS adapters and settles it through the shared processing
-and settlement path, with a handler that classifies the event exactly like the
-runner's unmatched path. It needs all three test URIs set explicitly — there is
-no default endpoint and no default target runs it:
-
-```sh
-TEST_REDIS_URI='redis://localhost:6379' \
-TEST_NATS_URI='nats://localhost:4222' \
-TEST_DATABASE_URI='postgres://relay:relay@localhost:5432/relay?sslmode=disable' \
-make benchmark-broker
-```
-
-The fixed workload is the baseline buffer-16 matrix on both brokers: 10k and
-100k events per run (NATS under WorkQueue retention). Every scenario runs one
-warmup run followed by three measured runs. Default output is concise: a
-median comparison table with publication throughput, settlement throughput,
-settlement completion, PostgreSQL marks per event, runner CPU/allocation, and
-correctness. Correctness checks exact handler and classification counts, an
-empty pending set (Redis) or zero pending/ack-pending over a drained WorkQueue
-stream (NATS), sampled production inspection reporting Settled, zero
-dead-letter rows, zero PostgreSQL settlement marks on the unmatched workload
-(durable state proves no rows to mark), and invocation-state deltas for each
-run.
-
-Settle completion is observed by polling every 200ms, so completion times are
-quantized to that grid — most visibly for the 10k scenarios, where a single
-poll interval is a large share of the measured window. Each poll also issues
-backend probes (an XPENDING summary on Redis, two consumer-info round trips on
-NATS) whose cost and cadence differ by broker and sit inside the measured
-settle window.
-
-Set `BENCHMARK_DETAIL=1` to enable detailed per-run output and profiling. That
-mode logs Redis `INFO` command/CPU deltas and sampled memory peaks, NATS
-`/varz` samples when reachable, PostgreSQL counter and mark-timing deltas,
-Go runtime/getrusage figures, and writes standard Go profiles (one CPU profile
-per measured run plus heap, allocs, and block profiles) and `summary.md` to a
-unique directory under the project-local `benchmarks/artifacts/` tree.
-Connectivity is driven only by the three `TEST_*` variables.
-
-The benchmark provisions only test-owned unique streams, consumer groups,
-durable consumers, key-value buckets, and a temporary PostgreSQL schema, and
-removes exactly those resources afterwards; it never modifies the configured
-services. The scoped CI Compose services publish no host ports, so the benchmark
-cannot reach them from the host as-is: either publish endpoints and point the
-`TEST_*` variables at them, or run the suite as a runner container on the
-project's network:
-
-```sh
-docker compose -p relay-ci-<project> -f compose.ci.yaml run --rm --no-deps \
-  --entrypoint /bin/sh ci -c \
-  'su-exec ci env GOCACHE=/home/ci/.cache/go-build \
-      go test -tags=benchmark -timeout 60m -count=1 -v \
-      -run "^TestBrokerBenchmark$" ./benchmarks'
-```
-
-For detailed artifacts from the ephemeral runner, create the host output
-directory and add `-v "$PWD/benchmarks/artifacts:/src/benchmarks/artifacts"`
-to the `docker compose run` command. The directory is git-ignored.
-
-### Runtime benchmark
-
-`make benchmark-runtime` runs an opt-in real-worker benchmark over the actual
-Relay binary, real Node 24 and Python 3.14 application containers, Redis
-Streams, and NATS JetStream. It is not part of any default test target and
-requires root with Relay's fixed `/apps` and `/run/relay` paths, a reachable
-Docker daemon, and explicit `TEST_*` endpoints. Use the scoped CI runner:
-
-```sh
-make ci-local-benchmark-runtime
-```
-
-On a Linux host running as root with those paths, the equivalent explicit form
-is:
-
-```sh
-TEST_REDIS_URI='redis://localhost:6379' \
-TEST_NATS_URI='nats://localhost:4222' \
-TEST_DATABASE_URI='postgres://relay:relay@localhost:5432/relay?sslmode=disable' \
-make benchmark-runtime
-```
-
-The matrix has one excluded warm-up run (`min(size, 1000)` events) and three
-measured runs per scenario/broker/size. Build, pull, worker/app preparation,
-and warm-container cold starts happen before the measured windows. All scenarios
-use explicit app `concurrency: 2` (the template default), per-container limits
-`memory: 256MiB`, `cpus: 1`, `pids: 128`, and the same payload and templates for
-both brokers. Default worker settings are left in place (`MAX_BUFFERED_EVENTS=16`,
-`MAX_CONCURRENT_INVOCATIONS=8`, `MAX_WARM_CONTAINERS=8`); the effective
-concurrency values are reported from the worker startup log. At 1k events the
-scenarios are minimal Python, minimal Node, an explicitly marked ~100ms
-simulated Python sleep, three sequential matching Node handlers (one settled
-event equals three invocations), and a two-worker minimal Python scaling case.
-Minimal Python and minimal Node also run at 10k events. Minimal workloads use
-`python:3.14-slim` and `node:24-alpine`.
-
-The output reports individual measured runs and medians: published events/s,
-completed handler invocations/s, confirmed settled events/s, publish,
-execution/callback, settle, and total durations, per-event latency
-p50/p95/p99 correlated by unique event IDs, handler work duration and Relay
-handler-attempt mean, Relay process CPU/RSS, broker CPU/memory, app-container
-CPU/memory, failed invocations, and unresolved deliveries. Correctness asserts
-exact callback and per-handler invocation counts, zero failed invocations,
-broker reclaims, and DLQ rows, and confirmed source settlement (Redis group
-PEL/lag zero; NATS consumer pending and ack-pending and WorkQueue stream
-messages zero). Resource metrics that cannot be gathered reliably are reported
-as `n/a` with a note. Settlement polling continues after callbacks while
-resources are sampled; Redis and NATS use different settlement queries, so
-broker resource values include harness polling overhead.
-
-The benchmark also records the worker persistence settings it applies
-(`REDIS_STREAM_RETENTION=24h`, `REDIS_INVOCATION_RETENTION=48h`, shared
-`DLQ_RETENTION=168h` and `STATS_RETENTION=168h`) and the durability
-configuration of the scoped Compose services it actually uses. In that scoped
-environment Redis has `appendonly=no`, the default RDB save policy (`3600 1`,
-`300 100`, `60 10000`), and no mounted volume for `/data`; NATS has a named
-`nats-data` volume mounted at `/data` and uses JetStream file storage. That is
-a scoped test-service configuration difference, not a universal production
-deployment claim: Redis durability in this environment relies on the service's
-default snapshot policy inside the container, while NATS JetStream file storage
-is backed by its named volume.
-
-The harness provisions only test-owned apps, worker processes, control
-networks, containers, images, streams, consumer groups, durable consumers,
-key-value buckets, and isolated PostgreSQL schemas, and removes exactly those
-resources afterwards. It never modifies the configured services. Published
-events are issued sequentially while the prepared worker consumes concurrently,
-so the execution/callback window includes the publication overlap; settlement
-is measured from the final callback to confirmed source settlement. These are
-shared-daemon/CI-container measurements, not Docker Desktop capacity claims.
+Relay's opt-in benchmarks, prerequisites, commands, workload definitions,
+selection, reporting, and troubleshooting are documented in
+[Benchmarks](benchmarks.md). They are not part of default test targets.
 
 `GOTEST` also passes through the local Compose runner; for JSON output use
 `make GOTEST='go test -json' ci-local` or `make GOTEST='go test -json' ci-local-full`.

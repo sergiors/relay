@@ -2,7 +2,7 @@
 
 Relay is an event-driven serverless runtime for apps that combine functions,
 scheduled jobs, and persistent services. It runs on infrastructure you control
-and uses Redis Streams or NATS JetStream[^1] for external events and Docker[^2]
+and uses Redis Streams or NATS JetStream for external events and Docker[^1]
 for workload execution.
 
 Functions execute handlers triggered by event patterns or schedules, with
@@ -186,18 +186,5 @@ Relay is licensed under the GNU General Public License v3.0.
 See [LICENSE.md](LICENSE.md).
 
 [^1]:
-    Redis Streams (`BROKER=redis`) and NATS JetStream
-    (`BROKER=nats`) are both operational; `BROKER` is required and has no
-    default. NATS creates missing stream and durable
-    consumer resources on startup. A missing key-value bucket is created only
-    when that startup also creates the source stream; otherwise it fails closed,
-    and a missing stream beside an existing bucket also fails closed.
-    See
-    [configuration](docs/configuration.md#broker) and
-    [development](docs/development.md#nats-service). Support for
-    additional event brokers is planned
-    ([#9](https://github.com/sergiors/relay/issues/9)).
-
-[^2]:
     Support for additional runtime backends, including Kubernetes, is planned
     ([#10](https://github.com/sergiors/relay/issues/10)).

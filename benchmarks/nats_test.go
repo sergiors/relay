@@ -453,6 +453,7 @@ type varzSample struct {
 	cpuPercent float64
 	memBytes   int64
 	inMsgs     int64
+	version    string
 }
 
 // varzProbe samples the NATS server's own monitoring endpoint. It is optional:
@@ -497,9 +498,10 @@ func (p *varzProbe) fetch() (varzSample, bool) {
 		return zero, false
 	}
 	var payload struct {
-		CPU    float64 `json:"cpu"`
-		Mem    int64   `json:"mem"`
-		InMsgs int64   `json:"in_msgs"`
+		CPU     float64 `json:"cpu"`
+		Mem     int64   `json:"mem"`
+		InMsgs  int64   `json:"in_msgs"`
+		Version string  `json:"version"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		p.noteFailure(fmt.Errorf("decode: %w", err))
@@ -510,6 +512,7 @@ func (p *varzProbe) fetch() (varzSample, bool) {
 		cpuPercent: payload.CPU,
 		memBytes:   payload.Mem,
 		inMsgs:     payload.InMsgs,
+		version:    payload.Version,
 	}, true
 }
 

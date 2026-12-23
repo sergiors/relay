@@ -18,9 +18,28 @@ import (
 )
 
 type runtimeCallbackBody struct {
-	EventID string  `json:"eventId"`
-	Handler string  `json:"handler"`
-	WorkMs  float64 `json:"workMs"`
+	App         string  `json:"app"`
+	EventID     string  `json:"eventId"`
+	Handler     string  `json:"handler"`
+	WorkMs      float64 `json:"workMs"`
+	StartedAtMs float64 `json:"startedAtMs"`
+	EndedAtMs   float64 `json:"endedAtMs"`
+}
+
+type runtimeCallbackIdentity struct {
+	app     string
+	handler string
+}
+
+func (id runtimeCallbackIdentity) key() string {
+	return id.app + "/" + id.handler
+}
+
+type runtimeInvocationInterval struct {
+	eventID  string
+	identity string
+	startMs  float64
+	endMs    float64
 }
 
 type runtimeCallbackServer struct {
@@ -67,7 +86,7 @@ func (c *runtimeCallbackServer) handle(w http.ResponseWriter, r *http.Request) {
 	sink := c.sink
 	c.mu.RUnlock()
 	if sink != nil {
-		sink.record(arrival, body.EventID, body.Handler, body.WorkMs)
+		sink.record(arrival, body)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -104,11 +123,12 @@ type runtimeCallbackEventState struct {
 }
 
 type runtimeCallbackSink struct {
-	mu             sync.Mutex
-	expectedEvents int
-	expectedTags   []string
-	expectedSet    map[string]bool
-	events         map[string]*runtimeCallbackEventState
+	mu                 sync.Mutex
+	expectedEvents     int
+	expectedIdentities []runtimeCallbackIdentity
+	expectedOrder      []string
+	expectedByKey      map[string]bool
+	events             map[string]*runtimeCallbackEventState
 
 	totalCallbacks     int
 	acceptedCallbacks  int
@@ -116,22 +136,29 @@ type runtimeCallbackSink struct {
 	duplicates         int
 	unknownEvents      int
 	unexpectedHandlers int
-	orderErrors        int
+	orderDeviations    int
 	latencies          []time.Duration
 	handlerDurationsMs []float64
+	intervals          []runtimeInvocationInterval
 	lastCompletion     time.Time
 }
 
-func newRuntimeCallbackSink(size int, expectedTags []string) *runtimeCallbackSink {
-	set := make(map[string]bool, len(expectedTags))
-	for _, tag := range expectedTags {
-		set[tag] = true
+func newRuntimeCallbackSink(
+	size int, expected []runtimeCallbackIdentity,
+) *runtimeCallbackSink {
+	set := make(map[string]bool, len(expected))
+	order := make([]string, 0, len(expected))
+	for _, identity := range expected {
+		key := identity.key()
+		set[key] = true
+		order = append(order, key)
 	}
 	return &runtimeCallbackSink{
-		expectedEvents: size,
-		expectedTags:   append([]string(nil), expectedTags...),
-		expectedSet:    set,
-		events:         make(map[string]*runtimeCallbackEventState, size),
+		expectedEvents:     size,
+		expectedIdentities: append([]runtimeCallbackIdentity(nil), expected...),
+		expectedOrder:      order,
+		expectedByKey:      set,
+		events:             make(map[string]*runtimeCallbackEventState, size),
 	}
 }
 
@@ -140,45 +167,43 @@ func (s *runtimeCallbackSink) markPublish(eventID string) {
 	defer s.mu.Unlock()
 	s.events[eventID] = &runtimeCallbackEventState{
 		publishTime: time.Now(),
-		seen:        make(map[string]bool, len(s.expectedTags)),
+		seen:        make(map[string]bool, len(s.expectedIdentities)),
 	}
 }
 
-func (s *runtimeCallbackSink) record(
-	arrival time.Time, eventID, handler string, workMs float64,
-) {
+func (s *runtimeCallbackSink) record(arrival time.Time, body runtimeCallbackBody) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.totalCallbacks++
-	state, ok := s.events[eventID]
+	state, ok := s.events[body.EventID]
 	if !ok {
 		s.unknownEvents++
 		return
 	}
-	if !s.expectedSet[handler] {
+	identity := runtimeCallbackIdentity{app: body.App, handler: body.Handler}
+	key := identity.key()
+	if !s.expectedByKey[key] {
 		s.unexpectedHandlers++
 		return
 	}
-	if state.seen[handler] {
+	if state.seen[key] {
 		s.duplicates++
 		return
 	}
-	state.seen[handler] = true
+	state.seen[key] = true
+	state.order = append(state.order, key)
 	s.acceptedCallbacks++
-	if len(state.order) < len(s.expectedTags) {
-		state.order = append(state.order, handler)
+	if !math.IsNaN(body.WorkMs) && !math.IsInf(body.WorkMs, 0) {
+		s.handlerDurationsMs = append(s.handlerDurationsMs, body.WorkMs)
 	}
-	if !math.IsNaN(workMs) && !math.IsInf(workMs, 0) {
-		s.handlerDurationsMs = append(s.handlerDurationsMs, workMs)
-	}
-	if len(state.seen) == len(s.expectedSet) {
+	s.intervals = append(s.intervals, runtimeCallbackInterval(
+		body.EventID, key, state.publishTime, arrival, body))
+	if len(state.seen) == len(s.expectedByKey) {
 		s.completedEvents++
-		if len(state.order) != len(s.expectedTags) {
-			s.orderErrors++
-		} else {
-			for i, want := range s.expectedTags {
+		if len(state.order) == len(s.expectedOrder) {
+			for i, want := range s.expectedOrder {
 				if state.order[i] != want {
-					s.orderErrors++
+					s.orderDeviations++
 					break
 				}
 			}
@@ -191,6 +216,43 @@ func (s *runtimeCallbackSink) record(
 			latency = 0
 		}
 		s.latencies = append(s.latencies, latency)
+	}
+}
+
+func runtimeCallbackInterval(
+	eventID, identity string, publishTime, arrival time.Time,
+	body runtimeCallbackBody,
+) runtimeInvocationInterval {
+	const clockToleranceMs = 2000.0
+	publishMs := float64(publishTime.UnixNano()) / 1e6
+	arrivalMs := float64(arrival.UnixNano()) / 1e6
+	started, ended := body.StartedAtMs, body.EndedAtMs
+	validReported := !math.IsNaN(started) && !math.IsNaN(ended) &&
+		!math.IsInf(started, 0) && !math.IsInf(ended, 0) &&
+		ended >= started &&
+		started >= publishMs-clockToleranceMs &&
+		ended <= arrivalMs+clockToleranceMs
+	if validReported {
+		if started < publishMs {
+			started = publishMs
+		}
+		if ended > arrivalMs {
+			ended = arrivalMs
+		}
+		if ended >= started {
+			return runtimeInvocationInterval{
+				eventID: eventID, identity: identity,
+				startMs: started, endMs: ended,
+			}
+		}
+	}
+	workMs := body.WorkMs
+	if math.IsNaN(workMs) || math.IsInf(workMs, 0) || workMs < 0 {
+		workMs = 0
+	}
+	return runtimeInvocationInterval{
+		eventID: eventID, identity: identity,
+		startMs: arrivalMs - workMs, endMs: arrivalMs,
 	}
 }
 
@@ -209,10 +271,11 @@ type runtimeCallbackSummary struct {
 	duplicates          int
 	unknownEvents       int
 	unexpectedHandlers  int
-	orderErrors         int
+	orderDeviations     int
 	missingEvents       int
 	latencies           []time.Duration
 	handlerDurationsMs  []float64
+	intervals           []runtimeInvocationInterval
 	lastCompletion      time.Time
 }
 
@@ -224,14 +287,15 @@ func (s *runtimeCallbackSink) summary() runtimeCallbackSummary {
 		acceptedCallbacks:   s.acceptedCallbacks,
 		completedEvents:     s.completedEvents,
 		expectedEvents:      s.expectedEvents,
-		expectedInvocations: s.expectedEvents * len(s.expectedTags),
+		expectedInvocations: s.expectedEvents * len(s.expectedIdentities),
 		duplicates:          s.duplicates,
 		unknownEvents:       s.unknownEvents,
 		unexpectedHandlers:  s.unexpectedHandlers,
-		orderErrors:         s.orderErrors,
+		orderDeviations:     s.orderDeviations,
 		missingEvents:       s.expectedEvents - s.completedEvents,
 		latencies:           append([]time.Duration(nil), s.latencies...),
 		handlerDurationsMs:  append([]float64(nil), s.handlerDurationsMs...),
+		intervals:           append([]runtimeInvocationInterval(nil), s.intervals...),
 		lastCompletion:      s.lastCompletion,
 	}
 }
@@ -254,11 +318,11 @@ func waitRuntimeCallbacks(
 			sum := sink.summary()
 			return fmt.Errorf("timed out waiting for callbacks: completed_events=%d/%d "+
 				"accepted_invocations=%d/%d total_callbacks=%d duplicates=%d "+
-				"unknown=%d unexpected=%d order_errors=%d",
+				"unknown=%d unexpected=%d order_variants=%d",
 				sum.completedEvents, sum.expectedEvents,
 				sum.acceptedCallbacks, sum.expectedInvocations,
 				sum.totalCallbacks, sum.duplicates, sum.unknownEvents,
-				sum.unexpectedHandlers, sum.orderErrors)
+				sum.unexpectedHandlers, sum.orderDeviations)
 		}
 		time.Sleep(runtimeBenchmarkCallbackPoll)
 	}
@@ -285,7 +349,6 @@ func verifyRuntimeCallbacks(sum runtimeCallbackSummary) error {
 		{"duplicate callbacks", sum.duplicates},
 		{"unknown event callbacks", sum.unknownEvents},
 		{"unexpected handler callbacks", sum.unexpectedHandlers},
-		{"callback order errors", sum.orderErrors},
 		{"missing event callbacks", sum.missingEvents},
 	} {
 		if c.v != 0 {

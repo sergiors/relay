@@ -43,8 +43,9 @@ func newRuntimeRunResult(
 ) runtimeRunResult {
 	return runtimeRunResult{
 		broker: h.broker, scenario: h.scenario.name, size: size,
-		run: run, workers: h.scenario.workers,
-		handlersPerEv: len(h.scenario.tags),
+		run: run, workload: h.workload, profile: h.scenario.profile,
+		topology: h.scenario.topology, workers: h.scenario.workers,
+		handlersPerEv: len(h.callbackIdentities()),
 		workerCPU:     -1, workerRSSPeak: -1,
 		brokerCPU: -1, brokerCPUMax: -1, brokerMemPeak: -1,
 		appCPU: -1, appMemPeak: -1, appContainers: -1,
@@ -67,10 +68,10 @@ type runtimeResourcePhase struct {
 
 func beginRuntimeResourcePhase(
 	t *testing.T, h *runtimeBrokerHarness, warmup bool,
-) *runtimeResourcePhase {
+) (*runtimeResourcePhase, error) {
 	phase := &runtimeResourcePhase{}
 	if warmup {
-		return phase
+		return phase, nil
 	}
 	phase.measured = true
 	phase.startProc = runtimeWorkersProc(h.workers)
@@ -85,7 +86,13 @@ func beginRuntimeResourcePhase(
 
 	switch h.broker {
 	case "redis":
-		phase.redisBefore = snapshotRedis(t, h.redis)
+		redisCtx, redisCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		before, err := snapshotRedisInfo(redisCtx, h.redis)
+		redisCancel()
+		if err != nil {
+			return nil, fmt.Errorf("snapshot Redis before run: %w", err)
+		}
+		phase.redisBefore = before
 	case "nats":
 		if h.natsProbe != nil {
 			phase.natsBefore, phase.natsBeforeOK = h.natsProbe.fetch()
@@ -111,7 +118,7 @@ func beginRuntimeResourcePhase(
 		}
 	}
 	phase.sampler.start()
-	return phase
+	return phase, nil
 }
 
 func (p *runtimeResourcePhase) stop() {
@@ -122,9 +129,9 @@ func (p *runtimeResourcePhase) stop() {
 
 func (p *runtimeResourcePhase) finish(
 	t *testing.T, h *runtimeBrokerHarness, result *runtimeRunResult,
-) []string {
+) ([]string, error) {
 	if !p.measured {
-		return nil
+		return nil, nil
 	}
 	var notes []string
 	if !p.procOK {
@@ -171,7 +178,12 @@ func (p *runtimeResourcePhase) finish(
 
 	switch h.broker {
 	case "redis":
-		after := snapshotRedis(t, h.redis)
+		redisCtx, redisCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		after, err := snapshotRedisInfo(redisCtx, h.redis)
+		redisCancel()
+		if err != nil {
+			return notes, fmt.Errorf("snapshot Redis after run: %w", err)
+		}
 		result.brokerCPU = after.cpuSec - p.redisBefore.cpuSec
 		p.sampler.recordBrokerMem(after.mem)
 		_, brokerMem, _, _ := p.sampler.values()
@@ -192,7 +204,7 @@ func (p *runtimeResourcePhase) finish(
 			notes = append(notes, "NATS /varz unreachable; broker CPU%/memory n/a")
 		}
 	}
-	return notes
+	return notes, nil
 }
 
 func publishRuntimeRun(
@@ -278,21 +290,30 @@ func recordRuntimeRunTimings(
 	sort.Float64s(handlerDurations)
 	result.handlerP50Ms = runtimeFloatPercentile(handlerDurations, 0.50)
 	result.handlerP95Ms = runtimeFloatPercentile(handlerDurations, 0.95)
+
+	overlap := computeRuntimeOverlapStats(observed.summary.intervals)
+	result.timingIntervals = overlap.timingIntervals
+	result.maxConcurrent = overlap.maxConcurrent
+	result.overlapInvocations = overlap.overlappingInvocations
+	result.overlapPairs = overlap.overlapPairs
+	result.orderDeviations = observed.summary.orderDeviations
 }
 
 func verifyRuntimeRunMetrics(
 	h *runtimeBrokerHarness, metricsBefore, metricsAfter map[string]promSnapshot,
 	size int, warmup bool, result *runtimeRunResult,
 ) []error {
+	expected := h.handlerExpectations()
 	delta := runtimeMetricsDelta(
-		metricsBefore, metricsAfter, h.appName, h.scenario.tags, h.workers)
+		metricsBefore, metricsAfter, expected, h.workers)
 	result.failedInv = delta.failedInvocations
 	if delta.handlerDurationCount > 0 {
 		result.handlerMeanMs = delta.handlerDurationSum /
 			float64(delta.handlerDurationCount) * 1000.0
 	}
 	return verifyRuntimeMetrics(
-		delta, size, h.scenario.tags, h.workers, !warmup)
+		delta, size, expected, h.workers,
+		!warmup && h.workload != runtimeWorkloadIsolated)
 }
 
 func verifyRuntimeRunDLQ(h *runtimeBrokerHarness) error {
@@ -316,7 +337,7 @@ func executeRuntimeRun(
 	result := newRuntimeRunResult(h, size, run)
 	batch := prepareRuntimeRunBatch(runSeq, size)
 
-	sink := newRuntimeCallbackSink(size, h.scenario.tags)
+	sink := newRuntimeCallbackSink(size, h.callbackIdentities())
 	h.callbacks.setSink(sink)
 	defer h.callbacks.setSink(nil)
 
@@ -325,7 +346,10 @@ func executeRuntimeRun(
 		return result, fmt.Errorf("scrape metrics before run: %w", err)
 	}
 
-	resources := beginRuntimeResourcePhase(t, h, warmup)
+	resources, err := beginRuntimeResourcePhase(t, h, warmup)
+	if err != nil {
+		return result, err
+	}
 	phaseStart, publishDur, publishErr := publishRuntimeRun(
 		t, h, sink, batch, size)
 	if publishErr != nil {
@@ -336,7 +360,7 @@ func executeRuntimeRun(
 	resources.stop()
 
 	metricsAfter, metricsErr := scrapeRuntimeMetrics(h.workers)
-	recordRuntimeRunTimings(&result, size, len(h.scenario.tags),
+	recordRuntimeRunTimings(&result, size, len(h.callbackIdentities()),
 		phaseStart, publishDur, observed)
 
 	var errs []error
@@ -359,7 +383,11 @@ func executeRuntimeRun(
 	if err := verifyRuntimeRunDLQ(h); err != nil {
 		errs = append(errs, err)
 	}
-	result.notes = resources.finish(t, h, &result)
+	notes, finishErr := resources.finish(t, h, &result)
+	result.notes = notes
+	if finishErr != nil {
+		errs = append(errs, finishErr)
+	}
 	if len(errs) > 0 {
 		result.correctness = "FAIL"
 		return result, errors.Join(errs...)

@@ -3,6 +3,7 @@
 .ropeproject
 bin/
 *.out
+benchmarks/artifacts/
 .env*
 .idea/
 .vscode/

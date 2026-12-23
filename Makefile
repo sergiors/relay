@@ -17,6 +17,10 @@ GOTEST ?= $(GO) test
 GOMODCACHE ?= $(shell $(GO) env GOMODCACHE)
 E2E_GO_IMAGE ?= golang:1.27
 CI_LOCAL_PROJECT ?= relay-ci-$(notdir $(CURDIR))-$(shell printf '%s' '$(CURDIR)' | shasum -a 256 | cut -c1-8)
+# Optional Go test selector forwarded to the runtime benchmark's -run flag.
+# Use a nested pattern such as
+# '^TestRuntimeBenchmark$/^cross-app-io-5-python$/^redis_isolated$'.
+BENCHMARK_RUNTIME_PATTERN ?= ^TestRuntimeBenchmark$
 
 # White-box integration suites are package-local; update this list when adding
 # one.
@@ -181,15 +185,27 @@ benchmark-coordinated-settlement:
 
 # Opt-in real-worker runtime benchmark. It builds the Relay binary once,
 # provisions real Node 24 and Python 3.14 app containers, and runs identical
-# scenarios against Redis Streams and NATS JetStream. It requires root with
-# Relay's fixed /apps and /run/relay paths plus Docker and explicit TEST_*
-# endpoints; use ci-local-benchmark-runtime in the scoped CI runner.
+# isolated-event latency and multi-event throughput scenarios against Redis
+# Streams and NATS JetStream. The bounded matrix covers same-app and cross-app
+# invocation identities plus minimal, I/O, CPU, mixed, uneven, and
+# simulated-sleep workloads; execution overlap is observed from handler timing.
+# It requires root with writable fixed /apps and /run/relay paths (each worker
+# child creates a private mount namespace and tmpfs over /run/relay for
+# control-socket isolation), Docker, and explicit TEST_* endpoints; use
+# ci-local-benchmark-runtime in the scoped CI runner, which runs as root.
+# BENCHMARK_RUNTIME_PATTERN selects a focused -run subtest pattern and
+# defaults to the whole runtime benchmark. The machine-readable results.json and
+# human-readable summary.md are written under
+# benchmarks/artifacts/runtime/<run-id>/ by default, or under
+# $BENCHMARK_OUTPUT_DIR/<run-id>/ when that directory override is set
+# (relative paths resolve from the module root). Failed runs retain an
+# incomplete results.json/summary.md.
 benchmark-runtime:
 	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_NATS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
 		echo "TEST_REDIS_URI, TEST_NATS_URI, and TEST_DATABASE_URI must be set explicitly" >&2; \
 		exit 2; \
 	fi
-	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 120m -count=1 -tags=benchmark -run '^TestRuntimeBenchmark$$' ./benchmarks
+	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 120m -count=1 -tags=benchmark -run '$(value BENCHMARK_RUNTIME_PATTERN)' ./benchmarks
 
 test-e2e-race:
 	GOCACHE=$(GOCACHE) $(GOTEST) -race -timeout 20m -tags=e2e ./tests/e2e/...
@@ -222,11 +238,20 @@ ci-local-e2e:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e
 
-# Runs the opt-in real-worker runtime benchmark inside the scoped CI container
-# against its nested Docker daemon, starting Redis, NATS, and PostgreSQL.
+# Runs the opt-in real-worker runtime benchmark as root inside the scoped CI
+# container against its nested Docker daemon, starting Redis, NATS, and
+# PostgreSQL. Default artifacts land under the project mount
+# (benchmarks/artifacts/runtime/
+# <run-id>/), so no extra host mount is required. BENCHMARK_RUNTIME_PATTERN and
+# the optional BENCHMARK_OUTPUT_DIR directory override are forwarded unchanged;
+# relative paths resolve from the module root (/src in the container).
 ci-local-benchmark-runtime: ci-local-nats
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
-	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci benchmark-runtime
+	BENCHMARK_RUNTIME_PATTERN='$(value BENCHMARK_RUNTIME_PATTERN)' \
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps \
+		-e BENCHMARK_RUNTIME_PATTERN \
+		-e "BENCHMARK_OUTPUT_DIR=$${BENCHMARK_OUTPUT_DIR:-}" \
+		ci benchmark-runtime
 
 ci-local-python:
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci python

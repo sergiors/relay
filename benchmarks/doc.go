@@ -40,26 +40,66 @@
 // The runtime benchmark (`make benchmark-runtime`) measures the actual Relay
 // binary worker and real Node 24 and Python 3.14 application containers against
 // both brokers. It provisions test-owned /apps apps, stream/consumer/KV
-// resources, and isolated PostgreSQL schemas per broker/scenario/size, leaves
-// default worker settings in place, and reports one excluded warm-up plus three
-// measured runs per cell; build, pull, preparation, and warm-container cold
-// starts happen before measured windows. The fixed matrix covers minimal Python and Node,
-// explicit ~100ms simulated Python work, three sequential matching Node
-// handlers, and a two-worker minimal Python scaling case at 1k events, plus 10k
-// events for minimal Python and Node. It reports medians and individual runs for
-// publish, execution/callback, settle, and total durations, events/s,
-// invocation/s, settled events/s, per-event latency p50/p95/p99, handler
-// duration, Relay and broker CPU/memory, app-container resources, failed
-// invocations, unresolved deliveries, and confirmed source settlement. It
-// requires Linux root with /apps and /run/relay, Docker, and the three TEST_*
-// endpoints; use make ci-local-benchmark-runtime in the scoped CI container.
+// resources, and isolated PostgreSQL schemas per broker/scenario/workload/size,
+// leaves default worker settings in place, and reports a separate isolated-event
+// workload (one event per run, five measured runs after warm-up) from
+// multi-event throughput (three measured runs after warm-up). The bounded
+// representative matrix covers distinct app/handler invocation identities with
+// single, same-app (3 Node and 3/5 Python I/O fanout, 2 CPU, 3 minimal Node),
+// and cross-app (2 minimal/mixed, 3/5/10 I/O fanout, and a 4-app uneven case with
+// explicit 10/50/100ms waits plus fixed-iteration CPU) topology, plus a
+// simulated-100ms Python sleep and a two-worker scaling case. CPU and mixed work
+// use deterministic fixed iteration/data-transformation loops sized from local
+// runs (Python 20000/10000 iterations; Node 2000000/1000000 iterations), never
+// time-deadline loops. Those sizing runs used different local runtimes (Python
+// 3.15/Node 26) than the provisioned Python 3.14/Node 24 containers; container
+// handler durations are measured and reported. The matrix is not a full
+// Cartesian product: selected fanout sizes use 500 throughput events, uneven uses
+// 200, and there is no 10-handler same-app cell or 10k fanout run; the exact
+// scope and omitted combinations are in docs/benchmarks.md and the results
+// JSON metadata. Every event has unique correlation and every invocation
+// callback verifies its distinct app/handler identity. Build, pull, preparation,
+// and warm-container cold starts happen before measured windows. Execution
+// overlap (maximum concurrent invocations, overlapping invocations, overlap
+// pairs) is computed from handler-reported start/end intervals and reported as
+// an observation; callback order variants are also observed, never assumed or
+// failed. The report and artifacts include per-run and median publish,
+// execution/callback, settle, and total durations, events/s, invocation/s,
+// settled events/s, isolated latency samples, per-event latency p50/p95/p99,
+// handler duration, Relay and broker CPU/memory, app-container resources, failed
+// invocations, unresolved deliveries, and confirmed source settlement.
+//
+// Results are written under benchmarks/artifacts/runtime/<run-id>/ by default:
+// results.json (machine-readable) and sibling summary.md (concise
+// human-readable), validated before successful exit. BENCHMARK_OUTPUT_DIR
+// optionally overrides the artifact base directory; relative paths resolve from
+// the module root, and artifacts still land under <override>/<run-id>/.
+// Failed runs retain an incomplete results.json and summary.md with per-cell
+// status and sanitized failure diagnostics; missing or failed cells are not
+// counted as successful. The results JSON includes source HEAD when available,
+// a deterministic source-tree fingerprint that requires no Git history or
+// repository metadata and excludes `.git` metadata, generated benchmark
+// artifacts, and the configured output base and all descendant run
+// directories from source hashing,
+// platform, available CPUs, Docker and PostgreSQL versions (or
+// unavailable/null), runtime and broker versions, workload settings, matrix
+// scope/omissions, cell coverage, and measurements without URIs, payloads, or
+// secrets. It requires Linux root with writable fixed /apps and /run/relay
+// paths (each worker child creates a private mount namespace and tmpfs over
+// /run/relay for control-socket isolation), Docker, and the three TEST_*
+// endpoints; use make ci-local-benchmark-runtime in the scoped CI container,
+// where the project bind mount persists default artifacts to
+// benchmarks/artifacts/runtime/<run-id>/ and BENCHMARK_RUNTIME_PATTERN and
+// BENCHMARK_OUTPUT_DIR are forwarded unchanged.
 //
 // Connectivity for the delivery and runtime benchmarks comes only from
 // TEST_REDIS_URI, TEST_NATS_URI, and TEST_DATABASE_URI; the storage benchmark
 // needs only TEST_REDIS_URI and TEST_NATS_URI and uses no database. The runtime
-// benchmark also requires the scoped runner's Docker daemon. There is no other
-// environment input except the optional BENCHMARK_DETAIL switch, no default
-// endpoint, and no default target runs any benchmark.
+// benchmark also requires the scoped runner's Docker daemon. The only other
+// environment inputs are the optional BENCHMARK_DETAIL switch and the runtime
+// BENCHMARK_RUNTIME_PATTERN subtest selector and BENCHMARK_OUTPUT_DIR directory
+// override; there is no default endpoint and no default target runs any
+// benchmark.
 //
 // Every broker resource is a test-owned unique stream, group, durable
 // consumer, or key-value bucket (and, for the delivery and runtime benchmarks,
