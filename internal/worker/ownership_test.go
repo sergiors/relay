@@ -376,7 +376,7 @@ func TestGuardIdentityCleanupSkipsOnlyAfterLoss(t *testing.T) {
 }
 
 // TestGuardIdentityCleanupFreshProofFailureLatchesAndSkips pins the fail-closed
-// path the review calls out: the latch is UNSET (the monitor never observed the
+// path: the latch is UNSET (the monitor never observed the
 // loss) but the fresh bounded proof fails because the lock was lost since the
 // monitor's last tick. The guard must run the shared loss action exactly once
 // (latch set, readiness cleared, lifecycle cancelled) and SKIP the

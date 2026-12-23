@@ -160,6 +160,11 @@ read persistent state.
 - Use `slog` with fixed messages and structured attributes. Never expose secret
   values or use high-cardinality IDs as metric labels. Comments should explain
   invariants, not narrate code.
+- Redis Lua scripts remain embedded with `go:embed` and composed once during
+  package initialization. Keep shared preambles cohesive, prefer shallow
+  control flow and descriptive identifiers, and preserve atomic validation
+  before writes plus exact ownership and numeric-string comparisons. Benchmark
+  meaningful hot-path changes.
 - Prefer existing abstractions and seams over parallel frameworks. Internal APIs
   and persisted internal state have no compatibility promise unless documented.
 - Relay does not require backward compatibility with obsolete configuration,
@@ -170,6 +175,17 @@ read persistent state.
   current supported contract while preserving generic malformed-state
   validation and durable delivery safety.
 - `relay apps` aliases `relay app ls`.
+
+## Development context
+
+- Code, tests, benchmarks, and the Makefile describe only the current supported
+  contract. Do not keep historical development phase labels, private review
+  identifiers, one-off comparisons, temporary extracted scripts, or
+  development-only variants.
+- Benchmarks exercise current production paths and must run from a portable
+  source checkout without requiring Git history.
+- Lifecycle, execution, and scenario-phase names are domain behavior, not
+  development process labels.
 
 ## Engineering and testability
 

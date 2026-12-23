@@ -179,7 +179,7 @@ ENTRYPOINT ["python", "/relay/bootstrap.py"]
 // TestRenderDockerfileRuntimeTools verifies a runtime tool (the uv binary) is
 // materialized in the leading build-only toolchain stage — never in the
 // workload — and the declared install command runs with that stage mounted
-// read-only on PATH. The full golden output pins the exact Phase 4B rendering.
+// read-only on PATH. The full golden output pins the exact current rendering.
 func TestRenderDockerfileRuntimeTools(t *testing.T) {
 	install := "uv pip install --system --no-cache -r requirements.txt"
 	p := plan.BuildPlan{

@@ -359,7 +359,7 @@ func waitActualCallback(t *testing.T, sink *callbackSink, email string, workers 
 	}
 }
 
-// --- SIGKILL recovery scenario (Phase 9.6.3B.1) ---
+// --- SIGKILL recovery scenario ---
 
 // recoveryTimeout bounds the wait for the surviving process to reclaim the
 // killed worker's invocation after its claim-protection horizon expires

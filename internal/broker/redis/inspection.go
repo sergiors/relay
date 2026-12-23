@@ -53,7 +53,7 @@ var deliveryInspectLua string
 //
 // KEYS[1] = source stream; KEYS[2] = invocation-state hash;
 // ARGV[1] = group, ARGV[2] = message ID, ARGV[3] = ACK receipt field.
-var deliveryInspectScript = redis.NewScript(deliveryInspectLua)
+var deliveryInspectScript = redis.NewScript(luaStreamHelpers + deliveryInspectLua)
 
 // DeliveryInspector answers the broker question settlement reconciliation
 // needs: is one logical source delivery still recoverable from its consumer

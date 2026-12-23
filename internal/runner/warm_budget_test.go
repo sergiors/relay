@@ -185,7 +185,7 @@ func TestRunnerWarmBudgetAdmissionWaitBoundedBySlotWait(t *testing.T) {
 //
 // The claim-before-execute boundary is explicit here: this race happens AFTER
 // the confirmed TryStart, so the claimed attempt IS spent (attempt 1 is on
-// record) even though no failure is charged. That is the accepted F-002 window
+// record) even though no failure is charged. That is the accepted window
 // — the same one a crash between the claim and the executor start falls in —
 // and is distinct from a PRE-claim capacity rejection (warm admission or slot
 // timeout), which reaches no claim and records nothing.

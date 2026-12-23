@@ -12,7 +12,7 @@
 // stream, the PEL, or invocation state, so pulling Redis in would be noise
 // rather than coverage.
 //
-// It pins the F-028 service-cleanup regression end to end. The worker cancels
+// It pins the service-cleanup regression end to end. The worker cancels
 // its lifecycle BEFORE it runs the ordered shutdown steps, so by the time the
 // service-cleanup step runs every ORDINARY runtime admission is already
 // refused. The step therefore runs through the manager's narrow shutdown-only
@@ -159,7 +159,7 @@ func serviceLabels(nodeID, appName, serviceName string) map[string]string {
 }
 
 // TestIntegrationShutdownServiceCleanupRemovesServiceAndCloseJoinsInFlight is
-// the end-to-end F-028 regression over real Docker and PostgreSQL:
+// the end-to-end regression over real Docker and PostgreSQL:
 //
 //	Given a live persistent service container owned by this worker, and a worker
 //	      lifecycle that has been cancelled (the production shutdown ordering),

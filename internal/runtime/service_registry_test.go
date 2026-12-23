@@ -713,7 +713,7 @@ func TestCommittedServiceReplicasSelectsNewestCommittedRecord(t *testing.T) {
 	}
 }
 
-// The committed-generation publication contract (audit F-3). The collector
+// The committed-generation publication contract. The collector
 // reads ONLY this node's containers, the Docker-owned committed markers, the
 // caller's CURRENT effective probe policy, and the verified host binding —
 // never desired state — so across the window where a newer desired

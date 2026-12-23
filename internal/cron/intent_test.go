@@ -107,7 +107,7 @@ func TestIntentPersistenceRecoversInPlace(t *testing.T) {
 	}
 }
 
-// TestIntentDoubleFailureRetainsThenRecovers pins the F-006 fix end to end: Redis
+// TestIntentDoubleFailureRetainsThenRecovers pins the fix end to end: Redis
 // and the durable store both failing no longer loses the tick. The exact
 // occurrence is held in memory, flushed to the outbox once the store recovers,
 // and published once Redis recovers — the SAME identity throughout.

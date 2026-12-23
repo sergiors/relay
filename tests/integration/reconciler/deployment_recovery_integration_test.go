@@ -1,6 +1,6 @@
 //go:build integration
 
-// Phase-4 recovery scenarios (4.2, 4.5, 4.6, 4.7) against a REAL Docker
+// Deployment recovery scenarios against a REAL Docker
 // daemon: the exported Reconciler lifecycle (Start/Enqueue fence) drives real
 // image builds and real service containers through the production
 // ServiceReconciler, deployment progress is observed through the same

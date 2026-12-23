@@ -597,7 +597,7 @@ func TestReconcileMultiReplicaGenerationsBoundedPerSlot(t *testing.T) {
 // abandons the pass at the next boundary — the issued stop settles, nothing of
 // the abandoned generation ever COMMITS (the marker keeps naming the previous
 // generation), the serving fallback survives, and the pass's own abandoned
-// candidate is retired by the successor desired pass (the F-1
+// candidate is retired by the successor desired pass (the
 // superseded-candidate cleanup), never left to accumulate.
 func TestPassSupersededDuringCleanupWindowCommitsNothing(t *testing.T) {
 	// given a committed fallback plus one superseded previous-generation

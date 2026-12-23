@@ -117,7 +117,7 @@ func TestObserveStartupOwnershipLossDuringMaterializationIsFatal(t *testing.T) {
 // classifies as an outcome the client cannot prove
 // (state.ErrDeploymentNodeOutcomeUnknown).
 // This is real server-side failure injection through test-local DDL (the same
-// fixture style as the F-01 atomicity triggers), not a fake database seam;
+// fixture style as the atomicity triggers), not a fake database seam;
 // cleanup rides the schema drop.
 func installOutcomeUnknownCommitFailure(t *testing.T, dsn string) {
 	t.Helper()

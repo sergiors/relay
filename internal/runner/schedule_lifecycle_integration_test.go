@@ -577,7 +577,7 @@ func TestIntegrationScheduleObsoleteAppRemoved(t *testing.T) {
 	e.eventually("obsolete schedule invocation-state key not leaked", func() bool {
 		return e.notLeaked(id)
 	})
-	// The app-absent ACK is a RESERVED obsolete rejection (F-030): the durable
+	// The app-absent ACK is a RESERVED obsolete rejection: the durable
 	// reservation outweighs a concurrent admission and survives the terminal
 	// retention, so a retry can never be raced into an admission. Wait for the
 	// terminal-retained hash (only a real delivery + ACK produces it) so the read
@@ -901,7 +901,7 @@ func TestIntegrationScheduleValidTimestampExecutes(t *testing.T) {
 }
 
 // TestIntegrationScheduleCrashAfterAdmissionSpendsAttempt pins the schedule-path
-// F-002 window end to end against real Redis: an admitted occurrence whose first
+// window end to end against real Redis: an admitted occurrence whose first
 // attempt crashed after the confirmed admission (attempt 1 persisted as running but
 // the handler never entered). With retries:0, the reclaim's claim of attempt 2 runs
 // the handler once, fails, and exhausts the occurrence — so the message routes to
@@ -968,7 +968,7 @@ func streamEncodeDescriptor(t *testing.T, d streamScheduleDescriptor) string {
 // tests seed directly to simulate a rejection reserved by an earlier delivery.
 const reservedScheduleRejectionField = "__schedule_rejected"
 
-// TestIntegrationScheduleReservedInvalidRetryCompletesDLQ pins the F-030 retry
+// TestIntegrationScheduleReservedInvalidRetryCompletesDLQ pins the retry
 // contract end to end: an INVALID rejection reserved by a delivery that crashed
 // BEFORE its DLQ write is honored by a later delivery — the occurrence is
 // dead-lettered and the message ACKed — even though the current template would

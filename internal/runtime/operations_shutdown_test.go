@@ -385,7 +385,7 @@ func TestSweepOrphanContainersClassifiesShutdownRace(t *testing.T) {
 	}
 }
 
-// TestManagerCloseJoinsBlockedServiceCleanupBeforeClientClose is the F-028
+// TestManagerCloseJoinsBlockedServiceCleanupBeforeClientClose is the
 // regression: a service cleanup blocked inside a Docker call is strictly joined
 // before the Docker client closes, even though the CloseContext caller context is
 // already expired. The client closes with zero operations admitted and no
@@ -426,7 +426,7 @@ func TestManagerCloseJoinsBlockedServiceCleanupBeforeClientClose(t *testing.T) {
 	}
 }
 
-// TestManagerCloseJoinsNonCooperativeServiceCleanup is the F-028 core: a
+// TestManagerCloseJoinsNonCooperativeServiceCleanup is the core: a
 // best-effort service cleanup whose Docker call ignores its bound and its
 // registry step context (both cancelled) is still strictly joined by
 // CloseContext before the Docker client closes.

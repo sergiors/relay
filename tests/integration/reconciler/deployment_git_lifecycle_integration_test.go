@@ -1,6 +1,6 @@
 //go:build integration
 
-// Production-path Phase-4 lifecycle coverage: a REAL local Git repository,
+// Production-path deployment lifecycle coverage: a REAL local Git repository,
 // the REAL deployment Coordinator materializing its commits over the SSH
 // transport, the worker-equivalent authorization/progress/drift wiring, and
 // the real Reconciler + ServiceReconciler + Docker service convergence.

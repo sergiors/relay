@@ -2104,7 +2104,7 @@ func TestPythonRuntimeSingleArgHandlerRejected(t *testing.T) {
 	}
 }
 
-// TestPythonRuntimeCancelledErrorIsNotNormalFailure pins the review fix in
+// TestPythonRuntimeCancelledErrorIsNotNormalFailure pins the fix in
 // invoke(): an async handler raising asyncio.CancelledError must RE-RAISE
 // (task cancellation is control flow, not a handler failure) so asyncio
 // shutdown can join its tasks — the cancelled invocation must NOT receive a

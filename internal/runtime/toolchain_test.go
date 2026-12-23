@@ -25,10 +25,10 @@ func toolchainPlan() plan.BuildPlan {
 	}
 }
 
-// legacyV1ToolchainStageName reproduces the Phase 4A stage identity: the
+// legacyV1ToolchainStageName reproduces the legacy v1 stage identity: the
 // pre-mount scheme marker hashed before the same toolchain inputs, without the
-// mount-layout fields Phase 4B added. It exists so a test can prove current
-// identities can never collide with a Phase 4A stage, cache, or label.
+// mount-layout fields the current renderer added. It exists so a test can prove current
+// identities can never collide with a legacy v1 stage, cache, or label.
 func legacyV1ToolchainStageName(baseImage, arch string, tools []plan.RuntimeTool) (string, error) {
 	h := sha256.New()
 	hashField(h, "relay-toolchain-stage-v1")
@@ -98,9 +98,9 @@ func TestToolchainStageNameIsContentAddressed(t *testing.T) {
 	}
 }
 
-// TestToolchainStageNameRotatesLegacyV1Scheme pins the Phase 4B identity
+// TestToolchainStageNameRotatesLegacyV1Scheme pins the current identity
 // rotation: for identical inputs the current stage name must differ from the
-// Phase 4A (v1) name, so a BuildKit stage cache entry, app-image tag, or
+// legacy v1 name, so a BuildKit stage cache entry, app-image tag, or
 // bootstrap label produced by the materializing renderer can never be reused
 // by the read-only-mount renderer.
 func TestToolchainStageNameRotatesLegacyV1Scheme(t *testing.T) {
@@ -114,7 +114,7 @@ func TestToolchainStageNameRotatesLegacyV1Scheme(t *testing.T) {
 		t.Fatalf("legacy v1 stage name: %v", err)
 	}
 	if current == legacy {
-		t.Fatalf("Phase 4B stage name %q collides with the legacy v1 scheme", current)
+		t.Fatalf("current stage name %q collides with the legacy v1 scheme", current)
 	}
 
 	// The rotation also holds for the toolchain base a dep-parent app uses.

@@ -133,7 +133,7 @@
 // message IDs, container IDs, fingerprints, or raw error strings must never be
 // used as labels.
 //
-// Deliberately NOT instrumented (review conclusion):
+// Deliberately NOT instrumented:
 //   - Build/version info (a relay_build_info{version,commit} gauge or OTel
 //     resource attribute): the project has no reliable injected version/commit
 //     at build time (no linker-stamped variable is plumbed into the worker), so

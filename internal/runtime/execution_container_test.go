@@ -1240,7 +1240,7 @@ func TestExecutionContainerRemovalUnconfirmedOnFailure(t *testing.T) {
 }
 
 // TestExecutionContainerDuplicateAfterConsumeBeforeClearIsProtocolError is the
-// independent-review correlation case: a duplicate result that arrives AFTER
+// correlation case: a duplicate result that arrives AFTER
 // Invoke consumed the first result but BEFORE the pending state is cleared. A
 // detector that only checks "is the buffered response channel full" misses this
 // window (the channel is empty again the instant Invoke received). The
@@ -1333,7 +1333,7 @@ func TestExecutionContainerLateResultAfterCompletionDiscardsContainer(t *testing
 }
 
 // TestExecutionContainerConfirmedResponseSurvivesImmediateEOF pins the
-// reviewed race: the reader confirms a valid ok:true response and THEN sees
+// race: the reader confirms a valid ok:true response and THEN sees
 // EOF, with the monitor's failure signal also becoming ready. Invoke must
 // prefer the CONFIRMED result (report success, never a retryable transport
 // failure) while the now-unhealthy container is discarded so the pool cannot

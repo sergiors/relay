@@ -1,4 +1,4 @@
-// Observable Logger record emission: the Phase 3 structured logging contract
+// Observable Logger record emission: the structured logging contract
 // for direct attributes, warn, LOG_LEVEL precedence, lazy evaluation,
 // level filtering without stack/OTel work, reserved field nesting, and the
 // core JSON record schema (keys, timestamp, source location).

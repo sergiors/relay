@@ -1,14 +1,14 @@
 //go:build integration
 
 // This file pins the capacity and fairness behavior of the Redis consumer under
-// load (F-004/F-005). Both findings are confirmed as non-lossy but weak
+// load. Both behaviors are confirmed as non-lossy but weak
 // operational guarantees; these tests establish the actual behavior against a
 // real Redis:
 //
-//   - F-004: execution-slot saturation does NOT stop reads while local buffer
+//   - Capacity: execution-slot saturation does NOT stop reads while local buffer
 //     space remains, so already-delivered messages sit pending in the PEL (not
 //     unread in the stream, not lost) and drain once capacity frees.
-//   - F-005: the reclaim cursor makes progress through a backlog owned by a
+//   - Reclaim: the reclaim cursor makes progress through a backlog owned by a
 //     "disappeared" consumer even ahead of a slow handler, and multiple group
 //     consumers plus fresh arrivals are all eventually processed (no message
 //     lost, no per-message starvation beyond reclaimed head-of-line delay).
@@ -31,7 +31,7 @@ import (
 	"relay/internal/testutil"
 )
 
-// TestIntegrationExecutionSaturationDeliversToPELThenDrains pins F-004. A
+// TestIntegrationExecutionSaturationDeliversToPELThenDrains pins the behavior. A
 // handler that executes at most one at a time (a stand-in for a saturated runner
 // execution slot) is combined with a buffer (10) larger than the workload (6),
 // so the consumer reads every message into the PEL although only one executes.
@@ -138,7 +138,7 @@ func seedGhostBacklog(t *testing.T, e *testEnv, n int) {
 	}
 }
 
-// TestIntegrationReclaimDrainsGhostBacklogAheadOfSlowHandler pins F-005's
+// TestIntegrationReclaimDrainsGhostBacklogAheadOfSlowHandler pins the
 // reclaim-progress half. A small Count forces the XAUTOCLAIM cursor to walk in
 // multiple steps. The first reclaimed delivery blocks (the synchronous reclaim
 // goroutine is held), so the rest cannot be delivered until it returns; after
@@ -178,7 +178,7 @@ func TestIntegrationReclaimDrainsGhostBacklogAheadOfSlowHandler(t *testing.T) {
 	}
 }
 
-// TestIntegrationReclaimFreshArrivalsAndTwoConsumers pins F-005's multi-consumer
+// TestIntegrationReclaimFreshArrivalsAndTwoConsumers pins multi-consumer
 // and concurrency half: two consumers share one group with reclaim enabled while
 // new entries arrive, and a ghost backlog must be reclaimed. Every message (ghost
 // plus fresh) is eventually delivered exactly once across both consumers and

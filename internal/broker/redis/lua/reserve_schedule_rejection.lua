@@ -15,6 +15,10 @@ end
 -- then completed/exhausted but crashed before its ACK/DLQ): a rejection must
 -- never overwrite that disposition.
 local all = redis.call('HGETALL', KEYS[1])
+local values = {}
+for i = 1, #all, 2 do
+  values[all[i]] = all[i+1]
+end
 local active = false
 local complete = false
 local exhausted = {}
@@ -24,24 +28,18 @@ for i = 1, #all, 2 do
   if string.sub(field, 1, 2) ~= '__' then
     if v == 'ok' then
       complete = true
+    elseif parse_active_marker(v) then
+      active = true
     else
-      local dl = parse_active(v, 'running')
-      if not dl then dl = parse_active(v, 'next_attempt_at') end
-      if dl then
-        active = true
-      else
-        local a = parse_exhausted(v)
-        if a then
-          exhausted[#exhausted+1] = field
-          exhausted[#exhausted+1] = a
-        else
-          return redis.error_reply('reserveScheduleRejection: malformed invocation-state marker; refusing to overwrite')
-        end
+      local a = parse_exhausted(v)
+      if not a then
+        return redis.error_reply('reserveScheduleRejection: malformed invocation-state marker; refusing to overwrite')
       end
+      exhausted[#exhausted+1] = field
+      exhausted[#exhausted+1] = a
     end
-    local generation = redis.call('HGET', KEYS[1], '__generation:'..field)
-    if not generation or
-       not (generation == '0' or string.match(generation, '^[1-9]%d*$')) then
+    local generation = values['__generation:'..field]
+    if not is_canonical_generation(generation) then
       return redis.error_reply('reserveScheduleRejection: malformed invocation-state generation; refusing to overwrite')
     end
   end
@@ -64,7 +62,7 @@ local function marker_payload()
   out[1] = 'none'
   return out
 end
-local pinned = redis.call('HGET', KEYS[1], ARGV[3])
+local pinned = values[ARGV[3]]
 if pinned then
   -- A descriptor is pinned: return it for adoption PLUS the marker
   -- classification, so TryStartScheduled still adopts the descriptor while a

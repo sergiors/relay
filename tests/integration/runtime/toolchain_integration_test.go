@@ -1,6 +1,6 @@
 //go:build integration
 
-// Phase 4 toolchain integration coverage: two applications of the same managed
+// Toolchain integration coverage: two applications of the same managed
 // runtime prepared concurrently share one content-addressed toolchain stage.
 // Both workload images must end up tool-free even though the stage is built
 // (and cached) once — the stage is only ever mounted read-only during the

@@ -143,8 +143,8 @@ func TestRemoveMissingDirsNotError(t *testing.T) {
 	}
 }
 
-// TestRemoveInvalidConfigStillRemoves pins finding #1: `git remove` is the escape
-// hatch for a hand-edited source.json that LoadConfig now rejects. Removal must
+// TestRemoveInvalidConfigStillRemoves verifies `git remove` works for a
+// hand-edited source.json that LoadConfig rejects. Removal must
 // decide existence by stat (never by parsing), so it drops both an unparseable
 // file and a parseable-but-invalid one, removes the checkout alongside it, and
 // stays idempotent — even though LoadConfig would error on the same file.

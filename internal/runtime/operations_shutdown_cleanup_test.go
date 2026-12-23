@@ -72,7 +72,7 @@ func TestShutdownCleanupRefusedOnceCloseBegins(t *testing.T) {
 	}
 }
 
-// TestManagerCloseDrainsInFlightShutdownCleanupBeforeClientClose is the F-028
+// TestManagerCloseDrainsInFlightShutdownCleanupBeforeClientClose is the
 // shutdown-service-cleanup regression at the manager boundary: a shutdown-only
 // service cleanup whose Docker call has not yet unwound (it ignores manager
 // cancellation, here by blocking until the test releases its own caller

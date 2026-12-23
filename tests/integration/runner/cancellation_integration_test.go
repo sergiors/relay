@@ -1,6 +1,6 @@
 //go:build integration
 
-// End-to-end F-003 coverage: the real runner drives a worker shutdown against
+// End-to-end coverage: the real runner drives a worker shutdown against
 // real Redis. Requires Redis at TEST_REDIS_URI.
 package runner_test
 
@@ -18,7 +18,7 @@ import (
 
 // TestIntegrationEventShutdownCancellationLeavesRecoverablePending drives the
 // real runner (not a stand-in handler) through a worker shutdown against real
-// Redis, locking F-003's end-to-end disposition: a handler already running when
+// Redis, locking end-to-end disposition: a handler already running when
 // the lifecycle context is canceled leaves the message pending with a
 // recoverable running marker and NO retry backoff / exhausted marker, and a
 // fresh consumer in the same group reclaims it and completes the invocation

@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the atomic ackAndRetainTerminal
+// Focused regression coverage for the atomic ackAndRetainTerminal
 // disposition against a real Redis server. The single Lua script must decide
 // the disposition BEFORE it writes anything:
 //

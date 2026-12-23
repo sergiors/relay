@@ -20,9 +20,11 @@ import (
 	"relay/internal/testutil"
 )
 
-// TestCoordinatedSettlementBenchmark measures the production Redis atomic ACK
-// script directly, with the PostgreSQL shared desired lock wrapped around it
-// for coordinated cases. It does not measure Worker processing or DLQ work.
+// TestCoordinatedSettlementBenchmark measures the current embedded production
+// Redis atomic ACK script directly, with the PostgreSQL shared desired lock
+// wrapped around it for coordinated cases. It does not measure Worker
+// processing or DLQ work. This harness remains single-run per cell, unlike
+// the settlement benchmark's warm-up plus three measured runs.
 func TestCoordinatedSettlementBenchmark(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Minute)
 	defer cancel()
@@ -50,11 +52,17 @@ func TestCoordinatedSettlementBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	streamHelpers, err := os.ReadFile(filepath.Join(luaDir, "stream_helpers.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	ack, err := os.ReadFile(filepath.Join(luaDir, "ack_and_retain_terminal.lua"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := goredis.NewScript(string(helpers) + "\n" + string(ack))
+	// Mirror the production composition in invocation_scripts.go.
+	script := goredis.NewScript(string(helpers) + "\n" +
+		string(streamHelpers) + "\n" + string(ack))
 	const group, consumer = "benchcoordgroup", "benchcoordconsumer"
 	stream := testutil.UniqueName(t, "coordsettle")
 	if err := client.XGroupCreateMkStream(ctx, stream, group, "0").Err(); err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {

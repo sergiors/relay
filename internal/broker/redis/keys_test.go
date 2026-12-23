@@ -5,7 +5,7 @@ package redis
 import "testing"
 
 // TestInvocationStateKeyLayout pins the exact Redis key layout so a change to
-// the namespace is a deliberate, reviewed decision. Colon-free names keep their
+// the namespace is a deliberate design decision. Colon-free names keep their
 // readable form; colons in stream/group names are percent-encoded so two
 // distinct (stream, group) pairs can never alias onto one key.
 func TestInvocationStateKeyLayout(t *testing.T) {

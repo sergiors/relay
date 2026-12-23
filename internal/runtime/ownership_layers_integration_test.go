@@ -194,7 +194,7 @@ export function run() {
 		t.Fatal("baseline does not restore the former ownership behavior")
 	}
 	baselineRef := fmt.Sprintf(
-		"relay-audit-phase2-node:%d", time.Now().UnixNano(),
+		"relay-layers-node:%d", time.Now().UnixNano(),
 	)
 	selection, err := source.ForDir(dir)
 	if err != nil {
@@ -419,7 +419,7 @@ def run(event, context):
 		t.Fatal("baseline does not restore the former ownership behavior")
 	}
 	baselineRef := fmt.Sprintf(
-		"relay-audit-phase2-python:%d", time.Now().UnixNano(),
+		"relay-layers-python:%d", time.Now().UnixNano(),
 	)
 	selection, err := source.ForDir(dir)
 	if err != nil {
@@ -534,7 +534,7 @@ func runNodeImageAsReadOnlyUser(
 				"accessSync('/relay/bootstrap.mjs', constants.R_OK);" +
 				"for (const path of ['/tmp','/run','/var/cache'," +
 				"'/app/private/nested/volume']) {" +
-				"writeFileSync(path + '/phase2', 'ok')" +
+				"writeFileSync(path + '/marker', 'ok')" +
 				"}" +
 				"})"},
 		},
@@ -602,7 +602,7 @@ func runPythonImageAsReadOnlyUser(
 				"assert os.getuid() == 10001; " +
 				"assert requests.__version__ == '2.32.5'; " +
 				"pathlib.Path('/relay/bootstrap.py').read_text(); " +
-				"[pathlib.Path(p, 'phase2').write_text('ok') for p in " +
+				"[pathlib.Path(p, 'marker').write_text('ok') for p in " +
 				"('/tmp', '/run', '/var/cache')]"},
 		},
 		HostConfig: &container.HostConfig{

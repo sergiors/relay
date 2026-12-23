@@ -2063,7 +2063,7 @@ func TestIntegrationConcurrentReplicasNoDuplicate(t *testing.T) {
 		<-releaseA
 		// Mirror the runner: a successful handler persists completion before
 		// returning nil. Once complete, A's own ACK may be refused as foreign
-		// (B now owns the reclaimed PEL entry — the F-03 disposition), so the
+		// (B now owns the reclaimed PEL entry — the disposition), so the
 		// final resolution legitimately happens on B's terminal-skip
 		// redelivery below.
 		p.MarkComplete("fn/h", claim)

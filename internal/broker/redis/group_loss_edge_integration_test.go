@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the destructive edge cases of group
+// Focused regression coverage for the destructive edge cases of group
 // recovery against a real Redis server: an external actor deleting the group
 // as fast as Relay recreates it (recovery must be paced, never a hot loop),
 // concurrent NOGROUP observers coalescing into ONE recovery, and a Redis

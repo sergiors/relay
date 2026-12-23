@@ -1450,7 +1450,7 @@ func TestReconcileUnchangedIsNoOp(t *testing.T) {
 }
 
 // TestServiceReconcilerAdoptsConvergedContainerSameID pins the captured
-// service-container audit finding: the service reconciler is label-derived and
+// service-container contract: the service reconciler is label-derived and
 // deliberately NOT process- or nodeID-scoped, so a FRESH reconciler standing
 // in for a replacement incarnation that reuses NODE_ID ADOPTS a running,
 // label-converged service container in place — the SAME physical Docker id, with

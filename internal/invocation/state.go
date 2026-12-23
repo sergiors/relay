@@ -105,7 +105,7 @@ type State interface {
 	// (obsolete or invalid) means the caller can PROPOSE NOTHING and the
 	// occurrence is terminally rejected: desc is ignored, and the rejection is
 	// atomically RESERVED in the invocation state before it is reported — so a
-	// rejection can never race a concurrent admission (F-030). If the occurrence
+	// rejection can never race a concurrent admission. If the occurrence
 	// was already ADMITTED (another replica pinned a descriptor first), the
 	// rejection is refused and the pinned descriptor adopted, so an active
 	// admission always beats a rejection.

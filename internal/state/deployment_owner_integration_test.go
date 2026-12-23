@@ -571,7 +571,7 @@ func TestAcquireDeploymentNodeIgnoresCancellationWhileStatementInFlight(t *testi
 // WRITE surface after a successor takes over: with owner A's backend gone and
 // owner B holding the identity, A's materialization commit, failure report,
 // and app-progress writes are all fenced no-ops — zero physical row writes per
-// the schema-local F-01 counters — while B's own materialization and failure
+// the schema-local counters — while B's own materialization and failure
 // report land, and B's failure report preserves the applied authorization.
 func TestStaleOwnerCannotWriteProgressAfterSuccessor(t *testing.T) {
 	requireTestDB(t)

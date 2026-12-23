@@ -150,7 +150,7 @@ func (g *gatingCleaner) removedImages() []string {
 	return append([]string(nil), g.removed...)
 }
 
-// TestRetireImageInUseAttemptDefersThenIdleReDrivesRemoval pins the reviewed
+// TestRetireImageInUseAttemptDefersThenIdleReDrivesRemoval pins the
 // race: a stale pre-swap snapshot claims the superseded image AFTER retirement
 // but BEFORE the cleanup attempt's in-use check, so that attempt concludes
 // in-use. The retirement must survive the stale use (no acquire may cancel it),

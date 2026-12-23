@@ -24,6 +24,12 @@ import (
 // now_ms < deadline_ms and eligible iff now_ms >= deadline_ms, with no skew
 // fudge.
 
+// luaStreamHelpers is the shared Lua preamble for stream-ID comparison,
+// missing-group classification, and group last-delivered lookup.
+//
+//go:embed lua/stream_helpers.lua
+var luaStreamHelpers string
+
 // luaInvocationHelpers is the shared Lua preamble for every invocation-state
 // script. It parses the marker grammar WITHOUT any timestamp arithmetic:
 // deadlines stay decimal strings and eligibility is a length-then-lexicographic
@@ -139,7 +145,7 @@ var (
 	// reserveScheduleRejectionScript atomically reserves a TERMINAL pre-admission
 	// rejection (invalid or obsolete) for a schedule occurrence, but only when the
 	// occurrence was never admitted — so a rejection can never cancel or overwrite
-	// a live admission. It is the disposition half of the admission boundary (F-030):
+	// a live admission. It is the disposition half of the admission boundary:
 	// tryStartScheduledScript deliberately writes nothing on a no-admission
 	// observation, and this script is what makes the subsequent disposition atomic
 	// against a concurrent admission.
@@ -375,13 +381,15 @@ var (
 	// ARGV[10] = matching-snapshot retirement flag ("1" complete and attested,
 	// "0" incomplete/unattested), ARGV[11] = eligibility evaluation clock
 	// (canonical unix-ms string), ARGV[12] = matching-view deployment generation
-	// ("0" local mode), ARGV[13] = matched invocation count, ARGV[14..] = matched
-	// invocation IDs, followed by repeated {invocation, attempt} coverage pairs.
+	// ("0" local mode), ARGV[13] = coordinated snapshot flag, ARGV[14] =
+	// matched invocation count, ARGV[15..] = matched invocation IDs, followed by
+	// repeated {invocation, attempt} coverage pairs.
 	// Returns {status, removed, retained}: status 0 settled, 1 unread, 2 foreign
 	// owner, 3 unknown, 4 stale generation, 5 invocation-state refusal, 6
 	// uncovered exhausted obligations; removed 1 when XACK removed a pending
 	// entry; retained 1 when the hash carries terminal state. Status 5 appends
 	// the fixed refusal reason code and invocation field; status 6 appends
 	// bounded {invocation, attempt} pairs.
-	ackAndRetainTerminalScript = redis.NewScript(luaInvocationHelpers + ackAndRetainTerminalLua)
+	ackAndRetainTerminalScript = redis.NewScript(
+		luaInvocationHelpers + luaStreamHelpers + ackAndRetainTerminalLua)
 )

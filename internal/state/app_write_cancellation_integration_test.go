@@ -21,7 +21,7 @@ const advisoryLockWaitersQuery = `
 	  AND wait_event = 'advisory'
 	  AND $1 = ANY(pg_blocking_pids(pid))`
 
-// TestStatusTransitionCanceledWhileWaitingForAppLock is the F-03 regression:
+// TestStatusTransitionCanceledWhileWaitingForAppLock is the regression:
 // a lifecycle-canceled status write that is already blocked on the per-app
 // advisory lock must return promptly with context.Canceled instead of waiting
 // for the lock holder. The canceled write must persist nothing and must not

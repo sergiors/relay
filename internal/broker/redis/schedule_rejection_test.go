@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// F-030: the schedule pre-admission/disposition race. A delivery that observed
+// The schedule pre-admission/disposition race. A delivery that observed
 // "no admission" (its schedule is gone or the occurrence is invalid) must make
 // its terminal REJECTION atomic against a concurrent admission, or a later
 // ACK/DLQ can terminalize an invocation another replica just admitted. These

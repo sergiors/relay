@@ -633,12 +633,12 @@ func TestTypeScriptIgnoredFileChangesNeitherFingerprint(t *testing.T) {
 	}
 }
 
-// legacyPhase4ADependencyFingerprintFrom reproduces the Phase 4A dependency
+// legacyV1DependencyFingerprintFrom reproduces the legacy v1 dependency
 // fingerprint: the same field sequence as dependencyFingerprintFrom WITHOUT
-// the build-mount scheme marker Phase 4B added for tool declarations. It lets
+// the build-mount scheme marker the current renderer added for tool declarations. It lets
 // a test prove current identities can never collide with a dependency image
 // built by the materializing renderer (which carries uv/pnpm in its layers).
-func legacyPhase4ADependencyFingerprintFrom(
+func legacyV1DependencyFingerprintFrom(
 	arch, platform string, spec plan.Spec, deps plan.Deps, snap dependencySnapshot,
 ) (string, error) {
 	h := sha256.New()
@@ -664,7 +664,7 @@ func legacyPhase4ADependencyFingerprintFrom(
 
 // TestDependencyFingerprintRotatesLegacyToolchainScheme pins the dependency
 // identity rotation: a spec WITH runtime tools must fingerprint differently
-// from the Phase 4A scheme over identical inputs, so an existing relay-dep-*
+// from the legacy v1 scheme over identical inputs, so an existing relay-dep-*
 // image (built when the tools were materialized into its layers) is never
 // reused by the read-only-mount scheme. A toolless spec keeps the historical
 // fingerprint byte-for-byte: the scheme marker is conditional on tools.
@@ -686,12 +686,12 @@ func TestDependencyFingerprintRotatesLegacyToolchainScheme(t *testing.T) {
 		t.Fatalf("snapshot: %v", err)
 	}
 	defer snap.release()
-	legacy, err := legacyPhase4ADependencyFingerprintFrom("arm64", "linux", toolSpec, deps, snap)
+	legacy, err := legacyV1DependencyFingerprintFrom("arm64", "linux", toolSpec, deps, snap)
 	if err != nil {
 		t.Fatalf("legacy fingerprint: %v", err)
 	}
 	if current == legacy {
-		t.Errorf("dependency fingerprint %s collides with the legacy Phase 4A scheme; "+
+		t.Errorf("dependency fingerprint %s collides with the legacy v1 scheme; "+
 			"a tool-bearing dependency image would be wrongly reused", current)
 	}
 
@@ -701,7 +701,7 @@ func TestDependencyFingerprintRotatesLegacyToolchainScheme(t *testing.T) {
 	if err != nil {
 		t.Fatalf("toolless fingerprint: %v", err)
 	}
-	legacyToolless, err := legacyPhase4ADependencyFingerprintFrom("arm64", "linux", toollessSpec, deps, snap)
+	legacyToolless, err := legacyV1DependencyFingerprintFrom("arm64", "linux", toollessSpec, deps, snap)
 	if err != nil {
 		t.Fatalf("legacy toolless fingerprint: %v", err)
 	}

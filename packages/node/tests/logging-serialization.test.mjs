@@ -378,7 +378,7 @@ test("a failing output stream never replaces the handler outcome", () => {
   }
 });
 
-// Regression (independent review): an invalid explicit per-call options value
+// Regression: an invalid explicit per-call options value
 // must be contained exactly like a failing lazy factory — never thrown into
 // the caller, never emitted as a normal record.
 test("an invalid per-call options value is contained like a failing factory", async () => {
@@ -433,7 +433,7 @@ test("an invalid per-call options value is contained like a failing factory", as
   }
 });
 
-// Regression (independent review): an enabled stackInfo must start at the
+// Regression: an enabled stackInfo must start at the
 // application caller and carry no frames from inside the SDK, while
 // preserving the caller frame that produced the record's location.
 test("an enabled stackInfo starts at the application caller without SDK frames", async () => {

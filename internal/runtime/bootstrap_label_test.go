@@ -278,13 +278,13 @@ func TestBootstrapLabelMatches(t *testing.T) {
 	})
 }
 
-// legacyPhase4ABootstrapHash reproduces the Phase 4A bootstrap label field
+// legacyV1BootstrapHash reproduces the legacy v1 bootstrap label field
 // sequence for a plan shape that existed then. legacyStage is the v1-scheme
 // stage name for a depless app (which hashed its stage), or "" for a
 // dep-parent app, whose manager cleared the tools so no tool field was hashed
-// at all. Phase 4B always hashes the v2 stage content address, so neither
+// at all. The current renderer always hashes the v2 stage content address, so neither
 // legacy label can match a current image.
-func legacyPhase4ABootstrapHash(t *testing.T, p plan.BuildPlan, arch, legacyStage string) string {
+func legacyV1BootstrapHash(t *testing.T, p plan.BuildPlan, arch, legacyStage string) string {
 	t.Helper()
 	h := sha256.New()
 	for _, f := range p.Files {
@@ -313,8 +313,8 @@ func legacyPhase4ABootstrapHash(t *testing.T, p plan.BuildPlan, arch, legacyStag
 }
 
 // TestBootstrapHashRotatesLegacyToolchainScheme pins the label rotation a
-// Phase 4A image must observe: for the same plan inputs the current bootstrap
-// hash differs from both legacy Phase 4A shapes (depless stage label and
+// legacy v1 image must observe: for the same plan inputs the current bootstrap
+// hash differs from both legacy v1 shapes (depless stage label and
 // dep-parent tool-free label), so bootstrapLabelMatches reports the old image
 // stale and the tool-bearing workload is rebuilt instead of reused.
 func TestBootstrapHashRotatesLegacyToolchainScheme(t *testing.T) {
@@ -331,17 +331,17 @@ func TestBootstrapHashRotatesLegacyToolchainScheme(t *testing.T) {
 		t.Fatalf("bootstrapHash: %v", err)
 	}
 
-	// Depless app: Phase 4A hashed the v1-scheme stage name.
+	// Depless app: legacy v1 hashed the v1-scheme stage name.
 	v1Stage, err := legacyV1ToolchainStageName(p.BaseImage, p.TargetArch, p.RuntimeTools)
 	if err != nil {
 		t.Fatalf("legacy stage name: %v", err)
 	}
-	if legacy := legacyPhase4ABootstrapHash(t, p, p.TargetArch, v1Stage); legacy == current {
+	if legacy := legacyV1BootstrapHash(t, p, p.TargetArch, v1Stage); legacy == current {
 		t.Fatalf("current bootstrap label %q equals the legacy v1 depless label", current)
 	}
 
-	// Dep-parent app: Phase 4A cleared the tools, so no tool field was hashed.
-	if legacy := legacyPhase4ABootstrapHash(t, p, p.TargetArch, ""); legacy == current {
+	// Dep-parent app: legacy v1 cleared the tools, so no tool field was hashed.
+	if legacy := legacyV1BootstrapHash(t, p, p.TargetArch, ""); legacy == current {
 		t.Fatalf("current bootstrap label %q equals the legacy tool-free dep-parent label", current)
 	}
 }

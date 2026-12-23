@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	storagePayload = `{"bench":{"kind":"unmatched","phase":"10_3"}}`
+	storagePayload = `{"bench":{"kind":"unmatched"}}`
 
 	// storageRetention accelerates both brokers' production terminal retention
 	// windows while keeping enough headroom to snapshot freshly settled state

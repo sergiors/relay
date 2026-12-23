@@ -4,7 +4,7 @@
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	benchmark-broker benchmark-storage benchmark-redis-settlement \
-	benchmark-runtime \
+	benchmark-coordinated-settlement benchmark-runtime \
 	ci-local-benchmark-runtime \
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
@@ -151,30 +151,27 @@ benchmark-storage:
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 90m -count=1 -tags=benchmark -run '^TestStorageLifecycleBenchmark$$' ./benchmarks
 
-# Opt-in Redis settlement-boundary benchmark. It compares the transiently
-# extracted pre-Phase-3.4.2 production ACK script, the Phase 3.4.1
-# experimental full-HGETALL inspection composition, the current production
-# ACK script with coverage arguments, client discovery, and maintained
-# metadata across cardinalities 0..1000 and sequential, concurrent
-# independent, and same-delivery workloads at 1000 calls per measured run.
-# The baseline script is extracted from git into a project-local temporary
-# file and removed via trap; it is never retained in the repository.
-# Requires explicit TEST_REDIS_URI and a git checkout; no database or NATS.
+# Opt-in Redis settlement-boundary benchmark. It drives the current embedded
+# production ACK script with coverage arguments across cardinalities 0..1000
+# and sequential, concurrent independent, and same-delivery workloads at 1000
+# calls per measured run (one warm-up plus three measured runs per cell,
+# seeding outside the timed region), and verifies the current delivery-state
+# settlement contract. Requires explicit TEST_REDIS_URI; it reads the
+# production Lua from the source tree and needs no database, NATS, or Git
+# history.
 benchmark-redis-settlement:
 	@if [ -z "$$TEST_REDIS_URI" ]; then \
 		echo "TEST_REDIS_URI must be set explicitly" >&2; \
 		exit 2; \
 	fi
-	@set -e; \
-	baseline='benchmarks/.ack_and_retain_terminal_02ce31a.lua'; \
-	trap 'rm -f "$$baseline"' EXIT; \
-	trap 'exit 1' HUP INT TERM; \
-	git show '02ce31a^:internal/broker/redis/lua/ack_and_retain_terminal.lua' > "$$baseline"; \
 	GOCACHE=$(GOCACHE) $(GOTEST) -v -timeout 45m -count=1 -tags=benchmark -run '^TestRedisSettlementBenchmark$$' ./benchmarks
 
-# Opt-in direct coordinated settlement benchmark: production Redis ACK Lua
-# under the PostgreSQL deployment shared lock, plus standalone and refusal
-# comparisons. Requires explicit TEST_REDIS_URI and TEST_DATABASE_URI.
+# Opt-in direct coordinated settlement benchmark: the current embedded
+# production Redis ACK Lua under the PostgreSQL deployment shared lock, plus
+# standalone, generation-match, completed-removal, and stale-marker refusal
+# scenarios. It is single-run per cell (no warm-up/measured-run median).
+# Requires explicit TEST_REDIS_URI and TEST_DATABASE_URI; it needs no Git
+# history.
 benchmark-coordinated-settlement:
 	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
 		echo "TEST_REDIS_URI and TEST_DATABASE_URI must be set explicitly" >&2; \

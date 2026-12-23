@@ -166,7 +166,7 @@ func TestScheduleAdmissionNoDescriptorAndNoProposalIsObsolete(t *testing.T) {
 // TestScheduleAdmissionRejectionRefusedWhenAdmittedFirst pins the admission-first
 // branch of the rejection boundary: a rejection arriving after the occurrence was
 // ADMITTED is refused and the pinned descriptor adopted, so a rejection can never
-// cancel a live admission (F-030).
+// cancel a live admission.
 func TestScheduleAdmissionRejectionRefusedWhenAdmittedFirst(t *testing.T) {
 	store := newFakeInvocationStore(nil)
 	p := consumerForStore(t, store)

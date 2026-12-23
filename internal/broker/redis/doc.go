@@ -392,8 +392,8 @@
 // RESERVED in the message's invocation-state hash before it is reported, so it
 // is atomic against a concurrent admission: a rejection arriving after another
 // replica admitted the occurrence is refused and adopts the admitted descriptor
-// instead, and a reserved rejection permanently prevents any later admission
-// (F-030). A replica whose app is absent reserves the obsolete rejection through
+// instead, and a reserved rejection permanently prevents any later admission.
+// A replica whose app is absent reserves the obsolete rejection through
 // the reserve-only boundary (InvocationState.ReserveScheduleRejection) instead of
 // adopting, because it can never execute an adopted descriptor: an ACTIVE marker
 // (running/backoff, whether or not a descriptor is pinned) keeps the message

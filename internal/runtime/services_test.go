@@ -166,7 +166,7 @@ func TestServiceContainerNameSanitizesAndCaps(t *testing.T) {
 	}
 }
 
-// TestServiceContainerNameCollisionResistant pins the reviewer finding for the
+// TestServiceContainerNameCollisionResistant pins the collision contract for the
 // generated container name: distinct service names that sanitize to the same
 // readable base (or that truncate to the same prefix) must still get distinct
 // names.

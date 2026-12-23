@@ -1,7 +1,7 @@
 //go:build integration
 
 // This file exercises the runner's shutdown-cancellation disposition at the
-// Redis stream boundary (F-003): a delivery canceled by the worker lifecycle
+// Redis stream boundary: a delivery canceled by the worker lifecycle
 // must not be ACKed or dead-lettered, a pre-claim cancellation must not spend a
 // handler attempt, and a post-claim cancellation must leave a recoverable
 // running marker (not a retry or exhaustion) so a later delivery completes the
@@ -30,7 +30,7 @@ func invocationStateKey(streamName, group, msgID string) string {
 }
 
 // TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds pins the
-// stream-layer half of F-003: a handler whose delivery is canceled by the worker
+// stream-layer half of the contract: a handler whose delivery is canceled by the worker
 // lifecycle (it returns the runner's ErrInvocationNotEligible disposition after
 // ctx is done) leaves the message pending in the PEL — never ACKed, never
 // dead-lettered — and a fresh consumer in the same group reclaims and completes
@@ -91,7 +91,7 @@ func TestIntegrationShutdownCancellationLeavesPendingAndReclaimSucceeds(t *testi
 }
 
 // TestIntegrationCancellationAfterClaimKeepsRecoverableMarker pins the post-claim
-// half of F-003 against real Redis state: a shutdown cancellation that lands
+// half of the contract against real Redis state: a shutdown cancellation that lands
 // AFTER a confirmed TryStart spends that attempt (the accepted claim-before-
 // execute window) but writes NO retry backoff and NO exhausted marker, and
 // leaves the running marker present and PERSISTENT while the message is pending.

@@ -1,6 +1,6 @@
 //go:build integration
 
-// End-to-end F-004 coverage with a REAL runner and a REAL Redis consumer: the
+// End-to-end coverage with a REAL runner and a REAL Redis consumer: the
 // runner's own MAX_CONCURRENT_INVOCATIONS execution slot is saturated and the
 // stream layer keeps reading while local buffer space remains, so the extra
 // events are delivered into the PEL and drain once capacity frees. Everything
@@ -51,7 +51,7 @@ func (e *eventEnv) pendingCount(ids []string) int {
 	return count
 }
 
-// TestIntegrationRunnerSlotSaturationDeliversToPELThenDrains pins F-004's
+// TestIntegrationRunnerSlotSaturationDeliversToPELThenDrains pins the
 // end-to-end disposition through the REAL runner and a REAL consumer: with the
 // runner's global execution slot saturated (MAX_CONCURRENT_INVOCATIONS = 1) and
 // buffer space remaining, stream reads do NOT stop, so the additional events are

@@ -249,7 +249,7 @@ const (
 	MetricServiceReconciles        = metricNamespacePrefix + "service_reconciles_total"
 	MetricServiceReconcileDuration = metricNamespacePrefix + "service_reconcile_duration_seconds"
 
-	// Warm-container pool observability (Phase 4). The state gauge is labeled by
+	// Warm-container pool observability. The state gauge is labeled by
 	// app and by a fixed state set (idle/busy/starting); acquires are split
 	// into the warm (reused idle container) and cold (freshly started) outcomes;
 	// discards are labeled by the finite existing discard reasons; the acquire

@@ -61,7 +61,7 @@ func TestDefaultDependenciesLeaveOptionalSeamsZero(t *testing.T) {
 	}
 }
 
-// TestSeparateTreesUseDistinctPathsIndependently pins the F-04 injection
+// TestSeparateTreesUseDistinctPathsIndependently pins the injection
 // boundary: two CLI trees built from separately constructed Dependencies run
 // against their own Git and secrets directories, and neither tree observes the
 // other's state. `git set` and `secret set` in tree A must leave tree B with

@@ -19,7 +19,7 @@ import (
 // fenceRemovalDocker adds two one-shot gates to the shared marker-store fake:
 // the node-scoped removal's (non-destructive) container LISTING and its
 // destructive STOP can each park the FIRST call after arming while the test
-// moves the operation fence — exactly the two windows F-2 fences. Later calls,
+// moves the operation fence — exactly the two windows it protects. Later calls,
 // and every call after release, pass straight through, and a parked call
 // observes its own context cancellation, so shutdown stays bounded.
 type fenceRemovalDocker struct {

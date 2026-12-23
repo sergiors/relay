@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the atomic retention skip against a
+// Focused regression coverage for the atomic retention skip against a
 // REAL Redis server, using the production trimmer (brokerredis.AckedTrimmer, the
 // single Lua script that verifies the Relay group and trims in one step):
 //

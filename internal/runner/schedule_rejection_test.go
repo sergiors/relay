@@ -12,7 +12,7 @@ import (
 	"relay/internal/testutil"
 )
 
-// F-030 runner-side coverage: the schedule rejection boundary records the
+// runner-side coverage: the schedule rejection boundary records the
 // terminal rejection (invalid vs obsolete) in the invocation-state hash and
 // reports it to the stream, and a PREVIOUSLY reserved kind is authoritative even
 // when the current template would admit (or differently reject) the occurrence.

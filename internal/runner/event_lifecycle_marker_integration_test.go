@@ -6,8 +6,7 @@
 // left behind by a crashed process) and assert the persisted marker values
 // themselves. No exported API can construct those states — a crash is a
 // process death, and the real retry backoff is 1m+ — and the marker reads are
-// the synchronization points the seeds depend on, so the architecture audit
-// keeps this coverage same-package, beside the private store grammar. The
+// the synchronization points the seeds depend on, so this coverage stays same-package, beside the private store grammar. The
 // sibling lifecycle cases whose assertions remain behavioral (PEL/ACK
 // disposition, durable DLQ rows, execution counts) live externally in
 // tests/integration/runner.
@@ -155,7 +154,7 @@ func TestIntegrationEventSuccessAndExhaustionRoutesToDLQ(t *testing.T) {
 }
 
 // TestIntegrationCrashAfterClaimSpendsAttemptWithoutHandlerExecution pins the
-// F-002 claim-before-execute window end to end against real Redis. A running
+// claim-before-execute window end to end against real Redis. A running
 // marker for attempt 1 with an already-elapsed deadline is exactly the value a
 // confirmed TryStart leaves if the process dies before the handler runs (the
 // TryStart transition itself is pinned by the Redis adapter's

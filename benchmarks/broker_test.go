@@ -18,7 +18,7 @@ import (
 // JSON object with no schedule, Debezium, or tombstone shape, so the envelope
 // decoder yields an ordinary event that matches nothing: every delivery takes
 // the shared unmatched settlement path on both brokers.
-const benchPayload = `{"bench":{"kind":"unmatched","phase":"10_1b"}}`
+const benchPayload = `{"bench":{"kind":"unmatched"}}`
 
 const (
 	// warmupRuns and measuredRuns fix the run protocol: one warmup run warms

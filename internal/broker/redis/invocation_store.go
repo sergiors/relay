@@ -534,7 +534,7 @@ const scheduleField = "__schedule"
 // scheduleRejectionField is the reserved invocation-state hash field that
 // reserves a TERMINAL pre-admission rejection (invalid or obsolete) for a
 // schedule occurrence, so the rejection decision is atomic against a concurrent
-// admission (F-030). Like terminalField, classificationField, traceFieldPrefix,
+// admission. Like terminalField, classificationField, traceFieldPrefix,
 // and scheduleField it cannot collide with a real invocation ID (a leading "__"
 // is not a legal app name); like them it is a SIBLING of the lifecycle values
 // rather than part of one, so reserving a rejection never disturbs eligibility

@@ -438,7 +438,7 @@ func (r *Runner) invokeHandler(
 	// obsolete when the NAME (or the app) is gone. The rejection is RESERVED
 	// atomically at the admission boundary (invstate.State.TryStartScheduled),
 	// which also refuses it if a concurrent replica admitted the occurrence first —
-	// so a rejection can never race a live admission into an ACK/DLQ (F-030). A
+	// so a rejection can never race a live admission into an ACK/DLQ. A
 	// pinned descriptor (admitted==true) always proposes, so an admitted
 	// occurrence is never rejected.
 	rejection := invstate.ScheduleRejectionNone

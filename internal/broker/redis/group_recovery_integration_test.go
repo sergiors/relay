@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for consumer-group recovery against a real
+// Focused regression coverage for consumer-group recovery against a real
 // Redis server (the package-local remainder):
 //
 //   - racing EnsureGroup callers share one generation token, and the ACK fence
@@ -503,7 +503,7 @@ func TestIntegrationExpiredTerminalStateReplaysAfterGroupRecreation(t *testing.T
 	}
 }
 
-// TestIntegrationPartialMultiHandlerStateSurvivesGroupRecreation pins the F-03
+// TestIntegrationPartialMultiHandlerStateSurvivesGroupRecreation pins the
 // state-preservation contract across a group loss: a message with one
 // completed handler, one waiting out its retry backoff, and one still in
 // flight keeps every persisted marker byte-identical through the recreation

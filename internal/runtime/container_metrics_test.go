@@ -529,7 +529,7 @@ func TestPoolMetricsDeadIdleReapCountsOnce(t *testing.T) {
 	}
 }
 
-// TestPoolMetricsDeadIdleReapedByMaintenanceEvenWithoutTimeout pins finding (4):
+// TestPoolMetricsDeadIdleReapedByMaintenanceEvenWithoutTimeout pins maintenance reaping:
 // a container that self-terminates while idle is reaped by the maintenance sweep
 // (the idle gauge drops to zero and exactly one discard is counted) EVEN when
 // age-based eviction is disabled (non-positive timeout). Without the fix the
@@ -613,7 +613,7 @@ func TestPoolMetricsManagerRemoveDeletesSeries(t *testing.T) {
 	}
 }
 
-// TestPoolMetricsLateReleaseAfterRemovalDoesNotRecreateSeries pins finding (2):
+// TestPoolMetricsLateReleaseAfterRemovalDoesNotRecreateSeries pins removal safety:
 // a busy container retired by a removal is discarded on its (late) release, but
 // that release must not recreate the app's removed metric series. The
 // release path funnels through recordDiscard, which observes the pool's removal
@@ -663,7 +663,7 @@ func TestPoolMetricsLateReleaseAfterRemovalDoesNotRecreateSeries(t *testing.T) {
 	}
 }
 
-// TestPoolMetricsRemoveThenReactivateKeepsFreshSeries pins finding (1)/(2)
+// TestPoolMetricsRemoveThenReactivateKeepsFreshSeries pins removal and reactivation
 // together: after a removal deletes fn-a's series, a genuine reactivation (a new
 // pool) publishes a fresh capacity gauge and fresh acquire/discard series, and
 // the late release of the ORIGINAL removed pool's container neither suppresses
@@ -704,7 +704,7 @@ func TestPoolMetricsRemoveThenReactivateKeepsFreshSeries(t *testing.T) {
 	}
 }
 
-// TestPoolMetricsSnapshotCountsTransientAsBusy pins finding (3): transient
+// TestPoolMetricsSnapshotCountsTransientAsBusy pins snapshot accounting: transient
 // throwaway containers are real containers and are reported as busy, so
 // Containers (Busy+Idle) equals the runtime_containers gauge sum and is
 // documented to possibly exceed Capacity while stale retired-image requests run.

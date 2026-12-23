@@ -646,7 +646,7 @@ func poolExists(cc *containerCache, fnName string) bool {
 }
 
 // TestAppRemovalDuringInFlightStartFailureDeletesPool is the regression
-// for the review finding: a removal that races a REGULAR lazy start which then
+// regression: a removal that races a REGULAR lazy start which then
 // FAILS must still delete the now-empty removing pool. The reservation is the
 // only thing that kept the pool non-empty when removeApp ran, so rolling
 // it back is exactly the point at which the pool becomes empty and must leave
@@ -692,7 +692,7 @@ func TestAppRemovalDuringInFlightStartFailureDeletesPool(t *testing.T) {
 }
 
 // TestAppRemovalDuringInFlightStartPanicDeletesPool proves the panic-unwind
-// variant of the finding for a REGULAR lazy start: a start factory that panics
+// variant for a REGULAR lazy start: a start factory that panics
 // after a removal raced it must roll back the reservation AND delete the empty
 // removing pool, while still propagating the panic.
 func TestAppRemovalDuringInFlightStartPanicDeletesPool(t *testing.T) {
@@ -730,7 +730,7 @@ func TestAppRemovalDuringInFlightStartPanicDeletesPool(t *testing.T) {
 }
 
 // TestAppRemovalDuringInFlightTransientStartFailureDeletesPool is the
-// TRANSIENT variant of the finding: a stale request for a retired image starts a
+// TRANSIENT variant: a stale request for a retired image starts a
 // throwaway container; a removal races that start and the start then fails. The
 // transientCreating reservation is rolled back and the empty removing pool must
 // be deleted from the cache.
@@ -879,7 +879,7 @@ func TestAppLateReleaseCannotUndoReactivation(t *testing.T) {
 	}
 }
 
-// TestPrepareFailureDoesNotReactivateRemovedApp is the finding (3)
+// TestPrepareFailureDoesNotReactivateRemovedApp is the
 // regression: Manager.Prepare must only lift an app's removal after a
 // SUCCESSFUL prepare. A fingerprint failure (here, a missing app dir) must
 // leave the removal in place so a stale acquire cannot warm an app the

@@ -16,7 +16,7 @@ import (
 	"relay/internal/testutil"
 )
 
-// These tests pin the F-002 claim-before-execute boundary: the persisted handler
+// These tests pin the claim-before-execute boundary: the persisted handler
 // attempt (the count that drives retry/exhaustion) is claimed by TryStart, which
 // runs AFTER the concurrency slots and the warm-budget admission but BEFORE the
 // event is serialized and the executor is dispatched. So:
@@ -169,7 +169,7 @@ func TestHandleCrashAfterClaimSkipsUntilDeadlineThenExecutes(t *testing.T) {
 	}
 }
 
-// TestHandlePostCrashFailureExhaustsWithInflatedAttemptCount is the F-002
+// TestHandlePostCrashFailureExhaustsWithInflatedAttemptCount is the
 // failure mode, showing precisely that the crash is NOT what dead-letters: with
 // retries:0 (one allowed attempt), a real TryStart spends attempt 1 unexecuted;
 // the next, REAL delivery claims attempt 2 and, because it actually FAILS,
@@ -280,7 +280,7 @@ func TestInvokeHandlerClaimsAttemptBeforeExecutorRuns(t *testing.T) {
 }
 
 // TestInvokeHandlerCrashAfterClaimWindowSpendsAttempt pins the schedule-path
-// F-002 window: a crash after the admitted, confirmed claim leaves a running
+// window: a crash after the admitted, confirmed claim leaves a running
 // marker with attempt 1; a protected redelivery does not execute, and once the
 // deadline elapses the next attempt runs. The unexecuted claim was spent.
 func TestInvokeHandlerCrashAfterClaimWindowSpendsAttempt(t *testing.T) {

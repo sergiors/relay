@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the DLQ settlement boundary between
+// Focused regression coverage for the DLQ settlement boundary between
 // the atomic ACK disposition and the durable PostgreSQL rows, against a REAL
 // Redis and a REAL PostgreSQL:
 //

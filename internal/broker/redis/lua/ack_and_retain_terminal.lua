@@ -1,43 +1,4 @@
 
-local function parse_id(s)
-  if type(s) ~= 'string' then return nil end
-  local ms, seq = string.match(s, '^(%d+)%-(%d+)$')
-  if not ms then return nil end
-  return ms, seq
-end
-
-local function cmp_uint(a, b)
-  if #a ~= #b then
-    if #a < #b then return -1 end
-    return 1
-  end
-  if a == b then return 0 end
-  if a < b then return -1 end
-  return 1
-end
-
--- Component-exact comparison of two canonical "<ms>-<seq>" stream IDs.
-local function cmp_id(a, b)
-  local am, as = parse_id(a)
-  local bm, bs = parse_id(b)
-  if not am or not bm then return nil end
-  local c = cmp_uint(am, bm)
-  if c ~= 0 then return c end
-  return cmp_uint(as, bs)
-end
-
-local function contains(s, needle)
-  if type(s) ~= 'string' then return false end
-  return string.find(s, needle, 1, true) ~= nil
-end
-
--- A missing stream/group is the only condition that authorizes recovery. Other
--- command errors (WRONGTYPE, ACL, protocol, transport-in-script) stay generic:
--- treating them as NOGROUP would recreate a group that was never lost.
-local function missing_group(errstr)
-  return contains(errstr, 'NOGROUP') or contains(errstr, 'no such key')
-end
-
 local NOGROUP_ERR = 'NOGROUP no such stream or consumer group'
 local LOOKUP_ERR = 'ackAndRetainTerminal: group lookup failed'
 local MALFORMED_ERR = 'ackAndRetainTerminal: malformed group reply'
@@ -77,25 +38,13 @@ if groups.err then
   if missing_group(groups.err) then return redis.error_reply(NOGROUP_ERR) end
   return redis.error_reply(LOOKUP_ERR)
 end
-local lastDelivered = nil
-for _, g in ipairs(groups) do
-  if type(g) ~= 'table' then return redis.error_reply(MALFORMED_ERR) end
-  local name = nil
-  local ldid = nil
-  for i = 1, #g, 2 do
-    if g[i] == 'name' then name = g[i+1] end
-    if g[i] == 'last-delivered-id' then ldid = g[i+1] end
-  end
-  if name == ARGV[1] then
-    lastDelivered = ldid
-    break
-  end
-end
-if lastDelivered == nil then
-  return redis.error_reply(NOGROUP_ERR)
-end
-if type(lastDelivered) ~= 'string' then
+local lastDelivered, groupProblem =
+  find_group_last_delivered(groups, ARGV[1])
+if groupProblem == 'malformed' then
   return redis.error_reply(MALFORMED_ERR)
+end
+if groupProblem == 'missing' then
+  return redis.error_reply(NOGROUP_ERR)
 end
 
 local pending = redis.pcall('XPENDING', KEYS[2], ARGV[1], ARGV[2], ARGV[2], 1)
@@ -173,8 +122,7 @@ if type(nowMs) ~= 'string' or not string.match(nowMs, '^[1-9]%d*$') then
   return redis.error_reply('ackAndRetainTerminal: malformed eligibility clock')
 end
 local snapshotGeneration = ARGV[12]
-if type(snapshotGeneration) ~= 'string' or
-   not (snapshotGeneration == '0' or string.match(snapshotGeneration, '^[1-9]%d*$')) then
+if not is_canonical_generation(snapshotGeneration) then
   return redis.error_reply('ackAndRetainTerminal: malformed eligibility generation')
 end
 local coordinatedSnapshot = ARGV[13]
@@ -207,9 +155,19 @@ end
 local coverageStart = 15 + matchedCount
 
 -- Every invocation marker must carry a canonical admitting generation before
--- settlement, including markers still present in the matched set.
+-- settlement, including markers still present in the matched set. One snapshot
+-- serves the generation checks, coverage scan, retirement checks, and terminal
+-- field reads; this script performs no write until all validation passes.
+local hashFields = nil
+local hashValues = nil
 if kind == 'hash' then
   local all = redis.call('HGETALL', KEYS[1])
+  local values = {}
+  for i = 1, #all, 2 do
+    values[all[i]] = all[i+1]
+  end
+  hashFields = all
+  hashValues = values
   for i = 1, #all, 2 do
     local field = all[i]
     if string.sub(field, 1, 2) ~= '__' then
@@ -217,26 +175,23 @@ if kind == 'hash' then
          string.match(field, '^/') or string.match(field, '/$') then
         return {5, 0, 0, 'malformed_invocation_field', field}
       end
-      local generation = redis.call('HGET', KEYS[1], '__generation:'..field)
-      if type(generation) ~= 'string' or
-         not (generation == '0' or string.match(generation, '^[1-9]%d*$')) then
+      local generation = values['__generation:'..field]
+      if not is_canonical_generation(generation) then
         return {5, 0, 0, 'malformed_invocation_generation', field}
       end
-      if (coordinatedSnapshot == '1' or snapshotGeneration ~= '0') and generation == '0' then
+      if (coordinatedSnapshot == '1' or snapshotGeneration ~= '0') and
+         generation == '0' then
         return {5, 0, 0, 'malformed_invocation_generation', field}
       end
       local value = all[i+1]
-      if ARGV[9] == '1' then
-        if value ~= 'ok' then
-          local active = parse_active(value, 'running') or parse_active(value, 'next_attempt_at')
-          if active then
-            return {5, 0, 0, 'unresolved_invocation', field}
-          end
-          if parse_exhausted(value) then
-            return {5, 0, 0, 'uncovered_exhausted_invocation', field}
-          end
-          return {5, 0, 0, 'malformed_invocation', field}
+      if ARGV[9] == '1' and value ~= 'ok' then
+        if parse_active_marker(value) then
+          return {5, 0, 0, 'unresolved_invocation', field}
         end
+        if parse_exhausted(value) then
+          return {5, 0, 0, 'uncovered_exhausted_invocation', field}
+        end
+        return {5, 0, 0, 'malformed_invocation', field}
       end
     end
   end
@@ -246,12 +201,8 @@ end
 -- is no newer than this attested snapshot. Missing or malformed generations are
 -- invalid state and fail closed.
 local function retirementStatus(field)
-  local value = redis.call('HGET', KEYS[1], '__generation:'..field)
-  if not value then return 'malformed' end
-  if type(value) ~= 'string' or
-     not (value == '0' or string.match(value, '^[1-9]%d*$')) then
-    return 'malformed'
-  end
+  local value = hashValues['__generation:'..field]
+  if not is_canonical_generation(value) then return 'malformed' end
   if snapshotGeneration == '0' then
     if value == '0' then return 'ok' end
     return 'newer'
@@ -313,18 +264,13 @@ if not skipCoverage then
       return {5, 0, 0, 'missing_covered_exhausted', field}
     end
   else
-    local all = redis.call('HGETALL', KEYS[1])
     local observed = {}
     local uncovered = {}
     local uncoveredCount = 0
-    for i = 1, #all, 2 do
-      local field = all[i]
-      local v = all[i+1]
+    for i = 1, #hashFields, 2 do
+      local field = hashFields[i]
+      local v = hashFields[i+1]
       if string.sub(field, 1, 2) ~= '__' then
-        if string.match(field, '^[^/]*$') or
-           string.match(field, '^/') or string.match(field, '/$') then
-          return {5, 0, 0, 'malformed_invocation_field', field}
-        end
         if v == 'ok' then
           -- completed terminal marker; no dead-letter obligation.
           if eligibleComplete and not eligible[field] then
@@ -337,43 +283,45 @@ if not skipCoverage then
             retiredCount = retiredCount + 1
             retired[retiredCount] = field
           end
-        elseif parse_exhausted(v) then
-          local attempt = parse_exhausted(v)
-          if covered[field] == nil then
-            uncoveredCount = uncoveredCount + 1
-            if uncoveredCount > MAX_COVERAGE then
-              return {5, 0, 0, 'too_many_uncovered_exhausted', ''}
-            end
-            uncovered[#uncovered+1] = field
-            uncovered[#uncovered+1] = attempt
-          elseif covered[field] ~= tostring(attempt) then
-            return {5, 0, 0, 'exhausted_attempt_mismatch', field}
-          else
-            observed[field] = true
-          end
         else
-          local dl = parse_active(v, 'running')
-          if not dl then dl = parse_active(v, 'next_attempt_at') end
-          if dl then
-            -- An ineligible invocation whose claim deadline elapsed is
-            -- unprotected (removed-invocation convergence); an eligible one or
-            -- a still-protected claim keeps refusing settlement.
-            if eligibleComplete and not eligible[field] and not lt_uint(nowMs, dl) then
-              local status = retirementStatus(field)
-              if status == 'malformed' then
-                return {5, 0, 0, 'malformed_invocation_generation', field}
-              elseif status == 'newer' then
-                return {5, 0, 0, 'newer_invocation_generation', field}
+          local attempt = parse_exhausted(v)
+          if attempt then
+            if covered[field] == nil then
+              uncoveredCount = uncoveredCount + 1
+              if uncoveredCount > MAX_COVERAGE then
+                return {5, 0, 0, 'too_many_uncovered_exhausted', ''}
               end
-              retiredCount = retiredCount + 1
-              retired[retiredCount] = field
+              uncovered[#uncovered+1] = field
+              uncovered[#uncovered+1] = attempt
+            elseif covered[field] ~= tostring(attempt) then
+              return {5, 0, 0, 'exhausted_attempt_mismatch', field}
             else
-              return {5, 0, 0, 'unresolved_invocation', field}
+              observed[field] = true
             end
-          elseif string.match(v, '^running:') or string.match(v, '^next_attempt_at:') then
-            return {5, 0, 0, 'noncanonical_nonterminal', field}
           else
-            return {5, 0, 0, 'malformed_invocation', field}
+            local dl = parse_active_marker(v)
+            if dl then
+              -- An ineligible invocation whose claim deadline elapsed is
+              -- unprotected (removed-invocation convergence); an eligible one or
+              -- a still-protected claim keeps refusing settlement.
+              if eligibleComplete and not eligible[field] and not lt_uint(nowMs, dl) then
+                local status = retirementStatus(field)
+                if status == 'malformed' then
+                  return {5, 0, 0, 'malformed_invocation_generation', field}
+                elseif status == 'newer' then
+                  return {5, 0, 0, 'newer_invocation_generation', field}
+                end
+                retiredCount = retiredCount + 1
+                retired[retiredCount] = field
+              else
+                return {5, 0, 0, 'unresolved_invocation', field}
+              end
+            elseif string.match(v, '^running:') or
+                   string.match(v, '^next_attempt_at:') then
+              return {5, 0, 0, 'noncanonical_nonterminal', field}
+            else
+              return {5, 0, 0, 'malformed_invocation', field}
+            end
           end
         end
       end
@@ -396,14 +344,14 @@ end
 local hasHash = kind == 'hash'
 local alreadyTerminal = false
 if hasHash then
-  alreadyTerminal = redis.call('HEXISTS', KEYS[1], ARGV[3]) == 1
+  alreadyTerminal = hashValues[ARGV[3]] ~= nil
 end
 
 local removed = 0
 local trackReceipt = ARGV[7] == '1'
 local hasReceipt = false
 if hasHash then
-  hasReceipt = redis.call('HGET', KEYS[1], ARGV[6]) == '1'
+  hasReceipt = hashValues[ARGV[6]] == '1'
 end
 local writeReceipt = trackReceipt or (hasHash and alreadyTerminal and not hasReceipt)
 if pendingOwner ~= nil then

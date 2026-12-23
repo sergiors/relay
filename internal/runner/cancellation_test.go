@@ -289,7 +289,7 @@ func TestRunnerCancellationAtTryStartPreservesClaim(t *testing.T) {
 	assertNoRunnerLeak(t, r)
 }
 
-// TestRunnerCancellationDuringExecuteNoRetryOrExhaustionTransition pins the F-003
+// TestRunnerCancellationDuringExecuteNoRetryOrExhaustionTransition pins the
 // core against PERSISTED invocation state: a handler that is already running when
 // the lifecycle is canceled returns a cancellation error, and the runner must
 // leave the invocation pending WITHOUT issuing a retry/backoff transition, an
@@ -375,7 +375,7 @@ func TestRunnerSchedulePreClaimCancellationSkipsClaim(t *testing.T) {
 }
 
 // TestRunnerScheduleCancellationDuringExecuteNoRetryOrExhaustionTransition is the
-// schedule path's core F-003 case against PERSISTED invocation state: an admitted
+// schedule path's core case against PERSISTED invocation state: an admitted
 // occurrence canceled mid-execution stays pending with its attempt spent and no
 // retry/backoff transition, exhausted marker, or DLQ entry, and its pinned
 // descriptor remains so the occurrence completes its lifecycle on a later

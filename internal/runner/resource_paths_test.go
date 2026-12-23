@@ -73,7 +73,7 @@ func TestRuntimePreparedCarriesNoResourceField(t *testing.T) {
 	p := &runtime.Prepared{Name: "fn", Image: "img", Concurrency: 2}
 	// The handle carries no resource limits by design; the zero value is
 	// resources-agnostic. This test documents that intent so a future field
-	// addition is a deliberate, reviewed change.
+	// addition is a deliberate change.
 	if p.Name != "fn" || p.Image != "img" {
 		t.Fatalf("prepared = %+v", p)
 	}

@@ -1,6 +1,6 @@
 //go:build integration
 
-// End-to-end F-004 coverage (package-local remainder) with a REAL runner and a
+// End-to-end coverage (package-local remainder) with a REAL runner and a
 // REAL Redis consumer: with a tiny local buffer and a zero slot wait, saturated
 // deliveries are rejected PRE-claim, releasing their local processing slot, so
 // the consumer keeps reading and the cumulative group PEL grows past the local

@@ -33,7 +33,7 @@ type crossWorkerServiceCompletion struct {
 // against one PostgreSQL database. Each worker has its own Reconciler (and
 // therefore its own local indexes), registry, state handle, and apps root
 // exactly as two processes sharing one state database but (for isolation in
-// this fixture) separate filesystem views would; the F-02 guarantee under test
+// this fixture) separate filesystem views would; the guarantee under test
 // is the PostgreSQL fencing, not the shared mount.
 type crossWorkerFixture struct {
 	fn         app.App
@@ -174,7 +174,7 @@ func assertAppStateUnchanged(
 	}
 }
 
-// TestCrossWorkerStaleFencingTokenCannotOverwriteNewerState pins the F-02
+// TestCrossWorkerStaleFencingTokenCannotOverwriteNewerState pins the
 // regression: local callback counters cannot fence another Reconciler. An older
 // worker's callbacks must not rewrite state after a newer worker persists it;
 // the PostgreSQL fencing token rejects those stale writes.

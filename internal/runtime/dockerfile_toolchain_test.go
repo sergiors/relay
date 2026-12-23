@@ -55,7 +55,7 @@ func splitWorkload(t *testing.T, df, baseImage string) (stage, workload string) 
 	return df[:at], df[at+len(boundary):]
 }
 
-// TestRenderDockerfileToolchainStageMountsToolsReadOnly pins the Phase 4B
+// TestRenderDockerfileToolchainStageMountsToolsReadOnly pins the current renderer
 // rendering contract: the runtime tools are materialized in one leading
 // content-addressed stage under the toolchain directory, every declared tool
 // command runs with that stage bind-mounted read-only and put on PATH, and the
@@ -142,7 +142,7 @@ func TestRenderDockerfileToolchainStageMountsToolsReadOnly(t *testing.T) {
 		t.Errorf("PATH wrappers = %d, want exactly the two declared tool commands:\n%s", got, df)
 	}
 
-	// Existing Phase 3B ordering is preserved inside the workload image: user
+	// Existing ordering is preserved inside the workload image: user
 	// setup, source, then the managed installs.
 	userSetupIdx := strings.Index(workload, "RUN useradd app")
 	sourceIdx := strings.Index(workload, "COPY --chown=10001:10001 . /app")
@@ -418,11 +418,11 @@ func TestRenderDockerfileToolchainStageChangesImageContent(t *testing.T) {
 	}
 }
 
-// legacyPhase4ASourceMountedRender reconstructs the Phase 4A source-mounted
+// legacySourceMountedRender reconstructs the legacy v1 source-mounted
 // Dockerfile for a uv-only tool plan: the v1-scheme stage plus the finished
 // tool COPIED into the workload image at its destination. It is the exact
-// shape the pre-Phase-4B renderer produced for this plan.
-func legacyPhase4ASourceMountedRender(t *testing.T, p plan.BuildPlan) string {
+// shape the legacy materializing renderer produced for this plan.
+func legacySourceMountedRender(t *testing.T, p plan.BuildPlan) string {
 	t.Helper()
 	stage, err := legacyV1ToolchainStageName(p.BaseImage, p.TargetArch, p.RuntimeTools)
 	if err != nil {
@@ -458,8 +458,8 @@ func legacyPhase4ASourceMountedRender(t *testing.T, p plan.BuildPlan) string {
 }
 
 // TestSourceMountedIdentityRotatesLegacyMaterializingRender pins the
-// source-mounted invalidation: the same plan's Phase 4B render and its
-// reconstructed Phase 4A (tool-copying) render produce different
+// source-mounted invalidation: the same plan's current renderer render and its
+// reconstructed legacy v1 (tool-copying) render produce different
 // source-mounted image fingerprints, so an existing tag built by the legacy
 // renderer can never be reused as a tool-free image.
 func TestSourceMountedIdentityRotatesLegacyMaterializingRender(t *testing.T) {
@@ -480,15 +480,15 @@ func TestSourceMountedIdentityRotatesLegacyMaterializingRender(t *testing.T) {
 	}
 
 	current := mustRenderDockerfileWithSource(t, p, false)
-	legacy := legacyPhase4ASourceMountedRender(t, p)
+	legacy := legacySourceMountedRender(t, p)
 	if current == legacy {
-		t.Fatal("Phase 4B render is byte-identical to the legacy materializing render")
+		t.Fatal("current render is byte-identical to the legacy materializing render")
 	}
 	if !strings.Contains(legacy, "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv") {
 		t.Fatalf("legacy reconstruction lost the materialized tool line:\n%s", legacy)
 	}
 	if strings.Contains(current, "/usr/local/bin/uv") {
-		t.Errorf("Phase 4B render still materializes uv at its destination:\n%s", current)
+		t.Errorf("current render still materializes uv at its destination:\n%s", current)
 	}
 
 	currentFp := sourceMountImageFingerprint("python3.14", "", current)

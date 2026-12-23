@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for consumer-group recovery against a real
+// Focused regression coverage for consumer-group recovery against a real
 // Redis server, through the exported Consumer API and independent Redis
 // observations: an active XGROUP DESTROY is repaired automatically without
 // restarting the Consumer (processing resumes from ID 0 with the shared
@@ -80,7 +80,7 @@ func groupGenerationToken(t *testing.T, cli *redis.Client, streamName, group str
 	return token
 }
 
-// TestIntegrationXGroupDestroyRecreatedFromZeroProcessingResumes pins the F-03
+// TestIntegrationXGroupDestroyRecreatedFromZeroProcessingResumes pins the
 // runtime repair: while Consume is running, an external actor destroys the
 // active consumer group. The next group operation observes NOGROUP and the
 // Consumer recreates the group at ID 0 WITHOUT being restarted — the backlog

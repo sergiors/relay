@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the worker's settlement
+// Focused regression coverage for the worker's settlement
 // reconciliation — dlqSettlementTick — against REAL Redis and REAL
 // PostgreSQL, using the production DeliveryInspector (the atomic classify
 // script): a committed dead-letter row is marked settled ONLY on the

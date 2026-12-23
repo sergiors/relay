@@ -26,15 +26,16 @@
 // revisions or other keys; deletion markers alone do not imply physical
 // reclaim.
 //
-// The coordinated-settlement benchmark measures the production Redis atomic ACK
-// Lua under PostgreSQL's real shared deployment-desired lock, alongside a
-// standalone script comparison, matching-generation settlement, and stale
-// snapshot refusal, at 1/3/10 completed invocation markers and empty matching
-// with concurrency 1/4/8/16/32/64. It is a direct settlement-boundary benchmark,
-// not full Worker processing. PostgreSQL pool DBStats and isolated lock-hold
-// duration are not exposed by the current State API and are reported as
-// unavailable rather than inferred. It requires explicit TEST_REDIS_URI and
-// TEST_DATABASE_URI and runs via make benchmark-coordinated-settlement.
+// The coordinated-settlement benchmark measures the current embedded production
+// Redis atomic ACK Lua under PostgreSQL's real shared deployment-desired lock,
+// alongside standalone, matching-generation settlement, completed-removal, and
+// stale snapshot refusal scenarios, at 1/3/10 completed invocation markers and
+// empty matching with concurrency 1/4/8/16/32/64. It is a direct
+// settlement-boundary benchmark, not full Worker processing. PostgreSQL pool
+// DBStats and isolated lock-hold duration are not exposed by the current State
+// API and are reported as unavailable rather than inferred. It requires
+// explicit TEST_REDIS_URI and TEST_DATABASE_URI and runs via
+// make benchmark-coordinated-settlement.
 //
 // The runtime benchmark (`make benchmark-runtime`) measures the actual Relay
 // binary worker and real Node 24 and Python 3.14 application containers against

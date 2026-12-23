@@ -1,6 +1,6 @@
 //go:build integration
 
-// Focused F-03 regression coverage for the settlement-reconciliation broker
+// Focused regression coverage for the settlement-reconciliation broker
 // question — DeliveryInspector.Inspect — against a real Redis server. The
 // four-way disposition is what lets DLQ settlement mark a row ONLY when the
 // broker proves the delivery resolved:

@@ -1,6 +1,6 @@
 //go:build integration
 
-// F-030 integration coverage against real Redis: the schedule pre-admission
+// Integration coverage against real Redis: the schedule pre-admission
 // rejection boundary. A delivery that observed "no admission" (its schedule is
 // gone or the occurrence is invalid) must make its terminal rejection atomic
 // against a concurrent admission, using the invocation-state hash only:
@@ -83,7 +83,7 @@ func rejectionEnv(t *testing.T, cli *redis.Client) (stream, group, msgID, event 
 }
 
 // TestIntegrationScheduleRejectionRaceAdmissionFirstStaysPending pins the
-// admission-first branch of F-030 on real Redis: A observes no admission and is
+// admission-first branch on real Redis: A observes no admission and is
 // paused before its rejection is reserved; B admits (pins + claims) in the
 // meantime; A then adopts the pinned descriptor and stays PENDING — no
 // reservation, no DLQ, no ACK, no terminal marker — and B's claim still
@@ -261,7 +261,7 @@ func TestIntegrationScheduleReservedInvalidDispositionIsIdempotent(t *testing.T)
 		// The pending fixture entry is owned by the "probe" consumer that read
 		// it into the PEL; the retrying consumer must be that owner, because the
 		// atomic ACK now refuses to resolve a PEL entry owned by anyone else
-		// (the F-03 foreign-owner disposition). A real retry would arrive after
+		// (the foreign-owner disposition). A real retry would arrive after
 		// an XAUTOCLAIM transfer, which is equivalent to being the owner here.
 		Consumer: "probe",
 		Log:      testutil.DiscardLogger(),
