@@ -65,13 +65,19 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 		return
 	}
 	c.noteOutcome(nil, 0)
+	if len(pending) == 0 {
+		// The same idle threshold gates XAUTOCLAIM and deleted-ID reports.
+		return
+	}
 	byID := make(map[string]redis.XPendingExt, len(pending))
 	for _, pe := range pending {
 		byID[pe.ID] = pe
 	}
 
 	// XAUTOCLAIM atomically moves ownership of idle messages to this consumer
-	// and returns the next cursor, so we walk the cursor space until done.
+	// and returns the next cursor, so we walk the cursor space until done. An
+	// empty page can still carry a non-terminal cursor and deleted IDs; process
+	// those IDs before advancing or stopping.
 	//
 	// XAutoClaimWithDeleted runs the SAME XAUTOCLAIM command; go-redis only adds
 	// reply parsing for the third (deleted-ids) array, which the plain variant
@@ -185,7 +191,9 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 			)
 			c.deliverClaimed(deliveryCtx, msg, deliveryAttempt, handler)
 		}
-		if len(msgs) == 0 || next == "0-0" {
+		if next == "0-0" || next == start {
+			// A repeated cursor cannot make progress; retry from the beginning
+			// on the next tick.
 			break
 		}
 		start = next
