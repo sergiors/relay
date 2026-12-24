@@ -12,8 +12,8 @@
 // side without modifying any production code. It also covers normal
 // XREADGROUP delivery, repeated reclaim, self-reclaim, and foreign-ownership
 // transfer, recording XPENDING count/owner/idle, DeliveryAttemptFrom handler
-// ctx, and the invocation attempt separately. DLQ goes through fakeDLQStore:
-// no PostgreSQL is used.
+// ctx, and the invocation attempt separately. Most cases use fakeDLQStore;
+// the persisted-attempt case uses PostgreSQL.
 //
 // Every handler ENTRY additionally re-queries the real group PEL and records
 // its count/owner/idle beside the ctx attempt. Fresh delivery starts at 1,
@@ -689,4 +689,152 @@ func TestIntegrationReclaimDeliveryAttemptForeignOwnership(t *testing.T) {
 		ghost, pe.Consumer, pe.RetryCount, pe.Idle.Round(time.Millisecond),
 		reclaimAttemptAttempts(calls), len(snapshots), len(hook.autoclaiming(id)),
 		len(hook.reading(id)), rec.total())
+}
+
+func TestIntegrationReclaimFallbackPersistsDeliveryAndHandlerAttempts(t *testing.T) {
+	testutil.RequireRedis(t)
+	e := newEnv(t, ConsumerConfig{
+		Count:             1,
+		Block:             150 * time.Millisecond,
+		MinPendingIdle:    150 * time.Millisecond,
+		ReclaimInterval:   300 * time.Millisecond,
+		MaxBufferedEvents: 32,
+	})
+	hook := &reclaimAttemptHook{}
+	e.client.AddHook(hook)
+	idA := e.xadd(t, `{"n":"protected"}`)
+	idB := e.xadd(t, `{"n":"dead-letter"}`)
+	reclaimAttemptSeedProtected(t, e, idA)
+	seedMarker(t, e.client, e.stream, e.group, idB, "fn/h",
+		nextAttemptValue(time.Now().Add(time.Hour),
+			InvocationClaim{Attempt: 1, Token: "bb22cc33dd44ee55"}))
+
+	type terminalObservation struct {
+		deliveryAttempt int64
+		pelDeliveries   int64
+		handlerAttempts int
+		handlerEntered  time.Time
+		previousEntry   time.Time
+	}
+	var (
+		mu               sync.Mutex
+		terminal         terminalObservation
+		lastHandlerEntry time.Time
+	)
+	e.start(func(ctx context.Context, msgID string, _ map[string]any) error {
+		if msgID != idB {
+			return ErrInvocationNotEligible
+		}
+		handlerEntered := time.Now()
+		mu.Lock()
+		previousEntry := lastHandlerEntry
+		lastHandlerEntry = handlerEntered
+		mu.Unlock()
+		entries, err := e.client.XPendingExt(context.Background(),
+			&redis.XPendingExtArgs{
+				Stream: e.stream, Group: e.group,
+				Start: msgID, End: msgID, Count: 1,
+			}).Result()
+		if err != nil || len(entries) != 1 {
+			return fmt.Errorf("sample pending entry: entries=%d err=%v",
+				len(entries), err)
+		}
+		state, ok := InvocationStateFrom(ctx)
+		if !ok {
+			return fmt.Errorf("invocation state missing from handler context")
+		}
+		started, claim, _, err := state.TryStart("fn/h", time.Hour)
+		if err != nil {
+			return ErrInvocationNotEligible
+		}
+		if !started {
+			return ErrInvocationNotEligible
+		}
+		state.MarkExhausted("fn/h", claim)
+		mu.Lock()
+		terminal = terminalObservation{
+			deliveryAttempt: DeliveryAttemptFrom(ctx),
+			pelDeliveries:   entries[0].RetryCount,
+			handlerAttempts: claim.Attempt,
+			handlerEntered:  handlerEntered,
+			previousEntry:   previousEntry,
+		}
+		mu.Unlock()
+		return &HandlerExhaustedError{Invocations: []ExhaustedInvocation{
+			{
+				App: "fn", Handler: "h", Attempts: claim.Attempt,
+				Err: ErrInvocationExhausted,
+			},
+		}}
+	})
+
+	testutil.WaitFor(t, 10*time.Second, "targeted fallback repeatedly reclaims B", func() bool {
+		return len(hook.targetedFor(idB)) >= 1 && e.pending()[idB] >= 3
+	})
+	if got := e.pending()[idA]; got == 0 {
+		t.Fatal("protected leading message is not pending")
+	}
+	if err := e.client.HSet(context.Background(),
+		InvocationStateKey(e.stream, e.group, idB),
+		"fn/h", nextAttemptValue(time.Now().Add(-time.Hour),
+			InvocationClaim{Attempt: 1, Token: "cc33dd44ee55ff66"}),
+		generationField("fn/h"), "0").Err(); err != nil {
+		t.Fatalf("expire handler retry marker: %v", err)
+	}
+
+	testutil.WaitFor(t, 10*time.Second, "fallback delivery persisted and ACKed", func() bool {
+		entry, ok := e.dlqEntry(idB)
+		return ok && entry.SettledAt != ""
+	})
+	e.stop(t)
+
+	entry, ok := e.dlqEntry(idB)
+	if !ok {
+		t.Fatalf("expected persisted DLQ entry for %s", idB)
+	}
+	mu.Lock()
+	got := terminal
+	mu.Unlock()
+	if got.deliveryAttempt == 0 {
+		t.Fatal("handler did not record terminal delivery attempt")
+	}
+	if got.deliveryAttempt != got.pelDeliveries {
+		t.Errorf("terminal handler attempt=%d, PEL deliveries=%d",
+			got.deliveryAttempt, got.pelDeliveries)
+	}
+	if entry.Deliveries != got.deliveryAttempt {
+		t.Errorf("persisted Deliveries=%d, terminal delivery attempt=%d",
+			entry.Deliveries, got.deliveryAttempt)
+	}
+	if entry.HandlerAttempts != 2 || got.handlerAttempts != 2 {
+		t.Errorf("persisted/claimed HandlerAttempts=(%d, %d), want 2",
+			entry.HandlerAttempts, got.handlerAttempts)
+	}
+	if entry.Deliveries <= int64(entry.HandlerAttempts) {
+		t.Errorf("Deliveries=%d, want greater than HandlerAttempts=%d",
+			entry.Deliveries, entry.HandlerAttempts)
+	}
+	fallbackBeforeTerminal := false
+	for _, query := range hook.targetedFor(idB) {
+		if query.at.After(got.previousEntry) &&
+			query.at.Before(got.handlerEntered) {
+			fallbackBeforeTerminal = true
+			break
+		}
+	}
+	if !fallbackBeforeTerminal {
+		t.Error("terminal handler call was not preceded by targeted XPENDING fallback")
+	}
+	if entry.SettledAt == "" {
+		t.Error("DLQ entry is unsettled after successful source ACK")
+	}
+	if _, pending := e.pending()[idB]; pending {
+		t.Error("source message remains pending after successful settlement")
+	}
+	if len(hook.targetedFor(idB)) == 0 {
+		t.Error("message B did not use targeted XPENDING fallback")
+	}
+	if _, pending := e.pending()[idA]; !pending {
+		t.Error("protected leading message was unexpectedly ACKed")
+	}
 }
