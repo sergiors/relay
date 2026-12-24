@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -155,7 +156,8 @@ type runtimeMetricsVerification struct {
 	completedInvocations int64
 	handlerDurationSum   float64
 	handlerDurationCount int64
-	retries              int64
+	redisMessageReclaims int64
+	handlerRetries       int64
 	dlqEntries           int64
 	eventsReceived       int64
 	eventsMatched        int64
@@ -213,8 +215,12 @@ func runtimeMetricsDelta(
 	out.handlerDurationCount = int64(math.Round(
 		afterAll("relay_handler_duration_seconds_count", matchApp) -
 			beforeAll("relay_handler_duration_seconds_count", matchApp)))
-	out.retries = int64(math.Round(
-		afterAll("relay_retries_total", nil) - beforeAll("relay_retries_total", nil)))
+	out.redisMessageReclaims = int64(math.Round(
+		afterAll("relay_retries_total", nil) -
+			beforeAll("relay_retries_total", nil)))
+	out.handlerRetries = int64(math.Round(
+		afterAll("relay_function_retries_total", matchApp) -
+			beforeAll("relay_function_retries_total", matchApp)))
 	out.dlqEntries = int64(math.Round(
 		afterAll("relay_dlq_entries_total", nil) - beforeAll("relay_dlq_entries_total", nil)))
 	out.eventsReceived = int64(math.Round(
@@ -234,6 +240,73 @@ func runtimeMetricsDelta(
 		out.perWorkerSuccess[w.nodeID] = int64(math.Round(success))
 	}
 	return out
+}
+
+func TestRuntimeMetricsDeltaSeparatesReclaimsAndHandlerRetries(t *testing.T) {
+	workers := []*runtimeWorker{{nodeID: "node-1"}, {nodeID: "node-2"}}
+	expected := []runtimeHandlerExpectation{
+		{app: "app-a", handler: "handler.main"},
+	}
+	before := map[string]promSnapshot{
+		"node-1": {
+			{name: "relay_retries_total", value: 40},
+			{name: "relay_function_retries_total",
+				labels: map[string]string{"app": "app-a"}, value: 5},
+			{name: "relay_function_retries_total",
+				labels: map[string]string{"app": "other"}, value: 100},
+		},
+		"node-2": {},
+	}
+	after := map[string]promSnapshot{
+		"node-1": {
+			{name: "relay_retries_total", value: 540},
+			{name: "relay_function_retries_total",
+				labels: map[string]string{"app": "app-a"}, value: 7},
+			{name: "relay_function_retries_total",
+				labels: map[string]string{"app": "other"}, value: 200},
+		},
+		"node-2": {
+			{name: "relay_retries_total", value: 20},
+		},
+	}
+	delta := runtimeMetricsDelta(before, after, expected, workers)
+	if delta.redisMessageReclaims != 520 {
+		t.Fatalf("redis message reclaims = %d, want 520",
+			delta.redisMessageReclaims)
+	}
+	if delta.handlerRetries != 2 {
+		t.Fatalf("handler retries = %d, want 2 (only matching app)",
+			delta.handlerRetries)
+	}
+}
+
+func TestRuntimeMetricsValidationReportsReclaimsWithoutFailing(t *testing.T) {
+	workers := []*runtimeWorker{{nodeID: "node-1"}}
+	expected := []runtimeHandlerExpectation{
+		{app: "app-a", handler: "handler.main"},
+	}
+	delta := runtimeMetricsVerification{
+		successByIdentity:    map[string]int64{"app-a/handler.main": 2},
+		failedInvocations:    0,
+		completedInvocations: 2,
+		handlerDurationCount: 2,
+		redisMessageReclaims: 500,
+		handlerRetries:       0,
+		dlqEntries:           0,
+		eventsReceived:       2,
+		eventsMatched:        2,
+		eventsUnmatched:      0,
+		perWorkerSuccess:     map[string]int64{"node-1": 2},
+	}
+	if errs := verifyRuntimeMetrics(delta, 2, expected, workers, true); len(errs) != 0 {
+		t.Fatalf("nonzero Redis message reclaims failed correctness: %v", errs)
+	}
+	delta.handlerRetries = 1
+	errs := verifyRuntimeMetrics(delta, 2, expected, workers, true)
+	if len(errs) != 1 ||
+		!strings.Contains(errs[0].Error(), "handler retries = 1, want 0") {
+		t.Fatalf("handler retry errors = %v, want one handler-retry error", errs)
+	}
 }
 
 func verifyRuntimeMetrics(
@@ -263,8 +336,12 @@ func verifyRuntimeMetrics(
 		errs = append(errs, fmt.Errorf("handler duration observations = %d, want %d",
 			delta.handlerDurationCount, expectedInvocations))
 	}
-	if delta.retries != 0 {
-		errs = append(errs, fmt.Errorf("retries = %d, want 0", delta.retries))
+	// Redis message reclaims (relay_retries_total) count at-least-once
+	// redeliveries, not handler retries; they are reported but never fail
+	// correctness alone.
+	if delta.handlerRetries != 0 {
+		errs = append(errs, fmt.Errorf("handler retries = %d, want 0",
+			delta.handlerRetries))
 	}
 	if delta.dlqEntries != 0 {
 		errs = append(errs, fmt.Errorf("DLQ entries = %d, want 0", delta.dlqEntries))

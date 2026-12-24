@@ -105,6 +105,8 @@ type runtimeBaselineMeasure struct {
 	OverlapPairs           *int64   `json:"overlapPairs"`
 	CallbackOrderVariants  int      `json:"callbackOrderVariants"`
 	FailedInvocations      int64    `json:"failedInvocations"`
+	RedisMessageReclaims   int64    `json:"redisMessageReclaims"`
+	HandlerRetries         int64    `json:"handlerRetries"`
 	UnresolvedDeliveries   int64    `json:"unresolvedDeliveries"`
 	SettlementDetail       string   `json:"settlementDetail"`
 	Correctness            string   `json:"correctness"`
@@ -843,7 +845,7 @@ func buildRuntimeBaselineDocument(
 			Topologies:             runtimeTopologyDefinitions(),
 			PublishMode:            "events are published sequentially one-by-one while the prepared worker consumes; publish may overlap execution",
 			OverlapTiming:          "handler-reported start/end wall-clock timestamps, clamped to the event publish/callback arrival window; fallback arrival minus handler work; overlap is observed from intervals, never assumed",
-			SettlementValidation:   "Redis group PEL/lag zero; NATS consumer pending and ack-pending and WorkQueue stream messages zero; exact distinct app/handler callback counts and per-handler metrics; zero failed invocations, retries, DLQ entries, and PostgreSQL DLQ rows",
+			SettlementValidation:   "Redis group PEL/lag zero; NATS consumer pending and ack-pending and WorkQueue stream messages zero; exact distinct app/handler callback counts and per-handler metrics; zero failed invocations, zero handler retries, zero DLQ entries, and zero PostgreSQL DLQ rows; Redis message reclaims are reported per run and do not alone fail correctness",
 			CallbackOrder:          "callback arrival order variants versus configured app/handler order are recorded as observations only and never fail correctness",
 			MatrixScope:            matrixScope,
 			OmittedCombinations:    omitted,
@@ -1004,6 +1006,8 @@ func runtimeBaselineMeasureFromRun(run runtimeRunResult, includeRun bool) runtim
 		OverlapPairs:           overlapPairs,
 		CallbackOrderVariants:  run.orderDeviations,
 		FailedInvocations:      run.failedInv,
+		RedisMessageReclaims:   run.redisMessageReclaims,
+		HandlerRetries:         run.handlerRetries,
 		UnresolvedDeliveries:   run.unresolved,
 		SettlementDetail:       run.settlementText,
 		Correctness:            run.correctness,
@@ -1035,9 +1039,14 @@ func runtimeSanitizeFailureMessage(
 	}
 	message = runtimeDiagnosticURIPattern.ReplaceAllString(message, "<uri>")
 	message = runtimeDiagnosticEventPattern.ReplaceAllString(message, "<event>")
+	message = strings.ToValidUTF8(message, "\uFFFD")
 	message = strings.Join(strings.Fields(message), " ")
 	if len(message) > 1024 {
-		message = message[:1024]
+		cut := 1024
+		for cut > 0 && !utf8.RuneStart(message[cut]) {
+			cut--
+		}
+		message = message[:cut]
 	}
 	return message
 }

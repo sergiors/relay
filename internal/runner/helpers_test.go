@@ -974,9 +974,33 @@ func newEventEnvWith(t *testing.T, maxBufferedEvents int, m *metrics.Registry) *
 	return newEventEnvWithDLQ(t, maxBufferedEvents, m, nil)
 }
 
+// acceleratedMinPendingIdle/acceleratedReclaimInterval are the harness's fast
+// reclaim pacing so most tests do not wait out the production 60s defaults.
+const (
+	acceleratedMinPendingIdle  = 300 * time.Millisecond
+	acceleratedReclaimInterval = 200 * time.Millisecond
+)
+
 // newEventEnvWithDLQ lets a caller decorate the DLQ store the consumer is wired
-// with (e.g. a fail-injecting wrapper). decorate may be nil.
+// with (e.g. a fail-injecting wrapper). decorate may be nil. It keeps the
+// harness's accelerated reclaim pacing; use newEventEnvWithPacing to measure
+// the production defaults instead.
 func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store) *eventEnv {
+	t.Helper()
+	return newEventEnvWithPacing(t, maxBufferedEvents, m, decorate,
+		acceleratedMinPendingIdle, acceleratedReclaimInterval)
+}
+
+// newEventEnvWithPacing is the bottom harness seam: the same production wiring
+// (fresh per-test PostgreSQL schema, unixnano-unique stream/group, discard
+// logs) with EXPLICIT reclaim pacing for the real consumer. Passing the
+// production defaults (0 → the consumer's own 60s MinPendingIdle and
+// 60s DefaultReclaimInterval) lets a test measure real broker pacing instead
+// of the accelerated harness values. It is a test-only seam; the production
+// consumer is unchanged. The Redis client is the fail-fast one owned by
+// testutil.RequireRedis; its cleanup closes the client after this harness's own
+// key cleanup has run.
+func newEventEnvWithPacing(t *testing.T, maxBufferedEvents int, m *metrics.Registry, decorate func(dlq.Store) dlq.Store, minPendingIdle, reclaimInterval time.Duration) *eventEnv {
 	t.Helper()
 	cli := testutil.RequireRedis(t)
 	cctx, cancel := context.WithCancel(context.Background())
@@ -996,8 +1020,8 @@ func newEventEnvWithDLQ(t *testing.T, maxBufferedEvents int, m *metrics.Registry
 		Group:             groupName,
 		Consumer:          prefix + "-consumer",
 		Log:               testutil.DiscardLogger(),
-		MinPendingIdle:    300 * time.Millisecond,
-		ReclaimInterval:   200 * time.Millisecond,
+		MinPendingIdle:    minPendingIdle,
+		ReclaimInterval:   reclaimInterval,
 		Block:             300 * time.Millisecond,
 		MaxBufferedEvents: maxBufferedEvents,
 		Metrics:           m,

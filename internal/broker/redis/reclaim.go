@@ -143,7 +143,13 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 				continue
 			}
 			pe, ok := byID[msg.ID]
-			if !ok {
+			var deliveryAttempt int64
+			if ok {
+				// byID comes from the XPENDING snapshot taken before XAUTOCLAIM.
+				// XAUTOCLAIM increments the PEL delivery count, so this claim's
+				// attempt is one past that pre-claim snapshot value.
+				deliveryAttempt = pe.RetryCount + 1
+			} else {
 				// XAUTOCLAIM walks the whole PEL with a cursor, but byID comes
 				// from a Count-truncated XPendingExt. Under backlog (more pending
 				// than Count) messages beyond the window miss byID; recover the
@@ -167,14 +173,17 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 					continue
 				}
 				pe = entries[0]
+				// This targeted XPENDING runs after XAUTOCLAIM, so RetryCount
+				// already includes this claim's increment.
+				deliveryAttempt = pe.RetryCount
 			}
 			c.log.Debug("Reclaimed message",
 				"message_id", msg.ID,
 				"consumer", c.consumer,
 				"idle", pe.Idle,
-				"delivery_attempt", pe.RetryCount,
+				"delivery_attempt", deliveryAttempt,
 			)
-			c.deliverClaimed(deliveryCtx, msg, pe.RetryCount, handler)
+			c.deliverClaimed(deliveryCtx, msg, deliveryAttempt, handler)
 		}
 		if len(msgs) == 0 || next == "0-0" {
 			break
@@ -223,14 +232,18 @@ const missingPayloadUnknownDeliveries = int64(-1)
 // that will never resolve; that leak is the accepted cost of never treating
 // missing data as success. When ack is false there is no ACK to run, so the
 // server-purged reference is retained via the non-XACK retainTerminal path.
-func (c *Consumer) clearMissingValueEntry(ctx context.Context, msg redis.XMessage, deliveries int64, ack bool) {
+func (c *Consumer) clearMissingValueEntry(
+	ctx context.Context, msg redis.XMessage, deliveries int64, ack bool,
+) {
 	c.clearMissingValue(ctx, deliveryFromRedis(msg), deliveries, ack)
 }
 
 // clearMissingValue is the broker-neutral implementation shared by the Redis
 // recovery path (clearMissingValueEntry) and the processing path. BodyMissing is
 // the body-less signal; only ID is needed to clear the reference.
-func (c *Consumer) clearMissingValue(ctx context.Context, msg delivery.Message, deliveries int64, ack bool) {
+func (c *Consumer) clearMissingValue(
+	ctx context.Context, msg delivery.Message, deliveries int64, ack bool,
+) {
 	c.metrics.Inc(metrics.MetricMissingPayload)
 	attrs := []any{
 		"message_id", msg.ID,
@@ -296,10 +309,14 @@ func (c *Consumer) clearMissingValue(ctx context.Context, msg delivery.Message, 
 // reclaim tick. With the default MinPendingIdle the skip simply defers the
 // retry by one tick — no starvation beyond pacing — and the reclaim goroutine
 // never blocks on the semaphore.
+//
+// deliveryAttempt is the claim's final effective attempt count, already
+// normalized by the caller because snapshot and fallback XPENDING queries have
+// different count origins relative to XAUTOCLAIM.
 func (c *Consumer) deliverClaimed(
 	ctx context.Context,
 	msg redis.XMessage,
-	retryCount int64,
+	deliveryAttempt int64,
 	handler Handler,
 ) {
 	c.metrics.Inc(metrics.MetricRetries)
@@ -314,5 +331,5 @@ func (c *Consumer) deliverClaimed(
 	// by the reclaim cadence), exactly as before; the slot is held for its
 	// duration so the buffer occupancy reflects a reclaimed message too.
 	defer c.buffer.release()
-	c.processMessage(ctx, msg, retryCount+1, handler)
+	c.processMessage(ctx, msg, deliveryAttempt, handler)
 }

@@ -19,48 +19,50 @@ type runtimeWorkerSettings struct {
 }
 
 type runtimeRunResult struct {
-	broker             string
-	scenario           string
-	workload           string
-	profile            string
-	topology           string
-	size               int
-	run                int
-	workers            int
-	handlersPerEv      int
-	publishDur         time.Duration
-	execDur            time.Duration
-	settleDur          time.Duration
-	totalDur           time.Duration
-	pubRate            float64
-	invRate            float64
-	settledRate        float64
-	completedEv        int
-	completedInv       int
-	eventP50           time.Duration
-	eventP95           time.Duration
-	eventP99           time.Duration
-	handlerP50Ms       float64
-	handlerP95Ms       float64
-	handlerMeanMs      float64
-	workerCPU          float64
-	workerRSSPeak      int64
-	brokerCPU          float64
-	brokerCPUMax       float64
-	brokerMemPeak      int64
-	appCPU             float64
-	appMemPeak         int64
-	appContainers      int
-	failedInv          int64
-	unresolved         int64
-	settlementText     string
-	timingIntervals    int
-	maxConcurrent      int
-	overlapInvocations int
-	overlapPairs       int64
-	orderDeviations    int
-	correctness        string
-	notes              []string
+	broker               string
+	scenario             string
+	workload             string
+	profile              string
+	topology             string
+	size                 int
+	run                  int
+	workers              int
+	handlersPerEv        int
+	publishDur           time.Duration
+	execDur              time.Duration
+	settleDur            time.Duration
+	totalDur             time.Duration
+	pubRate              float64
+	invRate              float64
+	settledRate          float64
+	completedEv          int
+	completedInv         int
+	eventP50             time.Duration
+	eventP95             time.Duration
+	eventP99             time.Duration
+	handlerP50Ms         float64
+	handlerP95Ms         float64
+	handlerMeanMs        float64
+	workerCPU            float64
+	workerRSSPeak        int64
+	brokerCPU            float64
+	brokerCPUMax         float64
+	brokerMemPeak        int64
+	appCPU               float64
+	appMemPeak           int64
+	appContainers        int
+	failedInv            int64
+	redisMessageReclaims int64
+	handlerRetries       int64
+	unresolved           int64
+	settlementText       string
+	timingIntervals      int
+	maxConcurrent        int
+	overlapInvocations   int
+	overlapPairs         int64
+	orderDeviations      int
+	correctness          string
+	notes                []string
 }
 
 type runtimeScenarioResult struct {
@@ -115,6 +117,8 @@ func finalizeRuntimeScenario(res runtimeScenarioResult) runtimeScenarioResult {
 	med.appMemPeak = medianInt64(res.runs, func(r runtimeRunResult) int64 { return r.appMemPeak })
 	med.appContainers = int(medianFloat(res.runs, func(r runtimeRunResult) float64 { return float64(r.appContainers) }))
 	med.failedInv = medianInt64(res.runs, func(r runtimeRunResult) int64 { return r.failedInv })
+	med.redisMessageReclaims = medianInt64(res.runs, func(r runtimeRunResult) int64 { return r.redisMessageReclaims })
+	med.handlerRetries = medianInt64(res.runs, func(r runtimeRunResult) int64 { return r.handlerRetries })
 	med.unresolved = medianInt64(res.runs, func(r runtimeRunResult) int64 { return r.unresolved })
 	med.timingIntervals = int(medianFloat(res.runs, func(r runtimeRunResult) float64 { return float64(r.timingIntervals) }))
 	med.maxConcurrent = int(medianFloat(res.runs, func(r runtimeRunResult) float64 { return float64(r.maxConcurrent) }))
@@ -257,8 +261,12 @@ func renderRuntimeReport(
 	b.WriteString("- Confirmed settlement: Redis group PEL/lag zero; NATS consumer " +
 		"`NumPending`/`NumAckPending` and WorkQueue stream messages zero. Exact " +
 		"expected callback counts per distinct app/handler invocation identity, " +
-		"per-handler invocation counters, zero failed invocations, zero broker " +
-		"reclaims/DLQ entries, and zero PostgreSQL DLQ rows are asserted every run.\n")
+		"per-handler invocation counters, zero failed invocations, zero handler " +
+		"retries, zero DLQ entries, and zero PostgreSQL DLQ rows are asserted " +
+		"every run. Redis message reclaims are reported per run as aggregate " +
+		"worker metric counts and do not alone fail correctness for this " +
+		"at-least-once workload; the benchmark does not attribute reclaims to " +
+		"unique events.\n")
 	b.WriteString("- Resources: Relay CPU/RSS are `/proc` totals for the Relay " +
 		"binary process(es), with RSS sampled every 100ms; app CPU/memory are " +
 		"Docker stats working-set values for the test node's event containers " +
@@ -271,12 +279,14 @@ func renderRuntimeReport(
 
 	b.WriteString("\n## Isolated-event latency (one event per run, separate from multi-event throughput)\n\n")
 	b.WriteString("| Broker | Scenario | Profile | Topology | Inv/ev | Samples | " +
-		"Latency p50/p95/max ms | Sample latencies ms | Exec/cb s | Settle s | OK |\n")
-	b.WriteString("|---|---|---|---|---:|---:|---|---|---:|---:|---|\n")
+		"Latency p50/p95/max ms | Sample latencies ms | Exec/cb s | Settle s | " +
+		"Redis message reclaims | Handler retries | OK |\n")
+	b.WriteString("|---|---|---|---|---:|---:|---|---|---:|---:|---:|---:|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadIsolated {
 			continue
 		}
+		m := r.med
 		samples := make([]time.Duration, 0, len(r.runs))
 		for _, run := range r.runs {
 			samples = append(samples, run.eventP50)
@@ -287,14 +297,15 @@ func renderRuntimeReport(
 			list = append(list, fmt.Sprintf("%.2f", float64(sample)/float64(time.Millisecond)))
 		}
 		fmt.Fprintf(&b,
-			"| %s | %s | %s | %s | %d | %d | %.2f / %.2f / %.2f ms | %s | %.3f | %.3f | %s |\n",
+			"| %s | %s | %s | %s | %d | %d | %.2f / %.2f / %.2f ms | %s | %.3f | %.3f | %d | %d | %s |\n",
 			r.broker, r.scenario, r.profile, r.topology, r.handlersPerEv,
 			len(samples),
 			float64(runtimeDurationPercentile(samples, 0.50))/float64(time.Millisecond),
 			float64(runtimeDurationPercentile(samples, 0.95))/float64(time.Millisecond),
 			float64(samples[len(samples)-1])/float64(time.Millisecond),
 			strings.Join(list, ", "),
-			r.med.execDur.Seconds(), r.med.settleDur.Seconds(), r.med.correctness)
+			m.execDur.Seconds(), m.settleDur.Seconds(),
+			m.redisMessageReclaims, m.handlerRetries, m.correctness)
 	}
 
 	b.WriteString("\n## Summary (medians of measured runs): throughput and latency\n\n")
@@ -323,21 +334,23 @@ func renderRuntimeReport(
 	b.WriteString("\n## Summary (medians of measured runs): resources and correctness\n\n")
 	b.WriteString("| Broker | Scenario | Profile | Topology | Relay CPU s | Relay RSS MB | " +
 		"Broker CPU s | Broker CPU max % | Broker mem MB | App CPU s | App mem MB | " +
-		"App ctrs | Failed inv | Unresolved | Settlement detail | OK |\n")
-	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
+		"App ctrs | Failed inv | Redis message reclaims | Handler retries | " +
+		"Unresolved | Settlement detail | OK |\n")
+	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadThroughput {
 			continue
 		}
 		m := r.med
 		fmt.Fprintf(&b,
-			"| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %s | %s |\n",
+			"| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %d | %s | %s |\n",
 			r.broker, r.scenario, r.profile, r.topology,
 			formatSecondsPrecise(m.workerCPU), formatMB(m.workerRSSPeak),
 			formatSecondsPrecise(m.brokerCPU), formatPercentN(m.brokerCPUMax),
 			formatMB(m.brokerMemPeak), formatSecondsPrecise(m.appCPU),
 			formatMB(m.appMemPeak), formatOptionalInt(m.appContainers, -1),
-			m.failedInv, m.unresolved, m.settlementText, m.correctness)
+			m.failedInv, m.redisMessageReclaims, m.handlerRetries,
+			m.unresolved, m.settlementText, m.correctness)
 	}
 
 	b.WriteString("\n## Summary (medians of measured runs): observed execution overlap and callback order\n\n")
@@ -364,22 +377,24 @@ func renderRuntimeReport(
 
 	b.WriteString("\n## Individual isolated-event runs\n\n")
 	b.WriteString("| Broker | Scenario | Run | Inv/ev | Event latency ms | " +
-		"Exec/cb s | Settle s | Total s | Max concurrent | Overlap inv | Order variants | OK |\n")
-	b.WriteString("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+		"Exec/cb s | Settle s | Total s | Max concurrent | Overlap inv | " +
+		"Order variants | Redis message reclaims | Handler retries | OK |\n")
+	b.WriteString("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadIsolated {
 			continue
 		}
 		for _, run := range r.runs {
 			fmt.Fprintf(&b,
-				"| %s | %s | %d | %d | %.2f | %.3f | %.3f | %.3f | %s | %s | %d | %s |\n",
+				"| %s | %s | %d | %d | %.2f | %.3f | %.3f | %.3f | %s | %s | %d | %d | %d | %s |\n",
 				run.broker, run.scenario, run.run, run.handlersPerEv,
 				float64(run.eventP50)/float64(time.Millisecond),
 				run.execDur.Seconds(), run.settleDur.Seconds(),
 				run.totalDur.Seconds(),
 				formatOverlapObserved(run, strconv.Itoa(run.maxConcurrent)),
 				formatOverlapObserved(run, strconv.Itoa(run.overlapInvocations)),
-				run.orderDeviations, run.correctness)
+				run.orderDeviations, run.redisMessageReclaims,
+				run.handlerRetries, run.correctness)
 		}
 	}
 
@@ -411,15 +426,16 @@ func renderRuntimeReport(
 	b.WriteString("| Broker | Scenario | Profile | Topology | Run | Relay CPU s | " +
 		"Relay RSS MB | Broker CPU s | Broker CPU max % | Broker mem MB | " +
 		"App CPU s | App mem MB | App ctrs | Max concurrent | Overlap inv | " +
-		"Overlap pairs | Order variants | Failed inv | Unresolved | Source settlement | OK |\n")
-	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
+		"Overlap pairs | Order variants | Failed inv | Redis message reclaims | " +
+		"Handler retries | Unresolved | Source settlement | OK |\n")
+	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadThroughput {
 			continue
 		}
 		for _, run := range r.runs {
 			fmt.Fprintf(&b,
-				"| %s | %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %s | %s |\n",
+				"| %s | %s | %s | %s | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d | %d | %d | %d | %d | %s | %s |\n",
 				run.broker, run.scenario, run.profile, run.topology, run.run,
 				formatSecondsPrecise(run.workerCPU), formatMB(run.workerRSSPeak),
 				formatSecondsPrecise(run.brokerCPU), formatPercentN(run.brokerCPUMax),
@@ -428,8 +444,9 @@ func renderRuntimeReport(
 				formatOverlapObserved(run, strconv.Itoa(run.maxConcurrent)),
 				formatOverlapObserved(run, strconv.Itoa(run.overlapInvocations)),
 				formatOverlapObserved(run, strconv.FormatInt(run.overlapPairs, 10)),
-				run.orderDeviations, run.failedInv, run.unresolved,
-				run.settlementText, run.correctness)
+				run.orderDeviations, run.failedInv, run.redisMessageReclaims,
+				run.handlerRetries, run.unresolved, run.settlementText,
+				run.correctness)
 		}
 	}
 
@@ -559,15 +576,15 @@ func renderRuntimeSummary(
 	}
 
 	b.WriteString("\n## Isolated-event latency (medians of measured single-event runs)\n\n")
-	b.WriteString("| Broker | Scenario | Profile | Topology | Inv/ev | Samples | Latency p50/p95/max ms | Max concurrent | Overlapping inv | Order variants | OK |\n")
-	b.WriteString("|---|---|---|---|---:|---:|---|---:|---:|---:|---|\n")
+	b.WriteString("| Broker | Scenario | Profile | Topology | Inv/ev | Samples | Latency p50/p95/max ms | Max concurrent | Overlapping inv | Order variants | Redis message reclaims | Handler retries | OK |\n")
+	b.WriteString("|---|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadIsolated {
 			continue
 		}
 		samples := runtimeIsolatedLatencySamples(r)
 		m := r.med
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %.2f / %.2f / %.2f ms | %s | %s | %d | %s |\n",
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %.2f / %.2f / %.2f ms | %s | %s | %d | %d | %d | %s |\n",
 			r.broker, r.scenario, r.profile, r.topology, r.handlersPerEv,
 			len(samples),
 			float64(runtimeDurationPercentile(samples, 0.50))/float64(time.Millisecond),
@@ -575,19 +592,20 @@ func renderRuntimeSummary(
 			float64(samples[len(samples)-1])/float64(time.Millisecond),
 			formatOverlapObserved(m, strconv.Itoa(m.maxConcurrent)),
 			formatOverlapObserved(m, strconv.Itoa(m.overlapInvocations)),
-			m.orderDeviations, m.correctness)
+			m.orderDeviations, m.redisMessageReclaims, m.handlerRetries,
+			m.correctness)
 	}
 
 	b.WriteString("\n## Multi-event throughput (medians of measured runs)\n\n")
-	b.WriteString("| Broker | Scenario | Profile | Topology | Events | Inv/ev | Settled ev/s | Total s | Exec/cb s | Settle s | Event latency p50/p95 ms | Handler work p50/p95 ms | Max concurrent | Overlapping inv | Overlap pairs | Order variants | Failed inv | Unresolved | OK |\n")
-	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("| Broker | Scenario | Profile | Topology | Events | Inv/ev | Settled ev/s | Total s | Exec/cb s | Settle s | Event latency p50/p95 ms | Handler work p50/p95 ms | Max concurrent | Overlapping inv | Overlap pairs | Order variants | Failed inv | Redis message reclaims | Handler retries | Unresolved | OK |\n")
+	b.WriteString("|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, r := range results {
 		if r.workload != runtimeWorkloadThroughput {
 			continue
 		}
 		m := r.med
 		fmt.Fprintf(&b,
-			"| %s | %s | %s | %s | %d | %d | %.1f | %.3f | %.3f | %.3f | %.2f / %.2f ms | %.3f / %.3f ms | %s | %s | %s | %d | %d | %d | %s |\n",
+			"| %s | %s | %s | %s | %d | %d | %.1f | %.3f | %.3f | %.3f | %.2f / %.2f ms | %.3f / %.3f ms | %s | %s | %s | %d | %d | %d | %d | %d | %s |\n",
 			r.broker, r.scenario, r.profile, r.topology, r.size, r.handlersPerEv,
 			m.settledRate, m.totalDur.Seconds(), m.execDur.Seconds(), m.settleDur.Seconds(),
 			float64(m.eventP50)/float64(time.Millisecond),
@@ -596,7 +614,8 @@ func renderRuntimeSummary(
 			formatOverlapObserved(m, strconv.Itoa(m.maxConcurrent)),
 			formatOverlapObserved(m, strconv.Itoa(m.overlapInvocations)),
 			formatOverlapObserved(m, strconv.FormatInt(m.overlapPairs, 10)),
-			m.orderDeviations, m.failedInv, m.unresolved, m.correctness)
+			m.orderDeviations, m.failedInv, m.redisMessageReclaims,
+			m.handlerRetries, m.unresolved, m.correctness)
 	}
 
 	b.WriteString("\n## Correctness\n\n")
@@ -607,7 +626,7 @@ func renderRuntimeSummary(
 		}
 	}
 	if doc.Complete && len(failures) == 0 {
-		b.WriteString("- All planned cells report correctness `OK`: exact distinct app/handler callback counts, per-handler metrics, zero failed invocations/retries/DLQ entries/PostgreSQL DLQ rows, and confirmed source settlement.\n")
+		b.WriteString("- All planned cells report correctness `OK`: exact distinct app/handler callback counts, per-handler metrics, zero failed invocations, zero handler retries, zero DLQ entries, zero PostgreSQL DLQ rows, and confirmed source settlement.\n")
 	} else {
 		if len(failures) > 0 {
 			b.WriteString("- Failing cells: " + strings.Join(failures, ", ") + ".\n")
@@ -615,6 +634,7 @@ func renderRuntimeSummary(
 		b.WriteString(fmt.Sprintf("- Incomplete benchmark artifact: %d/%d planned cells completed; missing or failed cells are not counted as successful.\n",
 			doc.CompletedCells, doc.ExpectedCells))
 	}
+	b.WriteString("- Redis message reclaims are reported per run as aggregate worker metric counts and do not alone fail an otherwise correct at-least-once workload; handler retries are collected separately for matching apps, and reclaims are not attributed to unique events.\n")
 	b.WriteString("- Execution overlap is observed from handler-reported start/end intervals, and callback order variants are observations only; neither is assumed or treated as correctness failure.\n")
 	seenNotes := make(map[string]bool)
 	var notes []string

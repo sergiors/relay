@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func runtimeTestScenario(t *testing.T, name string) runtimeScenario {
@@ -157,6 +159,113 @@ func TestRuntimeFixedIterationHandlers(t *testing.T) {
 		if !strings.Contains(unevenSource.String(), want) {
 			t.Errorf("uneven Python handlers missing %q", want)
 		}
+	}
+}
+
+func TestObserveRuntimeRunPhasesRefreshesStaleSummaryAfterSettlement(t *testing.T) {
+	identities := []runtimeCallbackIdentity{
+		{app: "app-a", handler: "handler.main"},
+	}
+	sink := newRuntimeCallbackSink(2, identities)
+	sink.markPublish("event-1")
+	sink.markPublish("event-2")
+	firstArrival := time.Now()
+	secondArrival := firstArrival.Add(time.Second)
+	sink.record(firstArrival, runtimeCallbackBody{
+		App: "app-a", EventID: "event-1", Handler: "handler.main",
+	})
+	timeoutErr := errors.New("timed out waiting for callbacks")
+	confirmTime := secondArrival.Add(100 * time.Millisecond)
+	settlementTimeout := time.Duration(0)
+
+	observed := observeRuntimeRunPhases(
+		sink,
+		func() error {
+			if got := sink.completedEventCount(); got != 1 {
+				t.Fatalf("completed events before settlement = %d, want 1", got)
+			}
+			return timeoutErr
+		},
+		func(timeout time.Duration) (runtimeSettlementStatus, time.Time, error) {
+			settlementTimeout = timeout
+			if got := sink.summary().completedEvents; got != 1 {
+				t.Fatalf("summary before settlement = %d completed, want 1", got)
+			}
+			sink.record(secondArrival, runtimeCallbackBody{
+				App: "app-a", EventID: "event-2", Handler: "handler.main",
+			})
+			return runtimeSettlementStatus{
+				unresolved: 0, detail: "PEL=0 groupPending=0 lag=0", settled: true,
+			}, confirmTime, nil
+		},
+	)
+
+	if settlementTimeout != 30*time.Second {
+		t.Fatalf("settlement timeout = %s, want 30s after callback timeout",
+			settlementTimeout)
+	}
+	if observed.callbackWaitErr != timeoutErr {
+		t.Fatalf("callback timeout error = %v, want preserved %v",
+			observed.callbackWaitErr, timeoutErr)
+	}
+	if observed.summary.completedEvents != 2 ||
+		observed.summary.acceptedCallbacks != 2 ||
+		observed.summary.totalCallbacks != 2 {
+		t.Fatalf("final summary = %+v, want 2 completed events/callbacks",
+			observed.summary)
+	}
+	if !observed.callbackEnd.Equal(secondArrival) {
+		t.Fatalf("callback end = %s, want final completion %s",
+			observed.callbackEnd, secondArrival)
+	}
+	if !observed.confirmTime.Equal(confirmTime) {
+		t.Fatalf("confirm time = %s, want %s", observed.confirmTime, confirmTime)
+	}
+	if observed.settleErr != nil || !observed.status.settled {
+		t.Fatalf("settlement = %+v err=%v, want settled without error",
+			observed.status, observed.settleErr)
+	}
+}
+
+func TestRecordRuntimeRunTimingsSettledRateUsesConfirmedSettledEvents(t *testing.T) {
+	const size = 500
+	const total = 10 * time.Second
+	phaseStart := time.Unix(0, 0)
+	observed := func(unresolved int64) runtimeObservedRun {
+		return runtimeObservedRun{
+			summary: runtimeCallbackSummary{
+				lastCompletion: phaseStart.Add(4 * time.Second),
+			},
+			callbackEnd: phaseStart.Add(4 * time.Second),
+			status:      runtimeSettlementStatus{unresolved: unresolved},
+			confirmTime: phaseStart.Add(total),
+		}
+	}
+	cases := []struct {
+		name       string
+		unresolved int64
+		wantRate   float64
+	}{
+		{name: "fully settled", unresolved: 0, wantRate: 50},
+		{name: "incomplete", unresolved: 68, wantRate: 43.2},
+		{name: "all unresolved", unresolved: size, wantRate: 0},
+		{name: "unresolved above size", unresolved: size + 100, wantRate: 0},
+		{name: "unknown unresolved", unresolved: -1, wantRate: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var result runtimeRunResult
+			recordRuntimeRunTimings(
+				&result, size, 1, phaseStart, time.Second, observed(tc.unresolved))
+			if math.Abs(result.settledRate-tc.wantRate) > 1e-9 {
+				t.Fatalf("settledRate = %v, want %v",
+					result.settledRate, tc.wantRate)
+			}
+			if result.unresolved != tc.unresolved {
+				t.Fatalf("unresolved = %d, want %d",
+					result.unresolved, tc.unresolved)
+			}
+		})
 	}
 }
 
@@ -1071,6 +1180,32 @@ func TestRuntimeFailureDiagnosticSanitized(t *testing.T) {
 		if !strings.Contains(message, want) {
 			t.Fatalf("sanitized failure lost diagnostic %q: %s", want, message)
 		}
+	}
+}
+
+func TestRuntimeFailureDiagnosticUTF8SafeTruncation(t *testing.T) {
+	message := runtimeSanitizeFailureMessage("a"+strings.Repeat("é", 600), nil)
+	if len(message) > 1024 {
+		t.Fatalf("sanitized length = %d, want <= 1024", len(message))
+	}
+	if !utf8.ValidString(message) || strings.ContainsRune(message, utf8.RuneError) {
+		t.Fatalf("sanitized message is not valid UTF-8: %q", message)
+	}
+	var decoded string
+	data, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded != message {
+		t.Fatalf("sanitized message changed across JSON round trip")
+	}
+
+	invalid := runtimeSanitizeFailureMessage("bad \xff byte", nil)
+	if !utf8.ValidString(invalid) {
+		t.Fatalf("invalid input produced invalid UTF-8: %q", invalid)
 	}
 }
 

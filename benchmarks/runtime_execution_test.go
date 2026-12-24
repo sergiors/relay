@@ -232,10 +232,22 @@ type runtimeObservedRun struct {
 func waitRuntimeRunPhases(
 	h *runtimeBrokerHarness, sink *runtimeCallbackSink, size int,
 ) runtimeObservedRun {
-	callbackWaitErr := waitRuntimeCallbacks(
-		sink, h.workers, runtimePhaseTimeout(size))
-	summary := sink.summary()
-	callbackEnd := summary.lastCompletion
+	return observeRuntimeRunPhases(
+		sink,
+		func() error {
+			return waitRuntimeCallbacks(sink, h.workers, runtimePhaseTimeout(size))
+		},
+		h.waitSettlement,
+	)
+}
+
+func observeRuntimeRunPhases(
+	sink *runtimeCallbackSink,
+	waitCallbacks func() error,
+	waitSettlement func(timeout time.Duration) (runtimeSettlementStatus, time.Time, error),
+) runtimeObservedRun {
+	callbackWaitErr := waitCallbacks()
+	callbackEnd := sink.summary().lastCompletion
 	if callbackEnd.IsZero() {
 		callbackEnd = time.Now()
 	}
@@ -243,12 +255,23 @@ func waitRuntimeRunPhases(
 	if callbackWaitErr != nil {
 		settleTimeout = 30 * time.Second
 	}
-	status, confirmTime, settleErr := h.waitSettlement(settleTimeout)
+	status, confirmTime, settleErr := waitSettlement(settleTimeout)
+	summary := sink.summary()
+	if !summary.lastCompletion.IsZero() {
+		callbackEnd = summary.lastCompletion
+	}
 	return runtimeObservedRun{
 		summary: summary, callbackEnd: callbackEnd,
 		status: status, confirmTime: confirmTime,
 		callbackWaitErr: callbackWaitErr, settleErr: settleErr,
 	}
+}
+
+func settledRuntimeEvents(size int, unresolved int64) int {
+	if size <= 0 || unresolved < 0 || unresolved >= int64(size) {
+		return 0
+	}
+	return size - int(unresolved)
 }
 
 func recordRuntimeRunTimings(
@@ -273,7 +296,8 @@ func recordRuntimeRunTimings(
 	result.totalDur = totalDur
 	result.pubRate = rate(size, publishDur)
 	result.invRate = rate(size*handlers, execDur)
-	result.settledRate = rate(size, totalDur)
+	result.settledRate = rate(
+		settledRuntimeEvents(size, observed.status.unresolved), totalDur)
 	result.completedEv = observed.summary.completedEvents
 	result.completedInv = observed.summary.acceptedCallbacks
 	result.unresolved = observed.status.unresolved
@@ -307,6 +331,8 @@ func verifyRuntimeRunMetrics(
 	delta := runtimeMetricsDelta(
 		metricsBefore, metricsAfter, expected, h.workers)
 	result.failedInv = delta.failedInvocations
+	result.redisMessageReclaims = delta.redisMessageReclaims
+	result.handlerRetries = delta.handlerRetries
 	if delta.handlerDurationCount > 0 {
 		result.handlerMeanMs = delta.handlerDurationSum /
 			float64(delta.handlerDurationCount) * 1000.0

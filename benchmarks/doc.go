@@ -67,7 +67,11 @@
 // execution/callback, settle, and total durations, events/s, invocation/s,
 // settled events/s, isolated latency samples, per-event latency p50/p95/p99,
 // handler duration, Relay and broker CPU/memory, app-container resources, failed
-// invocations, unresolved deliveries, and confirmed source settlement.
+// invocations, handler retries, Redis message reclaims, unresolved deliveries,
+// and confirmed source settlement. Redis message reclaims are reported per run
+// as aggregate redelivery counts and do not alone fail an otherwise correct
+// at-least-once workload; the benchmark does not attribute reclaims to unique
+// events.
 //
 // Results are written under benchmarks/artifacts/runtime/<run-id>/ by default:
 // results.json (machine-readable) and sibling summary.md (concise
@@ -76,7 +80,16 @@
 // the module root, and artifacts still land under <override>/<run-id>/.
 // Failed runs retain an incomplete results.json and summary.md with per-cell
 // status and sanitized failure diagnostics; missing or failed cells are not
-// counted as successful. The results JSON includes source HEAD when available,
+// counted as successful. Each cell outcome is also persisted immediately as an
+// atomic per-cell checkpoint under <run-id>/checkpoints/ carrying the run ID,
+// schema and source metadata, cell identity, status, and result or failure.
+// Final export reconciles checkpoints from the current run: only valid complete
+// OK checkpoints matching the run and source become measurements, failed
+// checkpoints restore failures only, and invalid or mismatched checkpoints are
+// rejected. Selected-subtest reruns still write a new run ID and leave
+// unselected cells missing; there is no cross-run resume or consolidation, so
+// combine partial runs only as separate incomplete evidence or rerun the full
+// matrix. The results JSON includes source HEAD when available,
 // a deterministic source-tree fingerprint that requires no Git history or
 // repository metadata and excludes `.git` metadata, generated benchmark
 // artifacts, and the configured output base and all descendant run

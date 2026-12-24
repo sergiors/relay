@@ -475,33 +475,44 @@ func runtimeScenarioAppsOutput(sc runtimeScenario) []runtimeBaselineApp {
 }
 
 type runtimeBenchmarkRunState struct {
-	results  []runtimeScenarioResult
-	failures []runtimeBaselineFailure
-	stage    string
+	results     []runtimeScenarioResult
+	failures    []runtimeBaselineFailure
+	stage       string
+	checkpoints *runtimeCheckpointStore
 }
 
-func (s *runtimeBenchmarkRunState) recordFailure(failure runtimeBaselineFailure) {
+func (s *runtimeBenchmarkRunState) recordFailure(
+	failure runtimeBaselineFailure,
+) runtimeBaselineFailure {
 	if strings.TrimSpace(failure.Error) == "" {
 		failure.Error = "runtime benchmark failed; see test output"
 	}
 	s.failures = append(s.failures, failure)
+	return failure
 }
 
-func (s *runtimeBenchmarkRunState) recordCellFailure(
+func runtimeCellFailure(
 	cell runtimeBenchmarkCell, err error, apps []runtimeAppFixture,
-) {
+) runtimeBaselineFailure {
 	message := "cell subtest aborted before returning a result (t.Fatal); see test output"
 	if err != nil {
 		message = runtimeSanitizeFailureMessage(err.Error(), apps)
 	}
-	s.recordFailure(runtimeBaselineFailure{
+	return runtimeBaselineFailure{
 		Scenario: cell.scenario,
 		Broker:   cell.broker,
 		Workload: cell.workload,
 		Size:     cell.size,
 		Stage:    "cell",
 		Error:    message,
-	})
+	}
+}
+
+func (s *runtimeBenchmarkRunState) recordCellFailure(
+	cell runtimeBenchmarkCell, err error, apps []runtimeAppFixture,
+) runtimeBaselineFailure {
+	failure := runtimeCellFailure(cell, err, apps)
+	return s.recordFailure(failure)
 }
 
 func (s *runtimeBenchmarkRunState) hasScenarioFailure(scenario string) bool {
@@ -517,18 +528,60 @@ func recordRuntimeCellOutcome(
 	state *runtimeBenchmarkRunState, cell runtimeBenchmarkCell,
 	apps []runtimeAppFixture, attempted, passed bool,
 	result runtimeScenarioResult, err error,
-) {
+) error {
 	if !attempted {
-		return
+		return nil
 	}
 	if passed && err == nil {
+		if result.med.correctness == "OK" {
+			state.results = append(state.results, result)
+			return state.persistCellCheckpoint(
+				cell, runtimeCellCheckpointComplete, &result, nil, apps)
+		}
 		state.results = append(state.results, result)
-		return
+		failure := state.recordCellFailure(cell,
+			fmt.Errorf("cell correctness = %q, want OK", result.med.correctness), apps)
+		checkpointErr := state.persistCellCheckpoint(
+			cell, runtimeCellCheckpointFailed, nil, &failure, apps)
+		if checkpointErr != nil {
+			return checkpointErr
+		}
+		return fmt.Errorf("cell %s correctness = %q, want OK",
+			cell.key(), result.med.correctness)
 	}
 	if result.scenario != "" && len(result.runs) > 0 {
 		state.results = append(state.results, finalizeRuntimeScenario(result))
 	}
-	state.recordCellFailure(cell, err, apps)
+	failure := state.recordCellFailure(cell, err, apps)
+	return state.persistCellCheckpoint(
+		cell, runtimeCellCheckpointFailed, nil, &failure, apps)
+}
+
+func (s *runtimeBenchmarkRunState) persistCellCheckpoint(
+	cell runtimeBenchmarkCell, status string,
+	result *runtimeScenarioResult, failure *runtimeBaselineFailure,
+	apps []runtimeAppFixture,
+) error {
+	if s.checkpoints == nil {
+		return nil
+	}
+	var exported *runtimeBaselineResult
+	if status == runtimeCellCheckpointComplete && result != nil {
+		converted := runtimeBaselineResultFromScenario(*result)
+		exported = &converted
+	}
+	if err := s.checkpoints.writeCell(cell, status, exported, failure); err != nil {
+		s.recordFailure(runtimeBaselineFailure{
+			Scenario: cell.scenario,
+			Broker:   cell.broker,
+			Workload: cell.workload,
+			Size:     cell.size,
+			Stage:    "checkpoint",
+			Error:    "persist cell checkpoint failed; see test output",
+		})
+		return fmt.Errorf("persist cell checkpoint %s: %w", cell.key(), err)
+	}
+	return nil
 }
 
 func runRuntimeBenchmarkCell(
@@ -547,7 +600,10 @@ func runRuntimeBenchmarkCell(
 			t.Error(err)
 		}
 	})
-	recordRuntimeCellOutcome(state, cell, apps, attempted, ok, result, err)
+	if persistErr := recordRuntimeCellOutcome(
+		state, cell, apps, attempted, ok, result, err); persistErr != nil {
+		t.Error(persistErr)
+	}
 }
 
 func TestRuntimeBenchmark(t *testing.T) {
@@ -566,6 +622,9 @@ func TestRuntimeBenchmark(t *testing.T) {
 				Stage: state.stage,
 				Error: "runtime benchmark failed before completion; see test output",
 			})
+		}
+		for _, warning := range state.reconcileCellCheckpoints() {
+			t.Logf("runtime checkpoint recovery warning: %v", warning)
 		}
 		doc := buildRuntimeBaselineDocument(state.results, info, state.failures)
 		summary := renderRuntimeSummary(state.results, info, doc)
@@ -621,6 +680,12 @@ func TestRuntimeBenchmark(t *testing.T) {
 		t.Fatalf("capture source metadata: %v", err)
 	}
 	info.source = source
+	state.checkpoints = newRuntimeCheckpointStore(output.dir, runtimeCheckpointRunMetadata{
+		SchemaVersion: runtimeCheckpointSchemaVersion,
+		Benchmark:     runtimeBaselineName,
+		RunID:         output.runID,
+		Source:        source,
+	})
 	binary := buildRuntimeRelayBinary(t, root)
 	callbacks := newRuntimeCallbackServer(t)
 	var runSeq atomic.Int64
@@ -674,6 +739,9 @@ func TestRuntimeBenchmark(t *testing.T) {
 	}
 
 	state.stage = "finalize"
+	for _, warning := range state.reconcileCellCheckpoints() {
+		t.Logf("runtime checkpoint recovery warning: %v", warning)
+	}
 	var lateFailure string
 	if len(state.results) == 0 {
 		lateFailure = "runtime benchmark produced no results"

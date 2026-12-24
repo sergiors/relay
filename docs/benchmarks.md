@@ -14,13 +14,13 @@ Benchmark tests require the `benchmark` build tag and are excluded from default
 test targets. Make targets require explicit endpoints; none have default test
 URIs.
 
-| Target | Required environment | Additional requirements |
-|---|---|---|
-| `benchmark-broker` | `TEST_REDIS_URI`, `TEST_NATS_URI`, `TEST_DATABASE_URI` | Reachable Redis, NATS, PostgreSQL |
-| `benchmark-storage` | `TEST_REDIS_URI`, `TEST_NATS_URI` | Reachable Redis and NATS |
-| `benchmark-redis-settlement` | `TEST_REDIS_URI` | Reachable Redis |
-| `benchmark-coordinated-settlement` | `TEST_REDIS_URI`, `TEST_DATABASE_URI` | Reachable Redis and PostgreSQL |
-| `benchmark-runtime` | `TEST_REDIS_URI`, `TEST_NATS_URI`, `TEST_DATABASE_URI` | Linux root, Docker, writable `/apps` and `/run/relay`, Node 24 and Python 3.14 app images |
+| Target                             | Required environment                                   | Additional requirements                                                                   |
+| ---------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| `benchmark-broker`                 | `TEST_REDIS_URI`, `TEST_NATS_URI`, `TEST_DATABASE_URI` | Reachable Redis, NATS, PostgreSQL                                                         |
+| `benchmark-storage`                | `TEST_REDIS_URI`, `TEST_NATS_URI`                      | Reachable Redis and NATS                                                                  |
+| `benchmark-redis-settlement`       | `TEST_REDIS_URI`                                       | Reachable Redis                                                                           |
+| `benchmark-coordinated-settlement` | `TEST_REDIS_URI`, `TEST_DATABASE_URI`                  | Reachable Redis and PostgreSQL                                                            |
+| `benchmark-runtime`                | `TEST_REDIS_URI`, `TEST_NATS_URI`, `TEST_DATABASE_URI` | Linux root, Docker, writable `/apps` and `/run/relay`, Node 24 and Python 3.14 app images |
 
 The runtime benchmark requires Linux root because each child worker uses a
 private mount namespace and tmpfs mount to isolate `/run/relay`. The simplest
@@ -81,8 +81,9 @@ The throughput table distinguishes three rates:
   window.
 - **Completed invocations/s** is the expected event × matching-handler count
   divided by the window from phase start through the final expected callback.
-- **Settled events/s** is source events divided by the full window through
-  confirmed source settlement.
+- **Settled events/s** is confirmed source events (requested events minus
+  unresolved deliveries, bounded to zero) divided by the full window through
+  confirmed source settlement; unknown settlement counts contribute zero.
 
 Publishing is sequential and may overlap worker execution. Per-event latency
 is measured from that event's publish issue time to its final expected handler
@@ -104,6 +105,13 @@ order differences from configured app/handler order are reported as
 observations, not correctness failures. Resource sampling occurs within the
 measured window: Relay CPU/RSS every 100 ms and app container CPU/memory every
 1 s. Broker resource values include the harness's polling overhead.
+
+Redis message reclaims (redeliveries of pending stream messages) and handler
+retries are reported per run as aggregate worker metric counts. Nonzero message
+reclaims are reported but do not by themselves fail an otherwise correct
+at-least-once workload; the benchmark does not attribute reclaims to unique
+events. Handler failures, handler retries, dead-letter entries, PostgreSQL DLQ
+rows, and settlement/backlog checks remain strict correctness assertions.
 
 Latency percentiles summarize samples within a run or across the five
 isolated-event runs, as indicated by the table. Small sample counts limit the
@@ -137,6 +145,10 @@ is created beneath that base. The CI Compose project mount retains the default
 artifacts after the temporary runner exits. Output files are mode `0644`;
 ownership is best-effort adopted from the project root so host users can read
 files produced by the root CI container.
+
+Each run directory may also contain `checkpoints/`, holding per-cell
+recoverable evidence for that run. Checkpoints are scoped to the current run
+only: they are not resumed into, reused by, or merged with another run.
 
 JSON contains machine-readable results; Markdown is the human-readable report.
 Keep the command and non-secret environment details with results, and compare
