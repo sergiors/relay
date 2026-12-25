@@ -223,6 +223,95 @@ func TestWarmBudgetNeverEvictsBusy(t *testing.T) {
 	}
 }
 
+// TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate pins the
+// admission-to-create race on the real cache path: with maxWarm=1 and one
+// idle pooled container, A is admitted with a non-counting permit (the idle
+// container justifies admission without a counted slot), B then leases that
+// idle container, and A's create-time ensureWarmSlot — and a real execute
+// for a different app carrying A's permit — must refuse with
+// ErrWarmBudgetSaturated rather than exceeding the bound or evicting B's
+// busy container. The steps run sequentially, so the interleaving is exact
+// and needs no sleeps or goroutine synchronization.
+func TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+
+	// Given: one idle pooled container, at the bound.
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	idle := ff.allContainers()[0]
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after seed = %d, want 1 (at bound)", got)
+	}
+	if !cc.anyIdleContainer() {
+		t.Fatal("seeded container is not idle")
+	}
+
+	// When A reserves at capacity, it gets the non-counting permit.
+	permitA, err := cc.reserveWarm(context.Background())
+	if err != nil {
+		t.Fatalf("A reserveWarm: %v", err)
+	}
+	if permitA == nil || permitA.held {
+		t.Fatalf("A permit = %+v, want non-counting (held=false)", permitA)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after A reserve = %d, want 1 (non-counting)", got)
+	}
+	defer permitA.Release()
+
+	// When B leases the idle candidate, it is busy and none remains idle.
+	leaseB, err := cc.acquire(context.Background(), "fn-a", "img-1", 1, ff.start())
+	if err != nil {
+		t.Fatalf("B acquire idle: %v", err)
+	}
+	defer leaseB.release()
+	if leaseB.pc.c != idle {
+		t.Fatal("B did not take the seeded idle container")
+	}
+	if cc.anyIdleContainer() {
+		t.Fatal("an idle container remains after B took the only candidate")
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations after B acquire = %d, want 1 (reuse)", got)
+	}
+
+	// Then A's create-time reservation is refused at the bound.
+	slot, err := cc.ensureWarmSlot(context.Background())
+	if !errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatalf("A ensureWarmSlot = %v, want ErrWarmBudgetSaturated", err)
+	}
+	if slot != nil {
+		t.Fatalf("A ensureWarmSlot permit = %+v, want nil", slot)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after refused ensure = %d, want 1", got)
+	}
+
+	// The real create path for A (another app, so it must create) reaches
+	// the same refusal through acquireVersion instead of starting one.
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permitA),
+		"fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if !errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatalf("A execute create = %v, want ErrWarmBudgetSaturated", err)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after refused create = %d, want 1", got)
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations after refused create = %d, want 1 (A never started)", got)
+	}
+	if got := idle.reasons(); len(got) != 0 {
+		t.Fatalf("busy container of B was evicted/discarded: %v", got)
+	}
+	if got := idle.attempts(); got != 0 {
+		t.Fatalf("discard attempts on busy container = %d, want 0", got)
+	}
+}
+
 // TestWarmBudgetReuseDoesNotGrowCount pins that leasing an existing idle
 // container neither grows the count nor creates a container: the bound is a
 // bound on containers, not on invocations.
