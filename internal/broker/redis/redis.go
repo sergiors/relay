@@ -556,10 +556,7 @@ func (s *bufferSemaphore) notifyLocked() {
 
 // freeSlots returns the number of slots currently available (capacity - inFlight).
 func (c *Consumer) freeSlots() int {
-	free := c.capacity - c.buffer.inflight()
-	if free < 0 {
-		free = 0
-	}
+	free := max(c.capacity-c.buffer.inflight(), 0)
 	return free
 }
 

@@ -102,6 +102,9 @@ func (c *Consumer) reclaimTick(ctx context.Context, handler Handler) {
 			c.noteOutcome(tokenErr, c.backoff.Peek())
 			return
 		}
+		if c.freeSlots() == 0 {
+			return
+		}
 		msgs, next, deletedIDs, err := c.client.XAutoClaimWithDeleted(ctx, &redis.XAutoClaimArgs{
 			Stream:   c.stream,
 			Group:    c.group,
