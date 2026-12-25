@@ -589,7 +589,7 @@ func (r *Runner) Handle(
 				// discard) or released unused here when Execute reuses an idle
 				// container; the deferred Release below is the safety net for the
 				// paths that do not reach Execute.
-				warmCtx, warmOK := r.admitWarm(ctx)
+				warmCtx, warmOK := r.admitWarm(ctx, pf)
 				if !warmOK {
 					skippedPending = true
 					r.log.Debug("App handler: warm-container budget saturated; leaving pending",

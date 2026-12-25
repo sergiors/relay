@@ -62,6 +62,13 @@ type removalWaiter interface {
 	removalDone() <-chan struct{}
 }
 
+// removalRetrier is an optional capability of a container whose first teardown
+// could not confirm physical removal: it re-attempts only the physical removal
+// (without re-running the one-shot teardown claim) on the caller's context.
+type removalRetrier interface {
+	retryRemoval(ctx context.Context) bool
+}
+
 // containerRemovalConfirmed reports whether c's physical container is known to be
 // gone. It prefers the container's own confirmation (the production
 // executionContainer sets it only when its remove succeeded); a container that
@@ -291,6 +298,21 @@ type containerCache struct {
 	// reserveDiscard). It is nil for a cache constructed directly by tests, in
 	// which case teardowns run unguarded as before.
 	ops *managerOps
+	// pendingRemovalMu guards pendingRemovals: reserved candidates whose
+	// teardown could not confirm physical removal. The maintenance tick retries
+	// them and releases the old container's warm slot only after confirmation.
+	// pendingRemovalMu is a leaf lock: it is never held across a teardown,
+	// operation admission, or a pool/cache lock.
+	pendingRemovalMu sync.Mutex
+	pendingRemovals  map[*pooledContainer]pendingRemoval
+}
+
+// pendingRemoval is one reserved-candidate container kept for a maintenance
+// retry after its first teardown could not confirm physical removal.
+type pendingRemoval struct {
+	pool   *appPool
+	pc     *pooledContainer
+	reason string
 }
 
 // generation is one container VERSION's set inside an app pool. A version is
@@ -475,9 +497,9 @@ type appPool struct {
 
 // pooledContainer is one reusable container in an app pool, with its image
 // version, resource-config fingerprint, owning generation, and retirement state.
-// retired/retireReason/idleSince are guarded by the owning appPool.mu;
-// membership in a generation's idle/busy set (or the pool's transient set) is
-// the lease state. gen is nil for transient containers.
+// retired/retireReason/idleSince/reservedBy are guarded by the owning
+// appPool.mu; membership in a generation's idle/busy set (or the pool's
+// transient set) is the lease state. gen is nil for transient containers.
 type pooledContainer struct {
 	c reusableContainer
 	// image and config are the container's version identity: image is the
@@ -505,6 +527,12 @@ type pooledContainer struct {
 	// never exceeded by an orphan. Guarded by the owning pool's mu for
 	// assignment; warmOnce/Release are safe under races.
 	warm *WarmPermit
+	// reservedBy is the exclusive idle-candidate reservation currently holding
+	// this container for one admitted invocation, or nil. A reserved idle
+	// container is skipped by normal leases, other reservations, oldest-idle
+	// eviction, and age eviction; retirement/removal/shutdown discards resolve
+	// the reservation. Guarded by the owning pool's mu.
+	reservedBy *WarmPermit
 	// discardOnce guards the per-container discard metric: several teardown
 	// paths may race to discard the same wrapper (lease release, eviction,
 	// removal, close), but the discard counter increments exactly once.
@@ -867,8 +895,19 @@ func (p *appPool) takeExcessIdleLocked(n int) []*pooledContainer {
 	var discard []*pooledContainer
 	take := func(g *generation) {
 		for n > 0 && len(g.idle) > 0 {
-			pc := g.idle[len(g.idle)-1]
-			g.idle = g.idle[:len(g.idle)-1]
+			// Prefer an unreserved idle container so a shrink does not
+			// needlessly invalidate an admitted reservation; a reserved one is
+			// taken only when it is the remaining excess (its discard
+			// coordinates the slot transfer).
+			pick := len(g.idle) - 1
+			for i := len(g.idle) - 1; i >= 0; i-- {
+				if g.idle[i].reservedBy == nil {
+					pick = i
+					break
+				}
+			}
+			pc := g.idle[pick]
+			g.idle = append(g.idle[:pick], g.idle[pick+1:]...)
 			pc.retired = true
 			pc.retireReason = reasonConcurrencyShrink
 			discard = append(discard, pc)
@@ -1232,14 +1271,27 @@ func (cc *containerCache) acquireVersion(
 			p.publishPoolGaugesLocked()
 		}
 
-		// Prefer an idle matching container.
+		// Prefer an idle matching container, skipping any container exclusively
+		// reserved as another invocation's admission candidate.
 		for i := len(p.active.idle) - 1; i >= 0; i-- {
 			pc := p.active.idle[i]
-			if !pc.matchesVersion(image, config) || pc.retired {
+			if !pc.matchesVersion(image, config) || pc.retired || pc.reservedBy != nil {
 				continue
 			}
 			p.active.idle = append(p.active.idle[:i], p.active.idle[i+1:]...)
 			p.active.busy[pc] = struct{}{}
+			p.publishPoolGaugesLocked()
+			p.recordAcquireLocked(metrics.RuntimeOutcomeWarm, time.Since(acquiredAt))
+			p.mu.Unlock()
+			p.discardReaped(context.Background(), reaped)
+			return &containerLease{pool: p, pc: pc}, nil
+		}
+
+		// This invocation's pre-admitted candidate reservation: lease it
+		// directly when it is the exact container matching this request's
+		// version. Only the owning permit can consume it, so no other lease can
+		// take it between admission and this point.
+		if pc := p.takeReservedCandidateLocked(permit, image, config); pc != nil {
 			p.publishPoolGaugesLocked()
 			p.recordAcquireLocked(metrics.RuntimeOutcomeWarm, time.Since(acquiredAt))
 			p.mu.Unlock()
@@ -1256,18 +1308,24 @@ func (cc *containerCache) acquireVersion(
 			p.discardReaped(context.Background(), reaped)
 
 			// Global warm budget (MAX_WARM_CONTAINERS): reserve a COUNTED slot
-			// for the container about to be created. A pre-admitted counted permit
-			// (acquired before the handler attempt) is reused; a non-counting
-			// permit (admitted while idle capacity existed) or no permit
-			// (unbounded cache / direct caller) reserves a counted slot now,
-			// evicting the globally oldest idle container if the budget is full.
-			// If no slot can be reserved — every warm container is busy, a
-			// concurrent lease took the idle container admission expected, or the
-			// evicted container's physical removal could not be confirmed (its
-			// slot stays reserved) — the create is refused with
-			// ErrWarmBudgetSaturated (never blocking a claimed attempt): the runner
-			// maps it to a pending skip.
-			if permit == nil || !permit.held {
+			// for the container about to be created. A pre-admitted counted
+			// permit (acquired before the handler attempt, or converted from the
+			// reservation's candidate after confirmed removal) is used directly.
+			// A candidate reservation that must replace its idle candidate evicts
+			// THAT reserved container through the existing discard ownership path
+			// and receives its counted slot only on confirmed removal; a lost
+			// reservation is an infrastructure error, never post-admission
+			// ErrWarmBudgetSaturated. A caller with no pre-admitted permit
+			// (direct Manager.Execute), or a legacy pool-less uncounted permit,
+			// uses the non-blocking ensureWarmSlot.
+			if permit != nil && !permit.hasCountedSlot() && permit.pool != nil {
+				if werr := permit.ensureReplacementSlot(ctx); werr != nil {
+					p.mu.Lock()
+					reserved = nil
+					p.rollbackStartLocked(false)
+					return nil, werr
+				}
+			} else if permit == nil || !permit.hasCountedSlot() {
 				wp, werr := cc.ensureWarmSlot(ctx)
 				if werr != nil {
 					p.mu.Lock()
@@ -1783,6 +1841,7 @@ func (cc *containerCache) evictIdleContext(ctx context.Context) {
 	for _, p := range pools {
 		p.evictIdle(ctx, now, cc.idleTimeout)
 	}
+	cc.retryPendingRemovals(ctx)
 }
 
 // evictIdle reaps dead/retired idle containers from this pool and, when timeout
@@ -1825,6 +1884,14 @@ func (p *appPool) evictIdle(ctx context.Context, now time.Time, timeout time.Dur
 				// pool (falling back to idle_timeout for the discard metric).
 				evict = append(evict, pc)
 			case timeout > 0 && now.Sub(pc.idleSince) >= timeout:
+				// A reserved idle candidate is promised to an admitted
+				// invocation; age eviction must not steal it. Dead/retired
+				// reserved candidates were already handled above so their
+				// reservation still resolves through teardown.
+				if pc.reservedBy != nil {
+					kept = append(kept, pc)
+					continue
+				}
 				evict = append(evict, pc)
 			default:
 				kept = append(kept, pc)
@@ -1897,6 +1964,7 @@ func (cc *containerCache) closeContext(ctx context.Context) {
 		}
 	}
 	discardAllContext(ctx, all, reasonShutdown)
+	cc.retryPendingRemovalsAtClose(ctx)
 }
 
 // pooledDiscard pairs a container with its owning pool, so the bounded parallel

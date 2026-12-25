@@ -223,16 +223,34 @@ func TestWarmBudgetNeverEvictsBusy(t *testing.T) {
 	}
 }
 
-// TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate pins the
-// admission-to-create race on the real cache path: with maxWarm=1 and one
-// idle pooled container, A is admitted with a non-counting permit (the idle
-// container justifies admission without a counted slot), B then leases that
-// idle container, and A's create-time ensureWarmSlot — and a real execute
-// for a different app carrying A's permit — must refuse with
-// ErrWarmBudgetSaturated rather than exceeding the bound or evicting B's
-// busy container. The steps run sequentially, so the interleaving is exact
-// and needs no sleeps or goroutine synchronization.
-func TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate(t *testing.T) {
+// permitCandidate returns permit's exclusively reserved idle container.
+func permitCandidate(t *testing.T, permit *WarmPermit) *pooledContainer {
+	t.Helper()
+	if permit == nil || permit.pool == nil {
+		t.Fatalf("permit = %+v, want a candidate reservation", permit)
+	}
+	permit.pool.mu.Lock()
+	defer permit.pool.mu.Unlock()
+	permit.mu.Lock()
+	defer permit.mu.Unlock()
+	return permit.candidate
+}
+
+// pcReservedBy returns pc's current exclusive reservation, or nil.
+func pcReservedBy(pool *appPool, pc *pooledContainer) *WarmPermit {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pc.reservedBy
+}
+
+// TestWarmBudgetReservedCandidateExclusivityNoPostClaimSaturation pins the
+// admission-to-execute race on the real cache path: with maxWarm=1 and one
+// idle pooled container, A is admitted at capacity by EXCLUSIVELY reserving
+// that concrete container. No other lease, reservation, or opportunistic
+// eviction can take it, so A's post-claim execute leases the exact reserved
+// container instead of refusing with ErrWarmBudgetSaturated. The steps run
+// sequentially, so the interleaving is exact and needs no sleeps.
+func TestWarmBudgetReservedCandidateExclusivityNoPostClaimSaturation(t *testing.T) {
 	cc, ff := newTestCache()
 	setWarm(cc, 1)
 
@@ -241,6 +259,8 @@ func TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	idle := ff.allContainers()[0]
+	pool := cc.poolFor("fn-a", 1)
+	idlePC := mustIdle(t, pool, idle)
 	if got := warmCount(cc); got != 1 {
 		t.Fatalf("warmCount after seed = %d, want 1 (at bound)", got)
 	}
@@ -248,67 +268,485 @@ func TestWarmBudgetTOCTOUIdleTakenAfterAdmissionSaturatesCreate(t *testing.T) {
 		t.Fatal("seeded container is not idle")
 	}
 
-	// When A reserves at capacity, it gets the non-counting permit.
-	permitA, err := cc.reserveWarm(context.Background())
+	// When A reserves at capacity for the same app/image, it exclusively
+	// reserves the seeded idle container without adding a counted slot.
+	permitA, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-a", Image: "img-1"})
 	if err != nil {
-		t.Fatalf("A reserveWarm: %v", err)
+		t.Fatalf("A reserveWarmFor: %v", err)
 	}
-	if permitA == nil || permitA.held {
-		t.Fatalf("A permit = %+v, want non-counting (held=false)", permitA)
+	if permitA == nil || permitA.pool != pool {
+		t.Fatalf("A permit pool = %v, want fn-a pool %p", permitA, pool)
+	}
+	if permitA.hasCountedSlot() {
+		t.Fatal("A candidate already holds a counted slot, want reservation only")
+	}
+	if got := permitCandidate(t, permitA); got != idlePC {
+		t.Fatalf("A candidate = %p, want seeded idle %p", got, idlePC)
+	}
+	if got := pcReservedBy(pool, idlePC); got != permitA {
+		t.Fatalf("seeded container reservedBy = %p, want A permit %p", got, permitA)
 	}
 	if got := warmCount(cc); got != 1 {
-		t.Fatalf("warmCount after A reserve = %d, want 1 (non-counting)", got)
+		t.Fatalf("warmCount after A reserve = %d, want 1 (candidate adds no slot)", got)
 	}
 	defer permitA.Release()
 
-	// When B leases the idle candidate, it is busy and none remains idle.
-	leaseB, err := cc.acquire(context.Background(), "fn-a", "img-1", 1, ff.start())
-	if err != nil {
-		t.Fatalf("B acquire idle: %v", err)
-	}
-	defer leaseB.release()
-	if leaseB.pc.c != idle {
-		t.Fatal("B did not take the seeded idle container")
-	}
+	// Then no other path can steal the reserved candidate: it does not
+	// count as available idle, a second reservation finds nothing to take,
+	// and opportunistic create-time eviction refuses rather than evicting it.
 	if cc.anyIdleContainer() {
-		t.Fatal("an idle container remains after B took the only candidate")
+		t.Fatal("reserved candidate still reported as available idle")
 	}
-	if got := ff.count(); got != 1 {
-		t.Fatalf("creations after B acquire = %d, want 1 (reuse)", got)
+	if pool.hasIdle() {
+		t.Fatal("pool reports a reserved candidate as available idle")
 	}
-
-	// Then A's create-time reservation is refused at the bound.
+	if got, since := pool.oldestIdle(); got != nil || !since.IsZero() {
+		t.Fatalf("oldestIdle = (%p, %v), want none (candidate reserved)", got, since)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	if _, err := cc.reserveWarmFor(ctx, WarmRequest{App: "fn-a", Image: "img-1"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("B reserveWarmFor over held candidate = %v, want DeadlineExceeded (waits, never steals)", err)
+	}
 	slot, err := cc.ensureWarmSlot(context.Background())
 	if !errors.Is(err, ErrWarmBudgetSaturated) {
-		t.Fatalf("A ensureWarmSlot = %v, want ErrWarmBudgetSaturated", err)
+		t.Fatalf("direct ensureWarmSlot = %v, want ErrWarmBudgetSaturated", err)
 	}
 	if slot != nil {
-		t.Fatalf("A ensureWarmSlot permit = %+v, want nil", slot)
+		t.Fatalf("direct ensureWarmSlot permit = %+v, want nil", slot)
+	}
+	if cc.evictOldestIdle(context.Background()) {
+		t.Fatal("evictOldestIdle evicted the exclusively reserved candidate")
 	}
 	if got := warmCount(cc); got != 1 {
-		t.Fatalf("warmCount after refused ensure = %d, want 1", got)
-	}
-
-	// The real create path for A (another app, so it must create) reaches
-	// the same refusal through acquireVersion instead of starting one.
-	err = cc.execute(
-		WithWarmPermit(context.Background(), permitA),
-		"fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
-	)
-	if !errors.Is(err, ErrWarmBudgetSaturated) {
-		t.Fatalf("A execute create = %v, want ErrWarmBudgetSaturated", err)
-	}
-	if got := warmCount(cc); got != 1 {
-		t.Fatalf("warmCount after refused create = %d, want 1", got)
-	}
-	if got := ff.count(); got != 1 {
-		t.Fatalf("creations after refused create = %d, want 1 (A never started)", got)
+		t.Fatalf("warmCount after refused steals = %d, want 1", got)
 	}
 	if got := idle.reasons(); len(got) != 0 {
-		t.Fatalf("busy container of B was evicted/discarded: %v", got)
+		t.Fatalf("reserved container was discarded: %v", got)
 	}
 	if got := idle.attempts(); got != 0 {
-		t.Fatalf("discard attempts on busy container = %d, want 0", got)
+		t.Fatalf("discard attempts on reserved container = %d, want 0", got)
+	}
+
+	// When A executes (the post-claim step), it leases its exact reserved
+	// container: no create, no ErrWarmBudgetSaturated, count unchanged.
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permitA),
+		"fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if err != nil {
+		t.Fatalf("A execute on reserved candidate = %v, want nil (no post-claim saturation)", err)
+	}
+	if errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatal("A execute returned ErrWarmBudgetSaturated after exclusive reservation")
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations after A execute = %d, want 1 (leased reserved container)", got)
+	}
+	if got := idle.calls(); got != 2 {
+		t.Fatalf("seeded container invocations = %d, want 2 (seed + A reuse)", got)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after A execute = %d, want 1", got)
+	}
+	if got := pcReservedBy(pool, idlePC); got != nil {
+		t.Fatalf("reservedBy after A lease/return = %p, want nil", got)
+	}
+	// The runner's deferred Release is a no-op for a consumed candidate:
+	// the leased container still owns the single counted slot.
+	permitA.Release()
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after consumed Release = %d, want 1", got)
+	}
+	if got := idle.reasons(); len(got) != 0 {
+		t.Fatalf("reserved container discarded on reuse: %v", got)
+	}
+}
+
+// TestWarmBudgetCrossAppCandidateReplacementTransfersSlot pins the other
+// post-claim branch: a candidate reserved for app A is used by an execute
+// for app B, which must create. Admission's reservation is converted by
+// evicting the reserved container and transferring its counted slot on
+// confirmed removal — never ErrWarmBudgetSaturated, never over the bound.
+func TestWarmBudgetCrossAppCandidateReplacementTransfersSlot(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	seeded := ff.allContainers()[0]
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-b", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("B reserveWarmFor: %v", err)
+	}
+	if permit == nil {
+		t.Fatal("B permit = nil, want candidate reservation")
+	}
+	defer permit.Release()
+	if got := permitCandidate(t, permit); got == nil || got.c != seeded {
+		t.Fatalf("B candidate = %p, want seeded fn-a container %p", got, seeded)
+	}
+
+	// When: B executes after claiming, carrying the candidate permit.
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permit),
+		"fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if err != nil {
+		t.Fatalf("B execute = %v, want nil (slot transferred, no saturation)", err)
+	}
+	if errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatal("pre-admitted B execute returned ErrWarmBudgetSaturated")
+	}
+	if got := seeded.reasons(); len(got) != 1 || got[0] != reasonWarmEviction {
+		t.Fatalf("reserved fn-a container reasons = %v, want [%s]", got, reasonWarmEviction)
+	}
+	if got := ff.count(); got != 2 {
+		t.Fatalf("creations = %d, want 2 (seed + B replacement)", got)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after transferred replacement = %d, want 1 (bound held)", got)
+	}
+	permit.Release() // consumed by the replacement container: no-op
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after consumed Release = %d, want 1", got)
+	}
+
+	// Then: discarding the replacement releases the transferred slot once.
+	replacement := ff.allContainers()[1]
+	poolB := cc.poolFor("fn-b", 1)
+	poolB.evictIdleContainer(context.Background(), mustIdle(t, poolB, replacement))
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after replacement discard = %d, want 0", got)
+	}
+}
+
+// TestWarmBudgetCandidateReleaseReturnsIdleWithoutDiscarding pins the
+// cancel/no-execute path: releasing an unused candidate reservation returns
+// the container to normal idle availability without destroying it and
+// without changing the counted total.
+func TestWarmBudgetCandidateReleaseReturnsIdleWithoutDiscarding(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	seeded := ff.allContainers()[0]
+	pool := cc.poolFor("fn-a", 1)
+	idlePC := mustIdle(t, pool, seeded)
+
+	permit, err := cc.reserveWarm(context.Background())
+	if err != nil {
+		t.Fatalf("reserveWarm: %v", err)
+	}
+	if got := pcReservedBy(pool, idlePC); got != permit {
+		t.Fatalf("reservedBy = %p, want permit %p", got, permit)
+	}
+
+	permit.Release()
+	permit.Release() // idempotent
+	if got := pcReservedBy(pool, idlePC); got != nil {
+		t.Fatalf("reservedBy after Release = %p, want nil", got)
+	}
+	if !cc.anyIdleContainer() {
+		t.Fatal("released candidate is not idle-available again")
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after candidate Release = %d, want 1 (no slot added or freed)", got)
+	}
+	if got := seeded.reasons(); len(got) != 0 {
+		t.Fatalf("released candidate was discarded: %v", got)
+	}
+	if got := seeded.attempts(); got != 0 {
+		t.Fatalf("discard attempts on released candidate = %d, want 0", got)
+	}
+	// It can be leased again normally.
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("reuse after Release: %v", err)
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations after reuse = %d, want 1", got)
+	}
+	if got := seeded.calls(); got != 2 {
+		t.Fatalf("seeded invocations = %d, want 2", got)
+	}
+}
+
+// TestWarmBudgetCompatibleCandidatePreferredOverOlderCrossApp pins request
+// hints: at capacity a same-app/image candidate wins over an older
+// cross-app idle container instead of evicting the older one.
+func TestWarmBudgetCompatibleCandidatePreferredOverOlderCrossApp(t *testing.T) {
+	clk := newFakeClock()
+	cc, ff := newManagedCache(clk, time.Hour)
+	setWarm(cc, 2)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed a (older): %v", err)
+	}
+	clk.Advance(time.Minute)
+	if err := runInvoke(t, cc, ff, "fn-b", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed b (younger, compatible later): %v", err)
+	}
+	a, b := ff.allContainers()[0], ff.allContainers()[1]
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-b", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor fn-b: %v", err)
+	}
+	defer permit.Release()
+	cand := permitCandidate(t, permit)
+	if cand == nil || cand.c != b {
+		t.Fatalf("candidate = %v, want younger compatible fn-b container", cand)
+	}
+	if got := a.reasons(); len(got) != 0 {
+		t.Fatalf("older fn-a container touched: %v", got)
+	}
+	if got := warmCount(cc); got != 2 {
+		t.Fatalf("warmCount = %d, want 2", got)
+	}
+}
+
+// TestWarmBudgetCandidateUnconfirmedRemovalIsInfraErrorNotSaturation pins
+// eviction-failure accounting for a pre-admitted candidate: when the
+// reserved container's physical removal cannot be confirmed, its slot
+// stays counted, no replacement is created, and the error is the
+// infrastructure sentinel — never ErrWarmBudgetSaturated.
+func TestWarmBudgetCandidateUnconfirmedRemovalIsInfraErrorNotSaturation(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	stuck := &fakeContainer{discardFails: true}
+	ff.build = func() *fakeContainer { return stuck }
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after seed = %d, want 1", got)
+	}
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-b", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor: %v", err)
+	}
+	defer permit.Release()
+
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permit),
+		"fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if !errors.Is(err, errWarmCandidateLost) {
+		t.Fatalf("B execute on unremovable candidate = %v, want errWarmCandidateLost", err)
+	}
+	if errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatalf("pre-admitted execute returned saturation sentinel: %v", err)
+	}
+	if stuck.attempts() == 0 {
+		t.Fatal("replacement never attempted teardown of reserved candidate")
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after unconfirmed removal = %d, want 1 (slot stays reserved)", got)
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations = %d, want 1 (no replacement on phantom capacity)", got)
+	}
+}
+
+// TestWarmBudgetUnconfirmedCandidateRemovalRetriedByMaintenance pins the
+// transient-cleanup-failure acceptance criterion: a reserved candidate whose
+// first removal is unconfirmed keeps its old slot counted, and the existing
+// maintenance pass retries removal and releases that slot only after physical
+// removal is confirmed, without over-committing the bound.
+func TestWarmBudgetUnconfirmedCandidateRemovalRetriedByMaintenance(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	stuck := &fakeContainer{discardFails: true}
+	ff.build = func() *fakeContainer { return stuck }
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after seed = %d, want 1", got)
+	}
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-b", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor: %v", err)
+	}
+	defer permit.Release()
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permit),
+		"fn-b", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if !errors.Is(err, errWarmCandidateLost) {
+		t.Fatalf("execute with unconfirmed candidate removal = %v, want errWarmCandidateLost", err)
+	}
+	if got := stuck.attempts(); got != 1 {
+		t.Fatalf("discard attempts after failed first removal = %d, want 1", got)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after unconfirmed removal = %d, want 1 (slot retained)", got)
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations after unconfirmed removal = %d, want 1 (no overcommit)", got)
+	}
+
+	stuck.mu.Lock()
+	stuck.discardFails = false
+	stuck.mu.Unlock()
+	// A maintenance pass drives the retry of the still-unconfirmed candidate.
+	cc.evictIdleContext(context.Background())
+
+	if got := stuck.attempts(); got != 2 {
+		t.Fatalf("discard attempts after maintenance retry = %d, want 2", got)
+	}
+	if got := stuck.reasons(); len(got) != 1 || got[0] != reasonWarmEviction {
+		t.Fatalf("retried discard reasons = %v, want [%s]", got, reasonWarmEviction)
+	}
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after confirmed maintenance retry = %d, want 0", got)
+	}
+	// The released slot is usable once and the bound remains hard.
+	next, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
+	if err != nil || next == nil {
+		t.Fatalf("reserve after confirmed retry = (%v, %v), want a permit", next, err)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after post-retry reserve = %d, want 1", got)
+	}
+	next.Release()
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after post-retry release = %d, want 0", got)
+	}
+}
+
+// TestWarmBudgetReservedCandidateSurvivesAgeEviction pins that idle-age
+// maintenance does not steal an exclusively reserved candidate, while an
+// unreserved idle container of the same age is evicted.
+func TestWarmBudgetReservedCandidateSurvivesAgeEviction(t *testing.T) {
+	clk := newFakeClock()
+	cc, ff := newManagedCache(clk, time.Hour)
+	setWarm(cc, 2)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed a: %v", err)
+	}
+	if err := runInvoke(t, cc, ff, "fn-b", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed b: %v", err)
+	}
+	a, b := ff.allContainers()[0], ff.allContainers()[1]
+	poolA := cc.poolFor("fn-a", 1)
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-a", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor: %v", err)
+	}
+	defer permit.Release()
+
+	// Age maintenance past the timeout: reserved fn-a survives, fn-b goes.
+	now := clk.Now().Add(2 * time.Hour)
+	poolA.evictIdle(context.Background(), now, time.Hour)
+	cc.poolFor("fn-b", 1).evictIdle(context.Background(), now, time.Hour)
+
+	if got := a.reasons(); len(got) != 0 {
+		t.Fatalf("reserved candidate age-evicted: %v", got)
+	}
+	if got := b.reasons(); len(got) != 1 || got[0] != reasonIdleTimeout {
+		t.Fatalf("unreserved idle reasons = %v, want [%s]", got, reasonIdleTimeout)
+	}
+	if got := pcReservedBy(poolA, mustIdle(t, poolA, a)); got != permit {
+		t.Fatal("candidate reservation lost during age eviction")
+	}
+}
+
+// TestWarmBudgetCandidateResolvedByImageInvalidationTransfersSlot pins the
+// generation-retirement path: when the reserved container's image is
+// invalidated before execute, confirmed removal transfers its counted
+// slot to the permit (total unchanged); releasing the unused permit then
+// frees that transferred slot exactly once.
+func TestWarmBudgetCandidateResolvedByImageInvalidationTransfersSlot(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	seeded := ff.allContainers()[0]
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-a", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor: %v", err)
+	}
+	if permit.hasCountedSlot() {
+		t.Fatal("candidate holds a counted slot before invalidation")
+	}
+
+	cc.invalidateImage("img-1")
+
+	if got := seeded.reasons(); len(got) != 1 || got[0] != reasonImageChanged {
+		t.Fatalf("invalidated candidate reasons = %v, want [%s]", got, reasonImageChanged)
+	}
+	if !permit.hasCountedSlot() {
+		t.Fatal("confirmed invalidation did not transfer the counted slot to the permit")
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after transfer = %d, want 1 (transfer, not release + reserve)", got)
+	}
+	permit.Release()
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after unused Release = %d, want 0 (transferred slot freed once)", got)
+	}
+	permit.Release()
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after second Release = %d, want 0 (idempotent)", got)
+	}
+}
+
+// TestWarmBudgetCandidateResolvedByShutdown pins the shutdown path: closing
+// the cache discards the reserved container, confirmed removal transfers
+// its slot to the permit, and a later execute fails closed with
+// errPoolClosed rather than the saturation sentinel.
+func TestWarmBudgetCandidateResolvedByShutdown(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	seeded := ff.allContainers()[0]
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-a", Image: "img-1"})
+	if err != nil {
+		t.Fatalf("reserveWarmFor: %v", err)
+	}
+
+	cc.close()
+
+	if got := seeded.reasons(); len(got) != 1 || got[0] != reasonShutdown {
+		t.Fatalf("shutdown discard reasons = %v, want [%s]", got, reasonShutdown)
+	}
+	if !permit.hasCountedSlot() {
+		t.Fatal("confirmed shutdown removal did not transfer the counted slot")
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after shutdown transfer = %d, want 1", got)
+	}
+	err = cc.execute(
+		WithWarmPermit(context.Background(), permit),
+		"fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil,
+	)
+	if !errors.Is(err, errPoolClosed) {
+		t.Fatalf("execute after shutdown = %v, want errPoolClosed", err)
+	}
+	if errors.Is(err, ErrWarmBudgetSaturated) {
+		t.Fatalf("execute after shutdown returned saturation: %v", err)
+	}
+	// The deferred Release inside acquire frees the transferred slot once.
+	if got := warmCount(cc); got != 0 {
+		t.Fatalf("warmCount after post-shutdown execute = %d, want 0", got)
 	}
 }
 

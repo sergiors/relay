@@ -954,6 +954,23 @@ func (c *executionContainer) discardContext(ctx context.Context, reason string) 
 	return c.teardown(ctx, reason)
 }
 
+// retryRemoval re-attempts only the physical removal of a container whose
+// teardown already ran and could not confirm removal. It preserves the
+// one-shot teardown claim: no kill or graceful drain is repeated, and a retry
+// succeeds once removeContainerContext confirms the container is gone.
+func (c *executionContainer) retryRemoval(ctx context.Context) bool {
+	if c.removed.Load() {
+		return true
+	}
+	if err := removeContainerContext(ctx, c.cli, c.id); err != nil {
+		c.log.Warn("Runtime container: retry remove container failed",
+			"container", c.id, "error", err)
+		return false
+	}
+	c.removed.Store(true)
+	return true
+}
+
 // claimDiscard atomically claims this container's single teardown and records
 // its reason. Only the CAS winner owns the teardown (see teardown); it records
 // the reason BEFORE any connection close, so a teardown that will wake the

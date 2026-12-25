@@ -4,22 +4,40 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"relay/internal/observability/metrics"
 )
 
-// ErrWarmBudgetSaturated is returned by Manager.Execute (through the cache's
-// create-time reservation) when the worker-global warm-container budget is full,
-// no idle container can be evicted, and a fresh container would be required. It
-// is a distinct sentinel so the runner can leave the delivery pending
-// (backpressure) WITHOUT charging a handler retry or DLQ, in the narrow race
-// where admission had optimistically admitted the invocation expecting a
-// reusable idle container that a concurrent lease then took. It never blocks a
-// claimed attempt.
+// ErrWarmBudgetSaturated is returned by Manager.Execute when a caller without
+// a pre-admitted permit needs a fresh regular container at the worker-global
+// warm-container bound and no idle container can be evicted. It is a distinct
+// sentinel so the runner can leave the delivery pending (backpressure) WITHOUT
+// charging a handler retry or DLQ. A pre-admitted invocation never returns it
+// after claiming: admission either counts a free slot or exclusively reserves a
+// concrete idle candidate whose counted slot is transferred on confirmed
+// removal, so local capacity competition cannot invalidate admitted work.
 var ErrWarmBudgetSaturated = errors.New("runtime: warm-container budget saturated")
+
+// errWarmCandidateLost reports that an exclusively reserved idle candidate was
+// removed by a concurrent retirement/teardown whose physical removal could not
+// be confirmed, so its counted slot must remain reserved and no replacement can
+// be admitted. It is an infrastructure failure, not local saturation.
+var errWarmCandidateLost = errors.New(
+	"runtime: reserved warm candidate was removed without confirmed container removal",
+)
+
+// WarmRequest carries the local identity the runner already has at admission
+// time (app name and immutable image reference) so admission can prefer an idle
+// compatible container instead of evicting one from a different app/version. It
+// deliberately carries no image content resolution or config fingerprint: those
+// are resolved once by Execute, and compatibility hints are advisory.
+type WarmRequest struct {
+	App   string
+	Image string
+}
 
 // WarmAdmitter is the optional runtime capability the runner uses to pre-admit
 // an invocation against the worker-global warm-container budget
@@ -35,6 +53,14 @@ type WarmAdmitter interface {
 	AcquireWarmPermit(ctx context.Context) (*WarmPermit, error)
 }
 
+// WarmRequestAdmitter is the request-aware form of WarmAdmitter. The runner
+// uses it when available so at-capacity admission prefers a compatible idle
+// candidate; legacy admitter implementations keep working through
+// WarmAdmitter.
+type WarmRequestAdmitter interface {
+	AcquireWarmPermitFor(ctx context.Context, req WarmRequest) (*WarmPermit, error)
+}
+
 // reasonWarmEviction is the discard reason recorded when the global
 // warm-container budget forces the eviction of a healthy IDLE execution
 // container to make room for a new one. It is a label on the existing
@@ -48,10 +74,18 @@ const reasonWarmEviction = "warm_eviction"
 // saturated warm budget leaves the delivery pending (backpressure) instead of
 // charging a failed handler attempt.
 func (m *Manager) AcquireWarmPermit(ctx context.Context) (*WarmPermit, error) {
+	return m.AcquireWarmPermitFor(ctx, WarmRequest{})
+}
+
+// AcquireWarmPermitFor is AcquireWarmPermit with the caller's local app/image
+// hints, preferring a compatible idle candidate at the warm bound.
+func (m *Manager) AcquireWarmPermitFor(
+	ctx context.Context, req WarmRequest,
+) (*WarmPermit, error) {
 	if m == nil || m.containers == nil {
 		return nil, nil
 	}
-	return m.containers.reserveWarm(ctx)
+	return m.containers.reserveWarmFor(ctx, req)
 }
 
 // WarmBudgetCapacity returns the configured MAX_WARM_CONTAINERS bound (0 when
@@ -71,55 +105,330 @@ func (m *Manager) WarmBudgetCapacity() int {
 // an invocation claims a handler attempt, so a saturated warm budget leaves the
 // delivery pending (backpressure) instead of charging a failed attempt.
 //
-// A permit either HOLDS a counted slot (held) or is a non-counting admission
-// token granted while the budget is full but an idle container exists (so the
-// acquire can reuse it, or evict it and create, without exceeding the bound). It
-// is handed to Manager.Execute on the invocation context (WithWarmPermit);
-// Execute either attaches a counted permit to the freshly created container
-// (which releases it on discard) or releases it unused when it leases an
-// existing idle container. Release is idempotent and consume-aware.
+// A permit is one of:
+//   - COUNTED (held): it owns one global warm slot directly. Execute either
+//     attaches it to a freshly created pooled container (released on discard) or
+//     releases it unused when it reuses an existing idle container.
+//   - CANDIDATE: at the warm bound it exclusively reserves one concrete healthy
+//     idle container (pooledContainer.reservedBy) without adding a slot. Normal
+//     leases, other admissions, and eviction skip the reserved container.
+//     Execute either leases that exact container (warming it, slot unchanged),
+//     or, after a claim, replaces it: the reserved container is removed through
+//     the existing reserveDiscard teardown ownership path and, only after its
+//     physical removal is confirmed, its counted slot is transferred to this
+//     permit (held, warmCount unchanged) for the replacement create. If the
+//     removal is not confirmed, the reserved slot stays counted on the old
+//     container and Execute reports an infrastructure error, never
+//     ErrWarmBudgetSaturated.
 //
-// Locking: warmMu is a LEAF lock (warmMu -> cache.mu -> pool.mu is the allowed
-// order, and nothing takes warmMu while holding cache.mu or pool.mu).
+// If generation retirement, removal, shrink, or shutdown removes the reserved
+// candidate before Execute, the discard path resolves the reservation the same
+// way: confirmed removal transfers the counted slot to this permit, unconfirmed
+// removal marks it lost. Releasing an unused reservation returns the candidate
+// to idle without destroying it.
+//
+// Locking: warmMu -> cache.mu -> pool.mu is the allowed order, and no path takes
+// warmMu while holding cache.mu or pool.mu. A candidate permit's pool -> permit
+// -> mutex ordering is pool.mu -> permit.mu; permit.mu is never held while
+// taking pool.mu. Global slot release takes warmMu only after pool.mu and
+// permit.mu are released.
 type WarmPermit struct {
-	cc   *containerCache
+	cc *containerCache
+	// pool is immutable and non-nil when this permit was granted as an idle
+	// candidate reservation in that pool. All candidate lifecycle updates run
+	// under pool.mu -> mu.
+	pool *appPool
+	mu   sync.Mutex
+	// held records direct ownership of a counted global warm slot. The initial
+	// counted permit has held=true; a candidate reservation converts to held=true
+	// only when its old container's physical removal is confirmed.
 	held bool
-	// consumed records that a container now owns the permit, so the runner's
-	// deferred unused-release must not free the slot the container holds.
-	consumed atomic.Bool
-	once     sync.Once
+	// consumed records that a container now owns this permit's counted slot, so
+	// Release is a no-op and only the container's discard frees it.
+	consumed bool
+	released bool
+	// candidate is the exclusively reserved idle container, non-nil only while
+	// the reservation is active. candidateDone closes once it is resolved
+	// externally (removed from idle by retirement/discard, leased, or returned).
+	candidate           *pooledContainer
+	candidateFailed     bool
+	candidateDone       chan struct{}
+	candidateDoneClosed bool
+	// once guards the single global counted-slot release for this permit.
+	once sync.Once
 }
 
-// Release returns the permit's slot if it was never handed to a container. It is
-// idempotent and safe as a deferred safety net on every path, including the ones
-// where Execute already consumed the permit.
+// newCandidatePermit builds a candidate reservation for pc in p. The caller
+// must hold p.mu and has already installed pc.reservedBy.
+func newCandidatePermit(cc *containerCache, p *appPool, pc *pooledContainer) *WarmPermit {
+	return &WarmPermit{
+		cc:            cc,
+		pool:          p,
+		candidate:     pc,
+		candidateDone: make(chan struct{}),
+	}
+}
+
+// closeCandidateDoneLocked closes the candidate resolution channel once. It
+// must be called with p.mu (the permit mutex) held; all permit fields are
+// guarded by that mutex, and pool-state reads additionally hold the owning
+// pool's mutex in pool.mu -> permit.mu order.
+func (p *WarmPermit) closeCandidateDoneLocked() {
+	if p.candidateDone != nil && !p.candidateDoneClosed {
+		p.candidateDoneClosed = true
+		close(p.candidateDone)
+	}
+}
+
+// Release returns the permit's reservation if it was never handed to a
+// container. A counted permit frees its slot; a candidate permit returns the
+// reserved idle container to normal idle availability WITHOUT destroying it. If
+// the container was already removed by a concurrent lifecycle path, Release
+// releases the slot transferred on that path's confirmed removal (or leaves the
+// slot counted when removal was unconfirmed). Release is idempotent and safe as
+// a deferred safety net on every path, including the ones where Execute already
+// consumed the permit.
 func (p *WarmPermit) Release() {
-	if p == nil || p.cc == nil || !p.held {
+	if p == nil || p.cc == nil {
 		return
 	}
-	if p.consumed.Load() {
-		// A container owns the permit now; its discard will release the slot.
+	if p.pool != nil {
+		p.releaseCandidate()
 		return
 	}
-	p.once.Do(func() { p.cc.releaseWarmSlot() })
+	p.mu.Lock()
+	if p.released || p.consumed {
+		p.mu.Unlock()
+		return
+	}
+	p.released = true
+	releaseSlot := p.held
+	if releaseSlot {
+		p.held = false
+	}
+	p.mu.Unlock()
+	if releaseSlot {
+		p.once.Do(func() { p.cc.releaseWarmSlot() })
+	}
+}
+
+// releaseCandidate handles Release for an idle-candidate reservation.
+func (p *WarmPermit) releaseCandidate() {
+	pool := p.pool
+	returnedIdle := false
+	releaseSlot := false
+	pool.mu.Lock()
+	p.mu.Lock()
+	if p.released || p.consumed {
+		p.mu.Unlock()
+		pool.mu.Unlock()
+		return
+	}
+	p.released = true
+	if pc := p.candidate; pc != nil {
+		p.candidate = nil
+		if pc.reservedBy == p {
+			pc.reservedBy = nil
+			if pool.idleContainsLocked(pc) {
+				returnedIdle = true
+			}
+		}
+		p.closeCandidateDoneLocked()
+	}
+	if p.held {
+		p.held = false
+		releaseSlot = true
+	}
+	p.mu.Unlock()
+	pool.mu.Unlock()
+	if returnedIdle {
+		pool.cache.signalWarm()
+	}
+	if releaseSlot {
+		p.once.Do(func() { p.cc.releaseWarmSlot() })
+	}
 }
 
 // consume marks the permit as owned by a container so a later unused Release is
 // a no-op and only the container's discard frees the slot.
 func (p *WarmPermit) consume() {
-	if p != nil {
-		p.consumed.Store(true)
+	if p == nil {
+		return
 	}
+	p.mu.Lock()
+	p.consumed = true
+	p.mu.Unlock()
 }
 
 // releaseSlot frees the counted slot exactly once, on the owning container's
 // discard. Unlike Release it does not check consumed (a discarded container owns
 // the permit by definition).
 func (p *WarmPermit) releaseSlot() {
-	if p == nil || p.cc == nil || !p.held {
+	if p == nil || p.cc == nil {
 		return
 	}
-	p.once.Do(func() { p.cc.releaseWarmSlot() })
+	p.once.Do(func() {
+		p.mu.Lock()
+		wasHeld := p.held
+		p.held = false
+		p.released = true
+		p.candidate = nil
+		p.closeCandidateDoneLocked()
+		p.mu.Unlock()
+		if wasHeld {
+			p.cc.releaseWarmSlot()
+		}
+	})
+}
+
+// hasCountedSlot reports whether p currently owns a counted global warm slot
+// that a create can use directly (an initial counted permit or a candidate
+// whose old container's removal was confirmed).
+func (p *WarmPermit) hasCountedSlot() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.held && !p.consumed && !p.released
+}
+
+// ensureReplacementSlot converts a candidate reservation into a counted slot
+// for a create after the invocation claimed its attempt. It evicts the reserved
+// candidate through the existing reserveDiscard/discardReserved teardown path;
+// the slot transfers to this permit only when physical removal is confirmed. If
+// the candidate was already removed externally, it waits for that path to
+// resolve the reservation (bounded by ctx). Unconfirmed removal returns
+// errWarmCandidateLost (an infrastructure error, never
+// ErrWarmBudgetSaturated).
+func (p *WarmPermit) ensureReplacementSlot(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if p.pool == nil {
+		if p.hasCountedSlot() {
+			return nil
+		}
+		return fmt.Errorf("docker run: warm permit has no reserved capacity")
+	}
+	candidatePool := p.pool
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("docker run: %w", err)
+		}
+		candidatePool.mu.Lock()
+		p.mu.Lock()
+		if p.held {
+			p.mu.Unlock()
+			candidatePool.mu.Unlock()
+			return nil
+		}
+		if candidatePool.closed || candidatePool.removing {
+			p.mu.Unlock()
+			candidatePool.mu.Unlock()
+			return errPoolClosed
+		}
+		if p.candidateFailed {
+			p.mu.Unlock()
+			candidatePool.mu.Unlock()
+			return errWarmCandidateLost
+		}
+		if p.released || p.consumed {
+			p.mu.Unlock()
+			candidatePool.mu.Unlock()
+			return fmt.Errorf("docker run: warm admission reservation is no longer active")
+		}
+		pc := p.candidate
+		done := p.candidateDone
+		active := pc != nil && pc.reservedBy == p && candidatePool.idleContainsLocked(pc)
+		p.mu.Unlock()
+		candidatePool.mu.Unlock()
+
+		if active {
+			candidatePool.evictIdleContainer(ctx, pc)
+			candidatePool.mu.Lock()
+			p.mu.Lock()
+			held := p.held
+			failed := p.candidateFailed
+			closed := candidatePool.closed || candidatePool.removing
+			stillReserved := pc.reservedBy == p && candidatePool.idleContainsLocked(pc)
+			p.mu.Unlock()
+			candidatePool.mu.Unlock()
+			switch {
+			case held:
+				return nil
+			case closed:
+				return errPoolClosed
+			case failed:
+				return errWarmCandidateLost
+			case stillReserved:
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("docker run: %w", err)
+				}
+				return fmt.Errorf("docker run: reserved warm candidate could not be reserved for replacement")
+			default:
+				continue
+			}
+		}
+
+		if done == nil {
+			return fmt.Errorf("docker run: warm candidate reservation was lost")
+		}
+		select {
+		case <-done:
+			continue
+		case <-ctx.Done():
+			return fmt.Errorf("docker run: %w", ctx.Err())
+		}
+	}
+}
+
+// consumeCandidate leases the reserved candidate to this invocation. The
+// caller has already removed pc from idle and added it to the pool's busy set.
+// It must be called with pc's owning pool.mu held.
+func (p *WarmPermit) consumeCandidate() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.candidate = nil
+	p.consumed = true
+	p.closeCandidateDoneLocked()
+	p.mu.Unlock()
+}
+
+// resolveReservedDiscardLocked resolves a reservation whose container is being
+// discarded. It must be called with the candidate pool's mu held. On confirmed
+// removal it transfers the old container's counted slot to the permit WITHOUT
+// decrementing warmCount; the caller must suppress the old container's own slot
+// release. On unconfirmed removal it marks the reservation lost, leaving the
+// slot counted on the old container.
+func (p *appPool) resolveReservedDiscardLocked(
+	pc *pooledContainer, permit *WarmPermit, confirmed bool,
+) (adopted bool) {
+	if permit == nil || pc == nil {
+		if pc != nil {
+			pc.reservedBy = nil
+		}
+		return false
+	}
+	pc.reservedBy = nil
+	permit.mu.Lock()
+	defer permit.mu.Unlock()
+	if permit.candidate != pc {
+		return false
+	}
+	permit.candidate = nil
+	permit.closeCandidateDoneLocked()
+	if permit.released || permit.consumed {
+		return false
+	}
+	if confirmed && pc.warm != nil {
+		permit.held = true
+		return true
+	}
+	permit.candidateFailed = true
+	return false
 }
 
 // warmPermitCtxKey carries a pre-admitted WarmPermit from the runner to
@@ -154,20 +463,28 @@ func (cc *containerCache) lazyInitWarmLocked() {
 	}
 }
 
-// reserveWarm returns a permit for one invocation's execution against the global
-// warm-container budget. It returns a nil permit (no-op) when no bound is
-// configured (maxWarm <= 0), so a directly constructed cache is unbounded exactly
-// as before. It returns errPoolClosed once the cache is closed and a context
-// error when ctx is done.
-//
-// It grants a COUNTED permit while the budget has room. When the budget is full
-// it grants a NON-COUNTING permit if any idle execution container exists
-// anywhere (the acquire will reuse one, or evict the globally oldest idle
-// container and replace it, without exceeding the bound). If every container is
-// busy, the budget cannot be relieved without killing a busy container, so the
-// call WAITS for a release/eviction/close. That wait is the backpressure path
-// that must not charge a handler attempt.
+// reserveWarm is the legacy request-less admission form.
 func (cc *containerCache) reserveWarm(ctx context.Context) (*WarmPermit, error) {
+	return cc.reserveWarmFor(ctx, WarmRequest{})
+}
+
+// reserveWarmFor returns a permit for one invocation's execution against the
+// global warm-container budget. It returns a nil permit (no-op) when no bound is
+// configured (maxWarm <= 0), so a directly constructed cache is unbounded
+// exactly as before. It returns errPoolClosed once the cache is closed and a
+// context error when ctx is done.
+//
+// While the budget has room it grants a COUNTED permit. At the bound it
+// exclusively reserves one concrete healthy idle candidate (preferring a
+// compatible app/image candidate; otherwise the globally oldest idle container)
+// and returns a CANDIDATE permit. Normal leases, other reservations, and
+// eviction cannot take that candidate while reserved. If no idle candidate
+// exists, every warm container is busy and the call WAITS for a release or an
+// idle container (notify) bounded by ctx; that wait is the backpressure path
+// that must not charge a handler attempt.
+func (cc *containerCache) reserveWarmFor(
+	ctx context.Context, req WarmRequest,
+) (*WarmPermit, error) {
 	if cc == nil {
 		return nil, nil
 	}
@@ -192,14 +509,16 @@ func (cc *containerCache) reserveWarm(ctx context.Context) (*WarmPermit, error) 
 		notify := cc.warmNotify
 		cc.warmMu.Unlock()
 
-		// At the bound: admit without counting if any idle container exists that
-		// the acquire can reuse or evict-and-replace.
-		if cc.anyIdleContainer() {
-			return &WarmPermit{cc: cc, held: false}, nil
+		if permit := cc.reserveIdleCandidate(ctx, req); permit != nil {
+			return permit, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("docker run: %w", err)
 		}
 
-		// Every warm container is busy: wait for a release/eviction/close rather
-		// than over-committing. This is the no-attempt-charge backpressure path.
+		// Every warm container is busy (or reserved): wait for a release,
+		// eviction, or close rather than over-committing. This is the
+		// no-attempt-charge backpressure path.
 		if !waited {
 			waited = true
 			if cc.metrics != nil {
@@ -212,6 +531,182 @@ func (cc *containerCache) reserveWarm(ctx context.Context) (*WarmPermit, error) 
 			return nil, fmt.Errorf("docker run: %w", ctx.Err())
 		}
 	}
+}
+
+// reserveIdleCandidate picks and exclusively reserves one idle container. It
+// retries the scan when a concurrent lease/removal wins the picked candidate.
+func (cc *containerCache) reserveIdleCandidate(
+	ctx context.Context, req WarmRequest,
+) *WarmPermit {
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return nil
+		}
+		pool, pc := cc.pickIdleCandidate(req)
+		if pool == nil || pc == nil {
+			return nil
+		}
+		if permit := pool.tryReserveIdleCandidate(pc); permit != nil {
+			return permit
+		}
+	}
+}
+
+// pickIdleCandidate chooses one eligible idle candidate across every pool:
+// first the oldest compatible healthy idle container (same app/image reference,
+// active generation), otherwise the globally oldest healthy idle container.
+func (cc *containerCache) pickIdleCandidate(
+	req WarmRequest,
+) (*appPool, *pooledContainer) {
+	cc.mu.Lock()
+	cc.lazyInit()
+	pools := make([]*appPool, 0, len(cc.pools))
+	for _, p := range cc.pools {
+		pools = append(pools, p)
+	}
+	cc.mu.Unlock()
+
+	var bestCompatible, bestAny *idleCandidate
+	for _, p := range pools {
+		cand := p.bestIdleCandidate(req)
+		if cand == nil {
+			continue
+		}
+		if cand.compatible &&
+			(bestCompatible == nil || cand.since.Before(bestCompatible.since)) {
+			bestCompatible = cand
+		}
+		if bestAny == nil || cand.since.Before(bestAny.since) {
+			bestAny = cand
+		}
+	}
+	if bestCompatible != nil && bestCompatible.pool != nil {
+		return bestCompatible.pool, bestCompatible.pc
+	}
+	if bestAny != nil && bestAny.pool != nil {
+		return bestAny.pool, bestAny.pc
+	}
+	return nil, nil
+}
+
+// idleCandidate is one snapshot of an eligible idle container considered by
+// admission.
+type idleCandidate struct {
+	pool       *appPool
+	pc         *pooledContainer
+	since      time.Time
+	compatible bool
+}
+
+// bestIdleCandidate returns the pool's best eligible idle candidate, preferring
+// a compatible container in the active generation, otherwise the oldest. It
+// skips reserved, retired, or dead containers and closed/removing pools.
+func (p *appPool) bestIdleCandidate(req WarmRequest) *idleCandidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.removing {
+		return nil
+	}
+	var best, compatible *idleCandidate
+	consider := func(gens []*generation, active bool) {
+		for _, g := range gens {
+			for _, pc := range g.idle {
+				if pc.reservedBy != nil || pc.retired || pc.c.dead() || pc.warm == nil {
+					continue
+				}
+				cand := &idleCandidate{pool: p, pc: pc, since: pc.idleSince}
+				if best == nil || cand.since.Before(best.since) {
+					best = cand
+				}
+				if active && p.name == req.App && req.App != "" &&
+					(req.Image == "" || identityRef(pc.image) == req.Image) {
+					cand.compatible = true
+					if compatible == nil || cand.since.Before(compatible.since) {
+						compatible = cand
+					}
+				}
+			}
+		}
+	}
+	if p.active != nil {
+		consider([]*generation{p.active}, true)
+	}
+	consider(p.draining, false)
+	if compatible != nil {
+		return compatible
+	}
+	return best
+}
+
+// tryReserveIdleCandidate exclusively reserves pc for permit admission. It
+// fails when pc is no longer a healthy unreserved idle container in a live
+// pool (a concurrent lease/removal/retirement won the race).
+func (p *appPool) tryReserveIdleCandidate(pc *pooledContainer) *WarmPermit {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.removing || pc == nil ||
+		pc.reservedBy != nil || pc.retired || pc.c.dead() || pc.warm == nil {
+		return nil
+	}
+	if !p.idleContainsLocked(pc) {
+		return nil
+	}
+	permit := newCandidatePermit(p.cache, p, pc)
+	pc.reservedBy = permit
+	return permit
+}
+
+// idleContainsLocked reports whether pc is currently in the pool's idle
+// accounting (active or draining generation). It must be called with p.mu held.
+func (p *appPool) idleContainsLocked(pc *pooledContainer) bool {
+	if p.active != nil {
+		if slices.Contains(p.active.idle, pc) {
+			return true
+		}
+	}
+	for _, g := range p.draining {
+		if slices.Contains(g.idle, pc) {
+			return true
+		}
+	}
+	return false
+}
+
+// takeReservedCandidateLocked leases permit's reserved candidate when it belongs
+// to this pool and matches the requested version. It removes pc from the active
+// idle list and marks it busy; the caller returns a lease and discards any
+// reaped containers. It must be called with p.mu held.
+func (p *appPool) takeReservedCandidateLocked(
+	permit *WarmPermit, image, config string,
+) *pooledContainer {
+	if permit == nil || permit.pool != p || p.active == nil ||
+		!p.active.matches(image, config) {
+		return nil
+	}
+	permit.mu.Lock()
+	pc := permit.candidate
+	valid := pc != nil && !permit.released && !permit.consumed &&
+		!permit.candidateFailed
+	permit.mu.Unlock()
+	if !valid || pc.reservedBy != permit || pc.retired || pc.c.dead() ||
+		!pc.matchesVersion(image, config) {
+		return nil
+	}
+	idx := -1
+	for i, c := range p.active.idle {
+		if c == pc {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	p.active.idle = append(p.active.idle[:idx], p.active.idle[idx+1:]...)
+	p.active.busy[pc] = struct{}{}
+	pc.reservedBy = nil
+	permit.consumeCandidate()
+	return pc
 }
 
 // releaseWarmSlot returns one global warm-budget slot and wakes waiters. It is
@@ -296,9 +791,10 @@ func (cc *containerCache) publishWarmCapacity() {
 	cc.warmMu.Unlock()
 }
 
-// anyIdleContainer reports whether any pool holds a healthy, non-retired idle
-// execution container: the condition under which a full budget can still admit
-// an invocation (reuse, or evict-then-create) without exceeding the bound.
+// anyIdleContainer reports whether any pool holds a healthy, non-retired,
+// unreserved idle execution container: the condition under which a full budget
+// can still admit an invocation (reuse, or evict-then-create) without exceeding
+// the bound.
 func (cc *containerCache) anyIdleContainer() bool {
 	cc.mu.Lock()
 	cc.lazyInit()
@@ -315,8 +811,8 @@ func (cc *containerCache) anyIdleContainer() bool {
 	return false
 }
 
-// hasIdle reports whether the pool holds a healthy, non-retired idle container.
-// It takes p.mu.
+// hasIdle reports whether the pool holds a healthy, non-retired, unreserved
+// idle container. It takes p.mu.
 func (p *appPool) hasIdle() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -326,7 +822,7 @@ func (p *appPool) hasIdle() bool {
 	healthy := func(gens []*generation) bool {
 		for _, g := range gens {
 			for _, pc := range g.idle {
-				if !pc.retired && !pc.c.dead() {
+				if !pc.retired && !pc.c.dead() && pc.reservedBy == nil {
 					return true
 				}
 			}
@@ -341,19 +837,16 @@ func (p *appPool) hasIdle() bool {
 
 // ensureWarmSlot reserves a COUNTED global warm slot for a container about to be
 // created, evicting the globally oldest idle container when the budget is full.
-// It is the create-time enforcement used when a permit was granted non-counting
-// (or absent) but the acquire must actually start a container.
+// It is the create-time enforcement used when a permit was absent (direct
+// Manager.Execute callers that did not pre-admit) or non-counting legacy state.
 //
 // It is deliberately NON-BLOCKING on the saturation path: when the budget is
-// full and no idle container can be evicted (every container busy, or a
-// concurrent lease took the candidate between admission and here), it returns
-// ErrWarmBudgetSaturated rather than waiting. This matters because acquireVersion
-// runs AFTER the runner has claimed a handler attempt (TryStart); blocking here
-// for even slotWait, let alone the handler timeout, could hold a claimed attempt
-// while the invocation's running deadline elapses, letting a reclaim charge a
-// spurious handler retry. The runner maps this sentinel to a pending skip (no
-// retry, no DLQ). A failed eviction never counts capacity as released, so the
-// bound is never exceeded.
+// full and no idle container can be evicted, it returns
+// ErrWarmBudgetSaturated rather than waiting. Pre-admitted admissions do not use
+// this path: their candidate reservation is converted or replaced through
+// ensureReplacementSlot, and they never report ErrWarmBudgetSaturated after
+// admission. A failed eviction never counts capacity as released, so the bound
+// is never exceeded.
 func (cc *containerCache) ensureWarmSlot(ctx context.Context) (*WarmPermit, error) {
 	if cc == nil {
 		return nil, nil
@@ -395,9 +888,10 @@ func (cc *containerCache) ensureWarmSlot(ctx context.Context) (*WarmPermit, erro
 		// this create right now.
 		return nil, ErrWarmBudgetSaturated
 	}
-	// Every warm container is busy (or the idle candidate was taken): no
-	// capacity can be released without killing a busy container, so report
-	// saturation and let the caller leave the delivery pending.
+	// Every warm container is busy (or the idle candidate was taken/reserved):
+	// no capacity can be released without killing a busy container or stealing a
+	// reserved candidate, so report saturation and let the caller leave the
+	// delivery pending.
 	return nil, ErrWarmBudgetSaturated
 }
 
@@ -407,7 +901,8 @@ func (cc *containerCache) ensureWarmSlot(ctx context.Context) (*WarmPermit, erro
 // return means no idle container existed, the candidate was taken concurrently,
 // or its teardown could not confirm physical removal, so no capacity is counted
 // as freed. Only idle containers are considered — a busy container is never
-// evicted.
+// evicted, and a reserved candidate is never selected by this opportunistic
+// path.
 func (cc *containerCache) evictOldestIdle(ctx context.Context) bool {
 	cc.mu.Lock()
 	cc.lazyInit()
@@ -433,12 +928,13 @@ func (cc *containerCache) evictOldestIdle(ctx context.Context) bool {
 	return chosenPool.evictIdleContainer(ctx, chosen)
 }
 
-// oldestIdle returns the oldest healthy idle container in the pool's active or
-// draining generations plus its idleSince snapshot, or (nil, zero) when it has
-// none. The timestamp is returned so the caller can compare candidates across
-// pools WITHOUT re-reading the live field outside the lock. Retired or dead idle
-// containers are skipped: they are already being reaped by their own path and
-// must not be counted as a successful eviction. It takes p.mu.
+// oldestIdle returns the oldest healthy unreserved idle container in the pool's
+// active or draining generations plus its idleSince snapshot, or (nil, zero)
+// when it has none. The timestamp is returned so the caller can compare
+// candidates across pools WITHOUT re-reading the live field outside the lock.
+// Retired, reserved, or dead idle containers are skipped: retired/dead ones are
+// already being reaped by their own path and a reserved one has been
+// exclusively promised to an admitted invocation. It takes p.mu.
 func (p *appPool) oldestIdle() (*pooledContainer, time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -450,7 +946,7 @@ func (p *appPool) oldestIdle() (*pooledContainer, time.Time) {
 	consider := func(gens []*generation) {
 		for _, g := range gens {
 			for _, pc := range g.idle {
-				if pc.retired || pc.c.dead() {
+				if pc.reservedBy != nil || pc.retired || pc.c.dead() {
 					continue
 				}
 				if oldest == nil || pc.idleSince.Before(oldestSince) {
@@ -473,13 +969,18 @@ func (p *appPool) oldestIdle() (*pooledContainer, time.Time) {
 // already reaped), or the physical teardown failed to confirm removal, so the
 // caller must NOT treat the slot as freed. The teardown runs outside the pool
 // lock via discardContainerContext, which releases the container's global warm
-// slot exactly once — and only on confirmed removal.
+// slot exactly once — and only on confirmed removal. When pc is an actively
+// reserved candidate, its discard resolves the reservation instead: confirmed
+// removal transfers the counted slot to the reservation's permit without
+// decrementing warmCount, so this method returns false while the replacement
+// permit becomes counted.
 func (p *appPool) evictIdleContainer(ctx context.Context, pc *pooledContainer) bool {
 	p.mu.Lock()
 	if p.closed || p.removing {
 		p.mu.Unlock()
 		return false
 	}
+
 	// Reserve the teardown as a normal operation BEFORE removing the idle
 	// container, so a shutdown race never leaves it removed-but-unowned (cache
 	// teardown owns it instead).
@@ -488,16 +989,19 @@ func (p *appPool) evictIdleContainer(ctx context.Context, pc *pooledContainer) b
 		p.mu.Unlock()
 		return false
 	}
+
 	if !p.removeIdleLocked(pc) {
 		p.mu.Unlock()
 		op.release()
 		return false
 	}
+
 	pc.retired = true
 	pc.retireReason = reasonWarmEviction
 	p.publishPoolGaugesLocked()
 	p.signalLocked()
 	p.mu.Unlock()
+
 	return p.discardReserved(op, pc, reasonWarmEviction)
 }
 
@@ -513,15 +1017,12 @@ func (p *appPool) removeIdleLocked(pc *pooledContainer) bool {
 		}
 		return false
 	}
+
 	if p.active != nil && remove(p.active) {
 		return true
 	}
-	for _, g := range p.draining {
-		if remove(g) {
-			return true
-		}
-	}
-	return false
+
+	return slices.ContainsFunc(p.draining, remove)
 }
 
 // releaseContainerWarmSlot releases the global warm-budget reservation held by
@@ -533,10 +1034,12 @@ func (pc *pooledContainer) releaseContainerWarmSlot() bool {
 	if pc.warm == nil {
 		return false
 	}
+
 	released := false
 	pc.warmOnce.Do(func() {
 		pc.warm.releaseSlot()
 		released = true
 	})
+
 	return released
 }

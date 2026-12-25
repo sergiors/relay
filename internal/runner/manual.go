@@ -118,7 +118,7 @@ func (r *Runner) InvokeApp(
 		// attempt. A manual invocation is an operator action, not a stream
 		// delivery, so a saturated budget is reported as an error (no pending
 		// semantics) and the later rules are still tried.
-		warmCtx, warmOK := r.admitWarm(ctx)
+		warmCtx, warmOK := r.admitWarm(ctx, pf)
 		if !warmOK {
 			releaseSlots()
 			r.log.Warn("App invoke: warm-container budget saturated",

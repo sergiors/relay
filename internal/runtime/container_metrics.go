@@ -267,12 +267,138 @@ func (p *appPool) discardContainerContext(
 		return false
 	}
 	discardOnContext(pc.c, ctx, reason)
+	confirmed := containerRemovalConfirmed(ctx, pc.c)
+	adopted := false
+	reserved := false
+	p.mu.Lock()
+	if permit := pc.reservedBy; permit != nil {
+		reserved = true
+		adopted = p.resolveReservedDiscardLocked(pc, permit, confirmed)
+		if adopted {
+			// The reserved slot now belongs to the permit without changing
+			// warmCount; suppress this container's own slot release.
+			pc.warmOnce.Do(func() {})
+		}
+	}
+	p.mu.Unlock()
 	released := false
-	if containerRemovalConfirmed(ctx, pc.c) {
+	if confirmed && !adopted {
 		released = pc.releaseContainerWarmSlot()
+	}
+	if !confirmed && reserved && !adopted {
+		p.cache.addPendingRemoval(p, pc, reason)
 	}
 	p.recordDiscard(pc, reason)
 	return released
+}
+
+// addPendingRemoval records a reserved-candidate container whose teardown did
+// not confirm physical removal so the existing maintenance tick can retry it.
+// The old container's warm slot stays counted until a retry confirms removal.
+func (cc *containerCache) addPendingRemoval(
+	p *appPool, pc *pooledContainer, reason string,
+) {
+	if cc == nil || pc == nil {
+		return
+	}
+	cc.pendingRemovalMu.Lock()
+	if cc.pendingRemovals == nil {
+		cc.pendingRemovals = make(map[*pooledContainer]pendingRemoval)
+	}
+	if _, exists := cc.pendingRemovals[pc]; !exists {
+		cc.pendingRemovals[pc] = pendingRemoval{pool: p, pc: pc, reason: reason}
+	}
+	cc.pendingRemovalMu.Unlock()
+}
+
+// takePendingRemovals removes and returns every pending retry, so concurrent
+// maintenance passes never attempt the same container twice.
+func (cc *containerCache) takePendingRemovals() []pendingRemoval {
+	cc.pendingRemovalMu.Lock()
+	defer cc.pendingRemovalMu.Unlock()
+	if len(cc.pendingRemovals) == 0 {
+		return nil
+	}
+	items := make([]pendingRemoval, 0, len(cc.pendingRemovals))
+	for _, it := range cc.pendingRemovals {
+		items = append(items, it)
+	}
+	cc.pendingRemovals = make(map[*pooledContainer]pendingRemoval)
+	return items
+}
+
+// requeuePendingRemovals returns still-unconfirmed items to the pending set.
+func (cc *containerCache) requeuePendingRemovals(items []pendingRemoval) {
+	if len(items) == 0 {
+		return
+	}
+	cc.pendingRemovalMu.Lock()
+	if cc.pendingRemovals == nil {
+		cc.pendingRemovals = make(map[*pooledContainer]pendingRemoval)
+	}
+	for _, it := range items {
+		if it.pc != nil {
+			if _, exists := cc.pendingRemovals[it.pc]; !exists {
+				cc.pendingRemovals[it.pc] = it
+			}
+		}
+	}
+	cc.pendingRemovalMu.Unlock()
+}
+
+// retryPendingRemovals runs one maintenance retry pass over unconfirmed
+// reserved-candidate removals, admitting a single normal Manager operation for
+// the batch so shutdown joins it through drainNormal. A container is requeued
+// when its retry still cannot confirm removal; its old warm slot is released
+// only on confirmation.
+func (cc *containerCache) retryPendingRemovals(ctx context.Context) {
+	items := cc.takePendingRemovals()
+	if len(items) == 0 {
+		return
+	}
+	op, ok := cc.reserveDiscard(ctx)
+	if !ok {
+		cc.requeuePendingRemovals(items)
+		return
+	}
+	defer op.release()
+	for _, it := range items {
+		if !it.pool.retryPendingRemovalContext(op.ctx, it.pc, it.reason) {
+			cc.requeuePendingRemovals([]pendingRemoval{it})
+		}
+	}
+}
+
+// retryPendingRemovalsAtClose makes one bounded teardown-phase attempt for any
+// removals still unconfirmed when the manager closes, without normal admission.
+func (cc *containerCache) retryPendingRemovalsAtClose(ctx context.Context) {
+	for _, it := range cc.takePendingRemovals() {
+		it.pool.retryPendingRemovalContext(ctx, it.pc, it.reason)
+	}
+}
+
+// retryPendingRemovalContext re-attempts physical removal of one pending
+// reserved candidate and releases its old warm slot only when removal is
+// confirmed. It reports whether removal is now confirmed.
+func (p *appPool) retryPendingRemovalContext(
+	ctx context.Context, pc *pooledContainer, reason string,
+) bool {
+	if pc == nil {
+		return true
+	}
+	if !containerRemovalConfirmed(ctx, pc.c) {
+		if r, ok := pc.c.(removalRetrier); ok {
+			r.retryRemoval(ctx)
+		} else {
+			discardOnContext(pc.c, ctx, reason)
+		}
+	}
+	if !containerRemovalConfirmed(ctx, pc.c) {
+		return false
+	}
+	pc.releaseContainerWarmSlot()
+	p.recordDiscard(pc, reason)
+	return true
 }
 
 // discardReaped disposes the containers an acquire removed from the idle list

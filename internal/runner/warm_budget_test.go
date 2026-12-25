@@ -270,6 +270,60 @@ func TestRunnerWarmBudgetScheduleCreateSaturationIsNotHandlerFailure(t *testing.
 	}
 }
 
+// warmRequestExecutor implements both admitter forms; the runner must prefer
+// the request-aware form and pass the app/image it already has for the match.
+type warmRequestExecutor struct {
+	countingExecutor
+	legacyCalls int
+	reqCalls    int
+	lastReq     runtime.WarmRequest
+}
+
+func (e *warmRequestExecutor) AcquireWarmPermit(context.Context) (*runtime.WarmPermit, error) {
+	e.legacyCalls++
+	return nil, nil
+}
+
+func (e *warmRequestExecutor) AcquireWarmPermitFor(
+	_ context.Context, req runtime.WarmRequest,
+) (*runtime.WarmPermit, error) {
+	e.reqCalls++
+	e.lastReq = req
+	return nil, nil
+}
+
+// TestRunnerWarmBudgetRequestAdmitterReceivesAppAndImage pins the
+// request-aware admission seam: admitWarm builds WarmRequest from the
+// matched PreparedApp (app name + prepared image) and uses it when the
+// executor offers AcquireWarmPermitFor, executing normally on success.
+func TestRunnerWarmBudgetRequestAdmitterReceivesAppAndImage(t *testing.T) {
+	exec := &warmRequestExecutor{}
+	app := buildFn(fnSpec{
+		name: "fn", image: "img-fn",
+		rules: []app.EventRule{alwaysMatchRule(time.Second)},
+	}, exec)
+	r := NewWithMetrics([]*PreparedApp{app}, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(2)
+
+	prog := newFakeInvocationState()
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
+	if err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"}); err != nil {
+		t.Fatalf("Handle = %v, want nil", err)
+	}
+	if exec.reqCalls != 1 || exec.legacyCalls != 0 {
+		t.Fatalf("request admits=%d legacy admits=%d, want 1/0", exec.reqCalls, exec.legacyCalls)
+	}
+	if exec.lastReq.App != "fn" || exec.lastReq.Image != "img-fn" {
+		t.Fatalf("WarmRequest = %+v, want {App:fn Image:img-fn}", exec.lastReq)
+	}
+	if exec.calls != 1 {
+		t.Fatalf("executor calls = %d, want 1", exec.calls)
+	}
+	if !prog.IsComplete("fn/index.run") {
+		t.Fatal("invocation was not marked complete")
+	}
+}
+
 // TestRunnerWarmBudgetNilAdmitterIsUnconditional pins that an executor without
 // the warm-admitter capability (every test fake, in-process executors) admits
 // unconditionally: the seam is opt-in and never blocks the existing paths.

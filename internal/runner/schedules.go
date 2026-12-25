@@ -299,7 +299,7 @@ func (r *Runner) invokeHandler(
 	// before any handler attempt is claimed, so a saturated warm budget leaves
 	// the occurrence pending (backpressure) instead of charging a retry. The
 	// permit rides the invocation context into Execute.
-	schedCtx, warmOK := r.admitWarm(ctx)
+	schedCtx, warmOK := r.admitWarm(ctx, pf)
 	if !warmOK {
 		r.log.Debug("Schedule: warm-container budget saturated; leaving pending",
 			"app", fnName, "handler", handler)

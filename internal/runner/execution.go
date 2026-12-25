@@ -77,7 +77,7 @@ func lifecycleCancelled(ctx context.Context) bool {
 // the total wait may exceed the stream reclaim threshold, which is safe because
 // it happens before the claim (see slotWaitTimeout). Tests may shorten it via
 // r.warmWait.
-func (r *Runner) admitWarm(ctx context.Context) (context.Context, bool) {
+func (r *Runner) admitWarm(ctx context.Context, pf *PreparedApp) (context.Context, bool) {
 	adm := r.warmAdmitterResolver()
 	if adm == nil {
 		return ctx, true
@@ -88,7 +88,18 @@ func (r *Runner) admitWarm(ctx context.Context) (context.Context, bool) {
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	permit, err := adm.AcquireWarmPermit(waitCtx)
+	var permit *runtime.WarmPermit
+	var err error
+	if reqAdm, ok := adm.(runtime.WarmRequestAdmitter); ok {
+		req := runtime.WarmRequest{}
+		if pf != nil {
+			req.App = pf.fn.Name
+			req.Image = toImage(pf)
+		}
+		permit, err = reqAdm.AcquireWarmPermitFor(waitCtx, req)
+	} else {
+		permit, err = adm.AcquireWarmPermit(waitCtx)
+	}
 	if err != nil {
 		return ctx, false
 	}
