@@ -192,9 +192,6 @@ func TestWarmBudgetEvictsGloballyOldestIdle(t *testing.T) {
 }
 
 // TestWarmBudgetNeverEvictsBusy pins that a busy container is never chosen for
-// eviction: at the bound with the only container busy, a new direct acquire
-// blocks rather than killing it.
-// TestWarmBudgetNeverEvictsBusy pins that a busy container is never chosen for
 // eviction: at the bound with the only container busy, a direct acquire is
 // refused with ErrWarmBudgetSaturated (non-blocking, so it never holds a claimed
 // attempt) rather than killing the busy container.
@@ -858,8 +855,9 @@ func TestWarmBudgetFailedCreationAfterEviction(t *testing.T) {
 
 // TestWarmBudgetDiscardFailureKeepsSlotReserved pins the conservative teardown
 // policy: when an idle container's physical removal cannot be confirmed, its
-// global warm-budget slot stays reserved for the Manager lifetime, so the counted
-// bound is never exceeded by an orphan. At the bound the next create cannot free
+// global warm-budget slot stays reserved and the container is queued for the
+// maintenance removal retry until removal is confirmed, so the counted bound is
+// never exceeded by an orphan. At the bound the next create cannot free
 // capacity, so the acquire is refused through the warm saturation/backpressure
 // sentinel (never charging an attempt), the teardown is attempted, and a
 // replacement container is never admitted.

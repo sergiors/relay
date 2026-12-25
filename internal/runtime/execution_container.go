@@ -163,10 +163,10 @@ type executionContainer struct {
 	fatal atomic.Bool
 	// removed records that the physical Docker container is CONFIRMED gone
 	// (removed, or already absent because AutoRemove/not-found won the race). It
-	// is set at most once, only when the first discarder's remove succeeds; a
-	// genuine remove failure leaves it false forever, so the container's global
-	// warm-budget slot stays conservatively reserved for the Manager's lifetime
-	// (see removalConfirmed and discardContainerContext).
+	// is set at most once, only when the first discarder's remove or a later
+	// removal retry succeeds; a genuine remove failure leaves it false, so the
+	// container's global warm-budget slot stays reserved until maintenance retry
+	// confirms removal (see removalConfirmed and discardContainerContext).
 	removed  atomic.Bool
 	reasonMu sync.Mutex
 	reason   string
@@ -1001,8 +1001,9 @@ func (c *executionContainer) teardown(ctx context.Context, reason string) bool {
 	}
 	if err := removeContainerContext(ctx, c.cli, c.id); err != nil {
 		// A genuine removal failure: the container may survive as an orphan.
-		// `removed` stays false so its warm-budget slot is never returned for the
-		// Manager's lifetime (see removalConfirmed / discardContainerContext).
+		// `removed` stays false so its warm-budget slot stays reserved and the
+		// pool retries removal through maintenance until confirmation (see
+		// removalConfirmed / discardContainerContext).
 		c.log.Warn("Runtime container: remove container failed",
 			"container", c.id, "reason", reason, "error", err)
 	} else {

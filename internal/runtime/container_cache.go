@@ -298,17 +298,17 @@ type containerCache struct {
 	// reserveDiscard). It is nil for a cache constructed directly by tests, in
 	// which case teardowns run unguarded as before.
 	ops *managerOps
-	// pendingRemovalMu guards pendingRemovals: reserved candidates whose
-	// teardown could not confirm physical removal. The maintenance tick retries
-	// them and releases the old container's warm slot only after confirmation.
-	// pendingRemovalMu is a leaf lock: it is never held across a teardown,
-	// operation admission, or a pool/cache lock.
+	// pendingRemovalMu guards pendingRemovals: pooled containers with counted
+	// warm slots whose teardown could not confirm physical removal. The
+	// maintenance tick retries them and releases each container's warm slot only
+	// after confirmation. pendingRemovalMu is a leaf lock: it is never held
+	// across a teardown, operation admission, or a pool/cache lock.
 	pendingRemovalMu sync.Mutex
 	pendingRemovals  map[*pooledContainer]pendingRemoval
 }
 
-// pendingRemoval is one reserved-candidate container kept for a maintenance
-// retry after its first teardown could not confirm physical removal.
+// pendingRemoval is one container kept for a maintenance retry after its first
+// teardown could not confirm physical removal.
 type pendingRemoval struct {
 	pool   *appPool
 	pc     *pooledContainer
@@ -523,8 +523,9 @@ type pooledContainer struct {
 	// this is a transient throwaway). It is released exactly once on discard —
 	// but only when the physical container is confirmed gone (see
 	// containerRemovalConfirmed); a teardown that could not remove the container
-	// keeps this reservation for the Manager's lifetime so the counted bound is
-	// never exceeded by an orphan. Guarded by the owning pool's mu for
+	// keeps this reservation pending and registers the container for maintenance
+	// retry so the counted bound is never exceeded by an orphan and the slot is
+	// freed once removal is confirmed. Guarded by the owning pool's mu for
 	// assignment; warmOnce/Release are safe under races.
 	warm *WarmPermit
 	// reservedBy is the exclusive idle-candidate reservation currently holding
@@ -1824,9 +1825,10 @@ func (cc *containerCache) evictIdle() {
 // executionContainer) observes ctx — the manager lifecycle on the maintenance
 // path — and a cancelled lifecycle makes the pass return promptly (each
 // teardown is still capped by containerOpTimeout). A failed teardown is never
-// reinserted (the container has already lost its idle slot), so a cleanup
-// failure can only leak the container and its global warm-budget slot, never
-// resurrect it.
+// reinserted (the container has already lost its idle slot), so it can never be
+// resurrected; a container with a counted warm slot is handed to the pending
+// removal maintenance retry and its slot is released only once removal is
+// confirmed.
 func (cc *containerCache) evictIdleContext(ctx context.Context) {
 	now := time.Now()
 	if cc.now != nil {

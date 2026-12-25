@@ -248,10 +248,11 @@ func (p *appPool) discardContainer(pc *pooledContainer, reason string) {
 // reservation (MAX_WARM_CONTAINERS) exactly once — but ONLY when the physical
 // container is confirmed gone (removed, already absent, or dead with known
 // cleanup). It reports whether THIS call freed the slot. A genuine removal
-// failure leaves the container possibly alive, so its slot stays reserved for the
-// Manager's lifetime; a fresh container is never admitted on phantom capacity,
-// and a later invocation must travel the warm saturation/backpressure path
-// rather than over-committing.
+// failure leaves the container possibly alive, so its counted slot stays
+// reserved and the container is registered for the maintenance retry until
+// removal is confirmed; a fresh container is never admitted on phantom
+// capacity, and a later invocation must travel the warm
+// saturation/backpressure path rather than over-committing.
 //
 // The teardown is always attempted, even for a container that already reports
 // dead: dead() includes a fatal channel failure observed BEFORE any teardown
@@ -269,10 +270,8 @@ func (p *appPool) discardContainerContext(
 	discardOnContext(pc.c, ctx, reason)
 	confirmed := containerRemovalConfirmed(ctx, pc.c)
 	adopted := false
-	reserved := false
 	p.mu.Lock()
 	if permit := pc.reservedBy; permit != nil {
-		reserved = true
 		adopted = p.resolveReservedDiscardLocked(pc, permit, confirmed)
 		if adopted {
 			// The reserved slot now belongs to the permit without changing
@@ -285,16 +284,17 @@ func (p *appPool) discardContainerContext(
 	if confirmed && !adopted {
 		released = pc.releaseContainerWarmSlot()
 	}
-	if !confirmed && reserved && !adopted {
+	if !confirmed && !adopted && pc.warm != nil {
 		p.cache.addPendingRemoval(p, pc, reason)
 	}
 	p.recordDiscard(pc, reason)
 	return released
 }
 
-// addPendingRemoval records a reserved-candidate container whose teardown did
-// not confirm physical removal so the existing maintenance tick can retry it.
-// The old container's warm slot stays counted until a retry confirms removal.
+// addPendingRemoval records a pooled container with a counted warm slot whose
+// teardown did not confirm physical removal so the existing maintenance tick can
+// retry it. The container's warm slot stays counted until a retry confirms
+// removal.
 func (cc *containerCache) addPendingRemoval(
 	p *appPool, pc *pooledContainer, reason string,
 ) {
@@ -347,10 +347,9 @@ func (cc *containerCache) requeuePendingRemovals(items []pendingRemoval) {
 }
 
 // retryPendingRemovals runs one maintenance retry pass over unconfirmed
-// reserved-candidate removals, admitting a single normal Manager operation for
-// the batch so shutdown joins it through drainNormal. A container is requeued
-// when its retry still cannot confirm removal; its old warm slot is released
-// only on confirmation.
+// pending removals, admitting a single normal Manager operation for the batch so
+// shutdown joins it through drainNormal. A container is requeued when its retry
+// still cannot confirm removal; its warm slot is released only on confirmation.
 func (cc *containerCache) retryPendingRemovals(ctx context.Context) {
 	items := cc.takePendingRemovals()
 	if len(items) == 0 {
@@ -378,8 +377,8 @@ func (cc *containerCache) retryPendingRemovalsAtClose(ctx context.Context) {
 }
 
 // retryPendingRemovalContext re-attempts physical removal of one pending
-// reserved candidate and releases its old warm slot only when removal is
-// confirmed. It reports whether removal is now confirmed.
+// container and releases its warm slot only when removal is confirmed. It
+// reports whether removal is now confirmed.
 func (p *appPool) retryPendingRemovalContext(
 	ctx context.Context, pc *pooledContainer, reason string,
 ) bool {
