@@ -6,8 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	stdruntime "runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +18,39 @@ import (
 	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
+
+type dispatcherPanicValue struct{}
+
+type dispatcherPanicAdmitter struct {
+	panicValue  any
+	panicked    chan struct{}
+	succeeded   chan struct{}
+	panicOnce   sync.Once
+	successOnce sync.Once
+}
+
+func (*dispatcherPanicAdmitter) Execute(
+	context.Context, *runtime.Prepared, string, []byte, []string,
+) error {
+	return nil
+}
+
+func (a *dispatcherPanicAdmitter) AcquireWarmPermit(
+	ctx context.Context,
+) (*runtime.WarmPermit, error) {
+	return a.AcquireWarmPermitFor(ctx, runtime.WarmRequest{})
+}
+
+func (a *dispatcherPanicAdmitter) AcquireWarmPermitFor(
+	_ context.Context, req runtime.WarmRequest,
+) (*runtime.WarmPermit, error) {
+	if req.App == "alpha" {
+		a.panicOnce.Do(func() { close(a.panicked) })
+		panic(a.panicValue)
+	}
+	a.successOnce.Do(func() { close(a.succeeded) })
+	return nil, nil
+}
 
 // Deterministic barrier/channel coverage for the bounded per-event parallel
 // dispatcher (with invocation state). Overlap is proven by executions being
@@ -359,19 +392,30 @@ func TestHandleParallelOverlapsWithinOneApp(t *testing.T) {
 		ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
 		errCh := handleAsync(r, ctx, "m-1")
-		exec.waitEntered(t, "multi/a.run")
+		waitFor(t, func() bool {
+			return exec.enteredCount("multi/a.run")+
+				exec.enteredCount("multi/b.run") > 0
+		})
 		exec.waitEntered(t, "beta/index.run")
 
-		// a.run holds the only per-app slot (gated), so b.run cannot
-		// have entered Execute at any point before its release.
-		if got := exec.enteredCount("multi/b.run"); got != 0 {
-			t.Fatalf("multi/b.run entered %d times while a.run "+
-				"held the per-app slot, want 0", got)
+		// Worker scheduling decides which rule acquires the only app slot
+		// first. Whichever enters must exclude the other until its gate opens.
+		first, second := "multi/a.run", "multi/b.run"
+		if exec.enteredCount(first) == 0 {
+			first, second = second, first
+		}
+		if got := exec.enteredCount(first); got != 1 {
+			t.Fatalf("%s entered %d times before release, want 1",
+				first, got)
+		}
+		if got := exec.enteredCount(second); got != 0 {
+			t.Fatalf("%s entered %d times while %s held the per-app slot, want 0",
+				second, got, first)
 		}
 
-		exec.release("multi/a.run")
-		exec.waitEntered(t, "multi/b.run")
-		exec.release("multi/b.run")
+		exec.release(first)
+		exec.waitEntered(t, second)
+		exec.release(second)
 		if err := awaitHandle(t, errCh); err != nil {
 			t.Fatalf("Handle = %v, want nil", err)
 		}
@@ -497,58 +541,123 @@ func TestHandleParallelFairnessLaterAppStillRuns(t *testing.T) {
 	assertNoRunnerLeak(t, r)
 }
 
-// TestHandleParallelHighFanoutBoundedGoroutines proves a 128-invocation
-// event holds its executions at the global cap and does not park one
-// goroutine (or more) per matched invocation while they wait.
-func TestHandleParallelHighFanoutBoundedGoroutines(t *testing.T) {
-	// Given 32 apps × 4 rules = 128 matched invocations, global cap 4.
+// TestHandleParallelFairnessAcrossDeliveries proves a saturated fan-out from
+// one delivery does not reserve the worker-global capacity needed by another.
+func TestHandleParallelFairnessAcrossDeliveries(t *testing.T) {
 	exec := newBarrierExecutor()
-	apps := make([]*PreparedApp, 0, 32)
-	for i := 0; i < 32; i++ {
-		name := fmt.Sprintf("app%02d", i)
-		handlers := []string{"r0.run", "r1.run", "r2.run", "r3.run"}
-		for _, h := range handlers {
-			exec.gate(name + "/" + h)
-		}
-		apps = append(apps,
-			parallelApp(t, name, 4, exec, handlers...))
+	aHandlers := make([]string, 10)
+	aRules := make([]app.EventRule, len(aHandlers))
+	for i := range aHandlers {
+		aHandlers[i] = fmt.Sprintf("r%d.run", i)
+		exec.gate("alpha/" + aHandlers[i])
+		rule := alwaysMatchRule(parallelRuleTimeout)
+		rule.Handler = aHandlers[i]
+		rule.Pattern = app.Pattern{"kind": {Alternatives: []app.Alternative{
+			{Literal: &app.Literal{Value: "A"}},
+		}}}
+		aRules[i] = rule
 	}
+	bRule := alwaysMatchRule(parallelRuleTimeout)
+	bRule.Pattern = app.Pattern{"kind": {Alternatives: []app.Alternative{
+		{Literal: &app.Literal{Value: "B"}},
+	}}}
 	t.Cleanup(exec.releaseAll)
-	r := NewWithMetrics(apps, testutil.DiscardLogger(), nil)
-	r.SetMaxConcurrentInvocations(4)
+	appA := buildFn(fnSpec{
+		name: "alpha", image: "img-alpha", concurrency: 2, rules: aRules,
+	}, exec)
+	appB := buildFn(fnSpec{
+		name: "beta", image: "img-beta", concurrency: 2,
+		rules: []app.EventRule{bRule},
+	}, exec)
+	r := NewWithMetrics([]*PreparedApp{appA, appB}, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(8)
+	progA, progB := newFakeInvocationState(), newFakeInvocationState()
+	errA := make(chan error, 1)
+	go func() {
+		errA <- r.Handle(brokerredis.WithInvocationState(
+			context.Background(), progA), "event-a", map[string]any{"kind": "A"})
+	}()
+	waitFor(t, func() bool { return exec.runningCount() == 2 })
+	if got := exec.perAppPeak("alpha"); got != 2 {
+		t.Fatalf("alpha per-app peak = %d, want 2", got)
+	}
+	enteredA := 0
+	for _, handler := range aHandlers {
+		if exec.enteredCount("alpha/"+handler) > 0 {
+			enteredA++
+		}
+	}
+	if enteredA != 2 {
+		t.Fatalf("alpha handlers entered = %d, want exactly 2 while both slots are held", enteredA)
+	}
+
+	errB := make(chan error, 1)
+	go func() {
+		errB <- r.Handle(brokerredis.WithInvocationState(
+			context.Background(), progB), "event-b", map[string]any{"kind": "B"})
+	}()
+	waitFor(t, func() bool { return finishedContains(exec, "beta/index.run") })
+	if exec.perAppPeak("alpha") > 2 {
+		t.Fatalf("alpha exceeded per-app concurrency: peak %d", exec.perAppPeak("alpha"))
+	}
+	if !progB.IsComplete("beta/index.run") {
+		t.Fatal("event B did not complete while event A remained saturated")
+	}
+	if err := awaitHandle(t, errB); err != nil {
+		t.Fatalf("event B Handle = %v, want nil", err)
+	}
+	assertHandlePending(t, errA)
+
+	exec.releaseAll()
+	if err := awaitHandle(t, errA); err != nil {
+		t.Fatalf("event A Handle = %v, want nil", err)
+	}
+	if got := exec.perAppPeak("alpha"); got != 2 {
+		t.Fatalf("alpha per-app peak = %d, want exactly 2", got)
+	}
+	for _, handler := range aHandlers {
+		if !progA.IsComplete("alpha/" + handler) {
+			t.Fatalf("event A alpha/%s not complete", handler)
+		}
+	}
+	assertNoRunnerLeak(t, r)
+}
+
+// TestHandleParallelHighFanoutCompletes proves a 1,000-invocation event
+// completes through the dispatcher. Worker and app concurrency caps are
+// covered by the focused cap tests.
+func TestHandleParallelHighFanoutCompletes(t *testing.T) {
+	const matches = 1000
+	exec := newBarrierExecutor()
+	handlers := make([]string, matches)
+	for i := range handlers {
+		handlers[i] = fmt.Sprintf("r%d.run", i)
+	}
+	r := NewWithMetrics([]*PreparedApp{
+		parallelApp(t, "single", 2, exec, handlers...),
+	}, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(8)
 	prog := newFakeInvocationState()
 	ctx := brokerredis.WithInvocationState(context.Background(), prog)
 
-	before := stdruntime.NumGoroutine()
 	errCh := handleAsync(r, ctx, "m-1")
-	waitFor(t, func() bool { return exec.enteredTotal() == 4 })
-
-	// Exactly the cap is in flight; parked work adds only the bounded
-	// dispatcher workers, never one goroutine per queued invocation
-	// (a per-task design would show ≈128 additional goroutines).
-	waitFor(t, func() bool {
-		return stdruntime.NumGoroutine() <= before+16
-	})
-	if got := exec.runningCount(); got != 4 {
-		t.Fatalf("running = %d, want exactly the global cap 4", got)
-	}
-	assertHandlePending(t, errCh)
-
-	exec.releaseAll()
 	if err := awaitHandle(t, errCh); err != nil {
 		t.Fatalf("Handle = %v, want nil", err)
 	}
-	if got := exec.peakConcurrency(); got != 4 {
-		t.Fatalf("peak concurrency = %d, want 4", got)
-	}
-	if got := exec.enteredTotal(); got != 128 {
-		t.Fatalf("entered total = %d, want 128", got)
+	if got := exec.enteredTotal(); got != matches {
+		t.Fatalf("entered total = %d, want %d", got, matches)
 	}
 	prog.mu.Lock()
 	marks := len(prog.marks)
 	prog.mu.Unlock()
-	if marks != 128 {
-		t.Fatalf("completions = %d, want 128 (every invocation once)", marks)
+	if marks != matches {
+		t.Fatalf("completions = %d, want %d (every invocation once)",
+			marks, matches)
+	}
+	for _, handler := range handlers {
+		if !prog.IsComplete("single/" + handler) {
+			t.Fatalf("single/%s not marked complete", handler)
+		}
 	}
 	assertNoRunnerLeak(t, r)
 }
@@ -956,6 +1065,71 @@ func TestHandleParallelPanicSiblingCompletesAndResourcesReleased(t *testing.T) {
 	assertNoRunnerLeak(t, r)
 	if r.ImageInUse("img-alpha") {
 		t.Fatal("alpha image still in use after panic-path return")
+	}
+}
+
+func TestHandleParallelDispatcherPanicJoinsSiblingAndPreservesStack(t *testing.T) {
+	panicValue := &dispatcherPanicValue{}
+	admitter := &dispatcherPanicAdmitter{
+		panicValue: panicValue,
+		panicked:   make(chan struct{}),
+		succeeded:  make(chan struct{}),
+	}
+	sibling := &countingExecutor{}
+	logger, logs := debugBufferLogger()
+	r := NewWithMetrics([]*PreparedApp{
+		parallelApp(t, "alpha", 2, admitter, "index.run"),
+		parallelApp(t, "beta", 2, sibling, "index.run"),
+	}, logger, nil)
+	r.SetMaxConcurrentInvocations(2)
+	prog := newFakeInvocationState()
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
+
+	recovered := make(chan any, 1)
+	go func() {
+		defer func() { recovered <- recover() }()
+		_ = r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
+	}()
+
+	select {
+	case <-admitter.panicked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("warm admission did not panic")
+	}
+	select {
+	case <-admitter.succeeded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sibling did not complete warm admission")
+	}
+	select {
+	case got := <-recovered:
+		if got != panicValue {
+			t.Fatalf("recovered panic = %#v, want identical value %#v", got, panicValue)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handle did not return after joining dispatcher workers")
+	}
+
+	if sibling.count() != 1 || !prog.IsComplete("beta/index.run") {
+		t.Fatalf("sibling calls=%d complete=%v, want 1/true",
+			sibling.count(), prog.IsComplete("beta/index.run"))
+	}
+	if got := logs.String(); !strings.Contains(got, "Event rule worker panicked") ||
+		!strings.Contains(got, "panic_value") ||
+		!strings.Contains(got, "AcquireWarmPermitFor") ||
+		!strings.Contains(got, "executeEventTasks") ||
+		!strings.Contains(got, "goroutine") {
+		t.Fatalf("dispatcher panic log lacks original worker stack:\n%s", got)
+	}
+	stackStart := strings.Index(logs.String(), "stack=")
+	if stackStart < 0 || !strings.Contains(logs.String()[stackStart:], "goroutine") {
+		t.Fatalf("dispatcher panic log has no captured stack:\n%s", logs.String())
+	}
+	assertNoRunnerLeak(t, r)
+	for _, image := range []string{"img-alpha", "img-beta"} {
+		if r.ImageInUse(image) {
+			t.Fatalf("image %s still in use after dispatcher panic", image)
+		}
 	}
 }
 

@@ -516,6 +516,45 @@ func waitGatedEntry(
 	}
 }
 
+func waitFirstEntryRecordingSecond(
+	t *testing.T, gate *gatedCallback, email string,
+	timeout time.Duration, diag procDiagContext, workers ...*actualWorker,
+) bool {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	secondSeen := false
+	for {
+		select {
+		case got := <-gate.entered:
+			if got.email != email || (got.tag != "first" && got.tag != "second") {
+				t.Fatalf("gated callback = (%q, %q), want first or second for %q; counts %v",
+					got.tag, got.email, email, gate.countsSnapshot())
+			}
+			if got.tag == "first" {
+				return secondSeen
+			}
+			secondSeen = true
+		case <-ticker.C:
+			for _, p := range workers {
+				if err, finished := p.result(); finished {
+					t.Fatalf("worker %s exited while waiting for first callback: %v\n%s",
+						p.nodeID, err, tailString(p.logs.String(), 8192))
+				}
+			}
+		case <-timer.C:
+			for _, p := range workers {
+				t.Logf("worker %s (pid %d) log tail:\n%s",
+					p.nodeID, p.cmd.Process.Pid, tailString(p.logs.String(), 8192))
+			}
+			t.Fatalf("no first gated callback for %s within %s; counts %v; diagnostics:\n%s",
+				email, timeout, gate.countsSnapshot(), diag.snapshot())
+		}
+	}
+}
+
 // procInvocation mirrors one invocation entry in the durable NATS
 // invocation-state record. The record schema is backend-private; the token
 // is never logged, only compared for change.
@@ -647,6 +686,15 @@ func procConsumerSnapshot(
 		return nil, false
 	}
 	return info, true
+}
+
+func procDeliveryCounters(adm *admin, res *resources) string {
+	info, ok := procConsumerSnapshot(adm, res)
+	if !ok {
+		return "jetstream=unavailable"
+	}
+	return fmt.Sprintf("deliveredConsumer=%d numRedelivered=%d ackWait=%s",
+		info.Delivered.Consumer, info.NumRedelivered, info.Config.AckWait)
 }
 
 func waitForProcInvocation(
@@ -906,7 +954,8 @@ export async function second(event) {
 	})
 
 	email := publish(t, adm, res.subject)
-	waitGatedEntry(t, gate, "first", email, settleTimeout,
+	origin := time.Now()
+	secondCallbackSeen := waitFirstEntryRecordingSecond(t, gate, email, settleTimeout,
 		procDiagContext{
 			adm: adm, res: res, kv: res.kv, invocationID: firstID,
 			workers: []*actualWorker{workerA, workerB},
@@ -939,11 +988,37 @@ export async function second(event) {
 		claim1.Attempt,
 		time.UnixMilli(claim1.DeadlineMillis).UTC().Format(time.RFC3339),
 		claim1.Token != "")
+	t.Logf("elapsed=%s event=claim delivery=ackPending:%d %s",
+		time.Since(origin), ackPending(t, adm, res),
+		procDeliveryCounters(adm, res))
+
+	// Prove the sibling invocation completed before killing the worker. The
+	// first callback remains gate-held, so this does not allow settlement.
+	if !secondCallbackSeen {
+		waitGatedEntry(t, gate, "second", email, settleTimeout,
+			diagBoth, workerA, workerB)
+	}
+	_, secondBeforeKill := waitForProcInvocation(t, res.kv, secondID,
+		"handler.second to complete before SIGKILL", settleTimeout,
+		func(inv procInvocation) bool { return inv.Phase == "complete" },
+		diagBoth)
+	secondDoc, _, ok := procDocForInvocation(res.kv, secondID)
+	if !ok || secondDoc.SettlementAuthorized {
+		t.Fatalf("delivery settled before SIGKILL: found=%v authorized=%v",
+			ok, secondDoc.SettlementAuthorized)
+	}
+	if pending := ackPending(t, adm, res); pending != 1 {
+		t.Fatalf("ack pending before SIGKILL = %d, want 1", pending)
+	}
+	t.Logf("elapsed=%s event=sibling-complete secondPhase=%s delivery=ackPending:1 settlementAuthorized=false",
+		time.Since(origin), secondBeforeKill.Phase)
 
 	// When: the executing process dies abruptly mid-handler.
 	if err := executor.kill(); err != nil {
 		t.Fatalf("SIGKILL executing worker %s: %v", executor.nodeID, err)
 	}
+	t.Logf("elapsed=%s event=kill delivery=ackPending:%d",
+		time.Since(origin), ackPending(t, adm, res))
 	cleanupExecutor := sync.OnceFunc(func() {
 		removeNodeContainers(t, executor.nodeID)
 	})
@@ -955,12 +1030,8 @@ export async function second(event) {
 	cleanupExecutor()
 
 	// Claim protection: the survivor's redelivery must refuse to execute
-	// handler.first again while attempt 1's deadline is active. The
-	// independent handler.second does run and completes on this
-	// redelivery, which also synchronizes the survivor's processing of
-	// the delivery deterministically.
-	waitGatedEntry(t, gate, "second", email, recoveryTimeout,
-		diagSurvivor, survivor)
+	// handler.first again while attempt 1's deadline is active. The sibling
+	// invocation is already complete and must remain so.
 	testutil.WaitFor(t, settleTimeout,
 		"the survivor to refuse the protected reclaim", func() bool {
 			for _, line := range strings.Split(
@@ -985,15 +1056,49 @@ export async function second(event) {
 			"(delivery must stay pending while handler.first is protected)",
 			pending)
 	}
-	testutil.WaitFor(t, settleTimeout,
-		"handler.second to complete on the protected redelivery",
-		func() bool {
-			doc, inv, ok := procDocForInvocation(res.kv, secondID)
-			return ok && inv.Phase == "complete" &&
-				!doc.SettlementAuthorized
-		})
-	t.Logf("claim protection held: attempt=%d sameToken=%v ackPending=1",
-		claim1.Attempt, held.Token == claim1.Token)
+	secondProtectedDoc, secondProtected, secondFound :=
+		procDocForInvocation(res.kv, secondID)
+	if !secondFound || secondProtected.Phase != "complete" ||
+		secondProtectedDoc.SettlementAuthorized ||
+		len(secondProtectedDoc.AckEvidence) != 0 {
+		t.Fatalf("protected redelivery state: secondFound=%v "+
+			"secondPhase=%s settlementAuthorized=%v ackEvidenceBytes=%d",
+			secondFound, secondProtected.Phase,
+			secondProtectedDoc.SettlementAuthorized,
+			len(secondProtectedDoc.AckEvidence))
+	}
+	t.Logf("elapsed=%s event=protected-redelivery firstAttempt=%d sameToken=%v secondPhase=%s delivery=ackPending:%d settlementAuthorized=%v ackEvidenceBytes=%d %s",
+		time.Since(origin), held.Attempt, held.Token == claim1.Token,
+		secondProtected.Phase, ackPending(t, adm, res),
+		secondProtectedDoc.SettlementAuthorized,
+		len(secondProtectedDoc.AckEvidence), procDeliveryCounters(adm, res))
+
+	// Keep checking the durable claim through its recorded protection
+	// deadline. The callback count makes an accidental duplicate execution
+	// observable even if the KV snapshot is updated immediately afterward.
+	claimDeadline := time.UnixMilli(claim1.DeadlineMillis)
+	for time.Now().Before(claimDeadline) {
+		_, current, found := procDocForInvocation(res.kv, firstID)
+		if !found || current.Phase != "running" ||
+			current.Attempt != 1 || current.Token != claim1.Token {
+			t.Fatalf("first claim changed before recorded deadline %s: "+
+				"found=%v phase=%s attempt=%d",
+				claimDeadline.UTC().Format(time.RFC3339),
+				found, current.Phase, current.Attempt)
+		}
+		if counts := gate.countsSnapshot(); counts["first"] != 1 {
+			t.Fatalf("first callback executions before recorded deadline = %v, want 1",
+				counts["first"])
+		}
+		time.Sleep(min(250*time.Millisecond, time.Until(claimDeadline)))
+	}
+	if pending := ackPending(t, adm, res); pending != 1 {
+		t.Fatalf("ack pending at recorded first-claim deadline = %d, want 1",
+			pending)
+	}
+	t.Logf("elapsed=%s event=claim-deadline firstAttempt=1 firstCallbacks=%d delivery=ackPending:%d %s",
+		time.Since(origin), gate.countsSnapshot()["first"],
+		ackPending(t, adm, res), procDeliveryCounters(adm, res))
 
 	// Recovery: after the persisted deadline and the next redelivery, the
 	// survivor reclaims handler.first as attempt 2 and blocks at the gate
@@ -1006,9 +1111,12 @@ export async function second(event) {
 			return inv.Phase == "running" && inv.Attempt == 2 &&
 				inv.Token != "" && inv.Token != claim1.Token
 		}, diagSurvivor)
-	t.Logf("claim 2: attempt=%d tokenChanged=%v deadline=%s",
+	t.Logf("elapsed=%s event=attempt2 attempt=%d tokenChanged=%v deadline=%s ackPending=%d %s",
+		time.Since(origin),
 		claim2.Attempt, claim2.Token != claim1.Token,
-		time.UnixMilli(claim2.DeadlineMillis).UTC().Format(time.RFC3339))
+		time.UnixMilli(claim2.DeadlineMillis).UTC().Format(time.RFC3339),
+		ackPending(t, adm, res),
+		procDeliveryCounters(adm, res))
 	if pending := ackPending(t, adm, res); pending != 1 {
 		t.Fatalf("ack pending during recovery attempt = %d, want 1", pending)
 	}
@@ -1026,10 +1134,17 @@ export async function second(event) {
 			settled.Invocations[firstID].Phase,
 			settled.Invocations[secondID].Phase)
 	}
+	t.Logf("elapsed=%s event=settled settlementAuthorized=%v ackEvidenceBytes=%d delivery=ackPending:%d %s",
+		time.Since(origin), settled.SettlementAuthorized,
+		len(settled.AckEvidence), ackPending(t, adm, res),
+		procDeliveryCounters(adm, res))
 	testutil.WaitFor(t, operationTimeout,
 		"the recovered delivery acknowledgment", func() bool {
 			return ackPending(t, adm, res) == 0
 		})
+	t.Logf("elapsed=%s event=ack-confirmed delivery=ackPending:%d %s",
+		time.Since(origin), ackPending(t, adm, res),
+		procDeliveryCounters(adm, res))
 	select {
 	case got := <-gate.entered:
 		t.Fatalf("unexpected extra handler execution after settlement: %+v",
