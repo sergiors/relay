@@ -277,7 +277,7 @@ func (r *Runner) invokeHandler(
 		return fmt.Errorf("schedule invocation: app %q is not available", fnName)
 	}
 
-	// Reserve the worker-global and per-app concurrency slots BEFORE the
+	// Reserve the per-app and worker-global concurrency slots BEFORE the
 	// admission claim so a blocked invocation is never counted as an attempt and
 	// does not persist state (same ordering as Handle's event path). A slot
 	// timeout means the invocation is unresolved: with invocation state it

@@ -5,6 +5,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -404,23 +405,42 @@ func TestHandleBothExhaustedWithCapacityRejectedLeadingSiblingKeepsPending(t *te
 	}
 }
 
-// warmGateExecutor admits the FIRST warm-budget acquisition and rejects every
-// later one, modelling a worker-global warm budget that saturates after the
-// first matched invocation. The runner resolves the admitter once from the
-// registry (alpha's executor, which sorts first) and consults it per
-// invocation in rule order, so call 1 is alpha's admission and call 2 is
-// beta's — deterministically, in a strictly sequential loop.
+// warmGateExecutor lets alpha's warm-budget admission pass and rejects beta's,
+// modelling a saturated warm budget for one matched app. The request-aware
+// admitter makes the decision deterministic even though the concurrent
+// dispatcher may call admission for both apps at the same time.
 type warmGateExecutor struct {
 	countingExecutor
+	mu     sync.Mutex
 	admits int
 }
 
-func (e *warmGateExecutor) AcquireWarmPermit(context.Context) (*runtime.WarmPermit, error) {
+func (e *warmGateExecutor) AcquireWarmPermit(ctx context.Context) (*runtime.WarmPermit, error) {
+	return e.acquire(ctx, runtime.WarmRequest{})
+}
+
+func (e *warmGateExecutor) AcquireWarmPermitFor(
+	ctx context.Context, req runtime.WarmRequest,
+) (*runtime.WarmPermit, error) {
+	return e.acquire(ctx, req)
+}
+
+func (e *warmGateExecutor) acquire(
+	_ context.Context, req runtime.WarmRequest,
+) (*runtime.WarmPermit, error) {
+	e.mu.Lock()
 	e.admits++
-	if e.admits > 1 {
+	e.mu.Unlock()
+	if req.App != "alpha" {
 		return nil, errors.New("warm budget saturated")
 	}
 	return nil, nil
+}
+
+func (e *warmGateExecutor) admitCalls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.admits
 }
 
 // TestHandleBothExhaustedWithWarmAdmissionRejectedSiblingKeepsPending pins
@@ -435,11 +455,11 @@ func (e *warmGateExecutor) AcquireWarmPermit(context.Context) (*runtime.WarmPerm
 //
 // Setup mirrors the re-route window: both invocations already carry persisted
 // exhausted markers (attempt 3) while the message is still pending. Alpha
-// (sorted first) passes warm admission on the gate's first call and reaches
-// TryStart, collecting its terminal marker; beta's admission is the gate's
-// second call and saturates — beta is skipped pre-claim, executor never runs.
+// passes warm admission and reaches TryStart, collecting its terminal marker;
+// beta's request-aware admission is rejected — beta is skipped pre-claim,
+// executor never runs.
 func TestHandleBothExhaustedWithWarmAdmissionRejectedSiblingKeepsPending(t *testing.T) {
-	gate := &warmGateExecutor{} // resolves the admitter; admits call 1 only
+	gate := &warmGateExecutor{} // resolves the admitter; admits alpha only
 	beta := &countingExecutor{}
 	r := NewWithMetrics([]*PreparedApp{
 		fnWithRetries(t, "alpha", 0, gate),
@@ -458,10 +478,10 @@ func TestHandleBothExhaustedWithWarmAdmissionRejectedSiblingKeepsPending(t *test
 
 	t.Logf("actual Handle outcome: err = %v (%T)", err, err)
 
-	// Both invocations reached warm admission in rule order: alpha admitted,
-	// beta rejected — proving the skip came from the warm gate, not matching.
-	if gate.admits != 2 {
-		t.Fatalf("warm admission calls = %d, want 2 (alpha admitted, beta rejected at the warm gate)", gate.admits)
+	// Both invocations reached warm admission: alpha admitted, beta rejected —
+	// proving the skip came from the warm gate, not matching.
+	if got := gate.admitCalls(); got != 2 {
+		t.Fatalf("warm admission calls = %d, want 2 (alpha admitted, beta rejected at the warm gate)", got)
 	}
 	// Safety contract: beta was rejected at warm admission BEFORE TryStart, so
 	// its exhausted metadata was never collected. Routing now would write only

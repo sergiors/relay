@@ -355,6 +355,12 @@ cap of `8` is capped at `8`). It must be a positive integer; omitted templates
 default to `2`. A hot-swapped change is applied live without a restart;
 `MAX_CONCURRENT_INVOCATIONS` is startup configuration.
 
+Event handlers that match the same event execute concurrently, subject to the
+worker and per-app limits above. Matching handler completion order is unspecified;
+do not use app concurrency limits to establish ordering between handlers. See
+[Events](events.md#execution-retries-and-delivery) for event settlement and retry
+behavior.
+
 ### Environment and secrets
 
 - `env` maps an env-var name to a **literal** value injected into every

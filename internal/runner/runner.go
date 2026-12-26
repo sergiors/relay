@@ -21,9 +21,10 @@ import (
 const DefaultMaxConcurrentInvocations = 8
 
 // slotWaitTimeout bounds how long Handle waits for a free concurrency slot
-// (global or per-app) before giving up. The two slots are acquired sequentially,
-// each with its own wait (see reserveSlots), so a single delivery can wait up to
-// roughly 2*slotWaitTimeout, and warm admission (warmAdmitWait) can add more —
+// (per-app or global) before giving up. The two slots are acquired sequentially,
+// per-app then global, each with its own wait (see reserveSlots), so a single
+// delivery can wait up to roughly 2*slotWaitTimeout, and warm admission
+// (warmAdmitWait) can add more —
 // which may exceed the stream layer's default MinPendingIdle reclaim threshold
 // (1m). That overlap is safe: every wait here happens BEFORE TryStart, so a
 // timed-out delivery claims no handler attempt, records no retry, ACKs nothing,
@@ -50,8 +51,8 @@ const slotWaitTimeout = 30 * time.Second
 const warmAdmitWait = 5 * time.Second
 
 // MaxManualAdmissionWait is the bounded pre-claim admission a manual invocation
-// can spend for one handler: the two sequential concurrency-slot waits (global
-// then per-app) plus the warm-container budget wait. The control socket sizes
+// can spend for one handler: the two sequential concurrency-slot waits (per-app
+// then global) plus the warm-container budget wait. The control socket sizes
 // its end-to-end manual-invocation deadline from it so admission cannot consume
 // the handler's wall budget.
 const MaxManualAdmissionWait = 2*slotWaitTimeout + warmAdmitWait

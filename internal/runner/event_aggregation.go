@@ -8,15 +8,16 @@ import (
 	invstate "relay/internal/invocation"
 )
 
-// eventOutcomeAggregate collects the per-invocation results of the strictly
-// sequential rule loop and decides the single message-level error only after
-// every matched invocation has had its attempt. Keeping the aggregation
-// deterministic and separate from execution preserves the invariant that a
-// failure in one handler never prevents later matching handlers from running;
-// the final return contract's precedence is applied in result().
+// eventOutcomeAggregate collects the per-invocation results of the matched-task
+// dispatch and decides the single message-level error only after every matched
+// invocation has had its attempt. Keeping the aggregation deterministic and
+// separate from execution preserves the invariant that a failure in one handler
+// never prevents other matching handlers from running; results are recorded in
+// original match order regardless of completion order, and the final return
+// contract's precedence is applied in result().
 type eventOutcomeAggregate struct {
 	skippedPending bool
-	// firstErr holds the first plain retryable failure in execution order.
+	// firstErr holds the first plain retryable failure in original match order.
 	firstErr error
 	// claimErr records the first ambiguous-claim failure (a TryStart store
 	// error) seen this delivery. It is kept separate from firstErr because a
@@ -39,6 +40,11 @@ type eventOutcomeAggregate struct {
 	// tail exactly. With invocation state it is unused (the aggregate uses the
 	// per-invocation outcomes instead).
 	executed bool
+	// canceled records that parent/lifecycle cancellation prevented a matched
+	// invocation from being admitted or started. In the no-state path it takes
+	// precedence over executed: a canceled delivery must stay pending rather
+	// than settle after later matched tasks were left unstarted.
+	canceled bool
 }
 
 // record folds one single-handler execution result into the delivery
@@ -60,6 +66,9 @@ func (a *eventOutcomeAggregate) record(result ruleExecutionResult) {
 		) && a.claimErr == nil {
 			a.claimErr = result.err
 		}
+	case outcomeCanceled:
+		a.canceled = true
+		a.skippedPending = true
 	case outcomeRetryable:
 		if a.firstErr == nil {
 			a.firstErr = result.err
@@ -173,9 +182,14 @@ func (a *eventOutcomeAggregate) result(
 	// matched-but-unavailable invocation is likewise unresolved: it is reported
 	// (never silently treated as unmatched/complete) so the caller leaves the
 	// message pending. With no state there is no terminal marker to consult, so
-	// any unavailable match counts as unresolved.
+	// any unavailable match counts as unresolved. Parent cancellation is
+	// explicitly unresolved and takes precedence over executed: a canceled
+	// delivery never settles while later matched tasks were left unstarted.
 	if len(prepared.unresolvedUnavailable) > 0 {
 		return unavailableMatchError(prepared.unresolvedUnavailable)
+	}
+	if a.canceled {
+		return invstate.ErrInvocationNotEligible
 	}
 	if a.executed {
 		return nil

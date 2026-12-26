@@ -242,11 +242,12 @@ func TestHandleWithoutStateExecutedSuccessOutweighsSlotTimeout(t *testing.T) {
 	assertNoRunnerLeak(t, r)
 }
 
-// TestHandleReturnsFirstRetryableErrorInExecutionOrder pins the
+// TestHandleReturnsFirstRetryableErrorInMatchOrder pins the
 // aggregated retryable contract: every matched invocation gets its own
 // attempt, and the error returned is the first retryable failure in
-// execution order, carrying that invocation's sentinel.
-func TestHandleReturnsFirstRetryableErrorInExecutionOrder(t *testing.T) {
+// original match order, carrying that invocation's sentinel regardless
+// of concurrent completion order.
+func TestHandleReturnsFirstRetryableErrorInMatchOrder(t *testing.T) {
 	// Given alpha and beta failing with distinct sentinels and gamma
 	// succeeding, registered out of order.
 	errAlpha := errors.New("alpha boom")
@@ -278,9 +279,11 @@ func TestHandleReturnsFirstRetryableErrorInExecutionOrder(t *testing.T) {
 		errors.Is(err, brokerredis.ErrInvocationExhausted) {
 		t.Fatalf("Handle error = %v, want a plain retryable error", err)
 	}
+	gotOrder := exec.gotOrder()
+	slices.Sort(gotOrder)
 	wantOrder := []string{"alpha/index.run", "beta/index.run", "gamma/index.run"}
-	if got := exec.gotOrder(); !slices.Equal(got, wantOrder) {
-		t.Fatalf("executed = %v, want %v", got, wantOrder)
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("executed = %v, want all of %v", gotOrder, wantOrder)
 	}
 	if len(prog.failures) != 2 {
 		t.Fatalf("failures = %v, want one RecordFailure per failure", prog.failures)
@@ -300,17 +303,16 @@ func TestHandleReturnsFirstRetryableErrorInExecutionOrder(t *testing.T) {
 	}
 }
 
-// TestHandleRunsHandlersSequentiallyInRegistryOrder pins deterministic
-// sequential execution with state: app-name order, then rule
-// declaration order, never overlapping, and a failure in the first
-// rule does not stop the remaining handlers from running.
-func TestHandleRunsHandlersSequentiallyInRegistryOrder(t *testing.T) {
+// TestHandleRunsHandlersConcurrentlyAndRetainsMatchOrderAggregation pins the
+// durable-state dispatch contract: matched rules execute through the bounded
+// concurrent dispatcher (app then rule match order still governs aggregation),
+// every sibling runs despite a failure, and concurrency stays within the
+// worker-global invocation cap.
+func TestHandleRunsHandlersConcurrentlyAndRetainsMatchOrderAggregation(t *testing.T) {
 	// Given alpha with two matching rules (the first failing), beta,
-	// and gamma, registered out of order and sharing one executor that
-	// would expose any overlap.
+	// and gamma, registered out of order and sharing one executor.
 	errAlpha := errors.New("alpha boom")
 	exec := &sequenceTrackingExecutor{
-		hold: 5 * time.Millisecond,
 		errs: map[string]error{"alpha/a.run": errAlpha},
 	}
 	ruleA := alwaysMatchRule(time.Second)
@@ -329,18 +331,21 @@ func TestHandleRunsHandlersSequentiallyInRegistryOrder(t *testing.T) {
 	// When the delivery is handled.
 	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
 
-	// Then execution was strictly sequential in registry order.
+	// Then alpha's sentinel is returned by match-order aggregation, all four
+	// matched handlers ran, and concurrent execution stayed bounded.
 	if !errors.Is(err, errAlpha) {
 		t.Fatalf("Handle error = %v, want alpha's sentinel", err)
 	}
-	wantOrder := []string{
+	gotOrder := exec.gotOrder()
+	slices.Sort(gotOrder)
+	want := []string{
 		"alpha/a.run", "alpha/b.run", "beta/index.run", "gamma/index.run",
 	}
-	if got := exec.gotOrder(); !slices.Equal(got, wantOrder) {
-		t.Fatalf("executed = %v, want %v", got, wantOrder)
+	if !slices.Equal(gotOrder, want) {
+		t.Fatalf("executed = %v, want all of %v", gotOrder, want)
 	}
-	if got := exec.peakConcurrency(); got != 1 {
-		t.Fatalf("peak concurrent executions = %d, want 1 (strictly sequential)", got)
+	if got := exec.peakConcurrency(); got < 1 || got > DefaultMaxConcurrentInvocations {
+		t.Fatalf("peak concurrent executions = %d, want 1..%d", got, DefaultMaxConcurrentInvocations)
 	}
 	for _, inv := range []string{"alpha/b.run", "beta/index.run", "gamma/index.run"} {
 		if !prog.IsComplete(inv) {

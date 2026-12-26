@@ -7,7 +7,12 @@
 //     image could not be built). An event matching only an unavailable app
 //     is still MATCHED and engages that app; it is never misclassified as
 //     unmatched
-//   - Execute: matching handlers run sequentially, bounded by their rule's timeout
+//   - Execute: with invocation state, independent matching handlers execute
+//     through a bounded per-event concurrent dispatcher, each bounded by its
+//     rule's timeout; without invocation state, direct callers keep the
+//     sequential fail-fast path. On both paths, parent/lifecycle cancellation
+//     stops admitting new matched work and all started executions are joined
+//     before Handle returns
 //   - Unavailable: a matched invocation of an unavailable app cannot run
 //     this delivery. It claims no handler attempt and touches no handler counter
 //     (no handler ran); Handle reports the retryable runner.ErrAppUnavailable
@@ -35,8 +40,9 @@
 //   - Retry: a failing invocation records a per-invocation retry backoff
 //     (1m/2m/5m/10m, capped at 10m) and counts function_retries_total; once its
 //     attempts (1 + rule.Retries) are exhausted it is marked terminal. Outcomes
-//     are per-invocation and aggregated after the full rule loop (the loop is
-//     sequential, never parallel)
+//     are per-invocation and aggregated in original match order after all
+//     dispatched work is joined (bounded concurrent with invocation state,
+//     sequential and fail-fast without it)
 //   - Attempt boundary: the concurrency slots and the warm-container budget are
 //     admitted BEFORE the per-invocation attempt is claimed, so a capacity
 //     rejection (a slot timeout or a saturated warm budget) records no attempt
@@ -98,7 +104,7 @@
 //     generation on each newly admitted durable marker so an older-generation
 //     node can never retire a newer-generation obligation. Handle preserves its
 //     per-delivery aggregation precedence and its
-//     no-state/schedule/manual behavior unchanged.
+//     schedule/manual behavior unchanged.
 //   - Panic boundary: each invocation's execution runs inside runInvocation,
 //     which recovers an executor/runtime panic and converts it into a normal
 //     failed attempt (metrics + recordFailure), so a panicking execution is

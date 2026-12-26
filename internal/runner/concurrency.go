@@ -159,38 +159,43 @@ func (r *Runner) RemoveAppSemaphore(fnName string) {
 	r.fnSemsMu.Unlock()
 }
 
-// reserveSlots acquires both the global and per-app slots for one
-// invocation, counting a concurrency_waits_total whenever either slot was not
-// immediately free (the acquisition had to block). It returns a release func on
-// success (call it after the invocation, releasing both slots and the in-flight
-// gauge) and whether the acquisition had to block at all (for a debug log); on
-// timeout it returns (nil, ...) and does NOT hold any slot. It must be called
-// BEFORE TryStart so a blocked invocation is never counted as an attempt and does
-// not persist state.
+// reserveSlots acquires both the per-app and global slots for one invocation,
+// counting a concurrency_waits_total whenever either slot was not immediately
+// free (the acquisition had to block). It returns a release func on success
+// (call it after the invocation, releasing both slots and the in-flight gauge)
+// and whether the acquisition had to block at all (for a debug log); on timeout
+// it returns (nil, ...) and does NOT hold any slot. It must be called BEFORE
+// TryStart so a blocked invocation is never counted as an attempt and does not
+// persist state.
+//
+// The per-app slot is acquired FIRST so a worker waiting for its app's capacity
+// never holds a global slot. With concurrent event dispatch and high fan-out for
+// one app, that wait would otherwise occupy every global slot and starve
+// unrelated apps' work.
 func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency int) (release func(), waited bool) {
 	global, fn := r.concurrencySems(fnName, fnConcurrency)
 
-	// Acquire the global slot first (the broader bound). A blocked acquire
-	// counts a wait, whether it eventually succeeds or not.
-	got, w := global.acquire(ctx, r.slotWait)
+	// Acquire the per-app slot first. A blocked acquire counts a wait, whether
+	// it eventually succeeds or not. On timeout no global slot was taken.
+	got, w := fn.acquire(ctx, r.slotWait)
 	if w {
 		r.metrics.Inc(metrics.MetricConcurrencyWaits)
 	}
-	waited = waited || w
+	waited = w
 	if !got {
 		return nil, waited
 	}
 
-	// Then the per-app slot. A blocked acquire also counts a wait. If the
-	// per-app slot never frees, release the global slot so it does not
-	// leak to another app's wait.
-	got, w = fn.acquire(ctx, r.slotWait)
+	// Then the global slot. A blocked acquire also counts a wait. If the global
+	// slot never frees, release the per-app slot so the app's capacity is not
+	// stranded while this caller returns empty-handed.
+	got, w = global.acquire(ctx, r.slotWait)
 	if w {
 		r.metrics.Inc(metrics.MetricConcurrencyWaits)
 	}
 	waited = waited || w
 	if !got {
-		global.release()
+		fn.release()
 		return nil, waited
 	}
 
@@ -205,8 +210,8 @@ func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency 
 			return
 		}
 		released = true
-		fn.release()
 		global.release()
+		fn.release()
 		// Publish the in-flight gauge AFTER dropping below the cap.
 		r.inFlight.Add(-1)
 		r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))

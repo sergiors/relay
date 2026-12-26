@@ -98,7 +98,7 @@ func (r *Runner) InvokeApp(
 			timeout = cap
 		}
 
-		// Reserve the worker-global and per-app concurrency slots, exactly
+		// Reserve the per-app and worker-global concurrency slots, exactly
 		// like the event path. A slot timeout is not an execution: record the
 		// first such error and keep trying the later rules (which may themselves
 		// be blocked, in which case they are reported the same way).

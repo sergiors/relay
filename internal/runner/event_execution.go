@@ -16,7 +16,9 @@ import (
 // eventDelivery carries the per-delivery inputs shared by event preparation,
 // single-handler execution, and outcome aggregation. One value is created per
 // Handle call and copied by value across the stages; it is immutable after
-// construction.
+// construction. The event map is shared read-only by every concurrently
+// dispatched rule: no Runner stage mutates it, and handlers receive marshaled
+// bytes rather than the map itself.
 type eventDelivery struct {
 	ctx             context.Context
 	msgID           string
@@ -37,13 +39,24 @@ type ruleExecutionResult struct {
 	hasExhausted bool
 }
 
+// admissionOutcome classifies a failed pre-claim capacity admission. Parent
+// cancellation is an explicit cancellation outcome so no-state aggregation
+// cannot settle with unstarted matched work; a genuine slot timeout or
+// warm-budget saturation remains an ordinary pending capacity skip.
+func admissionOutcome(ctx context.Context) invocationOutcome {
+	if lifecycleCancelled(ctx) {
+		return outcomeCanceled
+	}
+	return outcomePendingSkip
+}
+
 // executeEventRule runs one matched event rule's single invocation while
 // holding a reference to the app's image for the duration of the invocation.
-// It reserves and releases the worker-global and per-app concurrency slots and
-// the warm-container permit within THIS call, so a multi-rule message never
+// It reserves and releases the per-app and worker-global concurrency slots and
+// its own warm-container permit within THIS call, so a multi-rule message never
 // accumulates them across rules. The invocation is claimed only after capacity
 // admission, and its outcome is returned for aggregation after the full
-// sequential rule loop rather than returned as a message-level error here.
+// matched-task dispatch rather than returned as a message-level error here.
 func (r *Runner) executeEventRule(
 	dispatch eventDelivery,
 	pf *PreparedApp,
@@ -70,11 +83,27 @@ func (r *Runner) executeEventRule(
 	// recordFailure, so it never fabricates an exhaustion/DLQ attribution
 	// either.
 	var claim invstate.Claim
-	// Reserve the worker-global and per-app concurrency slots BEFORE TryStart,
+	// A canceled parent/lifecycle context must stop admitting new work. Check
+	// before capacity acquisition because the semaphore's immediate fast path
+	// does not consult ctx; return the cancellation outcome without fabricating
+	// a handler failure so failure identity is unchanged. This applies to
+	// no-state callers too, not only the durable claim path.
+	if lifecycleCancelled(ctx) {
+		r.log.Debug("App handler: lifecycle canceled before admission; leaving pending",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(deliveryAttempt),
+		)
+		return ruleExecutionResult{outcome: outcomeCanceled}
+	}
+	// Reserve the per-app and worker-global concurrency slots BEFORE TryStart,
 	// so a blocked invocation is never counted as an attempt and does not
-	// persist state. reserveSlots acquires the two semaphores sequentially,
-	// each with its own up-to-slotWait wait, and warm admission can then add
-	// warmAdmitWait, so the total wait may approach 60s + the warm wait —
+	// persist state. reserveSlots acquires the per-app semaphore first and the
+	// global semaphore second, each with its own up-to-slotWait wait, so a
+	// waiter for one app's capacity holds no global slot; warm admission can
+	// then add warmAdmitWait, so the total wait may approach 60s + the warm
+	// wait —
 	// enough to overlap MinPendingIdle and let a reclaim redeliver this
 	// still-waiting message. That overlap is safe: TryStart is the only
 	// admission point and runs AFTER capacity is reserved, and invocation state
@@ -95,7 +124,7 @@ func (r *Runner) executeEventRule(
 			"message_id", msgID,
 			"delivery_attempt", int(deliveryAttempt),
 		)
-		return ruleExecutionResult{outcome: outcomePendingSkip}
+		return ruleExecutionResult{outcome: admissionOutcome(ctx)}
 	}
 	if waited {
 		r.log.Debug("App handler: waiting for concurrency slot",
@@ -121,28 +150,29 @@ func (r *Runner) executeEventRule(
 			"message_id", msgID,
 			"delivery_attempt", int(deliveryAttempt),
 		)
-		return ruleExecutionResult{outcome: outcomePendingSkip}
+		return ruleExecutionResult{outcome: admissionOutcome(ctx)}
 	}
 	warmPermit := runtime.WarmPermitFrom(warmCtx)
 	defer warmPermit.Release()
 	// A lifecycle cancellation that landed while this invocation waited for
-	// capacity must not claim an attempt: with no claim there is no retry
-	// budget or exhaustion to charge, and the message is left pending for a
-	// live consumer after restart (satisfying "shutdown leaves messages
-	// pending, not counted as attempts"). The concurrency slots and warm permit
-	// acquired above are released by the deferred releases on this return path.
-	// This check is deliberately BEFORE TryStart: a cancellation that races an
-	// already-confirmed claim is PRESERVED (the claim is spent, never rolled
-	// back) and handled by recordFailure's cancellation gate below. Gated on
-	// hasState because only the state-carrying path claims a persisted attempt.
-	if hasState && lifecycleCancelled(ctx) {
+	// capacity must not claim an attempt or start a handler: with no claim there
+	// is no retry budget or exhaustion to charge, and the message is left
+	// pending for a live consumer after restart (satisfying "shutdown leaves
+	// messages pending, not counted as attempts"). The concurrency slots and
+	// warm permit acquired above are released by the deferred releases on this
+	// return path. This check is deliberately BEFORE TryStart: a cancellation
+	// that races an already-confirmed claim is PRESERVED (the claim is spent,
+	// never rolled back) and handled by recordFailure's cancellation gate below.
+	// It applies without invocation state too, so a canceled parent context
+	// never starts handler work even when admission raced the cancellation.
+	if lifecycleCancelled(ctx) {
 		r.log.Debug("App handler: lifecycle canceled before claim; leaving pending without claiming an attempt",
 			"app", pf.fn.Name,
 			"handler", rule.Handler,
 			"message_id", msgID,
 			"delivery_attempt", int(deliveryAttempt),
 		)
-		return ruleExecutionResult{outcome: outcomePendingSkip}
+		return ruleExecutionResult{outcome: outcomeCanceled}
 	}
 	// Claim the invocation for this execution before running it. TryStart
 	// atomically persists an absolute running deadline (the claim protection

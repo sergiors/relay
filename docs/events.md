@@ -152,14 +152,24 @@ acknowledged without retry.
 
 ## Execution, retries, and delivery
 
-Relay runs matching handlers sequentially for one message; separate messages may
-run concurrently, subject to worker and app concurrency limits. Handler output
-is available through Docker container logs.
+Relay may execute matching handlers concurrently for one message. The number
+executing at once is bounded by the existing per-worker invocation limit and
+each app's per-worker `concurrency` limit; worker capacity is shared with other
+work. There is no guaranteed start, execution, or completion order between
+matching handlers.
+Handler output is available through Docker container logs.
 
-Delivery is **at least once**, not exactly once. A handler may run again after a
-crash, so handlers that cause side effects should be idempotent. Relay
-acknowledges a message only after every matched invocation is terminal: it
-succeeded or was dead-lettered after exhausting its retry budget.
+Each invocation has its own timeout and retry budget. A handler failure does not
+cancel its other matching handlers; successful siblings remain successful and
+are not rerun just because another sibling needs a retry. Relay settles the event
+only after all matched invocations are terminal: each succeeded or was
+dead-lettered after exhausting its retry budget. Delivery is **at least once**,
+not exactly once: an invocation may run again after a crash or uncertain
+settlement, so handlers that cause side effects should be idempotent.
+
+Applications that relied on matching handlers running sequentially to coordinate
+side effects must add their own coordination or combine the dependent work in one
+handler. Concurrent execution provides no ordering guarantee.
 
 If the Redis consumer group is lost, Relay recreates it at ID 0 when it next
 observes the loss and replays the entries still present in the stream. The lost

@@ -12,9 +12,9 @@ import (
 
 // invocationOutcome classifies what one delivery round did for a single matched
 // invocation. The single-handler execution stage returns one of these per
-// invocation so Handle can aggregate the per-invocation outcomes AFTER the
-// whole rule loop (see Handle's doc comment), rather than fail-fast on the
-// first failure. outcomeRetryable and outcomeExhausted are produced by
+// invocation so Handle can aggregate the per-invocation outcomes AFTER all
+// matched work is dispatched and joined (see Handle's doc comment), rather than
+// fail-fast on the first failure on the state-carrying path. outcomeRetryable and outcomeExhausted are produced by
 // recordFailure; the skip outcomes are produced by the TryStart/slot paths and
 // terminal checks.
 type invocationOutcome int
@@ -32,6 +32,11 @@ const (
 	// (running or waiting out a retry backoff) or its concurrency slot timed out:
 	// it is unresolved, so the message must stay pending (never ACKed).
 	outcomePendingSkip
+	// outcomeCanceled means the parent/lifecycle context was canceled before the
+	// invocation was admitted or started. It is unresolved and leaves the message
+	// pending; unlike a capacity pending skip, it takes precedence over prior
+	// successes so a canceled delivery never settles with matched tasks unstarted.
+	outcomeCanceled
 	// outcomeRetryable means the invocation failed a retryable attempt: a retry
 	// backoff was scheduled and the message must stay pending for a later retry.
 	outcomeRetryable
@@ -130,10 +135,18 @@ func (r *Runner) runInvocation(
 // "<app>/<handler>" invocations, and each is tracked independently in the
 // per-message invocation-state hash. Every eligible matching invocation gets its
 // own attempt on each delivery regardless of the others' outcomes: a failure in one
-// handler does NOT prevent later matching handlers from running. The rule loop is
-// strictly sequential (never parallel), and after iterating every matching rule
-// Handle aggregates the per-invocation outcomes into the message-level return
-// contract below.
+// handler does NOT prevent other matching handlers from running. With invocation
+// state, multiple matched rules execute through a bounded per-event concurrent
+// dispatcher (bounded by the worker-global invocation cap, never one goroutine
+// per match); a single match takes a direct fast path and zero matches remain
+// unchanged. The event payload and pinned snapshot are shared read-only across
+// dispatches. Each task's result is written to its own index and all started
+// work is joined before outcomes are aggregated in original match order,
+// independent of completion order. Without invocation state, direct callers keep
+// the sequential fail-fast path (the first retryable failure returns immediately
+// and later handlers do not start); parent cancellation stops admission and
+// keeps the delivery pending. Handle then aggregates the per-invocation
+// outcomes into the message-level return contract below.
 //
 // Invocation state: when the stream layer injects an InvocationState into ctx
 // (see invocation.WithState), Handle skips any matching invocation whose
@@ -146,9 +159,11 @@ func (r *Runner) runInvocation(
 // app_events_matched_total still counts the app as engaged (it
 // matched), which is attribution, not execution counting. When no invocation
 // state is present (direct Handle callers/tests, or invocation tracking
-// disabled) Handle behaves exactly as before: it runs every matching handler
-// and returns the first failure's plain error immediately, with no invocation
-// wrapping or DLQ attribution.
+// disabled) Handle keeps the sequential fail-fast path: it runs matching
+// handlers in match order and returns the first failure's plain error
+// immediately, with no invocation wrapping or DLQ attribution. Parent
+// cancellation stops admission of later handlers and keeps the delivery
+// pending.
 //
 // The per-invocation attempt is claimed (TryStart) only AFTER the concurrency
 // slots and the warm-container budget are admitted, so a capacity rejection
@@ -176,7 +191,7 @@ func (r *Runner) runInvocation(
 // app is removed/invalidated) the pending entry is cleared atomically with the
 // registry mutation.
 //
-// Return contract (with invocation state, aggregated after the full rule loop),
+// Return contract (with invocation state, aggregated after dispatched work joins),
 // in precedence order:
 //   - a wrapped invstate.ErrInvocationNotEligible containing
 //     invstate.ErrInvocationClaimUnconfirmed when any matched invocation's
@@ -283,24 +298,22 @@ func (r *Runner) Handle(
 	// pending desired rules, record the settlement snapshot, classify metrics).
 	prepared := r.prepareEvent(dispatch, snap)
 
-	// Stage 2: execute matched available rules strictly sequentially. With
-	// invocation state, a failure never prevents later rules from getting their
-	// own attempt; without state, the first failure returns immediately. Each
-	// rule claims and releases its slots and warm permit within its own call.
-	var outcomes eventOutcomeAggregate
+	// Stage 2: collect the matched available rules in deterministic match order
+	// (registry app order, then rule declaration order). Complete invocations
+	// are skipped before dispatch exactly as before. A matched rule's
+	// invocation identity is stable across restarts and config reloads as long
+	// as the rule still exists: the app name and the rule handler string.
+	// Renaming either invalidates old invocation state — old entries simply
+	// never match, and the msg-level set of required invocations is recomputed
+	// each delivery from current templates, so a rule removed from the template
+	// no longer gates the ACK.
+	tasks := make([]eventRuleTask, 0)
 	for _, pf := range snap.fns {
 		if !pf.available {
 			continue
 		}
 		rules := snap.matchingRules(pf, event)
 		for _, rule := range rules {
-			// The invocation identity is stable across restarts and config
-			// reloads as long as the rule still exists: the app name and the
-			// rule handler string. Renaming either invalidates old invocation
-			// state — old entries simply never match, and the msg-level set of
-			// required invocations is recomputed each delivery from current
-			// templates, so a rule removed from the template no longer gates the
-			// ACK.
 			invocation := pf.fn.Name + "/" + rule.Handler
 			if hasState && invState.IsComplete(invocation) {
 				r.log.Debug("App handler: already succeeded for event; skipping",
@@ -323,21 +336,53 @@ func (r *Runner) Handle(
 				timeout > cap {
 				timeout = cap
 			}
+			tasks = append(tasks, eventRuleTask{
+				pf:         pf,
+				rule:       rule,
+				invocation: invocation,
+				timeout:    timeout,
+				lease:      snap.pinFor(pf),
+			})
+		}
+	}
+
+	// Stage 3: execute the matched tasks and aggregate their outcomes in
+	// original match order. Zero matches remain unchanged. Without invocation
+	// state (direct callers/tests) preserve the old fail-fast behavior exactly
+	// — run sequentially and return the first failure's plain error immediately
+	// without running later handlers. With state, one match takes a direct fast
+	// path and multiple matches use the bounded per-event dispatcher.
+	var outcomes eventOutcomeAggregate
+	if len(tasks) == 0 {
+		return outcomes.result(dispatch, prepared)
+	}
+	if !hasState {
+		for _, task := range tasks {
+			if lifecycleCancelled(dispatch.ctx) {
+				outcomes.record(ruleExecutionResult{outcome: outcomeCanceled})
+				break
+			}
 			ruleResult := r.executeEventRule(
-				dispatch, pf, rule, invocation, timeout, snap.pinFor(pf),
+				dispatch, task.pf, task.rule, task.invocation,
+				task.timeout, task.lease,
 			)
-			if !hasState && ruleResult.outcome == outcomeRetryable {
-				// No invocation state (direct callers/tests): preserve the old
-				// fail-fast behavior exactly — return the first failure's plain
-				// error immediately without running later handlers. No
-				// invocation wrapping or DLQ attribution when matched.
+			if ruleResult.outcome == outcomeRetryable {
 				return ruleResult.err
 			}
 			outcomes.record(ruleResult)
 		}
+		return outcomes.result(dispatch, prepared)
 	}
-
-	// Stage 3: aggregate the per-invocation outcomes into the message-level
-	// return contract after the full sequential loop.
+	if len(tasks) == 1 {
+		task := tasks[0]
+		outcomes.record(r.executeEventRule(
+			dispatch, task.pf, task.rule, task.invocation,
+			task.timeout, task.lease,
+		))
+		return outcomes.result(dispatch, prepared)
+	}
+	for _, result := range r.executeEventTasks(dispatch, tasks) {
+		outcomes.record(result)
+	}
 	return outcomes.result(dispatch, prepared)
 }

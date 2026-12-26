@@ -12,6 +12,7 @@ import (
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
 	"relay/internal/observability/metrics"
+	"relay/internal/runtime"
 	"relay/internal/testutil"
 )
 
@@ -47,6 +48,92 @@ func (s *startBarrierState) TryStart(invocation string, timeout time.Duration) (
 	close(s.entered)
 	<-s.release
 	return s.fakeInvocationState.TryStart(invocation, timeout)
+}
+
+// blockingSuccessExecutor signals entry, ignores its invocation context, blocks
+// until release closes, and returns success. It lets a test cancel the parent
+// while one handler is running and still observe the handler completing, so
+// the next matched task encounters the cancellation deterministically.
+type blockingSuccessExecutor struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *blockingSuccessExecutor) Execute(context.Context, *runtime.Prepared, string, []byte, []string) error {
+	e.once.Do(func() { close(e.entered) })
+	<-e.release
+	return nil
+}
+
+// armedDoneContext signals the first time Done is observed after arm is called.
+// It lets a test wait until a later task's admission select is actually blocked
+// on ctx.Done rather than canceling before that task starts.
+type armedDoneContext struct {
+	context.Context
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *armedDoneContext) arm() {
+	c.mu.Lock()
+	c.armed = true
+	c.mu.Unlock()
+}
+
+func (c *armedDoneContext) Done() <-chan struct{} {
+	c.mu.Lock()
+	armed := c.armed
+	c.mu.Unlock()
+	if armed {
+		c.once.Do(func() { close(c.entered) })
+	}
+	return c.Context.Done()
+}
+
+// armingSuccessExecutor arms the admission-wait observer and then completes
+// successfully, so the next sequential no-state task is the one that blocks in
+// admission.
+type armingSuccessExecutor struct {
+	countingExecutor
+	arm func()
+}
+
+func (e *armingSuccessExecutor) Execute(
+	ctx context.Context, prepared *runtime.Prepared, handler string,
+	payload []byte, extraEnv []string,
+) error {
+	e.arm()
+	return e.countingExecutor.Execute(ctx, prepared, handler, payload, extraEnv)
+}
+
+// betaBlockingWarmExecutor lets alpha's warm-budget admission pass and holds
+// beta's admission blocked on its context until cancellation. It implements
+// the request-aware admitter so the decision is deterministic under the
+// concurrent dispatcher.
+type betaBlockingWarmExecutor struct {
+	countingExecutor
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (e *betaBlockingWarmExecutor) AcquireWarmPermit(
+	context.Context,
+) (*runtime.WarmPermit, error) {
+	return nil, nil
+}
+
+func (e *betaBlockingWarmExecutor) AcquireWarmPermitFor(
+	ctx context.Context, req runtime.WarmRequest,
+) (*runtime.WarmPermit, error) {
+	if req.App != "beta" {
+		return nil, nil
+	}
+	e.once.Do(func() { close(e.entered) })
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 // assertNoRunnerLeak asserts that a canceled delivery stranded no concurrency
@@ -130,6 +217,159 @@ func TestRunnerPreClaimCancellationSkipsClaim(t *testing.T) {
 		t.Fatalf("executor calls = %d, want 0", got)
 	}
 	assertNoCharge(t, prog, "fn/index.run")
+	assertNoRunnerLeak(t, r)
+}
+
+// TestRunnerNoStatePreClaimCancellationSkipsHandlers pins the no-state direct
+// path's pre-admission cancellation check: a canceled parent context must stop
+// handler admission even when no invocation state is present, leaving the
+// delivery pending with the existing ErrInvocationNotEligible sentinel.
+func TestRunnerNoStatePreClaimCancellationSkipsHandlers(t *testing.T) {
+	exec := &countingExecutor{}
+	r := NewWithMetrics([]*PreparedApp{fnWithConcurrency(t, "fn", 1, exec)}, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+		t.Fatalf("Handle under a canceled parent = %v, want ErrInvocationNotEligible", err)
+	}
+	if got := exec.count(); got != 0 {
+		t.Fatalf("executor calls = %d, want 0", got)
+	}
+	assertNoRunnerLeak(t, r)
+}
+
+// TestRunnerNoStateCancellationBetweenTasksOverridesExecutedSuccess pins that a
+// cancellation landing after one no-state task succeeded still stops admission
+// of later matched tasks and overrides the legacy executed-success tail: the
+// delivery stays pending rather than settling with unstarted work.
+func TestRunnerNoStateCancellationBetweenTasksOverridesExecutedSuccess(t *testing.T) {
+	alpha := &blockingSuccessExecutor{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	beta := &countingExecutor{}
+	r := NewWithMetrics([]*PreparedApp{
+		alwaysMatchFn(t, "alpha", alpha),
+		alwaysMatchFn(t, "beta", beta),
+	}, testutil.DiscardLogger(), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
+	}()
+	<-alpha.entered
+	cancel()
+	close(alpha.release)
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+			t.Fatalf("Handle after cancellation between tasks = %v, want ErrInvocationNotEligible", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return after cancellation between tasks")
+	}
+	if got := beta.count(); got != 0 {
+		t.Fatalf("beta executor calls = %d, want 0 (later task must not start after cancellation)", got)
+	}
+	assertNoRunnerLeak(t, r)
+}
+
+// TestRunnerNoStateCancellationDuringSlotAdmissionOverridesExecutedSuccess
+// pins cancellation while the later no-state task is blocked acquiring a slot:
+// the failure is classified as canceled rather than an ordinary capacity skip,
+// so alpha's prior success does not make Handle settle with beta unstarted.
+func TestRunnerNoStateCancellationDuringSlotAdmissionOverridesExecutedSuccess(t *testing.T) {
+	base, cancel := context.WithCancel(context.Background())
+	watch := &armedDoneContext{Context: base, entered: make(chan struct{})}
+	alpha := &armingSuccessExecutor{arm: watch.arm}
+	beta := &countingExecutor{}
+	r := NewWithMetrics([]*PreparedApp{
+		fnWithConcurrency(t, "alpha", 1, alpha),
+		fnWithConcurrency(t, "beta", 1, beta),
+	}, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(8)
+	r.slotWait = 10 * time.Second
+
+	// Fill beta's per-app semaphore so beta reaches the blocking admission
+	// wait after alpha has already succeeded in the sequential no-state loop.
+	_, betaSem := r.concurrencySems("beta", 1)
+	betaSem.slots <- struct{}{}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.Handle(watch, "m-1", map[string]any{"status": "ok"})
+	}()
+	select {
+	case <-watch.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("beta never entered the blocked slot-admission select")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		betaSem.release()
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+			t.Fatalf("Handle after slot-admission cancellation = %v, want ErrInvocationNotEligible", err)
+		}
+	case <-time.After(2 * time.Second):
+		betaSem.release()
+		t.Fatal("Handle did not return promptly after slot-admission cancellation")
+	}
+	if got := alpha.count(); got != 1 {
+		t.Fatalf("alpha executor calls = %d, want 1", got)
+	}
+	if got := beta.count(); got != 0 {
+		t.Fatalf("beta executor calls = %d, want 0", got)
+	}
+	assertNoRunnerLeak(t, r)
+}
+
+// TestRunnerNoStateCancellationDuringWarmAdmissionOverridesExecutedSuccess pins
+// cancellation while the later no-state task is blocked in warm-budget
+// admission: the pre-claim failure must be classified as canceled, not an
+// ordinary saturated-warm skip, so prior success does not settle the delivery.
+func TestRunnerNoStateCancellationDuringWarmAdmissionOverridesExecutedSuccess(t *testing.T) {
+	alpha := &countingExecutor{}
+	beta := &betaBlockingWarmExecutor{entered: make(chan struct{})}
+	r := NewWithMetrics([]*PreparedApp{
+		fnWithConcurrency(t, "alpha", 1, alpha),
+		fnWithConcurrency(t, "beta", 1, beta),
+	}, testutil.DiscardLogger(), nil)
+	r.warmWait = 10 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
+	}()
+	select {
+	case <-beta.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("beta never entered blocked warm admission")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+			t.Fatalf("Handle after warm-admission cancellation = %v, want ErrInvocationNotEligible", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return promptly after warm-admission cancellation")
+	}
+	if got := alpha.count(); got != 1 {
+		t.Fatalf("alpha executor calls = %d, want 1", got)
+	}
+	if got := beta.count(); got != 0 {
+		t.Fatalf("beta executor calls = %d, want 0", got)
+	}
 	assertNoRunnerLeak(t, r)
 }
 

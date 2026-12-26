@@ -959,7 +959,7 @@ export async function second(event) {
 	// independent handler.second does run and completes on this
 	// redelivery, which also synchronizes the survivor's processing of
 	// the delivery deterministically.
-	waitGatedEntry(t, gate, "second", email, settleTimeout,
+	waitGatedEntry(t, gate, "second", email, recoveryTimeout,
 		diagSurvivor, survivor)
 	testutil.WaitFor(t, settleTimeout,
 		"the survivor to refuse the protected reclaim", func() bool {
