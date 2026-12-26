@@ -148,6 +148,7 @@ func (b *Backend) cleanupPass(
 		now:       time.Now,
 		log:       b.log,
 		cursor:    &b.cleanupCursor,
+		locks:     &b.stateLocks,
 	}
 	return cleanup.run(ctx)
 }
@@ -171,10 +172,12 @@ func (b *Backend) cleanupStore(ctx context.Context) (cleanupStore, error) {
 	}
 	bucket := binding.status.Bucket()
 	return jetStreamCleanupStore{
-		jetStreamStateStore: jetStreamStateStore{kv: kv},
-		stream:              stream,
-		subjectPrefix:       "$KV." + bucket + ".",
-		subjectFilter:       "$KV." + bucket + "." + stateKeyFilter,
+		jetStreamStateStore: jetStreamStateStore{
+			kv: kv, locks: &b.stateLocks,
+		},
+		stream:        stream,
+		subjectPrefix: "$KV." + bucket + ".",
+		subjectFilter: "$KV." + bucket + "." + stateKeyFilter,
 	}, nil
 }
 
@@ -185,12 +188,19 @@ type stateCleanup struct {
 	now       func() time.Time
 	log       *slog.Logger
 	cursor    *uint64
+	locks     *stateMutationLocks
 }
 
 func (c stateCleanup) run(ctx context.Context) (StateCleanup, error) {
 	var result StateCleanup
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if c.locks == nil {
+		c.locks = stateMutationLocksFrom(c.store)
+	}
+	if c.locks == nil {
+		c.locks = &stateMutationLocks{}
 	}
 	enumerationStart := time.Now()
 	last, err := c.store.lastRevision(ctx)
@@ -312,6 +322,11 @@ func (c stateCleanup) expireOne(
 			"key", key, "reason", err)
 		return nil
 	}
+	release, err := c.locks.acquire(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer release()
 	for range maxStateCASAttempts {
 		if err := ctx.Err(); err != nil {
 			return err

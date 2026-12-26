@@ -44,6 +44,10 @@ type Backend struct {
 	// oldest record every time.
 	cleanupMu     sync.Mutex
 	cleanupCursor uint64
+
+	// stateLocks coordinates local mutations of one delivery record across
+	// sibling State handles on this backend.
+	stateLocks stateMutationLocks
 }
 
 // Open validates cfg, connects to the NATS server, reports lifecycle
@@ -475,11 +479,12 @@ func (b *Backend) InvocationState(
 	if err := b.validateDeliveryIdentity(message.Identity); err != nil {
 		return nil, err
 	}
-	kv, err := b.ensureKV(ctx)
+	store, err := b.stateStore(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return NewInvocationState(ctx, kv, message.Identity, logger), nil
+	return newInvocationStateForIdentity(
+		ctx, store, message.Identity, logger), nil
 }
 
 // stateStore binds the invocation-state bucket and returns the compare-and-set
@@ -490,7 +495,7 @@ func (b *Backend) stateStore(ctx context.Context) (stateStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return jetStreamStateStore{kv: kv}, nil
+	return jetStreamStateStore{kv: kv, locks: &b.stateLocks}, nil
 }
 
 // ackFloor reads the configured durable consumer's contiguous acknowledgment

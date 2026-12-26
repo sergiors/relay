@@ -548,11 +548,11 @@ func (b *Backend) AuthorizeSettlement(
 	if err := b.validateDeliveryIdentity(message.Identity); err != nil {
 		return false, err
 	}
-	kv, err := b.ensureKV(ctx)
+	stateStore, err := b.stateStore(ctx)
 	if err != nil {
 		return false, err
 	}
 	state := newInvocationStateForIdentity(
-		ctx, jetStreamStateStore{kv: kv}, message.Identity, logger)
+		ctx, stateStore, message.Identity, logger)
 	return state.AuthorizeSettlement(store, entries)
 }

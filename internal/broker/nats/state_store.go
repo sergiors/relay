@@ -30,7 +30,12 @@ var (
 // writes use the bucket's revision compare-and-set, so each delivery record has
 // exactly one authoritative version.
 type jetStreamStateStore struct {
-	kv jetstream.KeyValue
+	kv    jetstream.KeyValue
+	locks *stateMutationLocks
+}
+
+func (s jetStreamStateStore) stateMutationLocks() *stateMutationLocks {
+	return s.locks
 }
 
 func (s jetStreamStateStore) get(ctx context.Context, key string) ([]byte, uint64, error) {

@@ -86,12 +86,17 @@ func newInvocationState(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	locks := stateMutationLocksFrom(store)
+	if locks == nil {
+		locks = &stateMutationLocks{}
+	}
 	state := &invocationState{
 		ctx:   ctx,
 		store: store,
 		key:   key,
 		log:   logger,
 		now:   time.Now,
+		locks: locks,
 	}
 	for _, opt := range opts {
 		opt(state)
@@ -110,6 +115,7 @@ type invocationState struct {
 	identity MessageIdentity
 	log      *slog.Logger
 	now      func() time.Time
+	locks    *stateMutationLocks
 }
 
 func (s *invocationState) IsComplete(invocationID string) bool {
@@ -608,6 +614,11 @@ func (s *invocationState) readRecord(
 func (s *invocationState) mutate(
 	ctx context.Context, apply func(*stateRecord) (bool, error),
 ) error {
+	release, err := s.locks.acquire(ctx, s.key)
+	if err != nil {
+		return err
+	}
+	defer release()
 	for attempt := 0; attempt < maxStateCASAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
