@@ -159,6 +159,20 @@ func startWorker(t *testing.T, cfg workerConfig) *workerEnv {
 		})
 	}
 
+	// Remove this run's per-node execution-control network. Production
+	// deliberately persists relay-control-<NODE_ID>, so each run's unique
+	// consumerName would otherwise leak a /16 subnet-consuming bridge into
+	// the shared daemon. The cleanups registered below this line (state
+	// close, monitor join, manager.Close, cancel) all run BEFORE this one
+	// under LIFO, so the manager has torn down its warm execution containers
+	// and the lifecycle has stopped when the helper inspects the network. It
+	// removes only the exact network this run provisioned, and only after the
+	// strict ownership-label and empty-endpoint checks — never a sweep of
+	// other networks. As with the image cleanup, a nil raw client disables it.
+	if cfg.docker != nil {
+		testutil.CleanupControlNetwork(t, cfg.docker, cfg.consumerName)
+	}
+
 	m := metrics.New()
 
 	ctx, cancel := context.WithCancel(context.Background())

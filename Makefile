@@ -17,6 +17,17 @@ GOTEST ?= $(GO) test
 GOMODCACHE ?= $(shell $(GO) env GOMODCACHE)
 E2E_GO_IMAGE ?= golang:1.27
 CI_LOCAL_PROJECT ?= relay-ci-$(notdir $(CURDIR))-$(shell printf '%s' '$(CURDIR)' | shasum -a 256 | cut -c1-8)
+# Avoid the nested DIND pool and isolate Compose projects with derived subnets.
+CI_LOCAL_SUBNET ?= $(shell printf '%s' '$(CI_LOCAL_PROJECT)' | shasum -a 256 | \
+	awk '{ \
+		hash = tolower(substr($$1, 1, 4)); digits = "0123456789abcdef"; \
+		first = index(digits, substr(hash, 1, 1)) - 1; \
+		second = index(digits, substr(hash, 2, 1)) - 1; \
+		third = index(digits, substr(hash, 3, 1)) - 1; \
+		fourth = index(digits, substr(hash, 4, 1)) - 1; \
+		printf "10.%d.%d.0/24", first * 16 + second, third * 16 + fourth \
+	}')
+export CI_LOCAL_SUBNET
 # Optional Go test selector forwarded to the runtime benchmark's -run flag.
 # Use a nested pattern such as
 # '^TestRuntimeBenchmark$/^cross-app-io-5-python$/^redis_isolated$'.
@@ -57,7 +68,7 @@ test-e2e-incontainer:
 		-w /src -e GOCACHE=/go-cache \
 		$(E2E_GO_IMAGE) $(GOTEST) $(E2E_RACE_FLAG) -timeout 20m \
 		-tags=e2e,relayincontainer -count=1 \
-		./internal/runtime
+		./internal/runtime ./internal/runner
 
 test-all: test-unit test-integration test-e2e
 

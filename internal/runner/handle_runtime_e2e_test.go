@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/moby/moby/client"
 
 	"relay/internal/app"
 	brokerredis "relay/internal/broker/redis"
@@ -22,19 +25,29 @@ import (
 )
 
 func TestE2EHandleOverlapsRealPythonAndNodeHandlers(t *testing.T) {
-	testutil.RequireDocker(t)
+	dcli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	endpoint := newRunnerBarrierEndpoint(t)
-	manager, err := runtime.NewManager(slog.Default(), nil, testutil.UniqueName(t, "runner-overlap"))
+	// Unique per-run node ID: its execution-control network is this test's
+	// own, removed through CleanupControlNetwork below instead of being left
+	// behind in the shared daemon.
+	nodeID := testutil.UniqueName(t, "runner-overlap")
+	manager, err := runtime.NewManager(slog.Default(), nil, nodeID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Registered BEFORE EnsureControlNetwork so a partial provisioning failure
+	// after network creation still removes the exact network, and BEFORE the
+	// manager-close cleanup so LIFO runs it after the manager has torn down its
+	// execution containers: only this test's exact relay-control-<nodeID>
+	// network is inspected, ownership-checked, and removed — never a sweep.
+	testutil.CleanupControlNetwork(t, dcli, nodeID)
+	t.Cleanup(func() { _ = manager.Close() })
 	if err := manager.EnsureControlNetwork(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = manager.Close() })
+	endpoint := newRunnerBarrierEndpoint(t, dcli, nodeID)
 
 	pythonApp := buildRunnerOverlapApp(t, ctx, manager, "python", "python3.14", endpoint.url, `
 import json
@@ -98,13 +111,15 @@ export async function second(event) { await report("node-two-second", event); }
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			endpoint.reset(tt.want)
+			runCtx, cancelRun := context.WithCancel(ctx)
+			t.Cleanup(cancelRun)
 			t.Cleanup(endpoint.release)
 			r := New(tt.apps, slog.Default())
 			if tt.globalLimit > 0 {
 				r.SetMaxConcurrentInvocations(tt.globalLimit)
 			}
 			state := newFakeInvocationState()
-			runCtx := brokerredis.WithInvocationState(ctx, state)
+			runCtx = brokerredis.WithInvocationState(runCtx, state)
 			done := make(chan error, 1)
 			go func() {
 				done <- r.Handle(runCtx, "e2e-message", map[string]any{
@@ -119,7 +134,13 @@ export async function second(event) { await report("node-two-second", event); }
 						t.Fatalf("concurrent HTTP callbacks before release = %d, want 1", got)
 					}
 					endpoint.release()
-				case <-ctx.Done():
+				case err := <-done:
+					endpoint.release()
+					if err != nil {
+						t.Fatalf("Handle returned before any real handler entered the HTTP barrier: %v", err)
+					}
+					t.Fatal("Handle returned without any real handler entering the HTTP barrier")
+				case <-runCtx.Done():
 					endpoint.release()
 					t.Fatal("no real handler entered the HTTP barrier")
 				}
@@ -127,7 +148,13 @@ export async function second(event) { await report("node-two-second", event); }
 				select {
 				case <-endpoint.allEntered:
 					endpoint.release()
-				case <-ctx.Done():
+				case err := <-done:
+					endpoint.release()
+					if err != nil {
+						t.Fatalf("Handle returned before expected real handlers entered the HTTP barrier: %v", err)
+					}
+					t.Fatal("Handle returned without expected real handlers entering the HTTP barrier")
+				case <-runCtx.Done():
 					endpoint.release()
 					t.Fatal("expected real handlers did not concurrently enter the HTTP barrier")
 				}
@@ -137,7 +164,7 @@ export async function second(event) { await report("node-two-second", event); }
 				if err != nil {
 					t.Fatalf("Handle: %v", err)
 				}
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				t.Fatal("Handle did not reach a terminal outcome")
 			}
 			if got := endpoint.reported(); !sameStrings(got, tt.want) {
@@ -182,7 +209,9 @@ func buildRunnerOverlapApp(
 	if language == "python3.14" {
 		entry = "handler.py"
 	}
-	source = fmt.Sprintf(source, endpoint)
+	// source is a literal handler body: never format it, or fmt appends its
+	// %!(EXTRA ...) diagnostic when there is no verb. Only endpointDecl carries
+	// the %q placeholder for the endpoint value.
 	if endpointDecl != "" {
 		source = fmt.Sprintf(endpointDecl, endpoint) + source
 	}
@@ -216,13 +245,15 @@ type runnerBarrierEndpoint struct {
 	releaseCh    chan struct{}
 }
 
-func newRunnerBarrierEndpoint(t *testing.T) *runnerBarrierEndpoint {
+func newRunnerBarrierEndpoint(
+	t *testing.T, cli *client.Client, nodeID string,
+) *runnerBarrierEndpoint {
 	t.Helper()
 	listener, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := containerReachableHost(t)
+	host := containerReachableHost(t, cli, nodeID)
 	e := &runnerBarrierEndpoint{url: fmt.Sprintf("http://%s:%d/", host, listener.Addr().(*net.TCPAddr).Port)}
 	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var report struct {
@@ -262,7 +293,13 @@ func newRunnerBarrierEndpoint(t *testing.T) *runnerBarrierEndpoint {
 		e.mu.Unlock()
 	})}
 	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+		}
+	})
 	return e
 }
 
@@ -303,8 +340,20 @@ func (e *runnerBarrierEndpoint) peakActive() int {
 	return e.peak
 }
 
-func containerReachableHost(t *testing.T) string {
+// containerReachableHost returns an IPv4 address the handler execution
+// containers can dial back to this test process. The execution containers join
+// this test's control network, so prefer this process's local address inside
+// that network's subnet: in an in-container run that is the self endpoint
+// production attached, not an unrelated default-bridge interface. It falls
+// back to the first non-loopback IPv4 interface only when the control network's
+// IPAM configuration exposes no valid subnet.
+func containerReachableHost(
+	t *testing.T, cli *client.Client, nodeID string,
+) string {
 	t.Helper()
+	if host, ok := controlNetworkLocalIPv4(t, cli, nodeID); ok {
+		return host
+	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		t.Fatalf("list interface addresses: %v", err)
@@ -320,6 +369,63 @@ func containerReachableHost(t *testing.T) string {
 	}
 	t.Fatal("no non-loopback IPv4 interface is available for the handler callback")
 	return ""
+}
+
+// controlNetworkLocalIPv4 finds this process's IPv4 address on the exact
+// per-node control network the test's manager provisioned. The address can
+// appear asynchronously after in-container attachment, so it is polled within
+// a bounded window; missing subnets fall back to the host-run selection.
+func controlNetworkLocalIPv4(
+	t *testing.T, cli *client.Client, nodeID string,
+) (string, bool) {
+	t.Helper()
+	name := testutil.ControlNetworkName(nodeID)
+	inspectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	insp, err := cli.NetworkInspect(inspectCtx, name, client.NetworkInspectOptions{})
+	if err != nil {
+		t.Fatalf("inspect control network %s for handler callback host: %v", name, err)
+	}
+	subnets := make([]netip.Prefix, 0, len(insp.Network.IPAM.Config))
+	for _, cfg := range insp.Network.IPAM.Config {
+		if cfg.Subnet.IsValid() {
+			subnets = append(subnets, cfg.Subnet)
+		}
+	}
+	if len(subnets) == 0 {
+		return "", false
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			t.Fatalf("list local interface addresses: %v", err)
+		}
+		for _, addr := range addrs {
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok || ipnet.IP.IsLoopback() {
+				continue
+			}
+			ip4 := ipnet.IP.To4()
+			if ip4 == nil {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ip4)
+			if !ok {
+				continue
+			}
+			for _, subnet := range subnets {
+				if subnet.Contains(ip) {
+					return ip.String(), true
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no local IPv4 interface lies in control network %s subnet(s) %v for the handler callback",
+				name, subnets)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func sameStrings(a, b []string) bool {

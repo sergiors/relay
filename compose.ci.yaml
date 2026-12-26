@@ -76,3 +76,9 @@ volumes:
   pnpm-cache:
   dind-data:
   nats-data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${CI_LOCAL_SUBNET:-10.213.37.0/24}
