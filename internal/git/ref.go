@@ -31,7 +31,7 @@ func IsHashLike(ref string) bool {
 	if n < 4 || n > 64 {
 		return false
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		switch {
 		case ref[i] >= '0' && ref[i] <= '9':
 		case ref[i] >= 'a' && ref[i] <= 'f':

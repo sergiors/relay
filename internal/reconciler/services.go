@@ -967,10 +967,7 @@ func reconcileWithObserver(
 					}
 					preparationAttempt = 0
 				} else {
-					attempt := unfinished.CandidateAttempt
-					if preparationAttempt > attempt {
-						attempt = preparationAttempt
-					}
+					attempt := max(preparationAttempt, unfinished.CandidateAttempt)
 					if attempt < 1 {
 						attempt = 1
 					}
@@ -3050,10 +3047,7 @@ func serviceHealthBackoff(interval time.Duration, attempt int) time.Duration {
 // starts at one minute and doubles toward that interval. Only the delay is
 // capped; there is no attempt cutoff.
 func servicePreparationBackoff(interval time.Duration, attempt int) time.Duration {
-	limit := maxServiceHealthRetryDelay
-	if interval > limit {
-		limit = interval
-	}
+	limit := max(interval, maxServiceHealthRetryDelay)
 	delay := interval
 	if delay <= 0 || delay > maxServiceHealthRetryDelay {
 		delay = maxServiceHealthRetryDelay

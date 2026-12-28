@@ -53,10 +53,7 @@ type streamTrimmer interface {
 // removed on the first tick after it crosses the cutoff, so it can survive at
 // most `interval` past the window.
 func retentionTickInterval(retention time.Duration) time.Duration {
-	interval := retention / 24
-	if interval < time.Minute {
-		interval = time.Minute
-	}
+	interval := max(retention/24, time.Minute)
 	if interval > time.Hour {
 		interval = time.Hour
 	}

@@ -233,7 +233,8 @@ func (r *Reconciler) reconcileApp(name string) {
 	deploymentCluster := authorization.cluster
 	matchingReady := func() {
 		if deploymentCluster && authorization.generation > 0 {
-			r.noteDeploymentMatchingReady(name, authorization.generation, authorization.epoch)
+			r.noteDeploymentMatchingReady(
+				name, authorization.generation, authorization.epoch)
 		}
 	}
 	if deploymentCluster && !deploymentAuthorized && !deploymentRemovalOnly && !deploymentInvalid {
@@ -320,7 +321,8 @@ func (r *Reconciler) reconcileApp(name string) {
 			// unreadable locally is drift, not a desired removal or invalid
 			// definition. Never let a local deletion or edit change the active
 			// generation.
-			r.reportDeploymentDrift(name, "materialized app can no longer be loaded locally")
+			r.reportDeploymentDrift(
+				name, "materialized app can no longer be loaded locally")
 			return
 		}
 		if errors.Is(err, fs.ErrNotExist) {

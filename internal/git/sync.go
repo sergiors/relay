@@ -558,12 +558,12 @@ func remoteOriginURL(repo gitRepo) (string, error) {
 
 // joinNames renders a sorted slice for summaries.
 func joinNames(names []string) string {
-	s := ""
+	var s strings.Builder
 	for i, n := range names {
 		if i > 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
-		s += n
+		s.WriteString(n)
 	}
-	return s
+	return s.String()
 }

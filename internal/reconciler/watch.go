@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -100,10 +101,7 @@ func (r *Reconciler) eventLoop() {
 		if !ok {
 			return
 		}
-		delay := time.Until(next)
-		if delay < 0 {
-			delay = 0
-		}
+		delay := max(time.Until(next), 0)
 		retryTimer.Reset(delay)
 		retryC = retryTimer.C
 	}
@@ -238,12 +236,7 @@ func (r *Reconciler) backendWatchesPath(path string) bool {
 	if r.w == nil {
 		return false
 	}
-	for _, watched := range r.w.WatchList() {
-		if watched == path {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(r.w.WatchList(), path)
 }
 
 // appForPath maps an event path to the affected app name: the first
@@ -291,8 +284,8 @@ func (r *Reconciler) rootChildName(p string) (string, bool) {
 	if rel == "." || rel == "" {
 		return "", false
 	}
-	if i := strings.IndexByte(rel, os.PathSeparator); i >= 0 {
-		return rel[:i], true
+	if before, _, ok := strings.Cut(rel, "/"); ok {
+		return before, true
 	}
 	return rel, true
 }

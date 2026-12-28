@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 
 	"github.com/moby/moby/api/types/mount"
@@ -386,9 +387,7 @@ func (m *Manager) Execute(
 			if frameEnv == nil {
 				frameEnv = make(map[string]string, len(overrides))
 			}
-			for name, value := range overrides {
-				frameEnv[name] = value
-			}
+			maps.Copy(frameEnv, overrides)
 		}
 	}
 	start := func() (reusableContainer, error) {

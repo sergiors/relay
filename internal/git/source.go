@@ -3,6 +3,7 @@ package git
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing/transport"
@@ -148,12 +149,7 @@ func validatePath(path string) error {
 // filepath.Clean collapses ".." but only when it can; a residual ".." (e.g. from
 // "a/../../b" collapsing to "../b") is caught here so it cannot resolve outside.
 func containsParentTraversal(clean string) bool {
-	for _, part := range strings.Split(clean, string(filepath.Separator)) {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(clean, string(filepath.Separator)), "..")
 }
 
 // resolveSourceDir joins the checkout root and the validated monorepo path and

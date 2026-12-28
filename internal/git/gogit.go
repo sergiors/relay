@@ -19,7 +19,9 @@ func newGoGitOps() gitOps { return goGitOps{} }
 // (ReferenceName empty) clone checks out the default branch; SingleBranch=false
 // keeps every remote branch and tag so any ref can be resolved later. isBare is
 // always false (we want a working tree).
-func (goGitOps) clone(ctx context.Context, url, path string, auth gitssh.AuthMethod) error {
+func (goGitOps) clone(
+	ctx context.Context, url, path string, auth gitssh.AuthMethod,
+) error {
 	_, err := git.PlainCloneContext(ctx, path, false, &git.CloneOptions{
 		URL:          url,
 		Auth:         auth,

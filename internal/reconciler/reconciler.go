@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"sync"
 	"time"
 
@@ -542,22 +543,19 @@ func (r *Reconciler) SetDeploymentAuthorizationWithInvalid(
 	// independent backstop must not trust it.
 	r.deploymentEpoch++
 	r.deploymentGeneration = generation
+
 	r.deploymentFingerprints = make(map[string]string, len(fingerprints))
-	for name, fingerprint := range fingerprints {
-		r.deploymentFingerprints[name] = fingerprint
-	}
+	maps.Copy(r.deploymentFingerprints, fingerprints)
+
 	r.deploymentTemplates = make(map[string]string, len(templateIdentities))
-	for name, identity := range templateIdentities {
-		r.deploymentTemplates[name] = identity
-	}
+	maps.Copy(r.deploymentTemplates, templateIdentities)
+
 	r.deploymentInvalid = make(map[string]string, len(invalid))
-	for name, message := range invalid {
-		r.deploymentInvalid[name] = message
-	}
+	maps.Copy(r.deploymentInvalid, invalid)
+
 	r.deploymentInvalidTemplates = make(map[string]string, len(invalidTemplates))
-	for name, identity := range invalidTemplates {
-		r.deploymentInvalidTemplates[name] = identity
-	}
+	maps.Copy(r.deploymentInvalidTemplates, invalidTemplates)
+
 	r.deploymentRemoved = make(map[string]bool, len(removed))
 	for _, name := range removed {
 		r.deploymentRemoved[name] = true

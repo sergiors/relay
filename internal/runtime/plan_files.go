@@ -79,7 +79,7 @@ func planFileContextPath(p string) (string, error) {
 	}
 
 	rel := strings.TrimPrefix(p, "/")
-	for _, seg := range strings.Split(rel, "/") {
+	for seg := range strings.SplitSeq(rel, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", fmt.Errorf(
 				"path %q must not contain an empty, \".\", or \"..\" segment", p,

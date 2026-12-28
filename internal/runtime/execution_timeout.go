@@ -98,8 +98,7 @@ func infrastructureError(phase InfrastructurePhase, err error) error {
 	if err == nil {
 		return nil
 	}
-	var attributed *InfrastructureError
-	if errors.As(err, &attributed) {
+	if _, ok := errors.AsType[*InfrastructureError](err); ok {
 		return err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

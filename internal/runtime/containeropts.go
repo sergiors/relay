@@ -36,7 +36,7 @@ func resourceHostConfig(limits app.ResourceLimits) container.Resources {
 	return container.Resources{
 		Memory:    limits.MemoryBytes,
 		NanoCPUs:  limits.NanoCPUs,
-		PidsLimit: ptr(limits.PidsLimit),
+		PidsLimit: new(limits.PidsLimit),
 	}
 }
 
@@ -355,12 +355,7 @@ func validateRecursiveReadOnlyMountSupport(cli *client.Client, mounts []mount.Mo
 
 // hasSecurityOpt reports whether opt is present in opts.
 func hasSecurityOpt(opts []string, want string) bool {
-	for _, opt := range opts {
-		if opt == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(opts, want)
 }
 
 // validateWorkloadMounts rejects any mount that is not one of the three safe
