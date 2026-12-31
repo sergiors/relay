@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/moby/client"
+
 	"relay/internal/app"
 	"relay/internal/testutil"
 )
@@ -380,5 +382,80 @@ events:
 	if inspV2.ID != inspV1.ID {
 		t.Errorf("v1 dependency image was mutated by the v2 build (before %s after %s)",
 			inspV1.ID, inspV2.ID)
+	}
+}
+
+// TestIntegrationPrepareRestoresRemovedActiveImage pins the missing-active-
+// image recovery primitive against a real daemon: a unique app's built image
+// is removed out of band, and the next NORMAL Prepare rebuilds the exact same
+// reference from unchanged source. Removal and cleanup touch only this test's
+// own relay-app-<unique> references — no whole-daemon sweep, no unrelated
+// images.
+func TestIntegrationPrepareRestoresRemovedActiveImage(t *testing.T) {
+	cli := testutil.RequireDocker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	// A unique app name makes every reference this test removes or cleans its
+	// own; register the scoped cleanup FIRST so a mid-test failure cannot leak
+	// this test's images into sibling tests on the shared daemon.
+	appName := testutil.UniqueName(t, "img-restore")
+	t.Cleanup(cleanupImagePrefixes(cli, "relay-app-"+appName+":"))
+
+	m, err := newCoordinatedRealManager(t, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	dir := t.TempDir()
+	writeFile(t, dir, "template.yaml", `
+runtime: nodejs24.x
+events:
+  - handler: index.hi
+    pattern:
+      event_name: [INSERT]
+`)
+	writeFile(t, dir, "index.js", "export function hi(e, context){ console.log('ok'); }\n")
+
+	fn := app.App{Name: appName, Dir: dir, Template: &app.Template{Runtime: "nodejs24.x"}}
+	fp, err := app.Fingerprint(dir)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	ref := ImageRef(fn.Name, fp)
+
+	// Given the app's active image is built.
+	p1, err := m.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if p1.Image != ref {
+		t.Fatalf("prepare image = %q, want %q", p1.Image, ref)
+	}
+	if !imageExistsInDaemon(cli, ctx, ref) {
+		t.Fatalf("image %s should exist after build", ref)
+	}
+
+	// When an external Docker actor removes the exact test-owned image, bypassing
+	// Relay's process-local lease. The test owns this unique app tag.
+	if _, err := cli.ImageRemove(ctx, ref, client.ImageRemoveOptions{Force: true}); err != nil {
+		t.Fatalf("remove image %s directly from Docker: %v", ref, err)
+	}
+	if imageExistsInDaemon(cli, ctx, ref) {
+		t.Fatalf("image %s should be gone after removal", ref)
+	}
+	p1.ReleaseLease()
+
+	// Then the normal Prepare path restores it from unchanged source.
+	p2, err := m.Prepare(ctx, fn)
+	if err != nil {
+		t.Fatalf("re-prepare after removal: %v", err)
+	}
+	if p2.Image != ref {
+		t.Fatalf("restored image = %q, want the same reference %q", p2.Image, ref)
+	}
+	if !imageExistsInDaemon(cli, ctx, ref) {
+		t.Errorf("image %s should be restored by the normal Prepare", ref)
 	}
 }

@@ -794,7 +794,7 @@ func TestPoolMetricsRaceSafety(t *testing.T) {
 			if i%2 == 1 {
 				name = "fn-race-b"
 			}
-			for j := 0; j < 50; j++ {
+			for range 50 {
 				lease, err := cc.acquire(context.Background(), name, "img-1", 2, ff.start())
 				if err != nil {
 					t.Errorf("acquire: %v", err)
@@ -809,12 +809,12 @@ func TestPoolMetricsRaceSafety(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < 20; i++ {
+		for range 20 {
 			cc.removeApp("fn-race-removed")
 			cc.activateApp("fn-race-removed", "")
 		}
 	}()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		if err := runInvoke(t, cc, ff, "fn-race-a", "img-1", 2, "h"); err != nil {
 			t.Fatalf("serial execute: %v", err)
 		}

@@ -327,6 +327,15 @@ type Reconciler struct {
 
 	incoming chan string   // debounced, per-app trigger queue
 	done     chan struct{} // closed on shutdown to unblock pump/timer sends
+	// imageHints coalesces execution-time image-not-found hints by app and
+	// failed published generation. imageHintWake is the coalesced pump wake, so
+	// the runner's hint path never blocks and never resets a debounce timer.
+	imageHints    map[string]map[*runtime.Prepared]struct{}
+	imageHintWake chan struct{}
+	// shuttingDown is set under mu before done is closed, so a concurrent hint
+	// cannot enqueue recovery after teardown began and the pump can refuse to
+	// start recovery reconciliation once shutdown is underway.
+	shuttingDown bool
 	// resync is a coalesced request for a full reconcileAll pass. It is used
 	// after the initial watch walk, a recoverable watch-delivery gap (an
 	// fsnotify error reports lost or unread events), or after the root watch is
@@ -434,6 +443,8 @@ func New(cfg Config, reg *runner.Registry, builder Builder, logger *slog.Logger)
 		timers:                              map[string]*time.Timer{},
 		incoming:                            make(chan string, DefaultQueueSize),
 		done:                                make(chan struct{}),
+		imageHints:                          map[string]map[*runtime.Prepared]struct{}{},
+		imageHintWake:                       make(chan struct{}, 1),
 		resync:                              make(chan struct{}, 1),
 		watchRetries:                        map[string]*watchRetryState{},
 		watchWake:                           make(chan struct{}, 1),
@@ -707,10 +718,16 @@ func (r *Reconciler) Start(ctx context.Context) error {
 	case <-ctx.Done():
 	case watchErr = <-r.watchTerm:
 	}
-	// Close done FIRST: it releases a pump parked on an empty queue (or a
-	// dispatch blocked on a full queue) so the pump observes shutdown and stops.
-	// It also releases the ticker (which may otherwise still be waiting on its
-	// interval after a terminal watcher failure).
+	// Mark shutdown and drop pending recovery hints BEFORE closing done, so a
+	// hint arriving concurrently is rejected rather than accepted after
+	// teardown began. close(done) then releases a pump parked on an empty queue
+	// (or a dispatch blocked on a full queue) so the pump observes shutdown and
+	// stops. It also releases the ticker (which may otherwise still be waiting
+	// on its interval after a terminal watcher failure).
+	r.mu.Lock()
+	r.shuttingDown = true
+	r.imageHints = map[string]map[*runtime.Prepared]struct{}{}
+	r.mu.Unlock()
 	close(r.done)
 	_ = r.w.Close()
 	// Stop any still-pending debounce timers so they cannot fire and dispatch a
@@ -742,6 +759,65 @@ func (r *Reconciler) Enqueue(name string) {
 	r.timers[name] = t
 }
 
+// HintImageNotFound records an execution-time image-not-found hint for name's
+// exact published generation and wakes the serialized pump. It is nonblocking
+// and coalesced by app and failed published generation: repeated failures for
+// one generation collapse, and the pump drops a hint whose generation is no
+// longer the registry's published generation before reconciling. Unlike
+// Enqueue it never arms or resets a debounce timer, so continuous failures
+// cannot starve recovery.
+func (r *Reconciler) HintImageNotFound(name string, published *runtime.Prepared) {
+	if r == nil || name == "" || published == nil || published.Image == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.shuttingDown || r.doneClosed() {
+		r.mu.Unlock()
+		return
+	}
+	if r.imageHints == nil {
+		r.imageHints = map[string]map[*runtime.Prepared]struct{}{}
+	}
+	hints := r.imageHints[name]
+	if hints == nil {
+		hints = map[*runtime.Prepared]struct{}{}
+		r.imageHints[name] = hints
+	}
+	hints[published] = struct{}{}
+	wake := r.imageHintWake
+	r.mu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// doneClosed reports whether the reconciler has already observed shutdown. It
+// only reads the closed-once done channel, so it never races a close or panics.
+func (r *Reconciler) doneClosed() bool {
+	if r.done == nil {
+		return false
+	}
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// shutdownRequested reports whether teardown has begun, checking both the
+// mutex-guarded mark set by Start and the closed done channel used by
+// skeleton-pump tests.
+func (r *Reconciler) shutdownRequested() bool {
+	r.mu.Lock()
+	closing := r.shuttingDown
+	r.mu.Unlock()
+	return closing || r.doneClosed()
+}
+
 // dispatch feeds an app into the single reconciler goroutine (the pump).
 // The send blocks when the queue is full (there is no default case): the caller
 // is a debounce timer goroutine, so backpressure simply delays that timer
@@ -765,8 +841,16 @@ func (r *Reconciler) dispatch(name string) {
 func (r *Reconciler) pump() {
 	defer r.loops.Done()
 	for {
+		// Shutdown takes precedence over every ready input so no reconcile
+		// (including recovery) starts once teardown has begun.
+		if r.shutdownRequested() {
+			return
+		}
 		select {
 		case name := <-r.incoming:
+			if r.shutdownRequested() {
+				return
+			}
 			r.mu.Lock()
 			if t := r.timers[name]; t != nil {
 				t.Stop()
@@ -774,9 +858,45 @@ func (r *Reconciler) pump() {
 			}
 			r.mu.Unlock()
 			r.reconcileApp(name)
+		case <-r.imageHintWake:
+			r.reconcileImageHints()
 		case <-r.done:
 			return
 		}
+	}
+}
+
+// reconcileImageHints drains the coalesced image-loss hints on the pump and
+// reconciles only apps whose current published generation is still one that
+// failed. A stale hint for a superseded generation is dropped without a
+// build, and the normal reconcileApp path retains deployment authorization,
+// fingerprint, and publication fencing. Shutdown drops pending recovery
+// without starting any reconcile.
+func (r *Reconciler) reconcileImageHints() {
+	if r.shutdownRequested() {
+		return
+	}
+	r.mu.Lock()
+	if r.shuttingDown || r.doneClosed() {
+		r.imageHints = map[string]map[*runtime.Prepared]struct{}{}
+		r.mu.Unlock()
+		return
+	}
+	pending := r.imageHints
+	r.imageHints = map[string]map[*runtime.Prepared]struct{}{}
+	r.mu.Unlock()
+	for name, failed := range pending {
+		if r.shutdownRequested() {
+			return
+		}
+		current := r.reg.GetByName(name)
+		if current == nil || current.Prepared() == nil {
+			continue
+		}
+		if _, ok := failed[current.Prepared()]; !ok {
+			continue
+		}
+		r.reconcileAppHinted(name, current.Prepared())
 	}
 }
 

@@ -186,7 +186,34 @@ func (r *Runner) executeWithRefs(
 	if lease != nil {
 		invokeCtx = runtime.WithSnapshotLease(invokeCtx, lease)
 	}
-	return pf.executor.Execute(invokeCtx, pf.prepared, handler, eventJSON, extraEnv)
+	err := pf.executor.Execute(invokeCtx, pf.prepared, handler, eventJSON, extraEnv)
+	if err != nil {
+		r.notifyImageNotFound(pf, err)
+	}
+	return err
+}
+
+// notifyImageNotFound forwards a positively identified missing app-image
+// execution failure as a recovery hint for the exact published generation. Only
+// the runtime's explicit image-inspect-not-found sentinel qualifies (wrapped
+// through InfrastructureError); another Docker not-found (network, container,
+// etc.) is not an image-loss signal. The hint never changes the execution
+// outcome, retry, exhaustion, or DLQ decision.
+func (r *Runner) notifyImageNotFound(pf *PreparedApp, err error) {
+	if pf == nil || err == nil || !errors.Is(err, runtime.ErrImageNotFound) {
+		return
+	}
+	published := pf.Prepared()
+	if published == nil || published.Image == "" {
+		return
+	}
+	r.imageNotFoundMu.RLock()
+	notifier := r.imageNotFoundNotifier
+	r.imageNotFoundMu.RUnlock()
+	if notifier == nil {
+		return
+	}
+	notifier(pf.fn.Name, published)
 }
 
 // invokeOnce is the smallest reusable single-handler execution core shared by
