@@ -161,6 +161,116 @@ func TestImageNotFoundHintRecoversWithoutWaitingForDebounce(t *testing.T) {
 	waitForPrepare(t, b, 1)
 }
 
+// TestImageNotFoundHintRetriesAfterFailedRecovery pins durable recovery intent:
+// when the hinted generation's recovery prepare fails, the pending hint is
+// preserved and the pump retries it on its own once the transient failure
+// clears, without another runner hint, debounce timer, or periodic tick.
+func TestImageNotFoundHintRetriesAfterFailedRecovery(t *testing.T) {
+	// Given a live pump and a seeded app whose recovery build fails.
+	r, reg, b, pf := seededImageReconciler(t, 0)
+	published := pf.Prepared()
+	b.mu.Lock()
+	b.fail = true
+	b.mu.Unlock()
+	launchSkeletonPump(t, r)
+
+	// When execution reports the published generation's image missing.
+	r.HintImageNotFound(imageHintApp, published)
+
+	// Then the failed recovery leaves the exact-generation intent pending.
+	waitForPrepare(t, b, 1)
+	deadline := time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		pending := len(r.imageHints[imageHintApp])
+		r.mu.Unlock()
+		if pending > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a failed recovery must preserve the pending image-loss intent")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if cur := reg.GetByName(imageHintApp); cur == nil || cur.Prepared() != published {
+		t.Fatal("a failed recovery must retain the published generation")
+	}
+
+	// And once the transient failure clears, the pump retries on its own and
+	// publishes a fresh generation, clearing the pending intent.
+	b.mu.Lock()
+	b.fail = false
+	b.mu.Unlock()
+	waitForPrepare(t, b, 2)
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		cur := reg.GetByName(imageHintApp)
+		if cur != nil && cur.Prepared() != nil && cur.Prepared() != published {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the pump did not re-drive the pending recovery after the failure cleared")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	deadline = time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		pending := len(r.imageHints[imageHintApp])
+		r.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("successful recovery must clear the pending image-loss intent")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestImageNotFoundHintRetriesArePacedAndCoalesced pins bounded re-drive: a
+// persistent recovery failure coalesces repeated hints without changing the
+// scheduled retry deadline.
+func TestImageNotFoundHintRetriesArePacedAndCoalesced(t *testing.T) {
+	// Given a reconciler whose recovery build keeps failing and whose pump is
+	// not running, so no scheduled retry can fire during the assertions.
+	r, _, b, pf := seededImageReconciler(t, 0)
+	published := pf.Prepared()
+	b.mu.Lock()
+	b.fail = true
+	b.mu.Unlock()
+	r.HintImageNotFound(imageHintApp, published)
+	r.reconcileImageHints()
+	waitForPrepare(t, b, 1)
+
+	// When execution keeps reporting the same failed generation.
+	r.mu.Lock()
+	retryAt := r.imageHints[imageHintApp][published].retryAt
+	r.mu.Unlock()
+	if retryAt.IsZero() {
+		t.Fatal("failed recovery must schedule a retry deadline")
+	}
+	for i := 0; i < 20; i++ {
+		r.HintImageNotFound(imageHintApp, published)
+	}
+
+	// Then repeated hints leave the deadline unchanged and coalesce into one
+	// pending intent, and no retry can run before the deadline.
+	r.mu.Lock()
+	hint := r.imageHints[imageHintApp][published]
+	hints := len(r.imageHints[imageHintApp])
+	r.mu.Unlock()
+	if hint.retryAt != retryAt {
+		t.Fatalf("retry deadline changed from %s to %s after repeated hints", retryAt, hint.retryAt)
+	}
+	if hints != 1 {
+		t.Fatalf("pending hints = %d, want 1 (coalesced)", hints)
+	}
+	if got := b.prepares(); got != 1 {
+		t.Fatalf("prepare calls = %d without a running pump, want 1", got)
+	}
+}
+
 // TestImageNotFoundHintAfterPumpShutdownDoesNotBlock pins the shutdown
 // boundary: once the pump has exited, a late hint neither blocks the caller
 // nor panics.

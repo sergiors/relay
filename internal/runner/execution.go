@@ -193,6 +193,45 @@ func (r *Runner) executeWithRefs(
 	return err
 }
 
+// executionImageChecker is the optional executor capability that can prove the
+// app image is absent before an invocation claims an attempt. Executors without
+// it (test fakes, in-process executors, no-runtime apps) are treated as
+// available and keep their existing pre-dispatch behavior.
+type executionImageChecker interface {
+	CheckExecutionImage(ctx context.Context, prepared *runtime.Prepared) error
+}
+
+// missingAppImageBeforeClaim probes the app image through the executor's
+// optional checker. Only a positive image-not-found is returned so callers can
+// leave work pending without spending an attempt; an inconclusive Docker error
+// is logged and ignored so the normal execution path still decides the
+// outcome.
+func (r *Runner) missingAppImageBeforeClaim(
+	ctx context.Context,
+	pf *PreparedApp,
+) error {
+	if pf == nil || pf.prepared == nil || pf.prepared.Image == "" {
+		return nil
+	}
+	checker, ok := pf.executor.(executionImageChecker)
+	if !ok {
+		return nil
+	}
+	err := checker.CheckExecutionImage(ctx, pf.prepared)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, runtime.ErrImageNotFound) {
+		return err
+	}
+	r.log.Debug("App image preflight inconclusive; continuing",
+		"app", pf.fn.Name,
+		"image", pf.prepared.Image,
+		"error", err,
+	)
+	return nil
+}
+
 // notifyImageNotFound forwards a positively identified missing app-image
 // execution failure as a recovery hint for the exact published generation. Only
 // the runtime's explicit image-inspect-not-found sentinel qualifies (wrapped

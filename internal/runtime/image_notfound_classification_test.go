@@ -3,12 +3,16 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
 	cerrdefs "github.com/containerd/errdefs"
+
+	"relay/internal/testutil"
 )
 
 // TestImageInspectNotFoundCarriesTypedSentinel pins the classification the
@@ -62,4 +66,63 @@ func TestUnrelatedDockerNotFoundIsNotImageLoss(t *testing.T) {
 	if errors.Is(networkErr, ErrImageNotFound) {
 		t.Fatal("an unrelated Docker not-found must not satisfy ErrImageNotFound")
 	}
+}
+
+// TestCheckExecutionImageClassifiesPresenceAndNotFound pins the pre-claim gate's
+// runtime classification through the real Docker client path: a present image
+// passes, an inspect not-found wraps ErrImageNotFound for the exact reference,
+// and another daemon failure is returned without being misclassified as image
+// loss.
+func TestCheckExecutionImageClassifiesPresenceAndNotFound(t *testing.T) {
+	const image = "relay-app-orders:v1"
+	t.Run("present image passes", func(t *testing.T) {
+		cli := newScriptedDockerClient(t, dockerRoute{
+			method: http.MethodGet,
+			path:   "/images/" + image + "/json",
+			body:   `{"Id":"sha256:present","Config":{}}`,
+		})
+		m := &Manager{cli: cli, log: testutil.DiscardLogger()}
+		if err := m.CheckExecutionImage(context.Background(),
+			&Prepared{Name: "orders", Image: image}); err != nil {
+			t.Fatalf("CheckExecutionImage(present) = %v, want nil", err)
+		}
+	})
+	t.Run("missing image wraps ErrImageNotFound", func(t *testing.T) {
+		cli := newScriptedDockerClient(t, dockerRoute{
+			method: http.MethodGet,
+			path:   "/images/" + image + "/json",
+			status: http.StatusNotFound,
+			body:   `{"message":"No such image: ` + image + `"}`,
+		})
+		m := &Manager{cli: cli, log: testutil.DiscardLogger()}
+		err := m.CheckExecutionImage(context.Background(),
+			&Prepared{Name: "orders", Image: image})
+		if !errors.Is(err, ErrImageNotFound) {
+			t.Fatalf("CheckExecutionImage(missing) = %v, want ErrImageNotFound", err)
+		}
+		if !strings.Contains(err.Error(), image) {
+			t.Fatalf("error %q must name the exact image reference", err)
+		}
+	})
+	t.Run("other daemon error is not image loss", func(t *testing.T) {
+		cli := newScriptedDockerClient(t, dockerRoute{
+			method: http.MethodGet,
+			path:   "/images/" + image + "/json",
+			status: http.StatusInternalServerError,
+			body:   `{"message":"daemon unavailable"}`,
+		})
+		m := &Manager{cli: cli, log: testutil.DiscardLogger()}
+		err := m.CheckExecutionImage(context.Background(),
+			&Prepared{Name: "orders", Image: image})
+		if err == nil || errors.Is(err, ErrImageNotFound) {
+			t.Fatalf("CheckExecutionImage(daemon error) = %v, want non-image-loss error", err)
+		}
+	})
+	t.Run("no image reference passes without inspection", func(t *testing.T) {
+		m := &Manager{log: testutil.DiscardLogger()}
+		if err := m.CheckExecutionImage(context.Background(),
+			&Prepared{Name: "orders"}); err != nil {
+			t.Fatalf("CheckExecutionImage(no image) = %v, want nil", err)
+		}
+	})
 }

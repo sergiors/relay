@@ -174,6 +174,38 @@ func (r *Runner) executeEventRule(
 		)
 		return ruleExecutionResult{outcome: outcomeCanceled}
 	}
+	// A confirmed missing app image is availability backpressure, not a handler
+	// failure. Gate it BEFORE TryStart so a missing image spends no attempt and
+	// cannot exhaust a zero-retry invocation (a post-claim failure would have
+	// already consumed the durable attempt). Terminal invocations skip the gate
+	// so an already-exhausted marker still drives the DLQ decision.
+	if hasState {
+		if err := r.missingAppImageBeforeClaim(ctx, pf); err != nil {
+			if !invState.IsTerminal(invocation) {
+				r.notifyImageNotFound(pf, err)
+				r.log.Debug("App handler: app image missing before claim; leaving pending without claiming an attempt",
+					"app", pf.fn.Name,
+					"handler", rule.Handler,
+					"message_id", msgID,
+					"delivery_attempt", int(deliveryAttempt),
+				)
+				return ruleExecutionResult{outcome: outcomePendingSkip}
+			}
+			// Terminal invocations bypass the gate so complete/exhausted markers
+			// still drive the unchanged ACK/DLQ disposition.
+		}
+		// The image check may have awaited Docker; re-check cancellation
+		// before the claim so shutdown cannot spend an attempt here.
+		if lifecycleCancelled(ctx) {
+			r.log.Debug("App handler: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"delivery_attempt", int(deliveryAttempt),
+			)
+			return ruleExecutionResult{outcome: outcomeCanceled}
+		}
+	}
 	// Claim the invocation for this execution before running it. TryStart
 	// atomically persists an absolute running deadline (the claim protection
 	// horizon: handler timeout plus Relay's bounded preparation), the attempt,

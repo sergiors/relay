@@ -188,6 +188,30 @@ func (m *Manager) requireValidatedExecutionImage(
 	return imageID, nil
 }
 
+// CheckExecutionImage reports whether prepared's app image is currently present
+// in Docker, so a caller can leave work pending before claiming a durable
+// attempt. It returns nil when there is no image reference to inspect (a
+// no-runtime app) or when no Docker client is configured. A positive
+// ImageInspect not-found for the exact reference wraps ErrImageNotFound; any
+// other inspect error is returned as unknown availability and never classified
+// as image loss.
+func (m *Manager) CheckExecutionImage(
+	ctx context.Context,
+	prepared *Prepared,
+) error {
+	if m == nil || m.cli == nil || prepared == nil || prepared.Image == "" {
+		return nil
+	}
+	_, _, present, err := m.imageInspectContent(ctx, prepared.Image)
+	if err != nil {
+		return fmt.Errorf("check image %q: %w", prepared.Image, err)
+	}
+	if !present {
+		return fmt.Errorf("inspect image %q: %w", prepared.Image, ErrImageNotFound)
+	}
+	return nil
+}
+
 // containerOps returns the manager-owned lifecycle an execution container uses
 // for its detached Docker work. It carries BOTH the manager shutdown context
 // (so the container's exit wait is cancelled at Manager close) and the manager
@@ -257,6 +281,12 @@ func (m *Manager) Execute(
 	// point would.
 	if err := m.ordinaryRefused(); err != nil {
 		return fmt.Errorf("execute %s: %w", prepared.Name, err)
+	}
+	// Release any pre-admitted warm-budget permit on every return path,
+	// including an early fail-fast before the cache acquires or evicts capacity.
+	// Release is idempotent and a no-op once a container consumes the permit.
+	if permit := WarmPermitFrom(ctx); permit != nil {
+		defer permit.Release()
 	}
 	// The top-level execution span. It is a child of the invocation's context
 	// (which the runner already instrumented with function.invoke), so the
@@ -363,9 +393,14 @@ func (m *Manager) Execute(
 	// bytes rotates its warm generation; and the create uses the resolved content
 	// ID so the container runs exactly the bytes that were resolved, closing the
 	// inspect-then-create TOCTOU window. The mutable reference stays
-	// prepared.Image for labels, spans, and image retirement. Resolution failure
-	// degrades to the reference identity, never failing the invocation.
-	img := m.resolveImageIdentity(prepCtx, prepared.Image, prepared.Fingerprint)
+	// prepared.Image for labels, spans, and image retirement. A confirmed missing
+	// image fails fast here, before the warm cache can lease, create, or evict a
+	// healthy container for another app; unrelated resolution failures still
+	// degrade to the reference identity rather than failing the invocation.
+	img, err := m.resolveExecutionImageIdentity(prepCtx, prepared.Image, prepared.Fingerprint)
+	if err != nil {
+		return fmt.Errorf("execute %s: %w", prepared.Name, infrastructureError(PhaseCreate, err))
+	}
 	// Execution containers use the plan env plus Relay's worker-inherited
 	// tracing defaults; services stay on the plan-only Env. Application-specific
 	// OTEL values stay on the invocation frame. Standard precedence needs two

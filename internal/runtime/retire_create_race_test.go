@@ -40,7 +40,6 @@ func TestExecuteContainerCreateVsRetire(t *testing.T) {
 
 	createErr := errors.New("scripted container create failure")
 	dels := 0
-	imageInspects := 0
 	m := newRetireManager(t,
 		// The real create path revalidates the provisioned control network
 		// immediately before create; the fixture serves it healthy.
@@ -61,18 +60,12 @@ func TestExecuteContainerCreateVsRetire(t *testing.T) {
 			fail: func(*http.Request) error { return createErr },
 		},
 		// RemoveImage's container-reference guard lists no containers, and the
-		// pre-create identity resolution inspects the image (absent here, so it
-		// degrades to the reference identity and the create proceeds).
+		// pre-create identity resolution inspects the existing image so Execute
+		// proceeds to the blocked create.
 		dockerRoute{method: http.MethodGet, path: "/containers/json", body: `[]`},
 		dockerRoute{
 			method: http.MethodGet, path: "/images/relay-app-a:v1/json",
-			serve: func(*http.Request) (int, string) {
-				imageInspects++
-				if imageInspects == 1 {
-					return http.StatusNotFound, `{"message":"no such image"}`
-				}
-				return http.StatusOK, `{"Id":"sha256:relay-app-a","Config":{}}`
-			},
+			body: `{"Id":"sha256:relay-app-a","Config":{}}`,
 		},
 		// The create path pins the immutable ID after that inspect, so the
 		// pinned-ID re-inspect before ContainerCreate is modeled separately.

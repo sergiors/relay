@@ -472,6 +472,31 @@ func (r *Runner) invokeHandler(
 		return invstate.ErrInvocationNotEligible
 	}
 
+	// Confirm the app image is present before admitting (pinning a descriptor
+	// and claiming an attempt). A still-unadmitted missing image remains
+	// unadmitted so no attempt or retry budget is spent; terminal markers and
+	// pre-admission rejections bypass the gate so ACK/DLQ dispositions are
+	// unchanged.
+	if rejection == invstate.ScheduleRejectionNone {
+		if err := r.missingAppImageBeforeClaim(ctx, pf); err != nil {
+			if !invState.IsTerminal(fnName + "/" + desc.Handler) {
+				r.notifyImageNotFound(pf, err)
+				r.log.Debug("Schedule: app image missing before admission; leaving pending without claiming an attempt",
+					"app", fnName, "handler", desc.Handler)
+				return invstate.ErrInvocationNotEligible
+			}
+			// Terminal markers bypass the gate so ACK/DLQ dispositions are
+			// unchanged even while the image is missing.
+		}
+		// The image check may have awaited Docker; re-check cancellation
+		// before admission so shutdown cannot spend an attempt here.
+		if lifecycleCancelled(ctx) {
+			r.log.Debug("Schedule: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", fnName, "handler", desc.Handler)
+			return invstate.ErrInvocationNotEligible
+		}
+	}
+
 	// Atomically pin the descriptor (only when none is pinned) and claim the
 	// invocation. A lost descriptor race is resolved inside the handle: the
 	// pinned descriptor is adopted and the admission retried, so the winning

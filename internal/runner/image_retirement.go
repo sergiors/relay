@@ -112,6 +112,41 @@ func (r *Runner) invalidatorResolver() ContainerInvalidator {
 // cleanup, never on the critical path.
 const cleanupTimeout = 10 * time.Second
 
+const (
+	imageCleanupOperation = "remove_app_image"
+
+	imageCleanupOutcomeCompleted = "completed"
+	imageCleanupOutcomeDeferred  = "deferred"
+	imageCleanupOutcomeRetrying  = "retrying"
+	imageCleanupOutcomeFailed    = "failed"
+	imageCleanupOutcomeCancelled = "cancelled"
+
+	imageCleanupReasonInFlight       = "in-flight execution"
+	imageCleanupReasonContainerRef   = "relay-owned container references it"
+	imageCleanupReasonReferenceCheck = "reference check failed"
+	imageCleanupReasonRetiring       = "image retirement still draining"
+	imageCleanupReasonRemoveFailed   = "remove failed"
+	imageCleanupReasonListFailed     = "list app image tags failed"
+	imageCleanupReasonShutdown       = "manager shutting down"
+	imageCleanupReasonServedAgain    = "image served again"
+)
+
+// imageCleanupLogAttrs builds the structured attributes shared by the
+// app-image cleanup lifecycle events. The image identifies the object; the
+// operation, outcome, and reason values are bounded tokens so log queries stay
+// stable and are safe for any future metric labeling.
+func imageCleanupLogAttrs(image, outcome, reason string) []any {
+	attrs := []any{
+		"image", image,
+		"operation", imageCleanupOperation,
+		"outcome", outcome,
+	}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	return attrs
+}
+
 // ImageInUse reports whether any execution is currently holding a reference to
 // the given image (in-flight Handle). It is the guard the reconciler consults
 // before removing a superseded image, and Release uses it to know when a retired
@@ -231,10 +266,21 @@ func (r *Runner) RemoveAppImages(name string) {
 		// left for the next boot's natural cleanup pass. It is not a genuine
 		// failure, so it is a debug deferral, not a Warn.
 		if errors.Is(err, runtime.ErrManagerShuttingDown) {
-			r.log.Debug("Image cleanup: manager shutting down; deferring app image listing", "app", name)
+			r.log.Debug("Image cleanup: manager shutting down; deferring app image listing",
+				"app", name,
+				"operation", imageCleanupOperation,
+				"outcome", imageCleanupOutcomeDeferred,
+				"reason", imageCleanupReasonShutdown,
+			)
 			return
 		}
-		r.log.Warn("Image cleanup: list app versions failed", "app", name, "error", err)
+		r.log.Warn("Image cleanup: list app versions failed",
+			"app", name,
+			"operation", imageCleanupOperation,
+			"outcome", imageCleanupOutcomeFailed,
+			"reason", imageCleanupReasonListFailed,
+			"error", err,
+		)
 		return
 	}
 	for _, tag := range tags {
@@ -345,7 +391,8 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 	// in-use check, so a served image is never removed and no periodic re-drive
 	// keeps retrying it.
 	if r.reg != nil && r.reg.ServesImage(image) {
-		r.log.Debug("Image cleanup: image is served again; cancelling retirement", "image", image)
+		r.log.Debug("Image cleanup: image is served again; cancelling retirement",
+			imageCleanupLogAttrs(image, imageCleanupOutcomeCancelled, imageCleanupReasonServedAgain)...)
 		return imageCleanupCancelled
 	}
 	// A stale pre-swap snapshot claimed the image (or an execution is running):
@@ -361,6 +408,8 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 	// It is deliberately AFTER the served-image check: a generation the registry
 	// currently serves is cancelled above, never re-armed as deferred.
 	if r.ImageInUse(image) {
+		r.log.Debug("Image cleanup: image still in flight; deferring",
+			imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, imageCleanupReasonInFlight)...)
 		return imageCleanupDeferred
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -373,22 +422,28 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		// failure, so it is a debug deferral, not a Warn, and it never
 		// reschedules.
 		if errors.Is(err, runtime.ErrManagerShuttingDown) {
-			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot", "image", image)
+			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot",
+				imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, imageCleanupReasonShutdown)...)
 			return imageCleanupAbandoned
 		}
 		// Never remove on unknown state: treat the reference check failure as
 		// conservatively referenced and retry.
-		return r.skipAndRetryImageCleanup(image, cleaner, delays, "reference check failed", attempt)
+		return r.skipAndRetryImageCleanup(
+			image, cleaner, delays, imageCleanupReasonReferenceCheck, attempt,
+		)
 	}
 	if referenced {
-		return r.skipAndRetryImageCleanup(image, cleaner, delays, "relay-owned container references it", attempt)
+		return r.skipAndRetryImageCleanup(
+			image, cleaner, delays, imageCleanupReasonContainerRef, attempt,
+		)
 	}
 
 	if err := cleaner.RemoveImage(ctx, image); err != nil {
 		// Manager shutdown mid-attempt: terminal deferral, never a second
 		// removal against a closing client, never rescheduled.
 		if errors.Is(err, runtime.ErrManagerShuttingDown) {
-			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot", "image", image)
+			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot",
+				imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, imageCleanupReasonShutdown)...)
 			return imageCleanupAbandoned
 		}
 		// A removal that fails while a container references the image is a
@@ -396,9 +451,12 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		// not a genuine failure. Re-consult the reference to classify the
 		// error: referenced -> debug skip + retry; otherwise the genuine Warn.
 		if again, aerr := cleaner.ImageReferencedByManagedContainer(ctx, image); aerr == nil && again {
-			return r.skipAndRetryImageCleanup(image, cleaner, delays, "relay-owned container references it", attempt)
+			return r.skipAndRetryImageCleanup(
+				image, cleaner, delays, imageCleanupReasonContainerRef, attempt,
+			)
 		} else if errors.Is(aerr, runtime.ErrManagerShuttingDown) {
-			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot", "image", image)
+			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot",
+				imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, imageCleanupReasonShutdown)...)
 			return imageCleanupAbandoned
 		}
 		// A retirement still draining an admitted lease (a registry snapshot
@@ -407,16 +465,24 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		// warning. The runtime's lease coordinator keeps the image committed
 		// to removal, so the next attempt resumes the drain.
 		if errors.Is(err, runtime.ErrImageRetiring) || errors.Is(err, context.DeadlineExceeded) {
-			return r.skipAndRetryImageCleanup(image, cleaner, delays, "image retirement still draining", attempt)
+			return r.skipAndRetryImageCleanup(
+				image, cleaner, delays, imageCleanupReasonRetiring, attempt,
+			)
 		}
 		// A genuine removal failure: retain deferred retirement ownership so a
 		// later lifecycle event re-drives it instead of the image being left
 		// behind until a boot sweep.
-		r.log.Warn("Image cleanup: remove retired failed", "image", image, "error", err)
+		attrs := imageCleanupLogAttrs(
+			image, imageCleanupOutcomeFailed, imageCleanupReasonRemoveFailed,
+		)
+		attrs = append(attrs, "error", err)
+		r.log.Warn("Image cleanup: remove retired failed", attrs...)
 		return imageCleanupDeferred
 	}
+	r.log.Info("Image cleanup: retired image removal completed",
+		imageCleanupLogAttrs(image, imageCleanupOutcomeCompleted, "")...)
 
-	// The app image was successfully removed. This is the lifecycle
+	// The app image removal completed. This is the lifecycle
 	// moment a dependency layer may become orphaned: the removed app
 	// image was the only reference to its dependency, so run dependency GC
 	// now to prune any layer no managed app image references anymore.
@@ -450,10 +516,12 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 // event path. cleaner is the chain's already-resolved cleaner, reused so a
 // rescheduled attempt can never observe a different (or nil) cleaner.
 func (r *Runner) skipAndRetryImageCleanup(image string, cleaner ImageCleaner, delays []time.Duration, reason string, attempt *int) imageCleanupOutcome {
-	r.log.Debug("Image cleanup: image still in use; skipping", "image", image, "reason", reason)
+	r.log.Debug("Image cleanup: image still in use; skipping",
+		imageCleanupLogAttrs(image, imageCleanupOutcomeRetrying, reason)...)
 	*attempt++
 	if *attempt > len(delays) {
-		r.log.Info("Image cleanup: image still in use after retries; deferring to a later cleanup pass", "image", image)
+		r.log.Info("Image cleanup: image still in use after retries; deferring to a later cleanup pass",
+			imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, reason)...)
 		return imageCleanupDeferred
 	}
 	delay := delays[*attempt-1]

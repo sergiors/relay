@@ -129,9 +129,11 @@ func (m *Manager) admitLease(ctx context.Context, image string) (*ImageLease, er
 // the image's coordination state is dropped; on failure the retirement gate is
 // cleared so the image stays retryable and reusable.
 //
-// removed reports whether this call actually performed the removal. A duplicate
-// retirement (another goroutine already owns removal) reports (false, nil):
-// removal is already in progress. When ctx is done before the drain completes
+// removed reports whether this call actually performed the removal; an image
+// already absent from the daemon is a successful no-op reported as (false, nil).
+// A duplicate retirement (another goroutine already owns removal) reports
+// (false, nil): removal is already in progress. When ctx is done before the
+// drain completes
 // the returned error is ctx.Err(), so the caller retries rather than removing
 // early.
 //
