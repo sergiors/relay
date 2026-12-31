@@ -14,19 +14,23 @@ import (
 )
 
 // warmAdmitterResolver returns the runner's resolved warm-budget admitter, or
-// nil when the executor does not implement it (fake executors in tests, or an
-// unbounded runtime). Resolution scans the registry snapshot once and caches,
-// mirroring invalidatorResolver.
+// nil when no currently published executor implements it (fake executors in
+// tests, or an unbounded runtime). A positive result is cached; a miss is NOT,
+// because the registry is live-swappable and an early empty or non-capable
+// snapshot must not permanently disable pre-claim warm admission.
 func (r *Runner) warmAdmitterResolver() runtime.WarmAdmitter {
-	r.warmAdmitterOnce.Do(func() {
-		for _, pf := range r.reg.snapshot() {
-			if adm, ok := pf.executor.(runtime.WarmAdmitter); ok {
-				r.warmAdmitter = adm
-				return
-			}
+	r.warmAdmitterMu.Lock()
+	defer r.warmAdmitterMu.Unlock()
+	if r.warmAdmitter != nil {
+		return r.warmAdmitter
+	}
+	for _, pf := range r.reg.snapshot() {
+		if adm, ok := pf.executor.(runtime.WarmAdmitter); ok {
+			r.warmAdmitter = adm
+			return adm
 		}
-	})
-	return r.warmAdmitter
+	}
+	return nil
 }
 
 // warmSaturated reports whether err is the runtime's create-time warm-budget

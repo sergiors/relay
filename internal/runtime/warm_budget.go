@@ -240,6 +240,11 @@ func (p *WarmPermit) releaseCandidate() {
 		releaseSlot = true
 	}
 	p.mu.Unlock()
+	if returnedIdle {
+		// The released candidate is idle-available again: wake blocked pool
+		// acquires so they can lease it, in addition to warm-budget waiters.
+		pool.signalLocked()
+	}
 	pool.mu.Unlock()
 	if returnedIdle {
 		pool.cache.signalWarm()

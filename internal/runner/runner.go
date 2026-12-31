@@ -126,11 +126,13 @@ type Runner struct {
 	invalidatorOnce sync.Once
 	invalidator     ContainerInvalidator
 	// warmAdmitter resolves to the executor's warm-budget admitter capability
-	// (runtime.WarmAdmitter) once. Unlike cleaner, a missing capability is
-	// cached; a nil admitter means warm-budget admission is unconditional
-	// (fake/in-process executors, an unbounded runtime).
-	warmAdmitterOnce sync.Once
-	warmAdmitter     runtime.WarmAdmitter
+	// (runtime.WarmAdmitter). Like cleaner, a positive result is cached while a
+	// miss is retried after registry changes, because an early empty or
+	// non-capable snapshot must not permanently disable warm admission; a nil
+	// admitter means admission is unconditional (fake/in-process executors, an
+	// unbounded runtime).
+	warmAdmitterMu sync.Mutex
+	warmAdmitter   runtime.WarmAdmitter
 	// nodeID is this worker's container-ownership identity, stamped as the
 	// relay.node_id label on every execution container via RunMeta. It is the
 	// same value as the Redis consumer identity. It must be set (via

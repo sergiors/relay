@@ -472,6 +472,74 @@ func TestWarmBudgetCandidateReleaseReturnsIdleWithoutDiscarding(t *testing.T) {
 	}
 }
 
+// TestWarmBudgetCandidateReleaseWakesBlockedPoolAcquire pins that releasing an
+// unused candidate reservation returns it to idle AND wakes a compatible pool
+// acquire already blocked at the pool bound, so the waiter leases the returned
+// container instead of sleeping until its context expires.
+func TestWarmBudgetCandidateReleaseWakesBlockedPoolAcquire(t *testing.T) {
+	cc, ff, reg := newMetricsCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 1, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	seeded := ff.allContainers()[0]
+	pool := cc.poolFor("fn-a", 1)
+	idlePC := mustIdle(t, pool, seeded)
+
+	permit, err := cc.reserveWarmFor(
+		context.Background(), WarmRequest{App: "fn-a", Image: "img-1"})
+	if err != nil || permit == nil {
+		t.Fatalf("reserveWarmFor = (%v, %v), want a candidate permit", permit, err)
+	}
+	if got := pcReservedBy(pool, idlePC); got != permit {
+		t.Fatalf("reservedBy = %p, want permit %p", got, permit)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type acquireResult struct {
+		lease *containerLease
+		err   error
+	}
+	acqRes := make(chan acquireResult, 1)
+	go func() {
+		lease, err := cc.acquire(ctx, "fn-a", "img-1", 1, ff.start())
+		acqRes <- acquireResult{lease: lease, err: err}
+	}()
+
+	// Barrier: recordWaitLocked increments the waits counter under p.mu
+	// immediately before the acquire snapshots p.notify and parks, so once it
+	// moves the waiter is guaranteed to observe the release below.
+	if !pollUntil(nil, 2*time.Second, func() bool {
+		return reg.CounterLabels(metrics.MetricRuntimeContainerWaits, fnLabels("fn-a")) >= 1
+	}) {
+		t.Fatal("compatible pool acquire never parked at the pool bound")
+	}
+
+	permit.Release()
+
+	var res acquireResult
+	select {
+	case res = <-acqRes:
+	case <-deadlockGuard(t):
+		t.Fatal("blocked pool acquire was not woken by candidate release")
+	}
+	if res.err != nil {
+		t.Fatalf("blocked pool acquire after release = %v, want nil", res.err)
+	}
+	if res.lease == nil || res.lease.pc != idlePC {
+		t.Fatalf("acquired lease = %+v, want released candidate %p", res.lease, idlePC)
+	}
+	res.lease.release()
+	permit.Release() // idempotent
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount after woken acquire release = %d, want 1", got)
+	}
+	if got := ff.count(); got != 1 {
+		t.Fatalf("creations = %d, want 1 (reused released candidate)", got)
+	}
+}
+
 // TestWarmBudgetCompatibleCandidatePreferredOverOlderCrossApp pins request
 // hints: at capacity a same-app/image candidate wins over an older
 // cross-app idle container instead of evicting the older one.

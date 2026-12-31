@@ -265,10 +265,11 @@ const (
 
 	// Global warm-container budget (MAX_WARM_CONTAINERS). Unlike the per-app
 	// pool series these are worker-global, unlabeled gauges: the capacity is the
-	// configured hard bound and the usage is the number of warm execution
-	// containers (idle + busy) currently counted against it. Waits counts
-	// invocations that had to block at the global bound because every warm
-	// container was busy. Persistent service containers are excluded.
+	// configured hard bound and the usage is the number of counted slots (live
+	// warm execution containers plus in-flight starts and pre-admitted counted
+	// permits). Waits counts admissions that had to block at the global bound
+	// when no slot or unreserved idle candidate was available, whether or not
+	// admission later succeeded. Persistent service containers are excluded.
 	MetricRuntimeWarmCapacity   = metricNamespacePrefix + "runtime_warm_capacity"
 	MetricRuntimeWarmContainers = metricNamespacePrefix + "runtime_warm_containers"
 	MetricRuntimeWarmWaits      = metricNamespacePrefix + "runtime_warm_waits_total"
@@ -355,8 +356,8 @@ var metricHelp = map[string]string{
 	MetricRuntimeContainers:     "Current number of warm-container pool containers by app and state (idle, busy, or starting).",
 	MetricRuntimePoolCapacity:   "Current resolved per-app concurrency bound of the warm-container pool (template concurrency clipped to MAX_CONCURRENT_INVOCATIONS).",
 	MetricRuntimeWarmCapacity:   "Configured hard per-worker bound on warm execution containers across all apps (MAX_WARM_CONTAINERS). Persistent service containers are excluded.",
-	MetricRuntimeWarmContainers: "Current number of warm execution containers counted against the worker-global MAX_WARM_CONTAINERS bound (idle plus busy regular pooled containers). Persistent service containers and stale-version throwaway containers are excluded.",
-	MetricRuntimeWarmWaits:      "Invocations that had to block at the worker-global MAX_WARM_CONTAINERS bound because every warm execution container was busy and none could be evicted; a blocked invocation is left pending (backpressure) and is not charged a handler attempt.",
+	MetricRuntimeWarmContainers: "Current number of warm-budget slots counted against the worker-global MAX_WARM_CONTAINERS bound: live idle and busy regular pooled containers plus in-flight starts and pre-admitted counted permits not yet attached to a container. Persistent service containers and stale-version throwaway containers are excluded.",
+	MetricRuntimeWarmWaits:      "Invocations whose warm-budget admission had to block at the worker-global MAX_WARM_CONTAINERS bound because no slot or unreserved idle candidate was available, including when every warm execution container was busy or idle candidates were reserved by other admissions. Counted once per admission that blocks, even if it later succeeds; only an admission that remains blocked past its wait bound leaves the invocation pending without charging a handler attempt.",
 
 	MetricAppStatus:                "Current public lifecycle status of the app as a one-hot gauge: exactly one status series is 1 and every other allowed status is 0.",
 	MetricRedisReadErrors:          "Failed Redis read commands by the finite operation that failed; one increment per failed command.",
@@ -712,9 +713,10 @@ func New() *Registry {
 		// diagnostic was cut at the internal retention bound (see the constant's
 		// doc).
 		MetricBuildOutputTruncated,
-		// MetricRuntimeWarmWaits counts invocations that had to block at the
-		// worker-global MAX_WARM_CONTAINERS bound because every warm execution
-		// container was busy (see the constant's doc).
+		// MetricRuntimeWarmWaits counts invocations whose admission had to block
+		// at the worker-global MAX_WARM_CONTAINERS bound because no slot or
+		// unreserved idle candidate was available, regardless of eventual outcome
+		// (see metricHelp).
 		MetricRuntimeWarmWaits,
 	} {
 		c := prometheus.NewCounter(prometheus.CounterOpts{Name: name, Help: metricHelp[name]})

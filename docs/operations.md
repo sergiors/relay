@@ -117,6 +117,23 @@ include:
 - `relay_pending_entries`, `relay_pending_oldest_age_seconds`,
   `relay_buffered_events`, and `relay_in_flight_invocations` for workload and
   backlog.
+- `relay_runtime_container_acquires_total{app,outcome="warm"|"cold"}`,
+  `relay_runtime_container_discards_total{app,reason}`, and
+  `relay_runtime_container_acquire_duration_seconds{app}` for pooled-container
+  reuse, disposal, and successful acquire latency. The histogram includes
+  capacity wait time; failed acquires are not observed. Discard reasons include
+  `warm_eviction`, `idle_timeout`, `image_changed`, `resources_changed`,
+  `shutdown`, `app_removed`, `concurrency_shrink`, `timeout`, `process_exit`,
+  and `protocol_error`.
+- `relay_runtime_containers{app,state="idle"|"busy"|"starting"}` and
+  `relay_runtime_pool_capacity{app}` for per-app pool state and effective
+  concurrency. `relay_runtime_warm_capacity`,
+  `relay_runtime_warm_containers`, and `relay_runtime_warm_waits_total` are
+  worker-global warm-pool metrics. Warm-container usage includes counted starts
+  and permits, so it is not always an exact physical-container count.
+- `relay_runtime_container_waits_total{app}` for per-app container waits and
+  `relay_concurrency_waits_total` for blocked per-app or worker-global
+  invocation-slot acquisitions.
 - `relay_consumer_group_recoveries_total` for lost-group recovery attempts,
   labeled `created`, `existing`, or `failed`. A `created`/`existing` result means
   the stream backlog was replayed.
@@ -129,6 +146,68 @@ include:
 Schedule occurrences bypass event classification, but share execution, retry,
 recovery, and DLQ handling with events. Metric labels use bounded app/handler
 and outcome values; message IDs and raw errors are not labels.
+
+The metrics endpoint is worker-local. Do not sum worker gauges to infer a
+single worker's capacity or treat them as cluster backlog. Redis exposes
+`relay_pending_entries` and `relay_pending_oldest_age_seconds`; NATS currently
+has no matching pending/backlog gauge. `relay_buffered_events` is Redis
+consumer-local buffer occupancy; Relay does not currently export the same gauge
+for NATS. `relay_retries_total` counts Redis message reclaims, while
+`relay_function_retries_total{app}` counts handler retries.
+
+Example PromQL (replace `job`/`instance` selectors with your scrape labels):
+
+```promql
+# Warm reuse fraction over five minutes, across the selected workers.
+sum(increase(relay_runtime_container_acquires_total{outcome="warm"}[5m]))
+/
+clamp_min(sum(increase(relay_runtime_container_acquires_total[5m])), 1e-9)
+
+# Cold acquire rate per second.
+sum by (app) (rate(relay_runtime_container_acquires_total{outcome="cold"}[5m]))
+
+# Worker-global capacity evictions per second.
+sum by (app) (rate(relay_runtime_container_discards_total{reason="warm_eviction"}[5m]))
+
+# Warm-pool utilization, kept separate for each scraped worker.
+max by (job, instance) (relay_runtime_warm_containers)
+/
+clamp_min(max by (job, instance) (relay_runtime_warm_capacity), 1)
+
+# Per-app busy pool fraction of its effective concurrency.
+relay_runtime_containers{state="busy"}
+/ on (job, instance, app) clamp_min(relay_runtime_pool_capacity, 1)
+```
+
+`rate` and `increase` account for counter resets. Worker-global gauges have no
+Relay node label; use scrape-target labels to keep workers separate. The
+per-app busy fraction describes pool occupancy, not total invocation
+saturation: Relay does not expose a matching per-worker global invocation
+capacity gauge. Compare `relay_in_flight_invocations` with configured
+`MAX_CONCURRENT_INVOCATIONS` in the worker's deployment configuration.
+
+### Dispatch and container capacity troubleshooting
+
+1. Compare warm and cold acquisition rates with `warm_eviction` and other
+   discard reasons over the same window. High occupancy alone does not establish
+   efficient reuse; a full pool can still churn during repeated fan-out.
+2. Check per-app busy/starting gauges, effective pool capacity, and invocation
+   slot waits. `relay_concurrency_waits_total` includes both per-app and
+   worker-global slot waits.
+3. Compare the frequently active application working set with
+   `MAX_WARM_CONTAINERS`. Repeated cross-app fan-out can churn when that budget
+   cannot retain the active set.
+4. Check host and container memory, CPU pressure, builds, and other host
+   services. Configured per-container memory limits are not observed usage.
+5. If resources permit, adjust the warm budget, then reassess cold acquisitions,
+   evictions, completion latency, throughput, and host pressure. The change is
+   worker configuration and requires a restart.
+6. If resources do not permit more retained containers, consider reducing app
+   concurrency or delivery admission only when that trade-off fits the
+   workload; either can reduce useful parallelism.
+7. If Redis pending age or depth rises while local buffering is low, check
+   consumer readiness and broker connectivity. For NATS backlog, use JetStream
+   consumer/server monitoring because Relay has no equivalent backlog gauge.
 
 ### Tracing
 

@@ -195,9 +195,12 @@ handlers; they are unrelated to Relay's own `DATABASE_URI` connection setting.
 These limits have different scopes:
 
 - `MAX_CONCURRENT_INVOCATIONS` limits executing work per worker. An app's
-  `concurrency` is capped by this value.
+  `concurrency` is capped by this value; an app that does not set it defaults
+  to `2`. Its effective per-worker cap is the lower of the app value and this
+  worker limit.
 - `MAX_BUFFERED_EVENTS` limits messages held locally after Redis delivers them;
-  it does not limit the group-wide Redis pending list.
+  with NATS it limits the consumer batch held locally. It does not limit the
+  Redis consumer group's pending-list backlog.
 - `MAX_WARM_CONTAINERS` limits pooled execution containers across apps (details
   below).
 - `MAX_CONCURRENT_BUILDS` limits image builds per worker and is independent of
@@ -209,6 +212,25 @@ aggregate capacity increases with the number of workers. Service containers are
 not included in the warm-container limit. See [Events](events.md#execution-retries-and-delivery)
 for delivery behavior.
 
+For example, ten apps each configured with concurrency `2` have a potential
+20-container retained working set, even though a worker invocation limit of
+`8` permits at most eight invocations to execute at once. A buffer of `16`
+holds at most sixteen locally admitted deliveries. Retaining that full
+20-container working set requires a warm budget of at least `20`; the default
+is `8`. This is a planning example, not a minimum or automatic sizing rule.
+Each limit has its own scope and may cause backpressure independently.
+
+One workload-specific tuning example (not a set of defaults) is:
+
+```dotenv
+MAX_CONCURRENT_INVOCATIONS=8
+MAX_BUFFERED_EVENTS=16
+MAX_WARM_CONTAINERS=20
+```
+
+Validate these values against observed workload and available host memory; a
+larger warm pool can increase concurrent memory use.
+
 ### Warm-container bound
 
 `MAX_WARM_CONTAINERS` is a worker-wide cap on pooled execution containers, both
@@ -217,6 +239,21 @@ does not stop a busy container. If all containers are busy at the limit, the
 invocation stays pending until capacity is available. Persistent service
 containers are outside this limit. Changing the setting requires a worker
 restart.
+
+Capacity accounting also includes in-flight container starts and reserved
+capacity permits. Reserving an idle container transfers its existing counted
+slot; it does not add another slot. A stale-generation throwaway may briefly
+exist outside this regular warm-pool cap. `WARM_CONTAINER_IDLE_TIMEOUT` applies
+to healthy idle pooled containers; it is separate from capacity-driven eviction.
+
+The configured `resources.memory` value is a per-container hard limit (default
+`128MiB`), not a measurement of actual use. Size host memory from observed
+container use under representative load, then include Docker/runtime overhead,
+build activity, the operating system, and operational headroom. Concurrency and
+warm-pool settings affect how many containers can coexist; neither guarantees a
+specific memory footprint or prevents host-level memory pressure. A rough
+conceptual estimate is the sum of retained containers' observed usage plus
+overhead and headroom.
 
 ### Runtime shutdown grace
 

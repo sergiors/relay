@@ -342,3 +342,39 @@ func TestRunnerWarmBudgetNilAdmitterIsUnconditional(t *testing.T) {
 		t.Fatalf("executor calls = %d, want 1", exec.calls)
 	}
 }
+
+// TestRunnerWarmBudgetAdmitterResolvedAfterEarlyEmptySnapshot pins that an
+// early registry snapshot with no warm-admitter executor (empty registry, then
+// a non-capable fake) does not cache nil and disable pre-claim warm admission
+// once a capable executor is published later.
+func TestRunnerWarmBudgetAdmitterResolvedAfterEarlyEmptySnapshot(t *testing.T) {
+	r := NewWithMetrics(nil, testutil.DiscardLogger(), nil)
+	r.SetMaxConcurrentInvocations(2)
+	if adm := r.warmAdmitterResolver(); adm != nil {
+		t.Fatalf("empty registry resolved admitter = %T, want nil", adm)
+	}
+	nonCapable := &countingExecutor{}
+	r.Registry().Set([]*PreparedApp{
+		buildFn(fnSpec{name: "fn", rules: []app.EventRule{alwaysMatchRule(time.Second)}}, nonCapable),
+	})
+	if adm := r.warmAdmitterResolver(); adm != nil {
+		t.Fatalf("non-capable snapshot resolved admitter = %T, want nil", adm)
+	}
+
+	exec := &warmAdmitterExecutor{admitErr: errors.New("warm budget saturated")}
+	app := buildFn(fnSpec{name: "fn", rules: []app.EventRule{alwaysMatchRule(time.Second)}}, exec)
+	r.Registry().Replace("fn", app)
+
+	prog := newFakeInvocationState()
+	ctx := brokerredis.WithInvocationState(context.Background(), prog)
+	err := r.Handle(ctx, "m-1", map[string]any{"status": "ok"})
+	if !errors.Is(err, brokerredis.ErrInvocationNotEligible) {
+		t.Fatalf("Handle after publishing capable executor = %v, want ErrInvocationNotEligible", err)
+	}
+	if exec.admits != 1 {
+		t.Fatalf("warm admits = %d, want 1 (admission not permanently disabled)", exec.admits)
+	}
+	if exec.calls != 0 {
+		t.Fatalf("executor calls = %d, want 0", exec.calls)
+	}
+}

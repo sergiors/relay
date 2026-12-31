@@ -157,6 +157,12 @@ executing at once is bounded by the existing per-worker invocation limit and
 each app's per-worker `concurrency` limit; worker capacity is shared with other
 work. There is no guaranteed start, execution, or completion order between
 matching handlers.
+
+For example, one `order.paid` event could match independent handlers for
+enrollment creation, invoice processing, search indexing, and notification
+delivery. Eligible handlers may overlap, subject to the worker and per-app
+limits. Do not rely on sibling order or assume their external side effects are
+transactionally atomic.
 Handler output is available through Docker container logs.
 
 Each invocation has its own timeout and retry budget. A handler failure does not
@@ -166,6 +172,9 @@ only after all matched invocations are terminal: each succeeded or was
 dead-lettered after exhausting its retry budget. Delivery is **at least once**,
 not exactly once: an invocation may run again after a crash or uncertain
 settlement, so handlers that cause side effects should be idempotent.
+Matched handlers are independent; Relay does not make their external side effects
+atomic. A retryable or unresolved sibling keeps the source delivery pending even
+when another sibling has succeeded.
 
 Applications that relied on matching handlers running sequentially to coordinate
 side effects must add their own coordination or combine the dependent work in one
@@ -187,6 +196,14 @@ execution capacity is unavailable. Capacity rejections do not consume a retry.
 Pending messages are reclaimed for recovery after about one minute; reclaim is a
 recovery backstop, not the retry timer. See [Configuration](configuration.md)
 for concurrency and buffer limits.
+
+`MAX_CONCURRENT_INVOCATIONS`, app `concurrency`, `MAX_BUFFERED_EVENTS`, and
+`MAX_WARM_CONTAINERS` are separate worker-local bounds. The buffer is the
+maximum number of deliveries held locally at the broker consumer boundary, not
+the Redis consumer group's pending-list backlog. With NATS, Relay does not
+currently expose a matching pending/backlog gauge. See
+[Configuration](configuration.md#concurrency-and-backpressure) for scopes and
+capacity planning.
 
 Before acknowledging an event, Relay also checks durable invocation state for
 work that is no longer matched by the current configuration, such as an app or
