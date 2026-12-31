@@ -1,6 +1,6 @@
 .PHONY: test test-unit test-integration test-integration-race test-integration-nats \
 	test-integration-nats-race test-integration-nats-restart test-integration-nats-cluster \
-	test-e2e test-e2e-nats test-e2e-nats-cluster \
+	test-e2e test-e2e-nats test-e2e-nats-cluster test-e2e-redis \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	benchmark-broker benchmark-storage benchmark-redis-settlement \
@@ -9,6 +9,7 @@
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
 	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
+	ci-local-redis-e2e \
 	ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
@@ -125,6 +126,16 @@ test-e2e-nats:
 		exit 2; \
 	fi
 	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' ./tests/e2e/nats
+
+# Opt-in real-worker Redis E2E. It requires explicit Redis and PostgreSQL
+# endpoints and runs as root inside the scoped CI container for Relay's fixed
+# /apps and /run/relay paths; use ci-local-redis-e2e.
+test-e2e-redis:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_REDIS_URI and TEST_DATABASE_URI must be set explicitly; use make ci-local-redis-e2e" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e redis' ./tests/e2e/redis
 
 # Opt-in real-worker clustered NATS E2E. Each scenario provisions its
 # own disposable three-server cluster through Docker (no TEST_NATS_URI
@@ -284,6 +295,10 @@ ci-local-nats-test: ci-local-nats
 ci-local-nats-e2e: ci-local-nats
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-nats
+
+ci-local-redis-e2e:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-redis
 
 # Runs the restart suite inside the scoped CI container against its NESTED
 # dockerd: the disposable server is created and restarted there, so no compose

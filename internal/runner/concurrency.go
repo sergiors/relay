@@ -137,11 +137,14 @@ func (r *Runner) concurrencySemsLocked(fnName string, fnConcurrency int) (global
 // slotWakeLocked returns the current capacity-change wake token, creating a
 // fresh open channel when no waiter has captured one. It must be called with
 // r.slotsMu held. Signals coalesce: until a new token is captured, repeated
-// capacity changes collapse into one closed channel.
+// capacity changes collapse into one closed channel. Every capture advances
+// slotWakeCaptures so a transient admission rollback can tell whether an
+// observer may have seen its short-lived slot hold.
 func (r *Runner) slotWakeLocked() SlotWakeToken {
 	if r.slotChange == nil {
 		r.slotChange = make(chan struct{})
 	}
+	r.slotWakeCaptures++
 	return SlotWakeToken(r.slotChange)
 }
 
@@ -202,7 +205,11 @@ type SlotReservation struct {
 	runner *Runner
 	global *semaphore
 	fn     *semaphore
-	once   sync.Once
+	// wakeCapturesAtAcquire snapshots the token-capture counter when this
+	// reservation was taken, so Rollback can detect an observer that captured a
+	// wake token while the transient hold was visible.
+	wakeCapturesAtAcquire uint64
+	once                  sync.Once
 }
 
 // Release returns the reserved slots and publishes the updated in-flight
@@ -212,13 +219,36 @@ func (s *SlotReservation) Release() {
 		return
 	}
 	s.once.Do(func() {
-		s.runner.slotsMu.Lock()
-		s.global.release()
-		s.fn.release()
-		s.runner.recordSlotReleased()
-		s.runner.signalSlotsLocked()
-		s.runner.slotsMu.Unlock()
+		s.release(true)
 	})
+}
+
+// Rollback returns slots acquired for an admission attempt that never
+// dispatched. It returns the capacity and updates the in-flight gauge, but
+// publishes a capacity-change wake only if another caller captured a wake token
+// while the transient hold was visible. An unchanged hold therefore does not
+// close peer waiters' tokens (which would make a runtime-refused admission and a
+// slot-waiting peer re-wake each other indefinitely), while a concurrent
+// observer still observes the restored capacity. Blocking semaphore waiters
+// wake from the channel release itself.
+func (s *SlotReservation) Rollback() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() {
+		s.release(false)
+	})
+}
+
+func (s *SlotReservation) release(signal bool) {
+	s.runner.slotsMu.Lock()
+	s.global.release()
+	s.fn.release()
+	s.runner.recordSlotReleased()
+	if signal || s.runner.slotWakeCaptures != s.wakeCapturesAtAcquire {
+		s.runner.signalSlotsLocked()
+	}
+	s.runner.slotsMu.Unlock()
 }
 
 // SlotTryOutcome classifies a nonblocking slot reservation attempt.
@@ -273,7 +303,10 @@ func (r *Runner) TryReserveSlots(fnName string, fnConcurrency int) SlotTryResult
 		return SlotTryResult{Outcome: SlotGlobalSaturated, Wake: wake}
 	}
 	r.recordSlotAcquired()
-	reservation := &SlotReservation{runner: r, global: global, fn: fn}
+	reservation := &SlotReservation{
+		runner: r, global: global, fn: fn,
+		wakeCapturesAtAcquire: r.slotWakeCaptures,
+	}
 	r.slotsMu.Unlock()
 	return SlotTryResult{Reservation: reservation, Outcome: SlotAcquired}
 }
@@ -390,6 +423,7 @@ func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency 
 	reservation := &SlotReservation{runner: r, global: global, fn: fn}
 	r.slotsMu.Lock()
 	r.recordSlotAcquired()
+	reservation.wakeCapturesAtAcquire = r.slotWakeCaptures
 	r.slotsMu.Unlock()
 	return reservation.Release, waited
 }

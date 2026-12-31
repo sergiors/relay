@@ -314,6 +314,13 @@ func (r *Runner) executeEventBatch(
 		s.run = run
 		s.coordWG.Add(1)
 		go s.coordinate(run)
+	} else {
+		// A registration can land while the coordinator is in an in-flight pump
+		// (for example blocked in external admission). The signal alone may be
+		// consumed before the coordinator captures its wait channel, so also
+		// request a post-round rescan; the pump's own snapshot will not include
+		// the newly registered batch.
+		s.pumpAgain = true
 	}
 	s.signalLocked()
 	s.mu.Unlock()
@@ -941,7 +948,7 @@ func (s *admissionScheduler) performAdmission(a admissionAttempt) (result admiss
 				reservation = nil
 			}
 			if slots != nil {
-				slots.Release()
+				slots.Rollback()
 				slots = nil
 			}
 			result = admissionAttemptResult{
@@ -989,12 +996,17 @@ func (s *admissionScheduler) performAdmission(a admissionAttempt) (result admiss
 	}
 	try := a.reserver.TryReserveExecution(req)
 
-	// Every non-dispatch runtime outcome releases the logical slot before it is
-	// returned. Release happens here, outside s.mu; no runtime resource is
-	// acquired without a held slot and no admitted resource waits for a worker.
+	// Every non-dispatch runtime outcome rolls the transient logical slot back
+	// before returning. The attempt never dispatches, so an unchanged hold must
+	// not publish a capacity-change wake to peer slot waiters (that would make a
+	// runtime-refused task and a slot-waiting peer re-wake each other forever).
+	// Rollback still returns the capacity, updates the gauge, wakes blocking
+	// semaphore waiters, and signals if a concurrent caller captured a token
+	// while the hold was visible. No runtime resource is acquired without a
+	// held slot and no admitted resource waits for a worker.
 	releaseSlots := func() {
 		if slots != nil {
-			slots.Release()
+			slots.Rollback()
 			slots = nil
 		}
 	}

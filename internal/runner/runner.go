@@ -179,9 +179,12 @@ type Runner struct {
 	// slotsMu serializes capacity-change notification, semaphore resolution,
 	// and nonblocking slot checks. Lock order is slotsMu -> fnSemsMu; no path
 	// holds fnSemsMu while taking slotsMu. slotChange is nil when no waiter has
-	// captured a token, so repeated changes coalesce.
-	slotsMu    sync.Mutex
-	slotChange chan struct{}
+	// captured a token, so repeated changes coalesce. slotWakeCaptures counts
+	// token captures so a transient admission rollback can detect an observer
+	// that saw the hold.
+	slotsMu          sync.Mutex
+	slotChange       chan struct{}
+	slotWakeCaptures uint64
 	// slotWait is how long an invocation waits for a free concurrency slot
 	// before giving up (leaving the message pending and reclaiming it later). It
 	// defaults to slotWaitTimeout and is overridable by tests (package-internal
@@ -239,7 +242,9 @@ func New(prepared []*PreparedApp, logger *slog.Logger) *Runner {
 
 // NewWithMetrics is like New but wires an optional metrics registry. A nil
 // registry is safe: every metric call is a no-op.
-func NewWithMetrics(prepared []*PreparedApp, logger *slog.Logger, registry *metrics.Registry) *Runner {
+func NewWithMetrics(
+	prepared []*PreparedApp, logger *slog.Logger, registry *metrics.Registry,
+) *Runner {
 	r := &Runner{
 		reg:                     &Registry{},
 		log:                     logger,

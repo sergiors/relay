@@ -1,17 +1,20 @@
 //go:build integration
 
 // End-to-end coverage (package-local remainder) with a REAL runner and a
-// REAL Redis consumer: with a tiny local buffer and a zero slot wait, saturated
-// deliveries are rejected PRE-claim, releasing their local processing slot, so
-// the consumer keeps reading and the cumulative group PEL grows past the local
-// buffer while the buffered_events gauge stays within capacity. The zero slot
-// wait (r.slotWait) is package-private with no exported setter: instant
-// rejection is what frees the buffer slot, and the concurrency_waits barrier
-// proving each wait already returned depends on the zero wait too — that
-// mechanism cannot be driven through the exported seams, so it stays here.
-// Requires Redis at TEST_REDIS_URI. The exported-
-// seam companion (delivered-while-saturated, pre-claim invariant, and drain
-// after capacity frees) lives in tests/integration/runner.
+// REAL Redis consumer: with a tiny local buffer and a held execution slot,
+// reads stop at the local bound — the holder plus one SCHEDULER-RESIDENT
+// delivery occupy the buffer while every other message stays
+// broker-UNACQUIRED (never read, never in the PEL). The acquired entries are
+// pending with no claims beyond the holder and the buffer gauge stays within
+// capacity; releasing capacity then drains the backlog (the resident task
+// resumes on the genuine slot wake, the backlog is read as slots free) and
+// every message ACKs with exactly one execution each. This encodes the
+// shared admission scheduler's retention semantics, which superseded the
+// pre-scheduler expectation that a zero slot wait bounced capacity-refused
+// deliveries out of sequential reserveSlots so that ALL messages entered the
+// PEL while the buffer stayed full. Requires Redis at TEST_REDIS_URI. The
+// exported-seam companion (delivered-while-saturated, pre-claim invariant,
+// and drain after capacity frees) lives in tests/integration/runner.
 package runner
 
 import (
@@ -50,17 +53,22 @@ func (e *eventEnv) pendingCount(ids []string) int {
 	return count
 }
 
-// TestIntegrationCumulativePELExceedsLocalBuffer pins the distinction the
-// "Concurrency and backpressure" note in docs/configuration.md makes: the local
-// buffer bound is NOT a bound on the consumer-group PEL. With a tiny local buffer
-// (2) and more messages than that, a single held execution slot, and a zero slot
-// wait, the consumer keeps reading. Every `XREADGROUP`-returned message is added
-// to the PEL before it executes; a delivery that cannot claim the slot is
-// rejected pre-claim (no attempt, no ACK, no DLQ), releases its local processing
-// slot, and lets the next read proceed. The group PEL therefore accumulates past
-// the local buffer while the buffered_events gauge stays at or below the
-// configured capacity. Releasing the execution then lets the reclaim loop deliver
-// the pending backlog, each message executing exactly once.
+// TestIntegrationCumulativePELExceedsLocalBuffer pins the Phase 4 distinction
+// between SCHEDULER-RESIDENT deliveries and broker-UNACQUIRED messages under
+// the shared admission scheduler: the local buffer bound is NOT a bound on
+// durable safety, and messages it cannot dispatch are simply never read. With
+// a tiny local buffer (2), more messages than that, a single held execution
+// slot, and the shared scheduler retaining the capacity-refused delivery
+// (there is no instant-rejection knob: r.slotWait only shapes the scheduler's
+// logical deadline through slotWaitDuration, where 0 means the 30s default),
+// the consumer reads only as many messages as it has free slots. Exactly the
+// buffer's worth is broker-acquired: the holder claims and runs, the resident
+// delivery stays strictly pre-claim (no invocation state at all), nothing is
+// ACKed or DLQ'd, and the buffered gauge stays at or below capacity while the
+// remaining messages stay out of the PEL entirely. Releasing the execution
+// then drains everything: the resident task resumes on the genuine slot wake,
+// freed buffer slots let the consumer read the backlog, and all messages
+// execute exactly once and ACK.
 func TestIntegrationCumulativePELExceedsLocalBuffer(t *testing.T) {
 	const (
 		buffer = 2
@@ -81,76 +89,90 @@ func TestIntegrationCumulativePELExceedsLocalBuffer(t *testing.T) {
 	exec := newBlockingExecutor(release)
 	r := NewWithMetrics([]*PreparedApp{runnerSlotSaturationFn(t, "fn", exec)}, testutil.DiscardLogger(), m)
 	r.SetMaxConcurrentInvocations(1) // MAX_CONCURRENT_INVOCATIONS = 1
-	// A zero slot wait makes the pre-claim rejection deterministic: while the
-	// first slot is held, every other delivery's reserveSlots returns at once, so
-	// none is left blocked and able to win the slot the instant it frees (which
-	// would let the drain below pass without the reclaim loop). Zero is also well
-	// below MinPendingIdle, so a rejected delivery cannot be reclaimed into a
-	// tight loop.
-	r.slotWait = 0
 
 	e.start(r.Handle)
 	exec.waitEntered() // the sole execution slot is now held by one delivery
 
-	// Execution-slot saturation does not stop reads: every message is delivered
-	// into the group PEL even though only one execution slot exists. The local
-	// buffer cannot hold them all — each rejected delivery releases its slot and
-	// the next read proceeds — so the cumulative PEL grows past the buffer.
-	e.eventually("all events delivered into the PEL while saturated", func() bool {
-		return e.pendingCount(ids) == n
+	// While saturated, reads stop at the local bound: exactly the buffer's
+	// worth of messages is broker-acquired (the holder plus one resident),
+	// the rest stay broker-unacquired, and the buffer gauge never exceeds
+	// its capacity.
+	e.eventually("buffer's worth of messages acquired while saturated", func() bool {
+		return e.pendingCount(ids) == buffer
+	})
+	waitSustained(t, "acquired set bounded by the local buffer with the gauge "+
+		"within capacity while saturated", 300*time.Millisecond, func() bool {
+		return e.pendingCount(ids) == buffer &&
+			m.Gauge(metrics.MetricBufferedEvents) <= buffer
 	})
 
-	// Every non-holding delivery has now been rejected BEFORE any claim.
-	// reserveSlots increments concurrency_waits only after its (immediate) slot
-	// wait returns, so observing n-1 of them while the slot is still held proves
-	// each saturated delivery timed out pre-claim, not merely that it has not run
-	// yet. With that settled, the drain after release can only come from reclaim.
-	e.eventually("all saturated deliveries rejected before claim", func() bool {
-		return m.Counter(metrics.MetricConcurrencyWaits) >= int64(n-1)
-	})
-
-	// The group PEL exceeds the local buffer, yet the local buffer gauge never
-	// exceeds its configured capacity: the local bound is not a PEL bound.
-	waitSustained(t, "local buffer gauge within capacity while the group PEL exceeds it", 300*time.Millisecond, func() bool {
-		return e.pendingCount(ids) == n && m.Gauge(metrics.MetricBufferedEvents) <= buffer
-	})
-
-	// While saturated: exactly one invocation is claimed and executing, the rest
-	// are pending with NO claimed attempt, nothing ACKed, and nothing DLQ'd. The
-	// holding message is the ONLY one carrying a running: marker; each of the
-	// other n-1 slot-rejected messages must have NO invocation-state field at all
-	// (redis.Nil), which makes the pre-claim/no-attempt invariant direct rather
-	// than inferred from the eventual drain.
-	if got := exec.callCount(); got != 1 {
-		t.Fatalf("executor calls while saturated = %d, want 1 (the holding invocation)", got)
-	}
-	var claimed int
+	// Durable-safety classification of BOTH classes while saturated:
+	//   - broker-acquired messages are pending (never ACKed, never DLQ'd);
+	//     the holder is the ONLY claimed (running:) entry, and every other
+	//     acquired message has NO invocation state at all — the resident
+	//     capacity refusal stays strictly pre-claim;
+	//   - broker-unacquired messages were never delivered, so they carry no
+	//     invocation state either.
+	acquired, claimed := 0, 0
 	for _, id := range ids {
-		if _, ok := e.pending(id); !ok {
-			t.Fatalf("event %s not pending while saturated; want pending (no ACK)", id)
-		}
-		if entries := e.dlqEntries(id); len(entries) != 0 {
-			t.Fatalf("event %s dead-lettered while saturated; want pending", id)
-		}
+		_, inPEL := e.pending(id)
 		v, err := e.stateField(id, "fn/index.run")
+		if !inPEL {
+			if !errors.Is(err, redis.Nil) {
+				t.Fatalf("unacquired event %s carries invocation state (%q, %v); "+
+					"never-delivered messages must have none", id, v, err)
+			}
+			continue
+		}
+		acquired++
+		if entries := e.dlqEntries(id); len(entries) != 0 {
+			t.Fatalf("acquired event %s dead-lettered while saturated; want pending", id)
+		}
 		if err == nil && strings.HasPrefix(v, "running:") {
 			claimed++
 			continue
 		}
 		if !errors.Is(err, redis.Nil) {
-			t.Fatalf("event %s fn/index.run = (%q, %v); slot-rejected delivery must have no invocation-state field (redis.Nil)", id, v, err)
+			t.Fatalf("acquired event %s fn/index.run = (%q, %v); the resident "+
+				"refusal must carry no invocation state (redis.Nil)", id, v, err)
 		}
 	}
+	if acquired != buffer {
+		t.Fatalf("broker-acquired messages while saturated = %d, want exactly "+
+			"the local buffer %d", acquired, buffer)
+	}
 	if claimed != 1 {
-		t.Fatalf("claimed (running) invocations while saturated = %d, want exactly 1", claimed)
+		t.Fatalf("claimed (running) invocations while saturated = %d, want the "+
+			"sole holder", claimed)
+	}
+	if got := exec.callCount(); got != 1 {
+		t.Fatalf("executor calls while saturated = %d, want 1 (the holder)", got)
+	}
+	// The resident delivery is exactly one scheduler-pending task — the
+	// Phase 4 "scheduler-resident" class of a pre-claim refusal. With the
+	// sole worker executing the holder, the resident task is retained by
+	// worker scarcity (attemptTask's admitNoWorker) before any slot check,
+	// so concurrency_waits legitimately stays 0 here: what must hold is the
+	// residency itself plus the durable invariants asserted above (no
+	// invocation state, no execution, no ACK, no DLQ).
+	r.sched.mu.Lock()
+	resident := 0
+	for task := range r.sched.pending {
+		if task.phase == taskPending {
+			resident++
+		}
+	}
+	r.sched.mu.Unlock()
+	if resident != 1 {
+		t.Fatalf("scheduler-resident tasks while saturated = %d, want 1", resident)
 	}
 
-	// Release capacity: the holding invocation completes and ACKs, freeing the
-	// slot. No waiter is left blocked (proven above), so the pending backlog is
-	// re-delivered only by the reclaim loop, which executes and ACKs each message
-	// exactly once.
+	// Release capacity: the holder completes and ACKs, the resident task
+	// resumes on the genuine slot wake, and each freed buffer slot lets the
+	// consumer read the broker-unacquired backlog — all messages eventually
+	// ACK with exactly one execution each and no DLQ entry.
 	close(release)
-	e.eventually("all events reclaimed, executed, and ACKed after capacity frees", func() bool {
+	e.eventually("all messages drained and ACKed after capacity frees", func() bool {
 		return e.pendingCount(ids) == 0
 	})
 	if got := exec.callCount(); got != n {

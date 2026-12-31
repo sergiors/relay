@@ -599,10 +599,15 @@ func (r *Runner) executeEventTasks(task *eventTask) ruleExecutionResult {
 			)
 			return ruleExecutionResult{outcome: outcomePendingSkip}
 		}
+		// The admission deadline bounds only the warm-permit wait. Re-attach
+		// the acquired permit to the original delivery context so the
+		// post-claim invocation wall scope derives from the delivery/handler
+		// timeout, never from the shorter admission deadline.
+		invokeParent = ctx
 		if permit := runtime.WarmPermitFrom(warmCtx); permit != nil {
 			defer permit.Release()
+			invokeParent = runtime.WithWarmPermit(ctx, permit)
 		}
-		invokeParent = warmCtx
 		// A lifecycle cancellation or deadline that landed while waiting for
 		// warm admission must not claim an attempt.
 		if lifecycleCancelled(ctx) || r.isClosed() {

@@ -868,56 +868,73 @@ func (cc *containerCache) hasGlobalReplacementCandidateLocked() bool {
 	return false
 }
 
+// replacementCandidate is one snapshot of an eligible idle container considered
+// for a replacement reservation. The snapshot carries its idleSince so pools are
+// compared without re-reading a live container outside its pool lock.
+type replacementCandidate struct {
+	pool       *appPool
+	pc         *pooledContainer
+	since      time.Time
+	compatible bool
+}
+
 // poolHasReplacementCandidateLocked reports whether p holds one healthy
 // unreserved idle container with a counted warm slot. The caller holds cc.mu,
 // not p.mu.
 func (cc *containerCache) poolHasReplacementCandidateLocked(p *appPool) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.removing {
-		return false
-	}
-	return bestReplacementCandidateLocked(p, ExecutionReservationRequest{}) != nil
+	return p.bestReplacementCandidate(ExecutionReservationRequest{}) != nil
 }
 
 // reserveGlobalReplacementCandidateLocked selects and exclusively reserves one
-// healthy unreserved counted idle container across every live pool. It checks
-// the target app's pool first so a same-app candidate is preferred, then scans
-// the remaining pools. Selection and reservation happen under each pool's own
-// lock in one critical section, so a selected candidate cannot be stolen before
-// it is reserved and the scan never needs a retry loop. Only one pool lock is
-// held at a time.
+// healthy unreserved counted idle container across every live pool: the oldest
+// compatible candidate when one exists, otherwise the globally oldest eligible
+// idle. It snapshots each pool independently and reserves the winner under its
+// own lock, rescanning when a concurrent change invalidates the chosen
+// candidate. Only one pool lock is held at a time.
 func (cc *containerCache) reserveGlobalReplacementCandidateLocked(
 	req ExecutionReservationRequest,
 ) *WarmPermit {
-	if target := cc.pools[req.App]; target != nil {
-		if permit := cc.tryReserveReplacementCandidateLocked(target, req); permit != nil {
+	for {
+		var bestCompat *replacementCandidate
+		var bestOldest *replacementCandidate
+		for _, p := range cc.pools {
+			cand := p.bestReplacementCandidate(req)
+			if cand == nil {
+				continue
+			}
+			if cand.compatible &&
+				(bestCompat == nil || cand.since.Before(bestCompat.since)) {
+				bestCompat = cand
+			}
+			if bestOldest == nil || cand.since.Before(bestOldest.since) {
+				bestOldest = cand
+			}
+		}
+		chosen := bestCompat
+		if chosen == nil {
+			chosen = bestOldest
+		}
+		if chosen == nil {
+			return nil
+		}
+		if permit := cc.tryReserveReplacementCandidateLocked(
+			chosen.pool, chosen.pc,
+		); permit != nil {
 			return permit
 		}
 	}
-	for name, p := range cc.pools {
-		if name == req.App {
-			continue
-		}
-		if permit := cc.tryReserveReplacementCandidateLocked(p, req); permit != nil {
-			return permit
-		}
-	}
-	return nil
 }
 
-// tryReserveReplacementCandidateLocked reserves the best eligible idle
-// container in p under p.mu, or returns nil. The caller holds cc.mu.
+// tryReserveReplacementCandidateLocked reserves pc in p under p.mu when it is
+// still an eligible idle container, or returns nil. The caller holds cc.mu.
 func (cc *containerCache) tryReserveReplacementCandidateLocked(
-	p *appPool, req ExecutionReservationRequest,
+	p *appPool, pc *pooledContainer,
 ) *WarmPermit {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || p.removing {
-		return nil
-	}
-	pc := bestReplacementCandidateLocked(p, req)
-	if pc == nil {
+	if p.closed || p.removing || pc == nil || pc.reservedBy != nil ||
+		pc.retired || pc.c.dead() || pc.warm == nil ||
+		!p.idleContainsLocked(pc) {
 		return nil
 	}
 	permit := newCandidatePermit(cc, p, pc)
@@ -925,17 +942,19 @@ func (cc *containerCache) tryReserveReplacementCandidateLocked(
 	return permit
 }
 
-// bestReplacementCandidateLocked returns one healthy unreserved idle container
-// with a counted warm slot from p's active or draining generations, preferring
-// a container for req's app/reference when req is populated. It must be called
-// with p.mu held.
-func bestReplacementCandidateLocked(
-	p *appPool, req ExecutionReservationRequest,
-) *pooledContainer {
-	var oldest *pooledContainer
-	var oldestSince time.Time
-	var compat *pooledContainer
-	var compatSince time.Time
+// bestReplacementCandidate returns one healthy unreserved idle container with a
+// counted warm slot from p's active or draining generations, preferring a
+// container for req's app/reference when req is populated. It takes p.mu.
+func (p *appPool) bestReplacementCandidate(
+	req ExecutionReservationRequest,
+) *replacementCandidate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.removing {
+		return nil
+	}
+	var oldest *replacementCandidate
+	var compat *replacementCandidate
 	consider := func(gens []*generation, active bool) {
 		for _, g := range gens {
 			for _, pc := range g.idle {
@@ -943,13 +962,18 @@ func bestReplacementCandidateLocked(
 					pc.warm == nil {
 					continue
 				}
-				if oldest == nil || pc.idleSince.Before(oldestSince) {
-					oldest, oldestSince = pc, pc.idleSince
+				cand := &replacementCandidate{
+					pool: p, pc: pc, since: pc.idleSince,
+				}
+				if oldest == nil || cand.since.Before(oldest.since) {
+					oldest = cand
 				}
 				if active && req.App != "" && p.name == req.App &&
-					(req.Image == "" || identityRef(pc.image) == identityRef(req.Image)) {
-					if compat == nil || pc.idleSince.Before(compatSince) {
-						compat, compatSince = pc, pc.idleSince
+					(req.Image == "" ||
+						identityRef(pc.image) == identityRef(req.Image)) {
+					cand.compatible = true
+					if compat == nil || cand.since.Before(compat.since) {
+						compat = cand
 					}
 				}
 			}
