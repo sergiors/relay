@@ -67,6 +67,7 @@ const (
 	shutdownStepNodeRegistry     = "node-registry"
 	shutdownStepServiceCleanup   = "service-cleanup"
 	shutdownStepLoops            = "loops"
+	shutdownStepRunner           = "runner"
 	shutdownStepStatsFlush       = "stats-flush"
 	shutdownStepMetrics          = "metrics"
 	shutdownStepWebhook          = "webhook"
@@ -102,8 +103,10 @@ const (
 //     and PostgreSQL publication loops use the manager and state DB),
 //     node-registry (its heartbeat loop uses the state DB and it releases the
 //     node lease before state teardown), loops (the stats and retention loops
-//     use the state DB and Redis). A producer of work joined by a later barrier
-//     must itself be joined first: the listener is stopped before the
+//     use the state DB and Redis), runner (joins the shared event scheduler's
+//     coordinator/workers and every admitted invocation before the runtime
+//     manager, state DB, or broker closes). A producer of work joined by a later
+//     barrier must itself be joined first: the listener is stopped before the
 //     coordinator it wakes, and endpoint publication stops before the node
 //     lease is released.
 //   - BEST-EFFORT CLEANUP (everything else): bounded, logged on timeout or
@@ -127,6 +130,7 @@ var shutdownStepOrder = []string{
 	shutdownStepNodeRegistry,
 	shutdownStepServiceCleanup,
 	shutdownStepLoops,
+	shutdownStepRunner,
 	shutdownStepStatsFlush,
 	shutdownStepMetrics,
 	shutdownStepWebhook,

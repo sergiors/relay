@@ -36,6 +36,28 @@ var ErrExecutionReservationMismatch = errors.New(
 // version. TryReserveExecution performs no Docker I/O, so both values must be
 // supplied by the caller rather than resolved here.
 //
+// ExecutionAdmissionMode selects which capacity class TryReserveExecution may
+// reserve. It lets a shared scheduler run an actual warm-reuse pass before a
+// create pass without classifying capacity from a stale snapshot or
+// reserving-and-releasing a create reservation for a task that could have
+// reused a compatible idle container.
+type ExecutionAdmissionMode uint8
+
+const (
+	// ExecutionAdmitReuseOrCreate is the default: reuse an exact compatible idle
+	// container when present, otherwise reserve creation with free capacity.
+	ExecutionAdmitReuseOrCreate ExecutionAdmissionMode = iota
+	// ExecutionAdmitReuseOnly reserves only an exact compatible idle container
+	// for reuse. It never reserves creation, app-pool expansion, or replacement;
+	// when no compatible idle container exists it reports
+	// ExecutionReuseUnavailable and changes no capacity.
+	ExecutionAdmitReuseOnly
+	// ExecutionAdmitAllowReplacement allows reuse, creation, and (at the warm
+	// bound) an authorized replacement candidate, equivalent to setting
+	// AllowReplacement.
+	ExecutionAdmitAllowReplacement
+)
+
 // MaxConcurrency is the fallback per-app pool bound when the app has no pool
 // yet. AllowReplacement explicitly authorizes reserving a healthy idle
 // container as a reversible candidate for replacement when the global warm
@@ -47,6 +69,13 @@ type ExecutionReservationRequest struct {
 	Config           string
 	MaxConcurrency   int
 	AllowReplacement bool
+	// Mode constrains the capacity class this attempt may reserve. The zero
+	// value preserves the historical reuse-or-create behavior.
+	Mode ExecutionAdmissionMode
+}
+
+func (r ExecutionReservationRequest) allowsReplacement() bool {
+	return r.AllowReplacement || r.Mode == ExecutionAdmitAllowReplacement
 }
 
 // ExecutionTryOutcome classifies a nonblocking execution reservation attempt.
@@ -76,6 +105,9 @@ const (
 	// ExecutionInvalidated means the requested version (image or resource
 	// config) is retired.
 	ExecutionInvalidated
+	// ExecutionReuseUnavailable means a reuse-only attempt found no exact
+	// compatible idle container. No capacity was reserved or changed.
+	ExecutionReuseUnavailable
 )
 
 // ExecutionWakeToken is a coalesced, event-driven notification captured before
@@ -104,6 +136,20 @@ func (t ExecutionWakeToken) Wait(ctx context.Context) error {
 	}
 }
 
+// Sources exposes the non-nil notification channels carried by the token so an
+// event-driven scheduler can select over several wake tokens without polling or
+// one waiter goroutine per token. A nil slice means the token never signals.
+func (t ExecutionWakeToken) Sources() []<-chan struct{} {
+	var sources []<-chan struct{}
+	if t.warm != nil {
+		sources = append(sources, t.warm)
+	}
+	if t.pool != nil {
+		sources = append(sources, t.pool)
+	}
+	return sources
+}
+
 // ExecutionTryResult is the result of Manager.TryReserveExecution. Reservation
 // is non-nil exactly for the three reserved outcomes. For every non-reserved
 // outcome Wake is a token captured before the state check; waiting on it cannot
@@ -112,11 +158,6 @@ type ExecutionTryResult struct {
 	Outcome     ExecutionTryOutcome
 	Reservation *ExecutionReservation
 	Wake        ExecutionWakeToken
-	// retry asks TryReserveExecution to re-evaluate after rolling back a
-	// failed probe whose rollback itself changed capacity. The outer loop
-	// then captures a new Wake token before the next check, so the returned
-	// token can never be closed by our own rollback.
-	retry bool
 }
 
 // Reserved reports whether the attempt reserved execution capacity.
@@ -331,6 +372,30 @@ func (m *Manager) ExecutionRequestFor(
 	}
 }
 
+// ResolveExecutionRequest resolves the exact execution target identity once
+// before admission: it resolves the managed image's immutable content identity
+// with the same resolver Manager.Execute uses and combines the prepared
+// resource config with the managed invocation fingerprint computed from
+// extraEnv. The caller supplies the already-resolved per-invocation extraEnv so
+// secret values participate only in the private fingerprint and are never
+// exposed; Manager.Execute re-resolves the same identity after the claim and a
+// mismatch invalidates the reservation rather than reusing a stale container.
+func (m *Manager) ResolveExecutionRequest(
+	ctx context.Context,
+	prepared *Prepared,
+	extraEnv []string,
+	allowReplacement bool,
+) ExecutionReservationRequest {
+	if prepared == nil || m == nil || m.containers == nil {
+		return ExecutionReservationRequest{AllowReplacement: allowReplacement}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	img := m.resolveImageIdentity(ctx, prepared.Image, prepared.Fingerprint)
+	return m.ExecutionRequestFor(prepared, extraEnv, img.identity(), allowReplacement)
+}
+
 // TryReserveExecution attempts to reserve runtime execution capacity without
 // blocking and without Docker I/O or physical container removal. It covers both
 // the target app's warm-pool capacity and the worker-global warm-container
@@ -350,12 +415,7 @@ func (m *Manager) ExecutionRequestFor(
 // pool.mu at a time, never holding warmMu while taking any other lock outside
 // this fixed order. It never invokes a callback while holding any runtime lock.
 func (m *Manager) TryReserveExecution(req ExecutionReservationRequest) ExecutionTryResult {
-	for {
-		result := m.tryReserveExecutionOnce(req)
-		if !result.retry {
-			return result
-		}
-	}
+	return m.tryReserveExecutionOnce(req)
 }
 
 func (m *Manager) tryReserveExecutionOnce(req ExecutionReservationRequest) ExecutionTryResult {
@@ -434,6 +494,15 @@ func (cc *containerCache) tryReserveExistingPoolLocked(
 			},
 		}
 	}
+	if req.Mode == ExecutionAdmitReuseOnly {
+		p.mu.Unlock()
+		cc.mu.Unlock()
+		cc.warmMu.Unlock()
+		return ExecutionTryResult{
+			Outcome: ExecutionReuseUnavailable,
+			Wake:    wake,
+		}
+	}
 
 	capacityAvailable := p.usedLocked() < p.max
 	warmUnbounded := cc.maxWarm <= 0
@@ -505,7 +574,7 @@ func (cc *containerCache) tryReserveExistingPoolLocked(
 
 	// The global warm budget is at its bound. A replacement candidate is needed
 	// to admit a fresh container.
-	if !req.AllowReplacement {
+	if !req.allowsReplacement() {
 		var exists bool
 		if capacityAvailable {
 			p.mu.Unlock()
@@ -551,43 +620,34 @@ func (cc *containerCache) tryReserveExistingPoolLocked(
 		}
 	}
 
-	// Free app capacity and warm bound: find and reserve one global idle
-	// candidate, then re-validate that target app capacity is still available
-	// before claiming it. The pool lock is dropped during the scan because a
-	// candidate may live in another pool; no two pool locks are ever held.
-	p.mu.Unlock()
-	permit := cc.reserveGlobalReplacementCandidateLocked(req)
-	if permit == nil {
-		p.mu.Lock()
-		wake.pool = p.notify
-		p.mu.Unlock()
-		cc.mu.Unlock()
-		cc.warmMu.Unlock()
-		return ExecutionTryResult{Outcome: ExecutionTemporarilyUnavailable, Wake: wake}
-	}
-	p.mu.Lock()
-	if p.closed || p.removing || p.versionRetired(req.Image, req.Config) {
-		wake.pool = p.notify
-		p.mu.Unlock()
-		cc.mu.Unlock()
-		cc.warmMu.Unlock()
-		// Undo the probe's candidate reservation, then re-evaluate so the
-		// retry captures a fresh wake token instead of one our own rollback
-		// may have just signalled.
-		permit.Release()
-		return ExecutionTryResult{retry: true}
-	}
-	if p.usedLocked() >= p.max {
-		wake.pool = p.notify
-		p.mu.Unlock()
-		cc.mu.Unlock()
-		cc.warmMu.Unlock()
-		permit.Release()
-		return ExecutionTryResult{retry: true}
-	}
+	// Free app capacity and warm bound: reserve the target app-pool capacity
+	// FIRST so another acquire cannot consume the slot while the candidate scan
+	// drops the target pool lock, then find one global idle candidate. Holding
+	// the target reservation makes this a single atomic decision with no
+	// rollback/revalidation retry loop.
 	p.creating++
 	p.publishPoolGaugesLocked()
 	p.mu.Unlock()
+	permit := cc.reserveGlobalReplacementCandidateLocked(req)
+	if permit == nil {
+		// Roll back the app capacity reservation and capture the fresh pool wake
+		// under the same pool lock, after our own rollback signal. No other pool
+		// operation can change state between the signal and the capture, so the
+		// returned token is open (never self-triggered) and cannot miss a later
+		// release.
+		p.mu.Lock()
+		p.creating--
+		p.publishPoolGaugesLocked()
+		p.signalLocked()
+		poolWake := p.notify
+		p.mu.Unlock()
+		cc.mu.Unlock()
+		cc.warmMu.Unlock()
+		return ExecutionTryResult{
+			Outcome: ExecutionTemporarilyUnavailable,
+			Wake:    ExecutionWakeToken{warm: warmCh, pool: poolWake},
+		}
+	}
 	cc.mu.Unlock()
 	cc.warmMu.Unlock()
 	return ExecutionTryResult{
@@ -616,6 +676,16 @@ func (cc *containerCache) tryReserveNewPoolLocked(
 		cc.mu.Unlock()
 		cc.warmMu.Unlock()
 		return ExecutionTryResult{Outcome: ExecutionInvalidated, Wake: wake}
+	}
+	if req.Mode == ExecutionAdmitReuseOnly {
+		// A brand-new app pool has no warm container to reuse; no capacity is
+		// reserved or changed.
+		cc.mu.Unlock()
+		cc.warmMu.Unlock()
+		return ExecutionTryResult{
+			Outcome: ExecutionReuseUnavailable,
+			Wake:    wake,
+		}
 	}
 	warmUnbounded := cc.maxWarm <= 0
 	warmRoom := !warmUnbounded && cc.warmCount < cc.maxWarm
@@ -666,7 +736,7 @@ func (cc *containerCache) tryReserveNewPoolLocked(
 		}
 	}
 
-	if !req.AllowReplacement {
+	if !req.allowsReplacement() {
 		exists := cc.hasGlobalReplacementCandidateLocked()
 		cc.mu.Unlock()
 		cc.warmMu.Unlock()
@@ -685,14 +755,21 @@ func (cc *containerCache) tryReserveNewPoolLocked(
 	p := cc.poolForLocked(req.App, req.MaxConcurrency)
 	p.mu.Lock()
 	if p.closed || p.removing || p.versionRetired(req.Image, req.Config) {
+		outcome := ExecutionInvalidated
+		if p.closed || p.removing {
+			outcome = ExecutionClosed
+		}
 		p.mu.Unlock()
 		cc.mu.Unlock()
 		cc.warmMu.Unlock()
-		// Undo the probe's candidate reservation, then re-evaluate so the
-		// retry captures a fresh wake token instead of one our own rollback
-		// may have just signalled.
+		// Undo the probe's candidate reservation, then return a wake token
+		// captured after the rollback so the caller can never spin on our own
+		// rollback signal.
 		permit.Release()
-		return ExecutionTryResult{retry: true}
+		return ExecutionTryResult{
+			Outcome: outcome,
+			Wake:    cc.freshExecutionWake(req),
+		}
 	}
 	p.creating++
 	p.publishPoolGaugesLocked()
@@ -712,6 +789,27 @@ func (cc *containerCache) tryReserveNewPoolLocked(
 			ownsPoolCapacity: true,
 		},
 	}
+}
+
+// freshExecutionWake captures an up-to-date notification token for the target
+// app without changing any reservation state. It is used only after a probe
+// rollback so the caller's returned wake was captured after our own signal.
+func (cc *containerCache) freshExecutionWake(
+	req ExecutionReservationRequest,
+) ExecutionWakeToken {
+	cc.warmMu.Lock()
+	defer cc.warmMu.Unlock()
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	cc.lazyInit()
+	cc.lazyInitWarmLocked()
+	wake := ExecutionWakeToken{warm: cc.warmNotify}
+	if p := cc.pools[req.App]; p != nil {
+		p.mu.Lock()
+		wake.pool = p.notify
+		p.mu.Unlock()
+	}
+	return wake
 }
 
 // reusableIdleLocked returns a healthy, unreserved idle container from the

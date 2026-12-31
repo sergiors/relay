@@ -373,15 +373,27 @@ func (r *Runner) Handle(
 		}
 		return outcomes.result(dispatch, prepared)
 	}
-	if len(tasks) == 1 {
-		task := tasks[0]
-		outcomes.record(r.executeEventRule(
-			dispatch, task.pf, task.rule, task.invocation,
-			task.timeout, task.lease,
-		))
-		return outcomes.result(dispatch, prepared)
+	// With invocation state the complete batch enters the Runner's shared
+	// scheduler. Combine the caller's delivery context with the Runner's
+	// explicit lifecycle so Close/CloseContext cancels admission and running
+	// work, while parent cancellation still propagates. The AfterFunc is
+	// removed when Handle returns, so temporary Runners that are never closed
+	// leak no callback or goroutine.
+	deliveryCtx, cancelDelivery := context.WithCancel(ctx)
+	stopLifecycle := func() bool { return false }
+	if r.lifecycleCtx != nil {
+		if r.lifecycleCtx.Err() != nil {
+			cancelDelivery()
+		} else {
+			stopLifecycle = context.AfterFunc(r.lifecycleCtx, cancelDelivery)
+		}
 	}
-	for _, result := range r.executeEventTasks(dispatch, tasks) {
+	defer func() {
+		stopLifecycle()
+		cancelDelivery()
+	}()
+	dispatch.ctx = deliveryCtx
+	for _, result := range r.executeEventBatch(dispatch, tasks, cancelDelivery) {
 		outcomes.record(result)
 	}
 	return outcomes.result(dispatch, prepared)

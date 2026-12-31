@@ -217,6 +217,18 @@ type Runner struct {
 	// New/NewWithMetrics: tests must set it before the retirement that starts the
 	// attempt. It runs on the cleanup goroutine and must not block.
 	imageCleanupAttemptDone func(image string)
+	// lifecycleCtx is this Runner's explicit lifecycle domain. It is canceled
+	// by Close/CloseContext so active event deliveries observe shutdown, and it
+	// is the parent of every scheduler task context. It creates no goroutine
+	// until a Handle call registers an AfterFunc that is removed when Handle
+	// returns, so temporary Runners that are never closed leak nothing.
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	// sched is the single shared admission arbiter for every event delivery in
+	// this Runner. It is created ready but starts no coordinator/worker
+	// goroutines until a delivery actually has tasks, and joins them when the
+	// deliveries finish or Close is called.
+	sched *admissionScheduler
 }
 
 // New creates a Runner over the given prepared apps. Each invocation is
@@ -239,6 +251,8 @@ func NewWithMetrics(prepared []*PreparedApp, logger *slog.Logger, registry *metr
 		secretWait:              secretWaitTimeout,
 		imageCleanupRetryDelays: defaultImageCleanupRetryDelays,
 	}
+	r.lifecycleCtx, r.lifecycleCancel = context.WithCancel(context.Background())
+	r.sched = newAdmissionScheduler(r)
 	// maxConcurrentInvocations defaults to DefaultMaxConcurrentInvocations so an uncalled
 	// SetMaxConcurrentInvocations (a runner constructed directly, as in tests) still has a
 	// bounded global concurrency. SetMaxConcurrentInvocations overwrites it.
@@ -302,4 +316,10 @@ func (r *Runner) SetMaxConcurrentInvocations(n int) {
 	r.globalSem.Store(newSemaphore(n))
 	r.signalSlotsLocked()
 	r.slotsMu.Unlock()
+	// Capacity resize can allow the shared scheduler to start more workers or
+	// retry a slot wait; signal it after releasing slotsMu so the lock order
+	// remains scheduler -> slots.
+	if r.sched != nil {
+		r.sched.signal()
+	}
 }

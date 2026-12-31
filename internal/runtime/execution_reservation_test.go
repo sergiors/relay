@@ -417,6 +417,94 @@ func TestExecutionWakeLostWakeupAndCancellation(t *testing.T) {
 	}
 }
 
+// A nil slice means the token never signals; Sources exposes the
+// non-nil channels so an event-driven scheduler can select over them.
+func TestExecutionWakeTokenSourcesExposeEverySignalChannel(t *testing.T) {
+	if got := (ExecutionWakeToken{}).Sources(); len(got) != 0 {
+		t.Fatalf("zero-token Sources = %d channels, want 0 (never signals)",
+			len(got))
+	}
+
+	warm := make(chan struct{})
+	var warmRecv <-chan struct{} = warm
+	warmOnly := ExecutionWakeToken{warm: warm}
+	got := warmOnly.Sources()
+	if len(got) != 1 || got[0] != warmRecv {
+		t.Fatalf("warm-only Sources = %d channels, want exactly the warm channel",
+			len(got))
+	}
+
+	pool := make(chan struct{})
+	var poolRecv <-chan struct{} = pool
+	composed := ExecutionWakeToken{warm: warm, pool: pool}
+	got = composed.Sources()
+	if len(got) != 2 || got[0] != warmRecv || got[1] != poolRecv {
+		t.Fatalf("composed Sources = %d channels, want warm and pool in order",
+			len(got))
+	}
+
+	// A composed wait unblocks when any exposed channel signals.
+	close(pool)
+	if err := composed.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait after pool signal = %v, want nil", err)
+	}
+}
+
+// Given an existing pool with free capacity at the warm bound and no idle
+// replacement candidate anywhere, when an authorized attempt reserves the
+// app-pool capacity first and the candidate scan then fails, then the
+// capacity reservation is rolled back, the returned wake is captured AFTER
+// that rollback's own signal (open, never self-triggered), no container is
+// created or discarded, and releasing a candidate wakes the waiter without
+// a lost wakeup.
+func TestTryReserveExecutionReserveFirstRollbackWakeNotSelfSignalled(t *testing.T) {
+	cc, ff := newTestCache()
+	setWarm(cc, 1)
+	if err := runInvoke(t, cc, ff, "fn-a", "img-1", 2, "h"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	cfg := cc.appConfig("fn-a")
+	m := reservationManager(cc)
+
+	// Lease the only warm container so free app capacity exists (1 < 2)
+	// while no idle candidate exists anywhere.
+	lease, err := cc.acquire(context.Background(), "fn-a", "img-1", 2, ff.start())
+	if err != nil {
+		t.Fatalf("busy lease: %v", err)
+	}
+
+	res := m.TryReserveExecution(execReq("fn-a", "img-1", cfg, 2, true))
+	if res.Outcome != ExecutionTemporarilyUnavailable || res.Reserved() {
+		t.Fatalf("outcome = %v reserved=%v, want temporarily-unavailable",
+			res.Outcome, res.Reserved())
+	}
+	assertExecWakeOpen(t, res.Wake, "wake after own rollback")
+	if got := poolCreating(cc, "fn-a"); got != 0 {
+		t.Fatalf("pool creating = %d, want 0 (app-capacity reservation rolled back)",
+			got)
+	}
+	if got := warmCount(cc); got != 1 {
+		t.Fatalf("warmCount = %d, want 1 (warm slot untouched)", got)
+	}
+	if ff.count() != 1 {
+		t.Fatalf("creations = %d, want 1 (a failed attempt does no container work)",
+			ff.count())
+	}
+
+	// The token was captured after the rollback signal, so it can miss
+	// neither that signal nor this later candidate release.
+	lease.release()
+	if err := res.Wake.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait after candidate release = %v, want nil (no lost wakeup)",
+			err)
+	}
+	retry := m.TryReserveExecution(execReq("fn-a", "img-1", cfg, 2, true))
+	if !retry.Reserved() {
+		t.Fatalf("retry after release = %v, want a reservation", retry.Outcome)
+	}
+	retry.Reservation.Release()
+}
+
 // Test-only selection harness (there is no production arbiter):
 // ten tasks compete for eight warm-budget workers. Cold tasks are
 // presented first, but the harness tries warm-compatible tasks

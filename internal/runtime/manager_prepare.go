@@ -239,6 +239,14 @@ type Prepared struct {
 	otelInheritedTraceSpecific []string
 }
 
+// HasManagedInvocationConfig reports whether this prepared handle belongs to a
+// managed invocation runtime whose process-lifetime OTel configuration
+// participates in the warm generation identity. It never exposes the private
+// configuration fingerprint.
+func (p *Prepared) HasManagedInvocationConfig() bool {
+	return p != nil && p.otelConfig != ""
+}
+
 // Lease returns the admitted image lease Prepare acquired for this handle, or
 // nil for a no-runtime app and hand-built handles. Ownership transfers to
 // whoever publishes the handle (the runner registry); an unpublished handle

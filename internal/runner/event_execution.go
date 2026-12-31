@@ -67,7 +67,6 @@ func (r *Runner) executeEventRule(
 ) ruleExecutionResult {
 	ctx := dispatch.ctx
 	msgID := dispatch.msgID
-	event := dispatch.event
 	deliveryAttempt := dispatch.deliveryAttempt
 	invState := dispatch.invState
 	hasState := dispatch.hasState
@@ -252,6 +251,36 @@ func (r *Runner) executeEventRule(
 		}
 		claim = startClaim
 	}
+	return r.executeClaimedEventRule(
+		dispatch, pf, rule, invocation, timeout, lease, warmCtx,
+		hasState, claim, nil, false, nil,
+	)
+}
+
+// executeClaimedEventRule performs the post-claim portion of one event rule:
+// it opens the invocation wall scope, serializes the event, resolves (or uses
+// pre-resolved) per-invocation env, runs the handler inside the panic boundary,
+// and records completion/failure. The caller owns every admission resource
+// (slots, runtime reservation, warm permit, image lease) and releases it.
+func (r *Runner) executeClaimedEventRule(
+	dispatch eventDelivery,
+	pf *PreparedApp,
+	rule app.EventRule,
+	invocation string,
+	timeout time.Duration,
+	lease *runtime.ImageLease,
+	invokeParent context.Context,
+	hasState bool,
+	claim invstate.Claim,
+	preResolvedEnv []string,
+	hasPreResolvedEnv bool,
+	preEnvErr error,
+) ruleExecutionResult {
+	ctx := dispatch.ctx
+	msgID := dispatch.msgID
+	event := dispatch.event
+	deliveryAttempt := dispatch.deliveryAttempt
+	invState := dispatch.invState
 	handlerAttempt := claim.Attempt
 	// Start the invocation's single bounded wall scope immediately after the
 	// confirmed claim, BEFORE Relay resolves the per-invocation env/secrets.
@@ -259,7 +288,7 @@ func (r *Runner) executeEventRule(
 	// infrastructure allowance, so a stalled provider is cancelled by the same
 	// horizon the claim protects; the handler's own clock still starts only at
 	// dispatch.
-	invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
+	invokeCtx, cancel := invocationExecutionContext(invokeParent, timeout)
 	defer cancel()
 	// The claimed attempt has begun: the TryStart above (or the absence of
 	// invocation state, for direct callers) claimed it and the slots are held.
@@ -310,32 +339,48 @@ func (r *Runner) executeEventRule(
 	// retry/exhaustion machinery as an execution failure and, like marshal
 	// failures, does not short-circuit the remaining rules. The error names the
 	// secret REFERENCE only — never any value.
-	extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
-	if err != nil {
-		// A claimed attempt that cannot resolve its env/secret references is a
-		// failed attempt with zero execution time: count the handler failure
-		// (only for a confirmed claim, as above), then drive the same
-		// retry/exhaustion machinery as an execution failure.
+	extraEnv := preResolvedEnv
+	if preEnvErr != nil {
+		// A claimed attempt whose pre-resolved managed invocation environment
+		// failed (for example a missing secret or a stalled provider) keeps the
+		// exact failed-attempt semantics: a confirmed claim is charged once with
+		// zero execution time and routed through retry/exhaustion. The error
+		// names the secret reference only.
 		if hasState {
 			r.recordHandlerFailure(pf.fn.Name, rule.Handler, 0)
 			outcome, failErr := r.recordFailure(
 				ctx, invState, invocation, claim, rule.Retries,
-				pf.fn.Name, rule.Handler, msgID, err,
+				pf.fn.Name, rule.Handler, msgID, preEnvErr,
 			)
 			return ruleExecutionResult{outcome: outcome, err: failErr}
 		}
 		return ruleExecutionResult{
 			outcome: outcomeRetryable,
 			err: fmt.Errorf("app %q handler %q: %w",
-				pf.fn.Name, rule.Handler, err),
+				pf.fn.Name, rule.Handler, preEnvErr),
 		}
 	}
-	// Carry the pre-admitted warm-budget permit into Execute so a newly created
-	// container owns the counted slot. The permit is released by Execute
-	// (unused, on a warm lease) or by the container on discard; the deferred
-	// release above is the safety net for paths that never reach Execute.
-	if warmPermit != nil {
-		invokeCtx = runtime.WithWarmPermit(invokeCtx, warmPermit)
+	if !hasPreResolvedEnv {
+		extraEnv, err = r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
+		if err != nil {
+			// A claimed attempt that cannot resolve its env/secret references is a
+			// failed attempt with zero execution time: count the handler failure
+			// (only for a confirmed claim, as above), then drive the same
+			// retry/exhaustion machinery as an execution failure.
+			if hasState {
+				r.recordHandlerFailure(pf.fn.Name, rule.Handler, 0)
+				outcome, failErr := r.recordFailure(
+					ctx, invState, invocation, claim, rule.Retries,
+					pf.fn.Name, rule.Handler, msgID, err,
+				)
+				return ruleExecutionResult{outcome: outcome, err: failErr}
+			}
+			return ruleExecutionResult{
+				outcome: outcomeRetryable,
+				err: fmt.Errorf("app %q handler %q: %w",
+					pf.fn.Name, rule.Handler, err),
+			}
+		}
 	}
 	// Stamp the invocation's diagnostic metadata into the context so the
 	// executor can attach it as container labels. This keeps the Executor
@@ -416,6 +461,18 @@ func (r *Runner) executeEventRule(
 		)
 		return ruleExecutionResult{outcome: outcomePendingSkip}
 	}
+	if reservationLost(err) {
+		// The runtime reservation was invalidated or did not match the target
+		// resolved after the claim (for example the tag moved between admission
+		// and execution). No container was evicted or reused: the claim is spent
+		// and left recoverable, and no handler failure/retry is charged.
+		r.log.Debug("App handler: execution reservation invalidated; leaving pending",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+		)
+		return ruleExecutionResult{outcome: outcomePendingSkip}
+	}
 	if err != nil {
 		// Count the failed attempt through the shared helper (elapsed execution
 		// time), so this path attributes exactly the same metrics as the
@@ -482,4 +539,146 @@ func (r *Runner) executeEventRule(
 		)...,
 	)
 	return ruleExecutionResult{outcome: outcomeExecuted}
+}
+
+// executeEventTasks is the shared worker-pool execution entry for one
+// scheduling-admitted event task. The scheduler has already reserved the
+// task's logical slots and, when the executor supports it, exact runtime
+// capacity; the worker performs any legacy warm admission, checks cancellation
+// and the real admission deadline, claims the durable attempt via the existing
+// TryStart, and executes inside the single panic boundary. The worker's defer
+// releases every admission resource, including an unused replacement
+// reservation that must never evict before Execute consumes it.
+func (r *Runner) executeEventTasks(task *eventTask) ruleExecutionResult {
+	dispatch := task.batch.dispatch
+	ctx := dispatch.ctx
+	msgID := dispatch.msgID
+	invState := dispatch.invState
+	hasState := dispatch.hasState
+	pf := task.pf
+	rule := task.rule
+	invocation := task.invocation
+	timeout := task.timeout
+
+	if lifecycleCancelled(ctx) || r.isClosed() {
+		r.log.Debug("App handler: lifecycle canceled before admission; leaving pending",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(dispatch.deliveryAttempt),
+		)
+		return ruleExecutionResult{outcome: outcomeCanceled}
+	}
+	if task.expired(time.Now()) {
+		return ruleExecutionResult{outcome: outcomePendingSkip}
+	}
+
+	invokeParent := ctx
+	if task.reservation == nil && task.reserver == nil {
+		// Legacy/fake executors receive the original blocking warm-budget
+		// admission inside the worker after logical slots are held, bounded by
+		// the task's real admission deadline.
+		warmParent := ctx
+		var cancelAdmission context.CancelFunc
+		if deadline := task.currentDeadline(); !deadline.IsZero() {
+			warmParent, cancelAdmission = context.WithDeadline(ctx, deadline)
+		} else {
+			warmParent, cancelAdmission = context.WithCancel(ctx)
+		}
+		defer cancelAdmission()
+		warmCtx, warmOK := r.admitWarm(warmParent, pf)
+		if !warmOK {
+			if lifecycleCancelled(ctx) || r.isClosed() {
+				return ruleExecutionResult{outcome: outcomeCanceled}
+			}
+			r.log.Debug("App handler: warm-container budget saturated; leaving pending",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"delivery_attempt", int(dispatch.deliveryAttempt),
+			)
+			return ruleExecutionResult{outcome: outcomePendingSkip}
+		}
+		if permit := runtime.WarmPermitFrom(warmCtx); permit != nil {
+			defer permit.Release()
+		}
+		invokeParent = warmCtx
+		// A lifecycle cancellation or deadline that landed while waiting for
+		// warm admission must not claim an attempt.
+		if lifecycleCancelled(ctx) || r.isClosed() {
+			return ruleExecutionResult{outcome: outcomeCanceled}
+		}
+		if task.expired(time.Now()) {
+			return ruleExecutionResult{outcome: outcomePendingSkip}
+		}
+	} else if task.reservation != nil {
+		invokeParent = runtime.WithExecutionReservation(ctx, task.reservation)
+	}
+
+	if lifecycleCancelled(ctx) || r.isClosed() {
+		r.log.Debug("App handler: lifecycle canceled before claim; leaving pending without claiming an attempt",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(dispatch.deliveryAttempt),
+		)
+		return ruleExecutionResult{outcome: outcomeCanceled}
+	}
+	if task.expired(time.Now()) {
+		return ruleExecutionResult{outcome: outcomePendingSkip}
+	}
+
+	var claim invstate.Claim
+	if hasState {
+		started, startClaim, wait, startErr := invState.TryStart(
+			invocation, claimProtectionHorizon(timeout))
+		if startErr != nil {
+			r.log.Warn("App handler: claim failed (outcome unknown); leaving pending without executing",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"error", startErr,
+			)
+			return ruleExecutionResult{
+				outcome: outcomePendingSkip,
+				err: fmt.Errorf("%w: %v: %w: %w",
+					invstate.ErrInvocationNotEligible, invocation,
+					invstate.ErrInvocationClaimUnconfirmed, startErr),
+			}
+		}
+		if !started {
+			if wait > 0 {
+				r.log.Debug("App handler: not eligible for event (running or waiting for retry); leaving pending",
+					"app", pf.fn.Name,
+					"handler", rule.Handler,
+					"message_id", msgID,
+					"handler_attempt", startClaim.Attempt,
+					"next_attempt_in", wait,
+				)
+				return ruleExecutionResult{outcome: outcomePendingSkip}
+			}
+			result := ruleExecutionResult{outcome: outcomeTerminalSkip}
+			if startClaim.Attempt > 0 {
+				result.exhausted = invstate.ExhaustedInvocation{
+					App:      pf.fn.Name,
+					Handler:  rule.Handler,
+					Attempts: startClaim.Attempt,
+				}
+				result.hasExhausted = true
+			}
+			r.log.Debug("App handler: terminal for event; skipping",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"handler_attempt", startClaim.Attempt,
+			)
+			return result
+		}
+		claim = startClaim
+	}
+
+	return r.executeClaimedEventRule(
+		dispatch, pf, rule, invocation, timeout, task.lease, invokeParent,
+		hasState, claim, task.extraEnv, task.envPrepared, task.envErr,
+	)
 }

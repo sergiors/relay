@@ -41,6 +41,16 @@ func warmSaturated(err error) bool {
 	return errors.Is(err, runtime.ErrWarmBudgetSaturated)
 }
 
+// reservationLost reports whether the runtime rejected an execution
+// reservation after admission because its target no longer matched (invalidated
+// or consumed for another target). It is pre-execution backpressure: no handler
+// ran and the unused replacement was never evicted, so the delivery stays
+// pending without a handler failure or retry charge.
+func reservationLost(err error) bool {
+	return errors.Is(err, runtime.ErrExecutionReservationInvalidated) ||
+		errors.Is(err, runtime.ErrExecutionReservationMismatch)
+}
+
 // lifecycleCancelled reports whether the DELIVERY context (the worker lifecycle
 // context the stream layer hands the runner) is already canceled, i.e. the
 // worker is shutting down. A cancellation must not change the PERSISTED
@@ -257,7 +267,8 @@ func (r *Runner) invokeOnce(
 		Image:     toImage(pf),
 	})
 	start := time.Now()
-	panicked, panicValue, err := r.runInvocation(pf, invokeCtx, cancel, handler, payload, extraEnv, lease,
+	panicked, panicValue, err := r.runInvocation(
+		pf, invokeCtx, cancel, handler, payload, extraEnv, lease,
 		invocationTrace{state: invState, invocation: invocation, attempt: claim.Attempt})
 	elapsed := time.Since(start)
 	if panicked {
@@ -298,7 +309,9 @@ func (r *Runner) invokeOnce(
 	// the message pending rather than ACK a superseded claim's outcome.
 	if invState != nil {
 		if !invState.MarkComplete(invocation, claim) {
-			return fmt.Errorf("%w: completion superseded for %v", invstate.ErrInvocationNotEligible, invocation)
+			return fmt.Errorf(
+				"%w: completion superseded for %v", invstate.ErrInvocationNotEligible,
+				invocation)
 		}
 	}
 	r.recordHandlerSuccess(pf.fn.Name, handler, elapsed)
@@ -316,7 +329,10 @@ func (r *Runner) invokeOnce(
 // Redis-backed handler attempt (the count that drives retry/exhaustion); without
 // it there is no handler attempt to attribute, so the message delivery attempt is
 // reported instead. It never presents a delivery count as a handler attempt.
-func handlerLogFields(hasState bool, fnName, handler, msgID string, handlerAttempt int, deliveryAttempt int64) []any {
+func handlerLogFields(
+	hasState bool, fnName, handler, msgID string, handlerAttempt int,
+	deliveryAttempt int64,
+) []any {
 	fields := []any{
 		"app", fnName,
 		"handler", handler,

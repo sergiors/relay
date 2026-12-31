@@ -1,21 +1,15 @@
 package runner
 
 import (
-	"fmt"
-	"runtime/debug"
-	"sync"
-	"sync/atomic"
-	"time"
-
 	"relay/internal/app"
 	"relay/internal/runtime"
+	"time"
 )
 
 // eventRuleTask is one matched available rule prepared for execution. Tasks
-// carry the immutable per-delivery inputs shared with the dispatcher: the
-// pinned snapshot entry, its image lease, the immutable event map on dispatch,
-// and the matched rule value. A task is executed exactly once and its indexed
-// result has a single owner.
+// carry the immutable per-delivery inputs shared with the scheduler: the pinned
+// snapshot entry, its image lease, the immutable event map on dispatch, and the
+// matched rule value.
 type eventRuleTask struct {
 	pf         *PreparedApp
 	rule       app.EventRule
@@ -24,115 +18,117 @@ type eventRuleTask struct {
 	lease      *runtime.ImageLease
 }
 
-// executeEventTasks runs multiple independent matched rules through a bounded
-// per-event worker pool. The pool size is the runner's current global invocation
-// cap (default 8), clipped to the number of tasks: a high fan-out event never
-// spawns one goroutine per match. Because up to MAX_BUFFERED_EVENTS deliveries
-// can be in Handle concurrently, the dispatcher goroutine bound is at most
-// MAX_BUFFERED_EVENTS × MAX_CONCURRENT_INVOCATIONS (128 by default), while
-// actual execution remains gated by the global concurrency semaphore.
-//
-// The results slice is pre-initialized to outcomePendingSkip so an entry left
-// unstarted by parent cancellation can never aggregate as a zero-value
-// outcomeExecuted. Each worker writes only its own indexed entry and all
-// workers are joined before the caller reduces results in original match order.
-func (r *Runner) executeEventTasks(
-	dispatch eventDelivery,
-	tasks []eventRuleTask,
-) []ruleExecutionResult {
-	results := make([]ruleExecutionResult, len(tasks))
-	for i := range results {
-		results[i].outcome = outcomePendingSkip
-	}
+// eventTask is the scheduler-owned per-task state for one matched rule of one
+// delivery. The Handle call owns the batch, payload, snapshot pins, leases, and
+// results until the batch is joined; the scheduler only references them during
+// the batch lifetime and never outlives Handle.
+type eventTask struct {
+	batch *eventBatch
+	index int
 
-	workers := int(r.maxConcurrentInvocations.Load())
-	if workers < 1 {
-		workers = DefaultMaxConcurrentInvocations
-	}
-	if workers > len(tasks) {
-		workers = len(tasks)
-	}
+	pf         *PreparedApp
+	rule       app.EventRule
+	invocation string
+	timeout    time.Duration
+	lease      *runtime.ImageLease
 
-	order := fairEventTaskOrder(tasks)
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	// A panic outside executeEventRule's own executor boundary must not kill
-	// the process from a worker goroutine: capture it, join every started
-	// worker, then re-raise on the Handle goroutine so the delivery's panic
-	// boundary sees it exactly as the sequential path did.
-	var panicMu sync.Mutex
-	var panicValue any
-	var panicStack []byte
-	panicked := false
-	for range workers {
-		go func() {
-			defer wg.Done()
-			defer func() {
-				if value := recover(); value != nil {
-					panicMu.Lock()
-					if !panicked {
-						panicked = true
-						panicValue = value
-						panicStack = debug.Stack()
-					}
-					panicMu.Unlock()
-				}
-			}()
-			for {
-				if dispatch.ctx.Err() != nil {
-					return
-				}
-				position := int(next.Add(1)) - 1
-				if position >= len(order) {
-					return
-				}
-				index := order[position]
-				task := tasks[index]
-				results[index] = r.executeEventRule(
-					dispatch, task.pf, task.rule, task.invocation,
-					task.timeout, task.lease,
-				)
-			}
-		}()
-	}
-	wg.Wait()
-	if panicked {
-		r.log.Error("Event rule worker panicked",
-			"panic_value", fmt.Sprintf("%v", panicValue),
-			"stack", string(panicStack),
-		)
-		panic(panicValue)
-	}
-	return results
+	registeredAt    time.Time
+	logicalDeadline time.Time
+	runtimeDeadline time.Time
+	logicalAdmitted bool
+
+	fairPos    int
+	phase      taskPhase
+	attemptSeq uint64
+
+	// Runtime reservation capability and its exact pre-claim preparation.
+	reserver           executionReservationAdmitter
+	needsEnvResolution bool
+	prepared           bool
+	extraEnv           []string
+	envPrepared        bool
+	envErr             error
+	request            runtime.ExecutionReservationRequest
+
+	// Admission resources currently owned for this task. The scheduler moves
+	// them from pending admission to the worker, which releases them after the
+	// claim attempt/execution.
+	slots       *SlotReservation
+	reservation *runtime.ExecutionReservation
+
+	// Event-driven wait tokens for a deferred pre-claim admission.
+	slotWake           SlotWakeToken
+	runtimeWake        runtime.ExecutionWakeToken
+	slotWaiting        bool
+	replacementPending bool
+	priorityBypasses   int
+	runtimeWaiting     bool
+	warmWaitCounted    bool
+	waitedApp          bool
+	waitedGlobal       bool
 }
 
-// fairEventTaskOrder returns task indices in app round-robin order while
-// preserving each app's rule declaration order. A high fan-out app whose
-// per-app capacity is saturated therefore cannot occupy every dispatcher worker
-// with waiters before a later app's task in the same event is offered. The
-// original task indices (and thus aggregation order) are unchanged.
-func fairEventTaskOrder(tasks []eventRuleTask) []int {
-	groups := make([][]int, 0)
+type taskPhase uint8
+
+const (
+	taskPending taskPhase = iota
+	taskAdmitting
+	taskPreparing
+	taskRunning
+	taskDone
+)
+
+func (t *eventTask) currentDeadline() time.Time {
+	if t.logicalAdmitted {
+		return t.runtimeDeadline
+	}
+	return t.logicalDeadline
+}
+
+func (t *eventTask) expired(now time.Time) bool {
+	deadline := t.currentDeadline()
+	return !deadline.IsZero() && !now.Before(deadline)
+}
+
+// releaseHolds returns every admission resource this task still owns. It is
+// idempotent and safe on every path, including a worker panic unwind.
+func (t *eventTask) releaseHolds() {
+	if t.slots != nil {
+		t.slots.Release()
+		t.slots = nil
+	}
+	if t.reservation != nil {
+		t.reservation.Release()
+		t.reservation = nil
+	}
+}
+
+func (t *eventTask) clearSensitive() {
+	clear(t.extraEnv)
+	t.extraEnv = nil
+}
+
+// orderEventTasks returns task pointers in the delivery's fair app round-robin
+// order while preserving each app's rule declaration order. Tasks are later
+// rotated by the batch's persistent cursor so no rule or app is permanently
+// first when workers are saturated.
+func orderEventTasks(tasks []*eventTask) []*eventTask {
+	groups := make([][]*eventTask, 0)
 	groupByApp := make(map[string]int)
-	for i := range tasks {
-		name := tasks[i].pf.fn.Name
+	for _, task := range tasks {
+		name := task.pf.fn.Name
 		group, ok := groupByApp[name]
 		if !ok {
 			group = len(groups)
 			groupByApp[name] = group
 			groups = append(groups, nil)
 		}
-		groups[group] = append(groups[group], i)
+		groups[group] = append(groups[group], task)
 	}
 	if len(groups) <= 1 {
-		order := make([]int, len(tasks))
-		for i := range order {
-			order[i] = i
-		}
-		return order
+		return append([]*eventTask(nil), tasks...)
 	}
-	order := make([]int, 0, len(tasks))
+	order := make([]*eventTask, 0, len(tasks))
 	cursor := make([]int, len(groups))
 	for len(order) < len(tasks) {
 		for group := range groups {

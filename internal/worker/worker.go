@@ -773,6 +773,7 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 	// its authoritative selection check. It is wired for consumption only after
 	// the registry population is complete.
 	runWorker := newWorkerRunnerShell(logger, metricsInstance)
+	shutdown.register(runnerShutdownStep(runWorker))
 	// Endpoint publication participates only when host-port publication is
 	// configured. It consumes the global node lease and starts before
 	// preparation, so a restart republishes the exact current batch as soon as

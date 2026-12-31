@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"relay/internal/app"
 	broker "relay/internal/broker"
@@ -68,6 +69,24 @@ func wireWorkerRunner(
 	// entry's exact recorded app/handler once against the current registry.
 	rtSocket.SetInvoker(runWorker)
 	rtSocket.SetReplayer(runWorker)
+}
+
+// runnerShutdownStep is the runner lifecycle barrier: it cancels pending
+// admission, stops the shared scheduler, and joins every coordinator/worker and
+// admitted invocation before the runtime manager, state DB, or broker closes.
+// The step is a barrier so a missed bound is cancelled and then strictly
+// joined, mirroring the other resource-holding joins.
+func runnerShutdownStep(runWorker *runner.Runner) shutdownStep {
+	return shutdownStep{
+		name:    shutdownStepRunner,
+		timeout: 30 * time.Second,
+		barrier: true,
+		run: func(stepCtx context.Context) error {
+			return barrierJoin(stepCtx, func(joinCtx context.Context) error {
+				return runWorker.CloseContext(joinCtx)
+			})
+		},
+	}
 }
 
 // newStreamConsumer constructs the broker consumer after the runner so its
