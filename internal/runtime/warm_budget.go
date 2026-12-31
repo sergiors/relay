@@ -150,8 +150,13 @@ type WarmPermit struct {
 	// candidate is the exclusively reserved idle container, non-nil only while
 	// the reservation is active. candidateDone closes once it is resolved
 	// externally (removed from idle by retirement/discard, leased, or returned).
-	candidate           *pooledContainer
-	candidateFailed     bool
+	candidate       *pooledContainer
+	candidateFailed bool
+	// reclaimOnly marks a candidate reserved only to reclaim its app-pool
+	// capacity (not to own its warm slot). A confirmed removal without a
+	// counted warm slot still resolves as removed rather than lost, so an
+	// unbounded cache can reclaim capacity without inventing a warm slot.
+	reclaimOnly         bool
 	candidateDone       chan struct{}
 	candidateDoneClosed bool
 	// once guards the single global counted-slot release for this permit.
@@ -167,6 +172,18 @@ func newCandidatePermit(cc *containerCache, p *appPool, pc *pooledContainer) *Wa
 		candidate:     pc,
 		candidateDone: make(chan struct{}),
 	}
+}
+
+// newReclaimCandidatePermit builds a candidate reservation whose purpose is
+// reclaiming the container's app-pool capacity, not owning a global warm slot.
+// The same exclusive ownership rules apply; a confirmed removal with no
+// counted warm slot resolves as a success instead of lost.
+func newReclaimCandidatePermit(
+	cc *containerCache, p *appPool, pc *pooledContainer,
+) *WarmPermit {
+	p2 := newCandidatePermit(cc, p, pc)
+	p2.reclaimOnly = true
+	return p2
 }
 
 // closeCandidateDoneLocked closes the candidate resolution channel once. It
@@ -428,12 +445,31 @@ func (p *appPool) resolveReservedDiscardLocked(
 	if permit.released || permit.consumed {
 		return false
 	}
-	if confirmed && pc.warm != nil {
-		permit.held = true
-		return true
+	if confirmed {
+		if permit.reclaimOnly {
+			// Reclaim-only candidates free app capacity; their own counted
+			// warm slot (if any) is released normally by the caller.
+			return false
+		}
+		if pc.warm != nil {
+			permit.held = true
+			return true
+		}
 	}
 	permit.candidateFailed = true
 	return false
+}
+
+// candidateResolution reports the terminal resolution of a candidate
+// reservation, if any. held means a counted slot transferred (or the permit
+// already owned one); failed means removal could not be confirmed.
+func (p *WarmPermit) candidateResolution() (held, failed bool) {
+	if p == nil {
+		return false, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.held, p.candidateFailed
 }
 
 // warmPermitCtxKey carries a pre-admitted WarmPermit from the runner to

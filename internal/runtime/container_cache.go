@@ -269,11 +269,12 @@ type containerCache struct {
 	// currently hold a slot; it is kept <= maxWarm. warmNotify is closed and
 	// replaced on every slot release/close to wake a blocked reserveWarm.
 	// warmClosed is set by closeWarm so a reserveWarm racing shutdown fails
-	// immediately. All four are guarded by warmMu, which is a LEAF lock:
-	// warmMu -> cache.mu -> pool.mu is the allowed order (reserveWarm takes
-	// cache.mu/pool.mu only while NOT holding warmMu), and no path takes warmMu
-	// while holding cache.mu or pool.mu. Persistent service containers and
-	// transient stale-version throwaways are deliberately outside this bound.
+	// immediately. All four are guarded by warmMu. warmMu -> cache.mu -> pool.mu
+	// is the allowed order (TryReserveExecution takes it), while reserveWarm
+	// acquires cache.mu/pool.mu only after releasing warmMu; no path takes
+	// warmMu while holding cache.mu or pool.mu. Persistent service containers
+	// and transient stale-version throwaways are deliberately outside this
+	// bound.
 	warmMu     sync.Mutex
 	maxWarm    int
 	warmCount  int
@@ -626,6 +627,11 @@ func (cc *containerCache) lazyInit() {
 func (cc *containerCache) poolFor(fnName string, max int) *appPool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	return cc.poolForLocked(fnName, max)
+}
+
+// poolForLocked is poolFor with cc.mu already held.
+func (cc *containerCache) poolForLocked(fnName string, max int) *appPool {
 	cc.lazyInit()
 	if p, ok := cc.pools[fnName]; ok {
 		return p
@@ -1055,6 +1061,10 @@ func (cc *containerCache) acquireVersion(
 	max int,
 	start func() (reusableContainer, error),
 ) (*containerLease, error) {
+	if reservation := ExecutionReservationFrom(ctx); reservation != nil {
+		return cc.acquireReservedVersion(
+			ctx, reservation, fnName, image, config, start)
+	}
 	// The whole acquire — the capacity wait, the lazy create, and the
 	// post-create settle/reap — is ONE normal Manager operation. That makes the
 	// create and any teardown it produces (a fresh container the pool refuses
@@ -1183,94 +1193,10 @@ func (cc *containerCache) acquireVersion(
 		}
 
 		// Forward version transition: a request for a new (image, config)
-		// supersedes the active generation. The old version's idle containers are
-		// discarded now and its busy ones on release, and it can never be pooled
-		// again. This also covers direct callers that use a new Prepared without a
-		// runner InvalidateImage call.
-		var transitioned []*pooledContainer
-		switch {
-		case p.active == nil:
-			p.active = newGeneration(image, config)
-		case !p.active.matches(image, config):
-			old := p.active
-			// A superseded version must not be repooled by any later acquire.
-			// Each half is retired ONLY when it actually changed: an image-only
-			// change must keep the (still-current) resource config poolable, and
-			// a config-only change must keep the (still-current) image alive and
-			// warm. Retiring both halves unconditionally would make the next
-			// acquire for the SAME unchanged half a transient, destroying warm
-			// pooling on every image or resource edit.
-			//
-			// The image half is retired by REFERENCE when the tag moved to a
-			// different tag (every content of the old tag is stale) and by exact
-			// CONTENT identity when the same tag was retagged to new bytes (only
-			// the old bytes are stale, so a later acquire that resolves the tag
-			// back to those bytes is served transiently, never pooled).
-			if old.image != image {
-				if oldRef := identityRef(old.image); oldRef != identityRef(image) {
-					p.retiredImages[oldRef] = true
-				} else {
-					p.retiredImages[old.image] = true
-				}
-			}
-			if old.config != config {
-				p.retiredConfigs[old.config] = true
-			}
-			for _, pc := range old.idle {
-				if !pc.retired {
-					pc.retired = true
-					pc.retireReason = versionReason(old.image, image)
-				}
-			}
-			transitioned = append(transitioned, old.idle...)
-			old.idle = nil
-			for pc := range old.busy {
-				if !pc.retired {
-					pc.retired = true
-					pc.retireReason = versionReason(old.image, image)
-				}
-			}
-			if len(old.busy) > 0 {
-				p.draining = append(p.draining, old)
-			}
-			p.active = newGeneration(image, config)
-		}
-
-		// Reap idle containers that may not be leased, before the capacity check
-		// so a stale or unhealthy idle container does not consume a slot.
-		var reaped []*pooledContainer
-		kept := p.active.idle[:0]
-		for _, pc := range p.active.idle {
-			if pc.c.dead() {
-				// The container reports dead while idle: drop the slot now so it
-				// can never be leased again, and let discardReaped record the
-				// discard once, using the reason it recorded. Teardown disposition
-				// is claim-based there: an already-claimed container makes the
-				// attempt a no-op, while a dead-but-unclaimed one is torn down.
-				reaped = append(reaped, pc)
-				continue
-			}
-			if pc.retired || !pc.matchesVersion(image, config) {
-				pc.retired = true
-				if pc.retireReason == "" {
-					pc.retireReason = versionReason(pc.image, image)
-				}
-				reaped = append(reaped, pc)
-				continue
-			}
-			kept = append(kept, pc)
-		}
-		p.active.idle = kept
-		reaped = append(reaped, transitioned...)
-		if len(transitioned) > 0 {
-			p.signalLocked()
-		}
-		// The transition/reap above may have dropped idle containers (and a
-		// forward transition moved busy ones to a draining generation); publish
-		// the new counts before any branch that can return or block.
-		if len(reaped) > 0 {
-			p.publishPoolGaugesLocked()
-		}
+		// supersedes the active generation and reaps any idle container that
+		// may not be leased. The helper returns the containers to discard
+		// outside the pool lock.
+		reaped := p.prepareActiveGenerationLocked(image, config)
 
 		// Prefer an idle matching container, skipping any container exclusively
 		// reserved as another invocation's admission candidate.
@@ -1408,6 +1334,79 @@ func (cc *containerCache) acquireVersion(
 	}
 }
 
+// prepareActiveGenerationLocked transitions the active generation to
+// (image, config) and reaps idle containers that cannot be leased for it,
+// returning the containers whose teardown the caller must perform outside p.mu.
+// It preserves the forward-transition retirement rules: a version's image or
+// config half is retired only when that half changed, so unchanged halves stay
+// warm-poolable. It must be called with p.mu held.
+func (p *appPool) prepareActiveGenerationLocked(
+	image, config string,
+) []*pooledContainer {
+	var transitioned []*pooledContainer
+	switch {
+	case p.active == nil:
+		p.active = newGeneration(image, config)
+	case !p.active.matches(image, config):
+		old := p.active
+		if old.image != image {
+			if oldRef := identityRef(old.image); oldRef != identityRef(image) {
+				p.retiredImages[oldRef] = true
+			} else {
+				p.retiredImages[old.image] = true
+			}
+		}
+		if old.config != config {
+			p.retiredConfigs[old.config] = true
+		}
+		for _, pc := range old.idle {
+			if !pc.retired {
+				pc.retired = true
+				pc.retireReason = versionReason(old.image, image)
+			}
+		}
+		transitioned = append(transitioned, old.idle...)
+		old.idle = nil
+		for pc := range old.busy {
+			if !pc.retired {
+				pc.retired = true
+				pc.retireReason = versionReason(old.image, image)
+			}
+		}
+		if len(old.busy) > 0 {
+			p.draining = append(p.draining, old)
+		}
+		p.active = newGeneration(image, config)
+	}
+
+	var reaped []*pooledContainer
+	kept := p.active.idle[:0]
+	for _, pc := range p.active.idle {
+		if pc.c.dead() {
+			reaped = append(reaped, pc)
+			continue
+		}
+		if pc.retired || !pc.matchesVersion(image, config) {
+			pc.retired = true
+			if pc.retireReason == "" {
+				pc.retireReason = versionReason(pc.image, image)
+			}
+			reaped = append(reaped, pc)
+			continue
+		}
+		kept = append(kept, pc)
+	}
+	p.active.idle = kept
+	reaped = append(reaped, transitioned...)
+	if len(transitioned) > 0 {
+		p.signalLocked()
+	}
+	if len(reaped) > 0 {
+		p.publishPoolGaugesLocked()
+	}
+	return reaped
+}
+
 // versionReason picks the discard reason for a superseded version: an image
 // content change keeps the historical reason (metrics and tests depend on it),
 // while a resource-only change (same image identity, different config) reports
@@ -1507,6 +1506,7 @@ func (cc *containerCache) invalidateImage(image string) {
 	for _, p := range pools {
 		p.invalidateImage(image)
 	}
+	cc.signalWarm()
 }
 
 // invalidateImage retires image's containers in this pool. Idle matching
@@ -1607,6 +1607,9 @@ func (cc *containerCache) removeApp(fnName string) {
 		cc.deleteRuntimePoolMetrics(fnName)
 	}
 	cc.mu.Unlock()
+	// Wake reservation waiters that may be watching a removed app whose
+	// pool did not exist yet (no pool notification channel to close).
+	cc.signalWarm()
 
 	if p == nil {
 		return
@@ -1642,7 +1645,6 @@ func (cc *containerCache) deleteRuntimePoolMetrics(fnName string) {
 // un-retire", e.g. a caller that only wants the removal mark cleared).
 func (cc *containerCache) activateApp(fnName, image string) {
 	cc.mu.Lock()
-	defer cc.mu.Unlock()
 	cc.lazyInit()
 	delete(cc.removedApps, fnName)
 	if image == "" {
@@ -1668,6 +1670,8 @@ func (cc *containerCache) activateApp(fnName, image string) {
 			delete(cc.pools, fnName)
 		}
 	}
+	cc.mu.Unlock()
+	cc.signalWarm()
 }
 
 // activate clears the retirement of image on this pool if the pool is live, and

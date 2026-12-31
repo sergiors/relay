@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"relay/internal/app"
@@ -64,6 +65,17 @@ func (s *semaphore) release() {
 	<-s.slots
 }
 
+// tryAcquire takes one slot without blocking. It reports whether a slot was
+// available immediately; on false no slot is held.
+func (s *semaphore) tryAcquire() bool {
+	select {
+	case s.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
 // concurrencySems returns the global and per-app semaphores for the given
 // app. The app's semaphore is created on demand and RESIZED in place
 // (by replacing the map entry with a freshly sized semaphore) whenever the
@@ -82,6 +94,23 @@ func (s *semaphore) release() {
 // semaphore larger than the global one — and the runtime's warm-pool bound,
 // also clipped to the cap, agrees with it.
 func (r *Runner) concurrencySems(fnName string, fnConcurrency int) (global *semaphore, fn *semaphore) {
+	r.slotsMu.Lock()
+	fnConcurrency = r.effectiveConcurrency(fnName, fnConcurrency)
+	r.fnSemsMu.Lock()
+	global, fn, changed := r.concurrencySemsLocked(fnName, fnConcurrency)
+	r.fnSemsMu.Unlock()
+	if changed {
+		r.signalSlotsLocked()
+	}
+	r.slotsMu.Unlock()
+	return global, fn
+}
+
+// concurrencySemsLocked is concurrencySems with an already-resolved effective
+// concurrency, under r.fnSemsMu. changed reports whether the app's installed
+// semaphore was newly created or replaced, so the caller can wake capacity
+// waiters.
+func (r *Runner) concurrencySemsLocked(fnName string, fnConcurrency int) (global *semaphore, fn *semaphore, changed bool) {
 	// Global semaphore: normalized on construction / SetMaxConcurrentInvocations; it is
 	// always non-nil in practice. Guard nil defensively (a zero-valued Runner
 	// in tests would read nil).
@@ -89,23 +118,174 @@ func (r *Runner) concurrencySems(fnName string, fnConcurrency int) (global *sema
 	if global == nil {
 		global = newSemaphore(DefaultMaxConcurrentInvocations)
 	}
-	fnConcurrency = r.effectiveConcurrency(fnName, fnConcurrency)
-	r.fnSemsMu.Lock()
-	defer r.fnSemsMu.Unlock()
 	if s, ok := r.fnSems[fnName]; ok {
 		if s.capacity == fnConcurrency {
-			return global, s
+			return global, s, false
 		}
 		// Resolved concurrency changed: install a freshly sized semaphore so new
 		// acquisitions use the new bound. In-flight holds keep the old pointer
 		// and release to it (see the semaphore doc).
 		s = newSemaphore(fnConcurrency)
 		r.fnSems[fnName] = s
-		return global, s
+		return global, s, true
 	}
 	s := newSemaphore(fnConcurrency)
 	r.fnSems[fnName] = s
-	return global, s
+	return global, s, true
+}
+
+// slotWakeLocked returns the current capacity-change wake token, creating a
+// fresh open channel when no waiter has captured one. It must be called with
+// r.slotsMu held. Signals coalesce: until a new token is captured, repeated
+// capacity changes collapse into one closed channel.
+func (r *Runner) slotWakeLocked() SlotWakeToken {
+	if r.slotChange == nil {
+		r.slotChange = make(chan struct{})
+	}
+	return SlotWakeToken(r.slotChange)
+}
+
+// signalSlotsLocked wakes every slot waiter and coalesces further changes until
+// a new token is captured. It must be called with r.slotsMu held.
+func (r *Runner) signalSlotsLocked() {
+	if r.slotChange == nil {
+		return
+	}
+	close(r.slotChange)
+	r.slotChange = nil
+}
+
+// signalSlots wakes every slot waiter after a capacity change (release,
+// resize, or app removal). It takes only r.slotsMu, which is a leaf lock.
+func (r *Runner) signalSlots() {
+	r.slotsMu.Lock()
+	r.signalSlotsLocked()
+	r.slotsMu.Unlock()
+}
+
+// SlotWakeToken is a coalesced capacity-change notification captured before a
+// slot state check. A waiter selects on it (or calls Wait); it closes on the
+// next release, semaphore resize, or app removal. Tokens carry no cleanup
+// obligation, so cancellation or shutdown simply stops waiting.
+type SlotWakeToken <-chan struct{}
+
+// Wait blocks until the token signals a capacity change or ctx is done.
+func (t SlotWakeToken) Wait(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-t:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Done exposes the underlying channel for callers that select across multiple
+// wake sources.
+func (t SlotWakeToken) Done() <-chan struct{} { return t }
+
+// SlotWakeToken returns a fresh capacity-change token. Capture it before
+// checking capacity, then wait on it only when the check found no capacity.
+func (r *Runner) SlotWakeToken() SlotWakeToken {
+	r.slotsMu.Lock()
+	token := r.slotWakeLocked()
+	r.slotsMu.Unlock()
+	return token
+}
+
+// SlotReservation holds one per-app and one global invocation slot. Release is
+// idempotent and always returns the slots to the exact semaphore instances
+// acquired, even if a later resize replaced the maps.
+type SlotReservation struct {
+	runner *Runner
+	global *semaphore
+	fn     *semaphore
+	once   sync.Once
+}
+
+// Release returns the reserved slots and publishes the updated in-flight
+// gauge. It is safe to call more than once.
+func (s *SlotReservation) Release() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() {
+		s.runner.slotsMu.Lock()
+		s.global.release()
+		s.fn.release()
+		s.runner.recordSlotReleased()
+		s.runner.signalSlotsLocked()
+		s.runner.slotsMu.Unlock()
+	})
+}
+
+// SlotTryOutcome classifies a nonblocking slot reservation attempt.
+type SlotTryOutcome uint8
+
+const (
+	// SlotAcquired means both slots were reserved.
+	SlotAcquired SlotTryOutcome = iota
+	// SlotAppSaturated means the app's semaphore had no free slot.
+	SlotAppSaturated
+	// SlotGlobalSaturated means the app slot was available but the global
+	// semaphore was full; the app slot was rolled back before returning.
+	SlotGlobalSaturated
+)
+
+// SlotTryResult is the result of Runner.TryReserveSlots. On success
+// Reservation is non-nil and Wake is nil. On saturation Reservation is nil and
+// Wake is a token captured before the state check; waiting on Wake cannot miss
+// a concurrent release.
+type SlotTryResult struct {
+	Reservation *SlotReservation
+	Outcome     SlotTryOutcome
+	Wake        SlotWakeToken
+}
+
+// TryReserveSlots attempts to reserve the per-app and global slots without
+// blocking. It checks the app semaphore first and the global semaphore second;
+// if the global slot is unavailable the app slot is rolled back. A successful
+// reservation shares the in-flight accounting and release path with the
+// blocking reserveSlots path. It must be used before a claim for the same
+// reason reserveSlots is.
+func (r *Runner) TryReserveSlots(fnName string, fnConcurrency int) SlotTryResult {
+	r.slotsMu.Lock()
+	fnConcurrency = r.effectiveConcurrency(fnName, fnConcurrency)
+	r.fnSemsMu.Lock()
+	global, fn, changed := r.concurrencySemsLocked(fnName, fnConcurrency)
+	r.fnSemsMu.Unlock()
+	if changed {
+		r.signalSlotsLocked()
+	}
+	wake := r.slotWakeLocked()
+	if !fn.tryAcquire() {
+		r.slotsMu.Unlock()
+		return SlotTryResult{Outcome: SlotAppSaturated, Wake: wake}
+	}
+	if !global.tryAcquire() {
+		// The transient app hold was never visible before this critical section
+		// held r.slotsMu, so rolling it back leaves the net capacity unchanged;
+		// do not signal and self-trigger a retry.
+		fn.release()
+		r.slotsMu.Unlock()
+		return SlotTryResult{Outcome: SlotGlobalSaturated, Wake: wake}
+	}
+	r.recordSlotAcquired()
+	reservation := &SlotReservation{runner: r, global: global, fn: fn}
+	r.slotsMu.Unlock()
+	return SlotTryResult{Reservation: reservation, Outcome: SlotAcquired}
+}
+
+func (r *Runner) recordSlotAcquired() {
+	r.inFlight.Add(1)
+	r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))
+}
+
+func (r *Runner) recordSlotReleased() {
+	r.inFlight.Add(-1)
+	r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))
 }
 
 // currentConcurrency returns fnName's current resolved per-app concurrency
@@ -154,9 +334,12 @@ func (r *Runner) effectiveConcurrency(fnName string, fallback int) int {
 // acquisitions still release to the pointer they captured. The constructor
 // guarantees a non-nil Runner.
 func (r *Runner) RemoveAppSemaphore(fnName string) {
+	r.slotsMu.Lock()
 	r.fnSemsMu.Lock()
 	delete(r.fnSems, fnName)
 	r.fnSemsMu.Unlock()
+	r.signalSlotsLocked()
+	r.slotsMu.Unlock()
 }
 
 // reserveSlots acquires both the per-app and global slots for one invocation,
@@ -195,26 +378,18 @@ func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency 
 	}
 	waited = waited || w
 	if !got {
+		r.slotsMu.Lock()
 		fn.release()
+		r.signalSlotsLocked()
+		r.slotsMu.Unlock()
 		return nil, waited
 	}
 
 	// Both slots held and the invocation is about to execute: publish the
 	// in-flight gauge for it.
-	r.inFlight.Add(1)
-	r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))
-
-	released := false
-	release = func() {
-		if released {
-			return
-		}
-		released = true
-		global.release()
-		fn.release()
-		// Publish the in-flight gauge AFTER dropping below the cap.
-		r.inFlight.Add(-1)
-		r.metrics.SetGauge(metrics.MetricInFlightInvocations, float64(r.inFlight.Load()))
-	}
-	return release, waited
+	reservation := &SlotReservation{runner: r, global: global, fn: fn}
+	r.slotsMu.Lock()
+	r.recordSlotAcquired()
+	r.slotsMu.Unlock()
+	return reservation.Release, waited
 }

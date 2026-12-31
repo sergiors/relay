@@ -176,6 +176,12 @@ type Runner struct {
 	// this worker. It is kept in sync with the global semaphore slots and feeds
 	// the in_flight_invocations gauge (set on acquire/release).
 	inFlight atomic.Int64
+	// slotsMu serializes capacity-change notification, semaphore resolution,
+	// and nonblocking slot checks. Lock order is slotsMu -> fnSemsMu; no path
+	// holds fnSemsMu while taking slotsMu. slotChange is nil when no waiter has
+	// captured a token, so repeated changes coalesce.
+	slotsMu    sync.Mutex
+	slotChange chan struct{}
 	// slotWait is how long an invocation waits for a free concurrency slot
 	// before giving up (leaving the message pending and reclaiming it later). It
 	// defaults to slotWaitTimeout and is overridable by tests (package-internal
@@ -291,6 +297,9 @@ func (r *Runner) SetMaxConcurrentInvocations(n int) {
 	if n < 1 {
 		n = DefaultMaxConcurrentInvocations
 	}
+	r.slotsMu.Lock()
 	r.maxConcurrentInvocations.Store(int64(n))
 	r.globalSem.Store(newSemaphore(n))
+	r.signalSlotsLocked()
+	r.slotsMu.Unlock()
 }
