@@ -236,6 +236,19 @@ func (state *invocationState) ScheduleDescriptor() (ScheduleDescriptor, bool) {
 	return desc, ok
 }
 
+// ScheduleRejection reads the persisted terminal schedule rejection kind
+// without claiming or writing anything. A missing field is ScheduleRejectionNone;
+// a read error or unrecognized stored kind is returned so the caller leaves the
+// message pending.
+func (state *invocationState) ScheduleRejection() (ScheduleRejection, error) {
+	kind, err := state.store.scheduleRejection(state.ctx, state.stream, state.group, state.msgID)
+	if err != nil {
+		state.log.Debug("Invocation state: schedule rejection read failed; leaving pending", "error", err)
+		return ScheduleRejectionNone, err
+	}
+	return kind, nil
+}
+
 // TryStartScheduled is the schedule-occurrence admission boundary. It atomically
 // pins the descriptor (only when none is pinned) and claims the invocation,
 // retrying with the winning descriptor if the message already carries one it did
@@ -250,7 +263,7 @@ func (state *invocationState) TryStartScheduled(
 	rejection ScheduleRejection,
 	invocationFor func(ScheduleDescriptor) string,
 ) (ScheduleAdmission, error) {
-	for attempt := 0; attempt < maxScheduleAdoptionAttempts; attempt++ {
+	for range maxScheduleAdoptionAttempts {
 		// Rejection path: the caller can propose nothing. Reserve the terminal
 		// rejection atomically, or adopt a descriptor an earlier delivery pinned.
 		if rejection != ScheduleRejectionNone {
@@ -352,10 +365,12 @@ func (state *invocationState) TryStartScheduled(
 			desc = res.pinned
 			continue
 		default:
-			return ScheduleAdmission{}, fmt.Errorf("invocation state: unexpected schedule outcome %d", res.outcome)
+			return ScheduleAdmission{}, fmt.Errorf(
+				"invocation state: unexpected schedule outcome %d", res.outcome)
 		}
 	}
-	return ScheduleAdmission{}, fmt.Errorf("invocation state: schedule admission did not converge for %q", invocationFor(desc))
+	return ScheduleAdmission{}, fmt.Errorf(
+		"invocation state: schedule admission did not converge for %q", invocationFor(desc))
 }
 
 // pinnedOr returns the pinned descriptor when the script reported one, otherwise
@@ -402,7 +417,8 @@ func (state *invocationState) ReserveScheduleRejection(kind ScheduleRejection) (
 		// → the success tail (ACK).
 		return markerAdmission(rr.markerKind, rr.markers), nil
 	default:
-		return ScheduleAdmission{}, fmt.Errorf("invocation state: unexpected schedule rejection outcome %d", rr.outcome)
+		return ScheduleAdmission{}, fmt.Errorf(
+			"invocation state: unexpected schedule rejection outcome %d", rr.outcome)
 	}
 }
 

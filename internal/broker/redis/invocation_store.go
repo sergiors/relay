@@ -471,7 +471,13 @@ type invocationStateStore interface {
 	// scheduleDescriptor reads the message's pinned schedule admission descriptor
 	// from the reserved scheduleField, or ok=false when none is pinned or the
 	// value does not decode. redis.Nil (field absent) is (zero, false, nil).
-	scheduleDescriptor(ctx context.Context, stream, group, msgID string) (ScheduleDescriptor, bool, error) // recordTrace atomically persists the compact trace lineage of this
+	scheduleDescriptor(ctx context.Context, stream, group, msgID string) (ScheduleDescriptor, bool, error)
+	// scheduleRejection reads the persisted terminal schedule rejection kind from
+	// the reserved scheduleRejectionField. redis.Nil (field absent) is
+	// (ScheduleRejectionNone, nil); an unrecognized stored value or a read error
+	// returns an error.
+	scheduleRejection(ctx context.Context, stream, group, msgID string) (ScheduleRejection, error)
+	// recordTrace atomically persists the compact trace lineage of this
 	// invocation's most recent attempt under a reserved sibling field, clearing
 	// any legacy TTL in the same script. It never disturbs the invocation's
 	// lifecycle value, and it is inert once the hash is terminal-retained.
@@ -927,10 +933,7 @@ func (store *invocationStore) tryStart(
 		if perr != nil {
 			return false, claim, 0, fmt.Errorf("tryStart: bad deadline reply %q: %w", dlStr, perr)
 		}
-		wait = time.Duration(dlMs-now.UnixMilli()) * time.Millisecond
-		if wait < time.Millisecond {
-			wait = time.Millisecond
-		}
+		wait = max(time.Duration(dlMs-now.UnixMilli())*time.Millisecond, time.Millisecond)
 	}
 	return false, claim, wait, nil
 }
@@ -1024,10 +1027,7 @@ func (store *invocationStore) tryStartScheduled(
 			if perr != nil {
 				return scheduleStartResult{}, fmt.Errorf("tryStartScheduled: bad deadline reply %q: %w", dlStr, perr)
 			}
-			out.wait = time.Duration(dlMs-now.UnixMilli()) * time.Millisecond
-			if out.wait < time.Millisecond {
-				out.wait = time.Millisecond
-			}
+			out.wait = max(time.Duration(dlMs-now.UnixMilli())*time.Millisecond, time.Millisecond)
 		}
 	case 2: // terminal
 		out.outcome = scheduleStartTerminal
@@ -1563,6 +1563,24 @@ func (store *invocationStore) scheduleDescriptor(ctx context.Context, stream, gr
 	}
 	desc, ok := decodeScheduleDescriptor(value)
 	return desc, ok, nil
+}
+
+// scheduleRejection reads the message's persisted terminal schedule rejection
+// kind. redis.Nil (field absent) reports ScheduleRejectionNone; a read error or
+// unrecognized stored value is returned so the caller leaves the message pending.
+func (store *invocationStore) scheduleRejection(ctx context.Context, stream, group, msgID string) (ScheduleRejection, error) {
+	value, err := store.client.HGet(ctx, InvocationStateKey(stream, group, msgID), scheduleRejectionField).Result()
+	if err == redis.Nil {
+		return ScheduleRejectionNone, nil
+	}
+	if err != nil {
+		return ScheduleRejectionNone, err
+	}
+	kind, ok := decodeScheduleRejection(value)
+	if !ok {
+		return ScheduleRejectionNone, fmt.Errorf("scheduleRejection: unrecognized stored rejection %q", value)
+	}
+	return kind, nil
 }
 
 // recordTrace persists the compact trace lineage of this invocation's most

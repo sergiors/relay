@@ -492,6 +492,9 @@ func (r *Runner) invokeHandler(
 		switch preflight.outcome {
 		case imagePreflightMissing:
 			if !invState.IsTerminal(fnName + "/" + desc.Handler) {
+				if handled, err := r.persistedScheduleRejection(invState, fnName, scheduleName); handled {
+					return err
+				}
 				r.notifyImageNotFound(pf, preflight.err)
 				r.log.Debug("Schedule: app image missing before admission; leaving pending without claiming an attempt",
 					"app", fnName, "handler", desc.Handler)
@@ -501,6 +504,9 @@ func (r *Runner) invokeHandler(
 			// unchanged even while the image is missing.
 		case imagePreflightTimeout:
 			if !invState.IsTerminal(fnName + "/" + desc.Handler) {
+				if handled, err := r.persistedScheduleRejection(invState, fnName, scheduleName); handled {
+					return err
+				}
 				r.log.Debug("Schedule: app image preflight timed out before admission; leaving pending without claiming an attempt",
 					"app", fnName, "handler", desc.Handler, "reason", preflight.err)
 				return invstate.ErrInvocationNotEligible
@@ -846,6 +852,49 @@ func (r *Runner) invokeHandler(
 		return retErr
 	}
 	return nil
+}
+
+// persistedScheduleRejection resolves an authoritative terminal rejection
+// stored by an earlier delivery without claiming or reserving anything. handled
+// is false when no rejection is persisted, when the read fails, or when the
+// stored kind is unknown; the caller must leave the message pending in those
+// cases.
+func (r *Runner) persistedScheduleRejection(
+	invState invstate.State, fnName, scheduleName string,
+) (handled bool, err error) {
+	kind, readErr := invState.ScheduleRejection()
+	if readErr != nil {
+		r.log.Debug("Schedule: persisted rejection read failed; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+			"error", readErr,
+		)
+		return false, nil
+	}
+	switch kind {
+	case invstate.ScheduleRejectionInvalid:
+		r.log.Warn("Schedule: occurrence previously rejected as invalid; routing to DLQ",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return true, fmt.Errorf("%w: schedule app %q schedule %q was rejected as invalid before admission",
+			invstate.ErrScheduleInvalid, fnName, scheduleName)
+	case invstate.ScheduleRejectionObsolete:
+		r.log.Warn("Schedule: occurrence obsolete; schedule no longer in template; acknowledging",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return true, obsoleteOccurrence(fnName, scheduleName)
+	case invstate.ScheduleRejectionNone:
+		return false, nil
+	default:
+		r.log.Debug("Schedule: persisted rejection kind unknown; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+			"rejection", kind,
+		)
+		return false, nil
+	}
 }
 
 // resolveScheduleDescriptor resolves a schedule occurrence's descriptor from the

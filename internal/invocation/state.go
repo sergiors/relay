@@ -87,6 +87,13 @@ type State interface {
 	// then resolves the current template, and the atomic admission below still
 	// guarantees a single winning descriptor.
 	ScheduleDescriptor() (ScheduleDescriptor, bool)
+	// ScheduleRejection returns the terminal pre-admission rejection kind
+	// persisted for this message's schedule occurrence, or ScheduleRejectionNone
+	// when none was reserved. It is a READ-ONLY check: it never claims an
+	// invocation and never writes or reserves a rejection. A read or decode
+	// error (including an unknown stored kind) is returned as an error so the
+	// caller keeps the message pending instead of guessing a disposition.
+	ScheduleRejection() (ScheduleRejection, error)
 	// TryStartScheduled is the schedule-occurrence admission boundary. It
 	// atomically pins the caller's proposed descriptor (only when none is pinned)
 	// and claims the invocation, so the descriptor, the attempt, and the claim

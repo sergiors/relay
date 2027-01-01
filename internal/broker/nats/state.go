@@ -418,6 +418,29 @@ func (s *invocationState) ScheduleDescriptor() (invocation.ScheduleDescriptor, b
 	return descriptorFromState(record.Descriptor), true
 }
 
+// ScheduleRejection reads the persisted terminal schedule rejection kind
+// without claiming or writing anything. A missing record or zero rejection is
+// ScheduleRejectionNone; a read or decode error is returned so the caller leaves
+// the message pending.
+func (s *invocationState) ScheduleRejection() (invocation.ScheduleRejection, error) {
+	record, _, exists, err := s.readRecord(s.ctx)
+	if err != nil {
+		s.log.Debug(
+			"Invocation state: schedule rejection read failed; leaving pending",
+			"error", err)
+		return invocation.ScheduleRejectionNone, err
+	}
+	if !exists {
+		return invocation.ScheduleRejectionNone, nil
+	}
+	if record.Rejection < invocation.ScheduleRejectionNone ||
+		record.Rejection > invocation.ScheduleRejectionInvalid {
+		return invocation.ScheduleRejectionNone, fmt.Errorf(
+			"nats: invocation state has unknown schedule rejection %d", record.Rejection)
+	}
+	return record.Rejection, nil
+}
+
 func (s *invocationState) TryStartScheduled(
 	desc invocation.ScheduleDescriptor,
 	protectionMargin time.Duration,
@@ -619,7 +642,7 @@ func (s *invocationState) mutate(
 		return err
 	}
 	defer release()
-	for attempt := 0; attempt < maxStateCASAttempts; attempt++ {
+	for range maxStateCASAttempts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

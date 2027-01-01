@@ -173,6 +173,13 @@ func (f *fakeInvocationStore) scheduleDescriptor(_ context.Context, _, _, _ stri
 	return desc, ok, nil
 }
 
+func (f *fakeInvocationStore) scheduleRejection(_ context.Context, _, _, _ string) (ScheduleRejection, error) {
+	if f.readErr != nil {
+		return ScheduleRejectionNone, f.readErr
+	}
+	return f.rejection, nil
+}
+
 // tryStartScheduled models the descriptor-pinning and adoption outcomes of
 // tryStartScheduledScript so the InvocationState adoption loop is exercised
 // against the in-memory seam. Scope limit: it does NOT model the script's

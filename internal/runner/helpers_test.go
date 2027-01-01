@@ -588,7 +588,11 @@ type fakeInvocationState struct {
 	// boundary. A non-none value makes the message un-admittable, exactly like the
 	// real reservation.
 	rejection brokerredis.ScheduleRejection
-	now       func() time.Time
+	// rejectionReadErr models a failed read of the persisted rejection field.
+	rejectionReadErr error
+	// rejectionReads records read-only ScheduleRejection queries.
+	rejectionReads int
+	now            func() time.Time
 	// failures records the backoff passed to RecordFailure, for tests to assert
 	// the retry schedule.
 	failures []time.Duration
@@ -697,6 +701,18 @@ func (p *fakeInvocationState) ScheduleDescriptor() (brokerredis.ScheduleDescript
 		return brokerredis.ScheduleDescriptor{}, false
 	}
 	return *p.scheduleDesc, true
+}
+
+// ScheduleRejection returns the persisted rejection kind read-only, modeling
+// the reserved scheduleRejectionField read.
+func (p *fakeInvocationState) ScheduleRejection() (brokerredis.ScheduleRejection, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rejectionReads++
+	if p.rejectionReadErr != nil {
+		return brokerredis.ScheduleRejectionNone, p.rejectionReadErr
+	}
+	return p.rejection, nil
 }
 
 // TryStartScheduled models the atomic schedule admission plus the rejection
