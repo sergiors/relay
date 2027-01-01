@@ -11,7 +11,9 @@ package metrics
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1325,12 +1327,7 @@ func (r *Registry) RemoveAppStatus(name string) {
 
 // isAppStatus reports whether status is one of the closed AppStatuses.
 func isAppStatus(status string) bool {
-	for _, s := range AppStatuses {
-		if s == status {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(AppStatuses, status)
 }
 
 // SetSchedulerState writes the one-hot scheduler storage-state series: exactly
@@ -1355,12 +1352,7 @@ func (r *Registry) SetSchedulerState(state string) {
 
 // isSchedulerState reports whether state is one of the closed SchedulerStates.
 func isSchedulerState(state string) bool {
-	for _, s := range SchedulerStates {
-		if s == state {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(SchedulerStates, state)
 }
 
 // Counter returns the current value of the unlabeled counter with the given
@@ -1449,9 +1441,7 @@ func (r *Registry) AppStatsSnapshot() []AppStat {
 	// apps.
 	tsByFn := make(map[string][appTimestampCount]int64)
 	r.appTimestampsMu.RLock()
-	for fn, arr := range r.appTimestamps {
-		tsByFn[fn] = arr
-	}
+	maps.Copy(tsByFn, r.appTimestamps)
 	r.appTimestampsMu.RUnlock()
 	// Gather the whole registry once and group the app-labeled
 	// per-app series by app name. The label order is fixed to ["app"], so the
@@ -1592,12 +1582,7 @@ var appMetrics = []string{
 // family is only swept when its series are app-scoped, so global metrics
 // are never touched.
 func isAppCarryingMetric(name string) bool {
-	for _, n := range appMetrics {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(appMetrics, name)
 }
 
 // appRemovedRuntimeMetrics lists the warm-container pool vecs for the

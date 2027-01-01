@@ -519,10 +519,7 @@ func serviceLabels(spec ServiceSpec, nodeID string, replica int) map[string]stri
 	healthcheckLabel := ServiceHealthcheckLabel(effectiveHealthcheck)
 	healthcheckAttempt := 0
 	if effectiveHealthcheck != nil {
-		healthcheckAttempt = spec.HealthcheckAttempt
-		if healthcheckAttempt < 1 {
-			healthcheckAttempt = 1
-		}
+		healthcheckAttempt = max(spec.HealthcheckAttempt, 1)
 	}
 	sourceID := ""
 	if spec.SourceMount != nil {

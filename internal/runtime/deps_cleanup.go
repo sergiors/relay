@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -206,11 +207,8 @@ func (m *Manager) revalidateDependencyImage(
 	}
 	candidates, referenced := partitionManagedImages(list.Items)
 	view := dependencyImageRevalidation{referenced: referenced[dep]}
-	for _, candidate := range candidates {
-		if candidate == dep {
-			view.candidate = true
-			break
-		}
+	if slices.Contains(candidates, dep) {
+		view.candidate = true
 	}
 	return view, nil
 }

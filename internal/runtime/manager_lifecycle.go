@@ -11,10 +11,7 @@ import (
 // timeout still gets prompt eviction, and floored at 10ms so a tiny test
 // timeout does not busy-loop. This is the ONLY ticker driving eviction.
 func maintenanceInterval(idle time.Duration) time.Duration {
-	interval := min(idle/2, time.Minute)
-	if interval < 10*time.Millisecond {
-		interval = 10 * time.Millisecond
-	}
+	interval := max(min(idle/2, time.Minute), 10*time.Millisecond)
 	return interval
 }
 

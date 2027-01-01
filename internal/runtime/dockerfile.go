@@ -263,7 +263,8 @@ func numericID(s string) bool {
 // install outside the image.
 func validateRuntimeToolDestination(destination string) error {
 	if destination == "" || !strings.HasPrefix(destination, "/") {
-		return fmt.Errorf("runtime tool destination %q must be an absolute path", destination)
+		return fmt.Errorf(
+			"runtime tool destination %q must be an absolute path", destination)
 	}
 	if strings.IndexFunc(destination, unicode.IsControl) >= 0 {
 		return fmt.Errorf(

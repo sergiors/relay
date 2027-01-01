@@ -773,13 +773,7 @@ func prepareApps(
 	// scheduler then stops assigning and the workers finish only what was
 	// already admitted.
 	slots := make([]*runner.PreparedApp, len(startup))
-	workers := manager.MaxConcurrentBuilds()
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > len(startup) {
-		workers = len(startup)
-	}
+	workers := min(max(manager.MaxConcurrentBuilds(), 1), len(startup))
 	type prepareJob struct {
 		index        int
 		app          startupApp
@@ -787,16 +781,14 @@ func prepareApps(
 	}
 	jobs := make(chan prepareJob)
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for job := range jobs {
 				slots[job.index] = prepareStartupJob(
 					ctx, manager, job.app, st, job.fencingToken, logger,
 				)
 			}
-		}()
+		})
 	}
 
 	stoppedAt := len(startup)

@@ -47,10 +47,7 @@ func Unique(prefix, rawName string) string {
 	stamp := strconv.FormatInt(time.Now().UnixNano(), 10)
 	// Reserve both separators and the full stamp; whatever remains bounds the
 	// truncated test-name portion.
-	budget := nameMaxLen - len(prefix) - len(stamp) - 2
-	if budget < 0 {
-		budget = 0
-	}
+	budget := max(nameMaxLen-len(prefix)-len(stamp)-2, 0)
 	name := sanitizeNameComponent(rawName)
 	if len(name) > budget {
 		name = name[:budget]

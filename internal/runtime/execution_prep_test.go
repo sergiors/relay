@@ -343,8 +343,7 @@ func TestExecuteVersionHandlerTimeoutIsNotInfrastructureTimeout(t *testing.T) {
 	if errors.Is(err, ErrInfrastructureTimeout) {
 		t.Fatalf("execute error = %v, must not be classified as an infrastructure timeout", err)
 	}
-	var infraErr *InfrastructureError
-	if errors.As(err, &infraErr) {
+	if _, ok := errors.AsType[*InfrastructureError](err); ok {
 		t.Fatalf("execute error = %v, must not carry an infrastructure phase (the handler ran)", err)
 	}
 

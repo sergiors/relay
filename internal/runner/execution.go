@@ -308,8 +308,7 @@ func imageNotFoundHintEligible(err error) bool {
 	if !errors.Is(err, runtime.ErrImageNotFound) {
 		return false
 	}
-	var infra *runtime.InfrastructureError
-	if errors.As(err, &infra) {
+	if infra, ok := errors.AsType[*runtime.InfrastructureError](err); ok {
 		switch infra.Phase {
 		case runtime.PhaseStart, runtime.PhaseReadiness, runtime.PhaseHandshake:
 			return false
