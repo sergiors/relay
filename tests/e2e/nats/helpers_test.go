@@ -492,10 +492,13 @@ func requireWorkerPaths(t *testing.T) {
 // inspects. It is intentionally local: the record schema is private to the NATS
 // backend.
 type stateDoc struct {
-	Invocations          map[string]struct{ Phase string } `json:"invocations"`
-	Classified           bool                              `json:"classified"`
-	SettlementAuthorized bool                              `json:"settlement_authorized"`
-	AckEvidence          json.RawMessage                   `json:"ack_evidence"`
+	Invocations map[string]struct {
+		Attempt int    `json:"attempt"`
+		Phase   string `json:"phase"`
+	} `json:"invocations"`
+	Classified           bool            `json:"classified"`
+	SettlementAuthorized bool            `json:"settlement_authorized"`
+	AckEvidence          json.RawMessage `json:"ack_evidence"`
 }
 
 // waitForSettlementDoc waits until some delivery's state record carries

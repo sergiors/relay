@@ -97,6 +97,14 @@ type Executor interface {
 	) error
 }
 
+// ImageNotFoundNotifier receives an out-of-band image-loss hint: an invocation
+// failed with a Docker not-found error while executing against published. name
+// is the app name and published is the exact published image handle that
+// failed, so a replacement publication is distinguishable from the failed
+// generation. It is called on the invocation execution path and must return
+// promptly without touching Docker, the registry, or state.
+type ImageNotFoundNotifier func(name string, published *runtime.Prepared)
+
 // Orchestrates the flow: for each decoded event it evaluates all loaded
 // apps and, for every matching rule, executes the corresponding handler in
 // a container. It contains no Redis, matcher, or docker details; execution is
@@ -202,6 +210,10 @@ type Runner struct {
 	// after New/NewWithMetrics: tests must set it before use and never mutate it
 	// while the runner is running.
 	imageCleanupRetryDelays []time.Duration
+	// imageNotFoundNotifier receives image-lost execution hints. It is guarded
+	// because it may be wired after construction, before consumption starts.
+	imageNotFoundMu       sync.RWMutex
+	imageNotFoundNotifier ImageNotFoundNotifier
 	// imageCleanupAttemptDone, when non-nil, is called at the end of every async
 	// image-cleanup attempt (the goroutine retryImageCleanupAttempt starts),
 	// whether the attempt removed the image or deferred it. It is the test-only
@@ -249,6 +261,14 @@ func NewWithMetrics(prepared []*PreparedApp, logger *slog.Logger, registry *metr
 // Registry exposes the runner's mutable snapshot set so the reconciler can swap
 // apps live without round-tripping through New.
 func (r *Runner) Registry() *Registry { return r.reg }
+
+// SetImageNotFoundNotifier wires the optional out-of-band image-loss hint. A
+// nil notifier disables hinting; it must be set before Consume begins.
+func (r *Runner) SetImageNotFoundNotifier(notifier ImageNotFoundNotifier) {
+	r.imageNotFoundMu.Lock()
+	r.imageNotFoundNotifier = notifier
+	r.imageNotFoundMu.Unlock()
+}
 
 // SetNodeID sets this worker's container-ownership node identity, stamped
 // as the relay.node_id label on every execution container. It must be called

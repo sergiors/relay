@@ -1,6 +1,6 @@
 .PHONY: test test-unit test-integration test-integration-race test-integration-nats \
 	test-integration-nats-race test-integration-nats-restart test-integration-nats-cluster \
-	test-e2e test-e2e-nats test-e2e-nats-cluster \
+	test-e2e test-e2e-nats test-e2e-nats-cluster test-e2e-redis \
 	test-e2e-race test-e2e-incontainer test-all \
 	test-race fmt vet up down ci-local ci-local-unit ci-local-integration ci-local-e2e \
 	benchmark-broker benchmark-storage benchmark-redis-settlement \
@@ -9,6 +9,7 @@
 	ci-local-python ci-local-node ci-local-full ci-local-nats ci-local-nats-test \
 	ci-local-nats-e2e ci-local-nats-restart-test ci-local-nats-cluster-test \
 	ci-local-nats-cluster-e2e ci-local-nats-down ci-local-nats-clean \
+	ci-local-e2e-redis \
 	ci-local-down ci-local-clean
 
 GOCACHE ?= /tmp/go-build
@@ -137,6 +138,18 @@ test-e2e-nats-cluster:
 		exit 2; \
 	fi
 	TEST_NATS_CLUSTER=1 GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
+
+# Opt-in real-worker Redis E2E. It invokes the production worker entry point
+# (BROKER=redis) against explicit Redis and PostgreSQL endpoints plus the
+# Docker runtime, pinning event-only recovery from a missing active app image.
+# Because the worker uses Relay's fixed /apps and /run/relay paths, this suite
+# runs as root inside the scoped CI container; use ci-local-e2e-redis.
+test-e2e-redis:
+	@if [ -z "$$TEST_REDIS_URI" ] || [ -z "$$TEST_DATABASE_URI" ]; then \
+		echo "TEST_REDIS_URI and TEST_DATABASE_URI must be set explicitly; use make ci-local-e2e-redis" >&2; \
+		exit 2; \
+	fi
+	GOCACHE=$(GOCACHE) $(GOTEST) -timeout 20m -count=1 -tags='e2e redis' ./tests/e2e/redis
 
 # Opt-in broker benchmark. It publishes identical unmatched events through
 # the real Redis and NATS adapters and settles them through the shared
@@ -284,6 +297,13 @@ ci-local-nats-test: ci-local-nats
 ci-local-nats-e2e: ci-local-nats
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres
 	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-nats
+
+# Dedicated focused Compose target for the real-worker Redis E2E: brings up
+# only PostgreSQL and Redis for their TEST_* endpoints, then runs the e2e-redis
+# mode inside the scoped CI container as root against its nested dockerd.
+ci-local-e2e-redis:
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml up -d --wait postgres redis
+	docker compose -p "$(CI_LOCAL_PROJECT)" -f compose.ci.yaml run --build --rm --no-deps ci e2e-redis
 
 # Runs the restart suite inside the scoped CI container against its NESTED
 # dockerd: the disposable server is created and restarted there, so no compose

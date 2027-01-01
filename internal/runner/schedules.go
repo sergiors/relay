@@ -326,13 +326,16 @@ func (r *Runner) invokeHandler(
 		// resolved schedule's configured initial-plus-retries budget.
 		requestID := stateFreeRequestID()
 		if msgID != "" {
-			requestID = brokerRequestID(requestIDSourceSchedule, msgID, pf.fn.Name, desc.Handler)
+			requestID = brokerRequestID(
+				requestIDSourceSchedule, msgID, pf.fn.Name, desc.Handler)
 		}
 		schedCtx = runtime.WithHandlerContext(schedCtx, newHandlerContext(
 			requestID, pf.fn.Name, desc.Handler, handlerMessageID,
 			1, 1+desc.Retries,
 		))
-		return r.invokeOnce(schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "", invstate.Claim{}, msgID)
+		return r.invokeOnce(
+			schedCtx, pf, desc.Handler, payload, desc.Timeout, pin, nil, "",
+			invstate.Claim{}, msgID)
 	}
 
 	// Read the pinned schedule descriptor ONCE (a Redis read, and the
@@ -406,19 +409,18 @@ func (r *Runner) invokeHandler(
 	// the app is present and available, so validate the occurrence against the
 	// CURRENT template — the stable name must resolve to a schedule and
 	// scheduled_at must be a real firing of that schedule's current
-	// cron/timezone. A MISSING name is deliberately a no-op here: the atomic
-	// admission below already decides between adopting a descriptor pinned by
-	// another replica and reporting the never-admitted occurrence obsolete. A
-	// pinned (already-admitted) occurrence is authoritative and never
-	// re-validated, so a schedule edited or removed after admission still
-	// completes under its pinned contract.
+	// cron/timezone. A MISSING name is deliberately a no-op here: the
+	// reserve-only rejection boundary below decides between preserving a
+	// never-admitted occurrence as obsolete and honoring a descriptor another
+	// replica pinned. A pinned (already-admitted) occurrence is authoritative
+	// and never re-validated, so a schedule edited or removed after admission
+	// still completes under its pinned contract.
 	//
 	// On failure the disposition is deliberately NOT decided here: the caller
-	// proposes no descriptor (known=false) and the atomic admission below still
-	// observes any descriptor a concurrent replica has pinned, so an admitted
-	// occurrence is adopted rather than raced into an ACK (no ACK hazard). Only
-	// an admission that finds nothing pinned AND no proposal is then reported as
-	// invalid, exactly where a never-admitted occurrence is reported obsolete.
+	// proposes no descriptor (known=false), and ReserveScheduleRejection below
+	// atomically reserves the invalid rejection only when nothing was admitted,
+	// or resolves an already-admitted occurrence without claiming it, so an
+	// admitted occurrence is never raced into an ACK/DLQ.
 	var invalidErr error
 	if validate != nil && !admitted {
 		if invalidErr = validate(pf.fn.Template); invalidErr != nil {
@@ -436,11 +438,12 @@ func (r *Runner) invokeHandler(
 	// template lets us propose nothing, it is terminally rejected: invalid when
 	// the schedule NAME exists but the occurrence can never be a firing of it,
 	// obsolete when the NAME (or the app) is gone. The rejection is RESERVED
-	// atomically at the admission boundary (invstate.State.TryStartScheduled),
-	// which also refuses it if a concurrent replica admitted the occurrence first —
-	// so a rejection can never race a live admission into an ACK/DLQ. A
-	// pinned descriptor (admitted==true) always proposes, so an admitted
-	// occurrence is never rejected.
+	// atomically through the reserve-only boundary
+	// (invstate.State.ReserveScheduleRejection), which refuses the reservation
+	// if a concurrent replica admitted the occurrence first and resolves that
+	// admitted occurrence without claiming it — so a rejection can never race a
+	// live admission into an ACK/DLQ. A pinned descriptor (admitted==true)
+	// always proposes, so an admitted occurrence is never rejected.
 	rejection := invstate.ScheduleRejectionNone
 	if !known {
 		if invalidErr != nil {
@@ -470,6 +473,131 @@ func (r *Runner) invokeHandler(
 		r.log.Debug("Schedule: lifecycle canceled before claim; leaving pending without claiming an attempt",
 			"app", fnName, "handler", desc.Handler)
 		return invstate.ErrInvocationNotEligible
+	}
+
+	// Confirm the app image is present before admitting (pinning a descriptor
+	// and claiming an attempt). A still-unadmitted missing image or a bounded
+	// preflight timeout leaves the occurrence pending without spending an
+	// attempt; parent/lifecycle cancellation does the same. Terminal markers and
+	// pre-admission rejections bypass the gate so reserved terminal ACK/DLQ
+	// dispositions are unchanged. A path that bypasses this pre-admission gate
+	// (including one whose local rejection is overridden by an already-admitted
+	// descriptor, or a terminal bypass that admits another descriptor) passes
+	// the gate after admission below whenever it can still execute.
+	preflight := imagePreflightResult{outcome: imagePreflightNotRun}
+	preflightChecked := false
+	if rejection == invstate.ScheduleRejectionNone {
+		preflight = r.preflightExecutionImage(ctx, pf)
+		preflightChecked = true
+		switch preflight.outcome {
+		case imagePreflightMissing:
+			if !invState.IsTerminal(fnName + "/" + desc.Handler) {
+				if handled, err := r.persistedScheduleRejection(invState, fnName, scheduleName); handled {
+					return err
+				}
+				r.notifyImageNotFound(pf, preflight.err)
+				r.log.Debug("Schedule: app image missing before admission; leaving pending without claiming an attempt",
+					"app", fnName, "handler", desc.Handler)
+				return invstate.ErrInvocationNotEligible
+			}
+			// Terminal markers bypass the gate so ACK/DLQ dispositions are
+			// unchanged even while the image is missing.
+		case imagePreflightTimeout:
+			if !invState.IsTerminal(fnName + "/" + desc.Handler) {
+				if handled, err := r.persistedScheduleRejection(invState, fnName, scheduleName); handled {
+					return err
+				}
+				r.log.Debug("Schedule: app image preflight timed out before admission; leaving pending without claiming an attempt",
+					"app", fnName, "handler", desc.Handler, "reason", preflight.err)
+				return invstate.ErrInvocationNotEligible
+			}
+		case imagePreflightCanceled:
+			r.log.Debug("Schedule: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", fnName, "handler", desc.Handler)
+			return invstate.ErrInvocationNotEligible
+		}
+		// The image check may have awaited Docker; re-check cancellation
+		// before admission so shutdown cannot spend an attempt here.
+		if lifecycleCancelled(ctx) {
+			r.log.Debug("Schedule: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", fnName, "handler", desc.Handler)
+			return invstate.ErrInvocationNotEligible
+		}
+	}
+
+	// A local rejection proposes no descriptor, so it must use the RESERVE-ONLY
+	// boundary before any potentially claiming admission. ReserveScheduleRejection
+	// atomically reserves the terminal rejection when nothing was admitted, or
+	// resolves an already-pinned/admitted occurrence (in-flight pending, complete
+	// ACK, exhausted DLQ) without ever claiming a new attempt. This preserves a
+	// valid terminal rejection even when the image is missing or timed out, and
+	// ensures an admitted descriptor can never be claimed through a stale local
+	// rejection proposal.
+	if rejection != invstate.ScheduleRejectionNone {
+		reserved, err := invState.ReserveScheduleRejection(rejection)
+		if err != nil {
+			r.log.Warn("Schedule: rejection reservation failed (outcome unknown); leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+				"error", err,
+			)
+			return fmt.Errorf("%w: %v: %w: %w",
+				invstate.ErrInvocationNotEligible, fnName+"/"+desc.Handler,
+				invstate.ErrInvocationClaimUnconfirmed, err)
+		}
+		if reserved.Started {
+			// ReserveScheduleRejection is strictly reserve-only. Never execute
+			// or fall through to TryStartScheduled on an unexpected started result.
+			r.log.Warn("Schedule: reserve-only rejection unexpectedly reported started; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+			)
+			return fmt.Errorf("%w: %v: reserve-only admission started",
+				invstate.ErrInvocationNotEligible, fnName+"/"+desc.Handler)
+		}
+		if reserved.Rejected {
+			if reserved.Rejection == invstate.ScheduleRejectionInvalid {
+				if invalidErr != nil {
+					r.log.Warn("Schedule: occurrence invalid; routing to DLQ",
+						"app", fnName,
+						"schedule", scheduleName,
+						"reason", invalidErr,
+					)
+					return invalidErr
+				}
+				r.log.Warn("Schedule: occurrence previously rejected as invalid; routing to DLQ",
+					"app", fnName,
+					"schedule", scheduleName,
+				)
+				return fmt.Errorf("%w: schedule app %q schedule %q was rejected as invalid before admission",
+					invstate.ErrScheduleInvalid, fnName, scheduleName)
+			}
+			r.log.Warn("Schedule: occurrence obsolete; schedule no longer in template; acknowledging",
+				"app", fnName,
+				"schedule", scheduleName,
+			)
+			return obsoleteOccurrence(fnName, scheduleName)
+		}
+		if reserved.InFlight {
+			r.log.Debug("Schedule: reserved rejection found an admitted occurrence in flight; leaving pending",
+				"app", fnName,
+				"schedule", scheduleName,
+			)
+			return invstate.ErrInvocationNotEligible
+		}
+		if len(reserved.ExhaustedInvocations) > 0 {
+			r.log.Warn("Schedule: reserved rejection found exhausted invocation owed a DLQ entry; routing to DLQ",
+				"app", fnName,
+				"schedule", scheduleName,
+				"invocations", len(reserved.ExhaustedInvocations),
+			)
+			return &invstate.HandlerExhaustedError{Invocations: reserved.ExhaustedInvocations}
+		}
+		r.log.Debug("Schedule: reserved rejection found occurrence already dispositioned; acknowledging",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return nil
 	}
 
 	// Atomically pin the descriptor (only when none is pinned) and claim the
@@ -608,6 +736,58 @@ func (r *Runner) invokeHandler(
 		}
 	}
 
+	// Every path that can execute after descriptor adoption (a local rejection
+	// proposal overridden by an already-admitted descriptor, or a terminal
+	// bypass that admitted another descriptor) must pass preflight. When the
+	// pre-admission gate did not establish availability, run the same bounded
+	// preflight now, before any user code starts. The confirmed claim is
+	// preserved (never rolled back): a missing image or timeout leaves the
+	// occurrence pending without charging a retry/DLQ, while reserved terminal
+	// rejections never reach this branch.
+	if !preflightChecked || !preflight.satisfied() {
+		post := r.preflightExecutionImage(ctx, pf)
+		switch post.outcome {
+		case imagePreflightMissing:
+			r.notifyImageNotFound(pf, post.err)
+			r.log.Debug("Schedule: app image missing after descriptor admission; leaving pending",
+				"app", fnName,
+				"handler", handler,
+				"handler_attempt", admission.Claim.Attempt,
+			)
+			return invstate.ErrInvocationNotEligible
+		case imagePreflightTimeout:
+			r.log.Debug("Schedule: app image preflight timed out after descriptor admission; leaving pending",
+				"app", fnName,
+				"handler", handler,
+				"handler_attempt", admission.Claim.Attempt,
+				"reason", post.err,
+			)
+			return invstate.ErrInvocationNotEligible
+		case imagePreflightCanceled:
+			r.log.Debug("Schedule: lifecycle canceled during post-admission image check; leaving pending",
+				"app", fnName,
+				"handler", handler,
+				"handler_attempt", admission.Claim.Attempt,
+			)
+			return invstate.ErrInvocationNotEligible
+		}
+		if lifecycleCancelled(ctx) {
+			r.log.Debug("Schedule: lifecycle canceled during post-admission image check; leaving pending",
+				"app", fnName,
+				"handler", handler,
+				"handler_attempt", admission.Claim.Attempt,
+			)
+			return invstate.ErrInvocationNotEligible
+		}
+		preflight = post
+	}
+
+	// Carry the pre-claim immutable image resolution (when the executor
+	// provided one) into this invocation's Execute so it does not repeat the
+	// same successful inspection. It is scoped to this context and the exact
+	// Prepared handle and Manager; direct callers still inspect.
+	schedCtx = runtime.WithExecutionImageResolution(schedCtx, preflight.resolution)
+
 	// Stamp the broker-backed execution identity before the attempt runs. The
 	// admitted descriptor pins the handler and retry budget, and the occurrence's
 	// message ID is its stable source identity, so the request ID is the same on
@@ -641,6 +821,18 @@ func (r *Runner) invokeHandler(
 			)
 			return invstate.ErrInvocationNotEligible
 		}
+		if confirmedImageAbsentBeforeExecution(err) {
+			// The runtime positively confirmed image absence before user code
+			// started after this schedule claimed its attempt. Preserve the
+			// confirmed claim (never roll back), charge no retry/exhaustion/DLQ,
+			// and leave the occurrence pending.
+			r.log.Debug("Schedule: app image absent before execution; leaving pending without charging an attempt failure",
+				"app", fnName,
+				"handler", handler,
+				"handler_attempt", admission.Claim.Attempt,
+			)
+			return invstate.ErrInvocationNotEligible
+		}
 		// A failed attempt — resolve extra env, marshal, execution, or timeout
 		// failures all land here. recordFailure decides retry vs exhaustion using
 		// the ADMITTED descriptor's retry budget: a retryable failure schedules a
@@ -660,6 +852,49 @@ func (r *Runner) invokeHandler(
 		return retErr
 	}
 	return nil
+}
+
+// persistedScheduleRejection resolves an authoritative terminal rejection
+// stored by an earlier delivery without claiming or reserving anything. handled
+// is false when no rejection is persisted, when the read fails, or when the
+// stored kind is unknown; the caller must leave the message pending in those
+// cases.
+func (r *Runner) persistedScheduleRejection(
+	invState invstate.State, fnName, scheduleName string,
+) (handled bool, err error) {
+	kind, readErr := invState.ScheduleRejection()
+	if readErr != nil {
+		r.log.Debug("Schedule: persisted rejection read failed; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+			"error", readErr,
+		)
+		return false, nil
+	}
+	switch kind {
+	case invstate.ScheduleRejectionInvalid:
+		r.log.Warn("Schedule: occurrence previously rejected as invalid; routing to DLQ",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return true, fmt.Errorf("%w: schedule app %q schedule %q was rejected as invalid before admission",
+			invstate.ErrScheduleInvalid, fnName, scheduleName)
+	case invstate.ScheduleRejectionObsolete:
+		r.log.Warn("Schedule: occurrence obsolete; schedule no longer in template; acknowledging",
+			"app", fnName,
+			"schedule", scheduleName,
+		)
+		return true, obsoleteOccurrence(fnName, scheduleName)
+	case invstate.ScheduleRejectionNone:
+		return false, nil
+	default:
+		r.log.Debug("Schedule: persisted rejection kind unknown; leaving pending",
+			"app", fnName,
+			"schedule", scheduleName,
+			"rejection", kind,
+		)
+		return false, nil
+	}
 }
 
 // resolveScheduleDescriptor resolves a schedule occurrence's descriptor from the

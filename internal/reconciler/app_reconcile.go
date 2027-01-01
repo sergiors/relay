@@ -210,6 +210,17 @@ func (r *Reconciler) missingNames(seen map[string]bool) []string {
 // per name by the pump; when called directly (Reconcile/reconcileAll) callers
 // coordinate it.
 func (r *Reconciler) reconcileApp(name string) {
+	r.reconcileAppHinted(name, nil)
+}
+
+// reconcileAppHinted is reconcileApp with an optional image-not-found hint
+// naming the exact published generation whose image was confirmed missing. Only
+// that still-published generation bypasses the unchanged skip; every other
+// reconcile decision and failure path remains unchanged.
+func (r *Reconciler) reconcileAppHinted(name string, imageMissing *runtime.Prepared) {
+	if imageMissing != nil && r.shutdownRequested() {
+		return
+	}
 	// A Relay-owned transient staging directory (git's ".sync-*") is never a
 	// app and never a desired definition. It is filtered before dispatch
 	// (appForPath, reconcileAll), but guard here too so a direct/stale
@@ -625,8 +636,12 @@ func (r *Reconciler) reconcileApp(name string) {
 	// AND the runtime base-image selection it was built from is still current. A
 	// previously-failed build (unavailable) is retried even if the fingerprint is
 	// stable, so a broken app recovers without edits. A changed selection always
-	// reprepares, even when the source fingerprint is identical.
-	if cur != nil && isAvailable(cur) && hasFingerprint && known == fp && selectionUnchanged {
+	// reprepares, even when the source fingerprint is identical. An image-loss
+	// hint bypasses the skip only while its exact failed generation is still the
+	// published one; a hint for a superseded generation is stale and rebuilds
+	// nothing.
+	imageRecovery := imageMissing != nil && cur != nil && cur.Prepared() == imageMissing
+	if cur != nil && isAvailable(cur) && hasFingerprint && known == fp && selectionUnchanged && !imageRecovery {
 		// No image transition is needed, so the pending desired rules published
 		// above (which, for a byte-identical template, are the same rules as the
 		// active generation) are cleared: no stale pending state may linger.
@@ -798,6 +813,9 @@ func (r *Reconciler) reconcileApp(name string) {
 	// identity, and the pre-read observation), so it adds no database read, no
 	// second fingerprint scan, and no registry lookup.
 	prepOutcome := preparationOutcome(cur, observed, known, hasFingerprint, fp)
+	if imageRecovery {
+		prepOutcome = "image_missing"
+	}
 	prepAttrs := []any{
 		"app", name,
 		"fingerprint", fp,

@@ -16,6 +16,11 @@
 //     the runner's registry as an atomic swap
 //   - Fallback: a failed build or invalid template retains the previous version;
 //     a periodic pass retries and catches events the watcher missed
+//   - Image-loss recovery: an execution-time missing-image hint for the exact
+//     published generation bypasses the unchanged skip through the normal
+//     reconcile path; if that pass does not replace the failed generation, the
+//     intent stays pending and the pump re-drives it with bounded exponential
+//     pacing, coalescing repeated hints without a debounce timer
 //
 // Key Guarantees:
 //   - In coordinated deployments, only the materialized/published Git

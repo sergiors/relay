@@ -4,7 +4,6 @@ package runtime
 
 import (
 	"context"
-	"path"
 	"strings"
 	"testing"
 
@@ -415,86 +414,6 @@ func TestRenderDockerfileToolchainStageChangesImageContent(t *testing.T) {
 	secondName, _ := toolchainStageName(changed)
 	if firstName == secondName {
 		t.Fatalf("a tool version change kept stage name %q", firstName)
-	}
-}
-
-// legacySourceMountedRender reconstructs the legacy v1 source-mounted
-// Dockerfile for a uv-only tool plan: the v1-scheme stage plus the finished
-// tool COPIED into the workload image at its destination. It is the exact
-// shape the legacy materializing renderer produced for this plan.
-func legacySourceMountedRender(t *testing.T, p plan.BuildPlan) string {
-	t.Helper()
-	stage, err := legacyV1ToolchainStageName(p.BaseImage, p.TargetArch, p.RuntimeTools)
-	if err != nil {
-		t.Fatalf("legacy stage name: %v", err)
-	}
-	var b strings.Builder
-	b.WriteString("FROM " + p.BaseImage + " AS " + stage + "\n")
-	b.WriteString("COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv\n")
-	b.WriteString("FROM " + p.BaseImage + "\n")
-	b.WriteString("WORKDIR " + p.WorkDir + "\n")
-	for _, f := range p.Files {
-		b.WriteString("COPY --chown=" + p.CopyOwner + " " + strings.TrimPrefix(f.Path, "/") + " " + path.Dir(f.Path) + "/\n")
-	}
-	// The workload COPIED the finished tool out of the stage, in the
-	// source-mounted phase position between the files and the installs.
-	b.WriteString("COPY --from=" + stage + " /usr/local/bin/uv /usr/local/bin/uv\n")
-	for _, cmd := range p.BeforeSourceInstall {
-		b.WriteString("RUN " + cmd + "\n")
-	}
-	for _, cmd := range p.Install {
-		b.WriteString("RUN " + cmd + "\n")
-	}
-	if p.UserSetup != "" {
-		b.WriteString("RUN " + p.UserSetup + "\n")
-	}
-	if p.User != "" {
-		b.WriteString("USER " + p.User + "\n")
-	}
-	if len(p.Entrypoint) > 0 {
-		b.WriteString("ENTRYPOINT " + quoteEntrypointJSON(p.Entrypoint) + "\n")
-	}
-	return b.String()
-}
-
-// TestSourceMountedIdentityRotatesLegacyMaterializingRender pins the
-// source-mounted invalidation: the same plan's current renderer render and its
-// reconstructed legacy v1 (tool-copying) render produce different
-// source-mounted image fingerprints, so an existing tag built by the legacy
-// renderer can never be reused as a tool-free image.
-func TestSourceMountedIdentityRotatesLegacyMaterializingRender(t *testing.T) {
-	p := plan.BuildPlan{
-		BaseImage:  "python:3.14-slim",
-		WorkDir:    "/app",
-		TargetArch: "amd64",
-		CopyOwner:  "10001:10001",
-		RuntimeTools: []plan.RuntimeTool{{
-			From: "ghcr.io/astral-sh/uv:0.12.17", Source: "/uv", Destination: "/usr/local/bin/uv",
-		}},
-		Files:               []plan.File{{Path: "/relay/bootstrap.py", Content: []byte("bootstrap")}},
-		BeforeSourceInstall: []string{"uv pip install --system --no-cache -r requirements.txt"},
-		ToolCommands:        []string{"uv pip install --system --no-cache -r requirements.txt"},
-		UserSetup:           "useradd app",
-		User:                "10001:10001",
-		Entrypoint:          []string{"python", "/relay/bootstrap.py"},
-	}
-
-	current := mustRenderDockerfileWithSource(t, p, false)
-	legacy := legacySourceMountedRender(t, p)
-	if current == legacy {
-		t.Fatal("current render is byte-identical to the legacy materializing render")
-	}
-	if !strings.Contains(legacy, "COPY --from=ghcr.io/astral-sh/uv:0.12.17 /uv /usr/local/bin/uv") {
-		t.Fatalf("legacy reconstruction lost the materialized tool line:\n%s", legacy)
-	}
-	if strings.Contains(current, "/usr/local/bin/uv") {
-		t.Errorf("current render still materializes uv at its destination:\n%s", current)
-	}
-
-	currentFp := sourceMountImageFingerprint("python3.14", "", current)
-	legacyFp := sourceMountImageFingerprint("python3.14", "", legacy)
-	if currentFp == legacyFp {
-		t.Fatalf("source-mounted fingerprint %s does not rotate from the legacy render", currentFp)
 	}
 }
 

@@ -284,6 +284,17 @@ func imageIdentityKey(ref, id, fingerprint string) string {
 // labels are OPTIONAL: an image without them still yields its content ID, so an
 // external service image is never required to carry Relay metadata.
 func (m *Manager) imageInspectContent(ctx context.Context, ref string) (id, fingerprint string, present bool, err error) {
+	id, fingerprint, present, err = m.inspectImageContent(ctx, ref)
+	if errors.Is(err, ErrImageNotFound) {
+		return "", "", false, nil
+	}
+	return id, fingerprint, present, err
+}
+
+// inspectImageContent is imageInspectContent with confirmed absence returned as
+// ErrImageNotFound instead of present=false, preserving the daemon's message for
+// callers that must fail closed before acquiring warm-pool capacity.
+func (m *Manager) inspectImageContent(ctx context.Context, ref string) (id, fingerprint string, present bool, err error) {
 	opCtx, release, err := m.beginDockerOp(ctx)
 	if err != nil {
 		return "", "", false, err
@@ -292,7 +303,7 @@ func (m *Manager) imageInspectContent(ctx context.Context, ref string) (id, fing
 	insp, err := m.cli.ImageInspect(opCtx, ref)
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
-			return "", "", false, nil
+			return "", "", false, &imageInspectNotFoundError{err: err}
 		}
 		return "", "", false, err
 	}
@@ -311,38 +322,52 @@ func (m *Manager) imageInspectContent(ctx context.Context, ref string) (id, fing
 // prepared fingerprint is the fallback metadata when the image carries no
 // relay.fingerprint label.
 func (m *Manager) resolveImageIdentity(ctx context.Context, ref, fingerprint string) resolvedImage {
+	img, _ := m.resolveExecutionImageIdentity(ctx, ref, fingerprint)
+	return img
+}
+
+// resolveExecutionImageIdentity is resolveImageIdentity for the execution path:
+// a confirmed missing image (Docker reports not-found for the exact reference)
+// is returned as a typed ErrImageNotFound error so Execute can fail fast before
+// the warm cache acquires or evicts capacity. Unrelated inspect failures and a
+// Docker-less caller still degrade to the reference identity, and the successful
+// path performs exactly one inspect with the same identity/fingerprint result.
+func (m *Manager) resolveExecutionImageIdentity(ctx context.Context, ref, fingerprint string) (resolvedImage, error) {
 	img := resolvedImage{ref: ref, fingerprint: fingerprint}
 	if ref == "" {
-		return img
+		return img, nil
 	}
 	if m.resolveImageIdentityFn != nil {
 		resolved, err := m.resolveImageIdentityFn(ctx, ref, fingerprint)
 		if err != nil {
-			return img
+			if errors.Is(err, ErrImageNotFound) {
+				return img, err
+			}
+			return img, nil
 		}
 		resolved.ref = ref
 		if resolved.fingerprint == "" {
 			resolved.fingerprint = fingerprint
 		}
-		return resolved
+		return resolved, nil
 	}
 	if m.cli == nil {
-		return img
+		return img, nil
 	}
-	id, labelFingerprint, present, err := m.imageInspectContent(ctx, ref)
+	id, labelFingerprint, _, err := m.inspectImageContent(ctx, ref)
 	if err != nil {
+		if errors.Is(err, ErrImageNotFound) {
+			return img, fmt.Errorf("inspect image %q: %w", ref, err)
+		}
 		m.Logger().Debug("Runtime: image identity inspect failed; using reference identity",
 			"image", ref, "error", err)
-		return img
-	}
-	if !present {
-		return img
+		return img, nil
 	}
 	img.id = id
 	if labelFingerprint != "" {
 		img.fingerprint = labelFingerprint
 	}
-	return img
+	return img, nil
 }
 
 // ErrImageInUse is returned (wrapped) by RemoveImage when the image is still
@@ -422,6 +447,18 @@ func (m *Manager) imageReferencedByManagedContainer(ctx context.Context, image s
 // ErrManagerShuttingDown without issuing any Docker call, and a removal already
 // in flight is cancelled and joined before the Docker client closes.
 func (m *Manager) RemoveImage(ctx context.Context, image string) error {
+	_, err := m.RemoveImageOutcome(ctx, image)
+	return err
+}
+
+// RemoveImageOutcome is RemoveImage with the removal outcome exposed: removed
+// is true when Docker accepted a removal request for a present image, and false
+// for a successful no-op (the image was already absent, or an empty image). It
+// makes no claim about Docker-level untagging versus physical removal; it is
+// the optional outcome capability the runner uses to log the evidence-backed
+// result (removed versus already_absent). Errors (deferred, shutdown, or
+// failed) are preserved exactly as RemoveImage reports them.
+func (m *Manager) RemoveImageOutcome(ctx context.Context, image string) (bool, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		// Defense: never block forever on a drain when the caller passed an
 		// unbounded context. Callers that need a longer bound pass a deadline.
@@ -429,8 +466,7 @@ func (m *Manager) RemoveImage(ctx context.Context, image string) error {
 		ctx, cancel = context.WithTimeout(ctx, retireBound)
 		defer cancel()
 	}
-	_, err := m.retireOwned(ctx, image, true)
-	return err
+	return m.retireOwned(ctx, image, true)
 }
 
 // RemoveImageNow is the NON-BLOCKING form of RemoveImage: it commits the image
@@ -449,7 +485,8 @@ func (m *Manager) RemoveImageNow(ctx context.Context, image string) error {
 // retireOwned commits image to retirement and, when it owns removal, performs
 // it. When wait is true it blocks on ctx for every admitted lease to drain;
 // when false a still-held lease is reported as ErrImageRetiring immediately.
-// removed reports whether this call actually issued a successful removal.
+// removed reports whether this call actually removed a present image; an image
+// already absent from the daemon is a successful no-op reported as (false, nil).
 //
 // The whole operation is lifecycle-owned: it is admitted through the Manager's
 // general Docker operation gate (so its context observes both the caller's ctx
@@ -535,34 +572,37 @@ func (m *Manager) retireOwned(ctx context.Context, image string, wait bool) (rem
 		}
 		return false, fmt.Errorf("remove image %s: %w", image, ErrManagerShuttingDown)
 	}
-	if err := m.removeImageLocked(rmCtx, image); err != nil {
+	removed, err = m.removeImageLocked(rmCtx, image)
+	if err != nil {
 		return false, coord.shutdownErr(ctx, err)
 	}
 	coord.finishRemoval(image, true)
 	concluded = true
-	return true, nil
+	return removed, nil
 }
 
 // removeImageLocked performs the container-reference guard and the actual
 // FORCE-FREE ImageRemove for an image whose retirement gate is already held and
 // whose removal operation is already registered with the coordinator. It uses
-// the un-gated guard so the operation is registered exactly once.
-func (m *Manager) removeImageLocked(ctx context.Context, image string) error {
+// the un-gated guard so the operation is registered exactly once. It reports
+// whether the daemon actually deleted a present image; an image the daemon
+// reports not-found is a successful no-op (already absent) rather than a removal.
+func (m *Manager) removeImageLocked(ctx context.Context, image string) (bool, error) {
 	referenced, err := m.imageReferencedByManagedContainer(ctx, image)
 	if err != nil {
-		return fmt.Errorf("remove image %s: %w", image, err)
+		return false, fmt.Errorf("remove image %s: %w", image, err)
 	}
 	if referenced {
-		return fmt.Errorf("remove image %s: %w", image, ErrImageInUse)
+		return false, fmt.Errorf("remove image %s: %w", image, ErrImageInUse)
 	}
 	_, err = m.cli.ImageRemove(ctx, image, client.ImageRemoveOptions{})
 	if errors.Is(err, cerrdefs.ErrNotFound) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("remove image %s: %w", image, err)
+		return false, fmt.Errorf("remove image %s: %w", image, err)
 	}
-	return nil
+	return true, nil
 }
 
 // AppImageTags lists every full image reference (repo:tag) that belongs to

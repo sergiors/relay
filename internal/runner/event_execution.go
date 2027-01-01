@@ -174,6 +174,60 @@ func (r *Runner) executeEventRule(
 		)
 		return ruleExecutionResult{outcome: outcomeCanceled}
 	}
+	// A confirmed missing app image (or a bounded preflight timeout) is
+	// availability backpressure, not a handler failure. Gate it BEFORE TryStart
+	// so it spends no attempt and cannot exhaust a zero-retry invocation. A
+	// timeout is never classified as image loss and leaves pending without a
+	// claim; parent/lifecycle cancellation returns the cancellation outcome.
+	// Terminal invocations bypass the missing/timeout gate so an
+	// already-exhausted marker still drives the DLQ decision.
+	var preflight imagePreflightResult
+	if hasState {
+		preflight = r.preflightExecutionImage(ctx, pf)
+		switch preflight.outcome {
+		case imagePreflightMissing:
+			if !invState.IsTerminal(invocation) {
+				r.notifyImageNotFound(pf, preflight.err)
+				r.log.Debug("App handler: app image missing before claim; leaving pending without claiming an attempt",
+					"app", pf.fn.Name,
+					"handler", rule.Handler,
+					"message_id", msgID,
+					"delivery_attempt", int(deliveryAttempt),
+				)
+				return ruleExecutionResult{outcome: outcomePendingSkip}
+			}
+		case imagePreflightTimeout:
+			if !invState.IsTerminal(invocation) {
+				r.log.Debug("App handler: app image preflight timed out; leaving pending without claiming an attempt",
+					"app", pf.fn.Name,
+					"handler", rule.Handler,
+					"message_id", msgID,
+					"delivery_attempt", int(deliveryAttempt),
+					"reason", preflight.err,
+				)
+				return ruleExecutionResult{outcome: outcomePendingSkip}
+			}
+		case imagePreflightCanceled:
+			r.log.Debug("App handler: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"delivery_attempt", int(deliveryAttempt),
+			)
+			return ruleExecutionResult{outcome: outcomeCanceled}
+		}
+		// The image check may have awaited Docker; re-check cancellation
+		// before the claim so shutdown cannot spend an attempt here.
+		if lifecycleCancelled(ctx) {
+			r.log.Debug("App handler: lifecycle canceled during image check; leaving pending without claiming an attempt",
+				"app", pf.fn.Name,
+				"handler", rule.Handler,
+				"message_id", msgID,
+				"delivery_attempt", int(deliveryAttempt),
+			)
+			return ruleExecutionResult{outcome: outcomeCanceled}
+		}
+	}
 	// Claim the invocation for this execution before running it. TryStart
 	// atomically persists an absolute running deadline (the claim protection
 	// horizon: handler timeout plus Relay's bounded preparation), the attempt,
@@ -261,6 +315,11 @@ func (r *Runner) executeEventRule(
 	// dispatch.
 	invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
 	defer cancel()
+	// Carry the pre-claim immutable image resolution (when the executor
+	// provided one) into this invocation's Execute so it does not repeat the
+	// same successful inspection. It is scoped to this context and the exact
+	// Prepared handle and Manager; direct callers still inspect.
+	invokeCtx = runtime.WithExecutionImageResolution(invokeCtx, preflight.resolution)
 	// The claimed attempt has begun: the TryStart above (or the absence of
 	// invocation state, for direct callers) claimed it and the slots are held.
 	// The persisted attempt advances at that claim; execution normally follows
@@ -413,6 +472,20 @@ func (r *Runner) executeEventRule(
 			"app", pf.fn.Name,
 			"handler", rule.Handler,
 			"message_id", msgID,
+		)
+		return ruleExecutionResult{outcome: outcomePendingSkip}
+	}
+	if confirmedImageAbsentBeforeExecution(err) {
+		// The runtime positively confirmed the image was absent before user code
+		// started, after this delivery already confirmed its claim. This is
+		// availability backpressure, not a handler failure: the confirmed claim
+		// is preserved (never rolled back), no retry/exhaustion/DLQ accounting
+		// is charged, and the message stays pending.
+		r.log.Debug("App handler: app image absent before execution; leaving pending without charging an attempt failure",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"handler_attempt", handlerAttempt,
 		)
 		return ruleExecutionResult{outcome: outcomePendingSkip}
 	}

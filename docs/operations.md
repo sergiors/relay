@@ -24,6 +24,17 @@ workload networking does not isolate apps from a compromised Relay process. See
 Changes under `/apps` are applied live; a failed app update leaves its previous
 working version available.
 
+If an app image disappears from Docker while a worker is running, Relay checks
+the image before starting a new event or schedule invocation. A confirmed
+missing image leaves the delivery pending without spending a retry attempt or
+writing a dead-letter entry, and prompts the normal app reconciler to prepare
+the current version again. If the image disappears after an invocation has
+begun, the failed attempt follows the normal retry and dead-letter policy. If
+that recovery preparation fails transiently, the previous version stays active
+and the pending recovery is retried automatically with bounded pacing; repeated
+failures coalesce and do not require another invocation. Recovery uses the
+existing deployment and source checks and does not restart the worker.
+
 Shutdown is graceful and ordered. Relay stops accepting work and waits for
 operations that still use shared dependencies before closing them. A stuck
 dependency-using operation can extend shutdown beyond the cleanup timeout rather

@@ -266,6 +266,79 @@ func pathsOverlap(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+// ErrImageNotFound marks a Docker ImageInspect not-found for the exact image
+// being validated for workload creation. It is deliberately narrower than
+// cerrdefs.ErrNotFound: a missing network, container, or other Docker resource
+// must not be mistaken for the app image having been removed out of band.
+var ErrImageNotFound = errors.New("runtime: image not found")
+
+// ErrImageAbsentBeforeExecution marks a positively confirmed app-image absence
+// observed after a durable attempt claim but before handler user code started.
+// It always also satisfies ErrImageNotFound. The runner distinguishes this
+// confirmed pre-dispatch absence from an ambiguous create/start/handler failure
+// that merely surfaces a not-found-shaped error, so a missing image leaves the
+// work pending without rolling back the claim or charging a failed attempt.
+var ErrImageAbsentBeforeExecution = errors.New("runtime: image absent before execution")
+
+func markImageAbsentBeforeExecution(cause error) error {
+	if cause == nil {
+		return ErrImageAbsentBeforeExecution
+	}
+	if errors.Is(cause, ErrImageAbsentBeforeExecution) {
+		return cause
+	}
+	return fmt.Errorf("%w: %w", ErrImageAbsentBeforeExecution, cause)
+}
+
+// confirmedImageAbsentError preserves the original create/start cause AND the
+// confirmation inspect not-found in the unwrap graph, so callers can classify
+// both the original failure and the image-loss signal.
+type confirmedImageAbsentError struct {
+	cause      error
+	inspectErr error
+}
+
+func (e *confirmedImageAbsentError) Error() string {
+	if e.cause == nil {
+		return e.inspectErr.Error()
+	}
+	return fmt.Sprintf("%v: %v", e.cause, e.inspectErr)
+}
+
+func (e *confirmedImageAbsentError) Unwrap() []error {
+	out := []error{ErrImageAbsentBeforeExecution}
+	if e.cause != nil {
+		out = append(out, e.cause)
+	}
+	if e.inspectErr != nil {
+		out = append(out, e.inspectErr)
+	}
+	return out
+}
+
+func confirmImageAbsentBeforeExecution(image string, cause, inspectErr error) error {
+	notFound := fmt.Errorf(
+		"inspect image %q: %w", image, &imageInspectNotFoundError{err: inspectErr})
+	return &confirmedImageAbsentError{cause: cause, inspectErr: notFound}
+}
+
+// imageInspectNotFoundError carries ErrImageNotFound while preserving the
+// original inspect error's message and unwrapping chain.
+type imageInspectNotFoundError struct {
+	err error
+}
+
+func (e *imageInspectNotFoundError) Error() string {
+	if e == nil || e.err == nil {
+		return ErrImageNotFound.Error()
+	}
+	return e.err.Error()
+}
+func (e *imageInspectNotFoundError) Unwrap() error { return e.err }
+func (e *imageInspectNotFoundError) Is(target error) bool {
+	return target == ErrImageNotFound
+}
+
 // validateImageDeclaredVolumes enforces Relay's writable-path contract for an
 // image's Docker VOLUME destinations, BEFORE Docker ContainerCreate. An image
 // VOLUME is materialized by the daemon as an implicit anonymous writable mount
@@ -297,6 +370,9 @@ func validateImageDeclaredVolumes(
 ) (string, error) {
 	insp, err := cli.ImageInspect(ctx, image)
 	if err != nil {
+		if cerrdefs.IsNotFound(err) {
+			err = &imageInspectNotFoundError{err: err}
+		}
 		return "", fmt.Errorf("inspect image %q: %w", image, err)
 	}
 	if insp.ID == "" {

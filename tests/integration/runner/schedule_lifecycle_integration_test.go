@@ -21,6 +21,7 @@ package runner_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -29,6 +30,9 @@ import (
 	"time"
 
 	"relay/internal/app"
+	brokerredis "relay/internal/broker/redis"
+	"relay/internal/dlq"
+	"relay/internal/invocation"
 	"relay/internal/runner"
 	"relay/internal/runtime"
 	"relay/internal/schedule"
@@ -312,5 +316,458 @@ func TestIntegrationScheduleUnavailableStaysPending(t *testing.T) {
 	}
 	if !wasPending {
 		t.Fatalf("message must stay pending (never acked) while the function is temporarily unavailable")
+	}
+}
+
+// --- Persisted schedule-rejection preflight disposition ---
+
+// preflightGateMode selects the controlled image-preflight outcome a
+// preflightGateExecutor reports: a confirmed missing image, or a bounded
+// inspection timeout (reported directly, without waiting out the production
+// bound).
+type preflightGateMode int
+
+const (
+	preflightGateMissing preflightGateMode = iota
+	preflightGateTimeout
+)
+
+// preflightGateExecutor models the runner's optional image checker: it counts
+// inspections and executions and reports the configured preflight outcome.
+type preflightGateExecutor struct {
+	mu     sync.Mutex
+	mode   preflightGateMode
+	checks int
+	calls  int
+}
+
+func (e *preflightGateExecutor) CheckExecutionImage(
+	_ context.Context, prepared *runtime.Prepared,
+) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checks++
+	switch e.mode {
+	case preflightGateMissing:
+		return fmt.Errorf("inspect image %q: %w",
+			prepared.Image, runtime.ErrImageNotFound)
+	case preflightGateTimeout:
+		return fmt.Errorf("inspect image %q: %w",
+			prepared.Image, context.DeadlineExceeded)
+	default:
+		return nil
+	}
+}
+
+func (e *preflightGateExecutor) Execute(
+	context.Context, *runtime.Prepared, string, []byte, []string,
+) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	return nil
+}
+
+func (e *preflightGateExecutor) counts() (checks, calls int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.checks, e.calls
+}
+
+// imageNoticeRecorder counts image-not-found hints delivered to the runner.
+type imageNoticeRecorder struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (r *imageNoticeRecorder) record(name string, _ *runtime.Prepared) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.names = append(r.names, name)
+}
+
+func (r *imageNoticeRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.names)
+}
+
+// scheduleDeliveryCapture wraps the runner's InvokeOccurrence as the
+// consumer's ScheduleRunner, recording the fresh per-delivery invocation
+// state handle and the runner outcome of every delivery.
+type scheduleDeliveryCapture struct {
+	mu      sync.Mutex
+	handles []invocation.State
+	errs    []error
+}
+
+func (c *scheduleDeliveryCapture) wrap(
+	next func(context.Context, string, schedule.Occurrence, []byte) error,
+) func(context.Context, string, schedule.Occurrence, []byte) error {
+	return func(
+		ctx context.Context, msgID string,
+		occ schedule.Occurrence, payload []byte,
+	) error {
+		state, _ := invocation.StateFrom(ctx)
+		err := next(ctx, msgID, occ, payload)
+		c.mu.Lock()
+		c.handles = append(c.handles, state)
+		c.errs = append(c.errs, err)
+		c.mu.Unlock()
+		return err
+	}
+}
+
+func (c *scheduleDeliveryCapture) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.errs)
+}
+
+// requireAllErrs asserts at least one delivery ran and every delivery
+// returned an error matching want.
+func (c *scheduleDeliveryCapture) requireAllErrs(t *testing.T, want error) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.errs) == 0 {
+		t.Fatalf("no schedule delivery ran, want at least one")
+	}
+	for i, err := range c.errs {
+		if !errors.Is(err, want) {
+			t.Fatalf("delivery %d error = %v, want %v", i, err, want)
+		}
+	}
+}
+
+// distinctHandles counts distinct non-nil delivery handles observed.
+func (c *scheduleDeliveryCapture) distinctHandles() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var seen []invocation.State
+	for _, h := range c.handles {
+		if h == nil {
+			continue
+		}
+		found := false
+		for _, s := range seen {
+			if s == h {
+				found = true
+				break
+			}
+		}
+		if !found {
+			seen = append(seen, h)
+		}
+	}
+	return len(seen)
+}
+
+// lastHandle returns the most recently captured delivery handle.
+func (c *scheduleDeliveryCapture) lastHandle(t *testing.T) invocation.State {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.handles) - 1; i >= 0; i-- {
+		if c.handles[i] != nil {
+			return c.handles[i]
+		}
+	}
+	t.Fatal("no delivery handle captured")
+	return nil
+}
+
+// seedScheduleRejection persists a terminal schedule rejection in the
+// message's invocation-state hash, in the production field grammar the
+// consumer's handle reads back (the same grammar this suite pins for
+// markers): "__schedule_rejected" holding "obsolete" or "invalid".
+func seedScheduleRejection(t *testing.T, e *eventEnv, msgID, value string) {
+	t.Helper()
+	err := e.client.HSet(context.Background(),
+		e.invocationKey(msgID), "__schedule_rejected", value).Err()
+	if err != nil {
+		t.Fatalf("seed schedule rejection: %v", err)
+	}
+}
+
+// requirePersistedRejectionState asserts the persisted rejection field is
+// exactly wantRejection (absent when empty), no descriptor or invocation
+// claim (or its generation sibling) exists, and the terminal-retention
+// marker matches wantTerminal.
+func requirePersistedRejectionState(
+	t *testing.T, e *eventEnv, msgID, wantRejection string, wantTerminal bool,
+) {
+	t.Helper()
+	fields, err := e.client.HGetAll(
+		context.Background(), e.invocationKey(msgID)).Result()
+	if err != nil {
+		t.Fatalf("read invocation state: %v", err)
+	}
+	if wantRejection == "" {
+		if v, ok := fields["__schedule_rejected"]; ok {
+			t.Fatalf("rejection field = %q, want absent", v)
+		}
+	} else if v, ok := fields["__schedule_rejected"]; !ok || v != wantRejection {
+		t.Fatalf("rejection field = (%q, present %v), want %q",
+			v, ok, wantRejection)
+	}
+	if v, ok := fields["__schedule"]; ok {
+		t.Fatalf("descriptor field = %q, want absent (no admission)", v)
+	}
+	if v, ok := fields[scheduleInvocationField]; ok {
+		t.Fatalf("invocation field = %q, want absent (no claim)", v)
+	}
+	genField := "__generation:" + scheduleInvocationField
+	if v, ok := fields[genField]; ok {
+		t.Fatalf("generation field = %q, want absent (no claim)", v)
+	}
+	if wantTerminal {
+		if v, ok := fields["__terminal"]; !ok || v != "1" {
+			t.Fatalf("terminal field = (%q, present %v), want \"1\"",
+				v, ok)
+		}
+	} else if v, ok := fields["__terminal"]; ok {
+		t.Fatalf("terminal field = %q, want absent (still pending)", v)
+	}
+}
+
+// TestIntegrationSchedulePersistedRejectionPreflightDisposition pins the
+// persisted-rejection contract against real Redis through the real consumer
+// and runner: a rejection persisted by an earlier delivery stays
+// authoritative when the occurrence is redelivered under a currently valid
+// template while image preflight reports the image missing or times out.
+// The seeded obsolete occurrence is ACKed and never dead-lettered; the
+// seeded invalid occurrence takes the existing placeholder DLQ path exactly
+// once; an occurrence with no persisted rejection stays pending across
+// redeliveries. No delivery runs the handler, claims an attempt, pins a
+// descriptor, or mutates the persisted rejection, and a repeated delivery
+// of the same message retains the same disposition.
+func TestIntegrationSchedulePersistedRejectionPreflightDisposition(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rejection brokerredis.ScheduleRejection
+		seeded    string
+		mode      preflightGateMode
+		wantErr   error
+	}{
+		{
+			name:      "obsolete/missing image",
+			rejection: brokerredis.ScheduleRejectionObsolete,
+			seeded:    "obsolete",
+			mode:      preflightGateMissing,
+			wantErr:   brokerredis.ErrInvocationObsolete,
+		},
+		{
+			name:      "obsolete/preflight timeout",
+			rejection: brokerredis.ScheduleRejectionObsolete,
+			seeded:    "obsolete",
+			mode:      preflightGateTimeout,
+			wantErr:   brokerredis.ErrInvocationObsolete,
+		},
+		{
+			name:      "invalid/missing image",
+			rejection: brokerredis.ScheduleRejectionInvalid,
+			seeded:    "invalid",
+			mode:      preflightGateMissing,
+			wantErr:   brokerredis.ErrScheduleInvalid,
+		},
+		{
+			name:      "invalid/preflight timeout",
+			rejection: brokerredis.ScheduleRejectionInvalid,
+			seeded:    "invalid",
+			mode:      preflightGateTimeout,
+			wantErr:   brokerredis.ErrScheduleInvalid,
+		},
+		{
+			name:      "absent/missing image",
+			rejection: brokerredis.ScheduleRejectionNone,
+			seeded:    "",
+			mode:      preflightGateMissing,
+			wantErr:   brokerredis.ErrInvocationNotEligible,
+		},
+		{
+			name:      "absent/preflight timeout",
+			rejection: brokerredis.ScheduleRejectionNone,
+			seeded:    "",
+			mode:      preflightGateTimeout,
+			wantErr:   brokerredis.ErrInvocationNotEligible,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &preflightGateExecutor{mode: tc.mode}
+			r := registerScheduleFn(t, exec, 0)
+			notices := &imageNoticeRecorder{}
+			r.SetImageNotFoundNotifier(notices.record)
+			capture := &scheduleDeliveryCapture{}
+			e := newEventEnvConfigured(t, 0, nil, nil,
+				func(cfg *brokerredis.ConsumerConfig) {
+					cfg.ScheduleRunner = capture.wrap(r.InvokeOccurrence)
+				})
+			occ := scheduleOcc(time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC))
+			id := e.xaddSchedule(occ)
+
+			// Given: the persisted rejection (when seeded) is already in
+			// broker state before the consumer creates its delivery
+			// handle, and the current template validly proposes this
+			// occurrence.
+			if tc.seeded != "" {
+				seedScheduleRejection(t, e, id, tc.seeded)
+			}
+			requirePersistedRejectionState(t, e, id, tc.seeded, false)
+			e.start(noopHandler)
+
+			if tc.rejection == brokerredis.ScheduleRejectionNone {
+				// Then: with no persisted rejection, the missing-image
+				// and timeout paths leave the occurrence pending across
+				// genuine reclaim redeliveries, each on a fresh handle.
+				e.eventually("absent rejection redelivered and pending",
+					func() bool {
+						if _, ok := e.pending(id); !ok {
+							return false
+						}
+						checks, _ := exec.counts()
+						return checks >= 2 && capture.count() >= 2
+					})
+				if _, ok := e.pending(id); !ok {
+					t.Fatalf("message must stay pending with no " +
+						"persisted rejection")
+				}
+				capture.requireAllErrs(t, tc.wantErr)
+				if got := capture.distinctHandles(); got < 2 {
+					t.Fatalf("distinct delivery handles = %d, want "+
+						">= 2 (fresh handle per redelivery)", got)
+				}
+				if checks, calls := exec.counts(); checks < 2 || calls != 0 {
+					t.Fatalf("checks=%d calls=%d, want >=2/0", checks, calls)
+				}
+				if tc.mode == preflightGateMissing &&
+					notices.count() == 0 {
+					t.Fatal("missing image on the pending path must " +
+						"signal image loss at least once")
+				}
+				if tc.mode == preflightGateTimeout &&
+					notices.count() != 0 {
+					t.Fatalf("notices = %d, want 0 for a preflight "+
+						"timeout", notices.count())
+				}
+				requirePersistedRejectionState(t, e, id, "", false)
+				if rows := e.dlqEntries(id); len(rows) != 0 {
+					t.Fatalf("DLQ rows = %d, want 0 for a pending "+
+						"occurrence", len(rows))
+				}
+
+				// Stop and join the consumer before the manual
+				// redelivery so a concurrent reclaim cannot race
+				// the exact check counts below (the message
+				// stays pending and reclaimable).
+				e.cancel()
+				select {
+				case <-e.done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("consumer did not stop on cancellation")
+				}
+				if err := <-e.errCh; err != nil {
+					t.Fatalf("consume returned error: %v", err)
+				}
+
+				// When: the same message is delivered again.
+				checksBefore, _ := exec.counts()
+				err := r.InvokeOccurrence(invocation.WithState(
+					context.Background(), capture.lastHandle(t)),
+					id, occ, occ.Payload())
+				if !errors.Is(err, tc.wantErr) ||
+					errors.Is(err, brokerredis.ErrInvocationObsolete) ||
+					errors.Is(err, brokerredis.ErrScheduleInvalid) {
+					t.Fatalf("redelivery error = %v, want pending "+
+						"(%v) only", err, tc.wantErr)
+				}
+				if checks, calls := exec.counts(); checks != checksBefore+1 ||
+					calls != 0 {
+					t.Fatalf("after redelivery checks=%d calls=%d, "+
+						"want %d/0", checks, calls, checksBefore+1)
+				}
+				requirePersistedRejectionState(t, e, id, "", false)
+				if rows := e.dlqEntries(id); len(rows) != 0 {
+					t.Fatalf("DLQ rows after redelivery = %d, want 0",
+						len(rows))
+				}
+				return
+			}
+
+			// Then: the persisted rejection wins over the preflight
+			// outcome — the delivery settles terminally on the first
+			// pass, without running the handler or claiming.
+			e.eventually("persisted rejection disposition settled",
+				func() bool {
+					if _, ok := e.pending(id); ok {
+						return false
+					}
+					if !e.isRetained(id) {
+						return false
+					}
+					if tc.rejection ==
+						brokerredis.ScheduleRejectionInvalid {
+						entries := e.dlqEntries(id)
+						return len(entries) == 1 &&
+							entries[0].SettledAt != ""
+					}
+					return len(e.dlqEntries(id)) == 0
+				})
+			capture.requireAllErrs(t, tc.wantErr)
+			if checks, calls := exec.counts(); checks < 1 || calls != 0 {
+				t.Fatalf("checks=%d calls=%d, want >=1/0", checks, calls)
+			}
+			if got := notices.count(); got != 0 {
+				t.Fatalf("notices = %d, want 0 for a terminal persisted "+
+					"rejection", got)
+			}
+			requirePersistedRejectionState(t, e, id, tc.seeded, true)
+			if tc.rejection == brokerredis.ScheduleRejectionInvalid {
+				entries := e.dlqEntries(id)
+				if len(entries) != 1 {
+					t.Fatalf("DLQ rows = %d, want exactly 1", len(entries))
+				}
+				row := entries[0]
+				if row.App != dlq.NoHandler ||
+					row.Handler != dlq.NoHandler ||
+					row.HandlerAttempts != 0 ||
+					len(row.ReplayPayload) != 0 || row.Replayable() ||
+					row.SettledAt == "" {
+					t.Fatalf("invalid DLQ row = %+v, want a settled "+
+						"zero-attempt non-replayable placeholder", row)
+				}
+			} else if rows := e.dlqEntries(id); len(rows) != 0 {
+				t.Fatalf("DLQ rows = %d, want 0 (obsolete is ACKed, "+
+					"never dead-lettered)", len(rows))
+			}
+
+			// When: the same message is delivered again on a fresh
+			// context over the broker handle.
+			checksBefore, _ := exec.counts()
+			err := r.InvokeOccurrence(invocation.WithState(
+				context.Background(), capture.lastHandle(t)),
+				id, occ, occ.Payload())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("redelivery error = %v, want %v (disposition "+
+					"retained)", err, tc.wantErr)
+			}
+			if checks, calls := exec.counts(); checks != checksBefore+1 ||
+				calls != 0 {
+				t.Fatalf("after redelivery checks=%d calls=%d, want "+
+					"%d/0", checks, calls, checksBefore+1)
+			}
+			if got := notices.count(); got != 0 {
+				t.Fatalf("notices after redelivery = %d, want 0", got)
+			}
+			requirePersistedRejectionState(t, e, id, tc.seeded, true)
+			wantRows := 0
+			if tc.rejection == brokerredis.ScheduleRejectionInvalid {
+				wantRows = 1
+			}
+			if rows := e.dlqEntries(id); len(rows) != wantRows {
+				t.Fatalf("DLQ rows after redelivery = %d, want %d "+
+					"(exactly once)", len(rows), wantRows)
+			}
+		})
 	}
 }

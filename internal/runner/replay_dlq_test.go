@@ -335,6 +335,10 @@ func (n *noopInvocationState) ScheduleDescriptor() (brokerredis.ScheduleDescript
 	n.touch()
 	return brokerredis.ScheduleDescriptor{}, false
 }
+func (n *noopInvocationState) ScheduleRejection() (brokerredis.ScheduleRejection, error) {
+	n.touch()
+	return brokerredis.ScheduleRejectionNone, nil
+}
 func (n *noopInvocationState) TryStartScheduled(desc brokerredis.ScheduleDescriptor, _ time.Duration, _ brokerredis.ScheduleRejection, _ func(brokerredis.ScheduleDescriptor) string) (brokerredis.ScheduleAdmission, error) {
 	n.touch()
 	return brokerredis.ScheduleAdmission{Started: true, Claim: brokerredis.InvocationClaim{Attempt: 1, Token: "noop"}, Descriptor: desc}, nil

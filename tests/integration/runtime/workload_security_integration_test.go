@@ -9,7 +9,9 @@ package runtime_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -17,6 +19,8 @@ import (
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	containertypes "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
@@ -443,12 +447,16 @@ http.createServer((req, res) => res.end("ok")).listen(80, () => {
 // TestIntegrationTmpVolumeHolds256MiBUnderMemoryLimit proves Relay's /tmp is
 // disk-backed, not memory-backed: a non-root, read-only-rootfs container
 // capped at the default 128 MiB streams a 256 MiB file into the anonymous /tmp
-// volume — dd reads /dev/zero in 1 MiB blocks, so neither the container nor
-// this test ever holds the payload in memory — and the resulting size is
-// verified inside the container. A tmpfs /tmp could not do this: its pages are
-// unreclaimable and would exhaust both a size-capped mount and the memory
-// cgroup. The container is created through the production StartService path,
-// so the assertions read the effective service HostConfig.
+// volume in 16 MiB chunks, fsyncing each chunk before writing the next, and
+// the resulting size is verified inside the container. Chunking bounds the
+// dirty pages one write run can accumulate under the memory cap; the bytes
+// are never held in memory by the container or this test. A tmpfs /tmp could
+// not do this: its pages are unreclaimable and would exhaust both a
+// size-capped mount and the memory cgroup. The container is created through
+// the production StartService path, so the assertions read the effective
+// service HostConfig. If the writer container leaves the running state
+// before reporting success, the poll fails promptly with container, mount,
+// writer, and cgroup diagnostics instead of waiting out the full bound.
 func TestIntegrationTmpVolumeHolds256MiBUnderMemoryLimit(t *testing.T) {
 	cli := testutil.RequireDocker(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -457,7 +465,7 @@ func TestIntegrationTmpVolumeHolds256MiBUnderMemoryLimit(t *testing.T) {
 	image := "relay-test-tmp256-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	buildTestImage(ctx, t, image, `FROM alpine:3.20
 USER 10001:10001
-CMD ["sh", "-c", "dd if=/dev/zero of=/tmp/big bs=1048576 count=256 2>&1 || exit 41; sz=$(stat -c %s /tmp/big) || exit 42; [ \"$sz\" = 268435456 ] || { echo SIZE_MISMATCH=$sz; exit 43; }; echo TMP256_OK size=$sz; exec sleep 3600"]
+CMD ["sh", "-c", ": > /tmp/big || exit 41; i=0; while [ $i -lt 16 ]; do dd if=/dev/zero of=/tmp/big bs=1048576 count=16 seek=$((i * 16)) conv=notrunc,fsync 2>&1 || exit 41; echo TMP256_CHUNK_${i}_DONE; i=$((i + 1)); done; sz=$(stat -c %s /tmp/big) || exit 42; [ \"$sz\" = 268435456 ] || { echo SIZE_MISMATCH=$sz; exit 43; }; echo TMP256_OK size=$sz; exec sleep 3600"]
 `)
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -484,23 +492,44 @@ CMD ["sh", "-c", "dd if=/dev/zero of=/tmp/big bs=1048576 count=256 2>&1 || exit 
 
 	var logs string
 	var logErr error
+	var exitedDiagnostic string
 	if !pollUntil(ctx, 2*time.Minute, func() bool {
 		stdout, stderr, err := fetchAppLogs(ctx, cli, id)
 		if err != nil {
 			logErr = err
-			return false
+		} else {
+			logErr = nil
+			logs = stdout + stderr
 		}
-		logs = stdout + stderr
-		return strings.Contains(logs, "TMP256_OK") ||
-			strings.Contains(logs, "SIZE_MISMATCH")
+		if strings.Contains(logs, "TMP256_OK") ||
+			strings.Contains(logs, "SIZE_MISMATCH") {
+			return true
+		}
+		if tmp256Exited(ctx, cli, id) {
+			exitedDiagnostic = tmp256Diagnostic(cli, id)
+			// Refresh logs: the writer's final output may have
+			// landed between the fetch above and this exit
+			// observation.
+			if stdout, stderr, err := fetchAppLogs(ctx, cli, id); err == nil {
+				logs = stdout + stderr
+			}
+			return true
+		}
+		return false
 	}) {
-		if logErr != nil {
-			t.Fatalf("read 256 MiB /tmp write logs: %v; last logs:\n%s", logErr, logs)
-		}
-		t.Fatalf("container did not report the 256 MiB /tmp write; logs:\n%s", logs)
+		t.Fatalf("container did not report the 256 MiB /tmp write "+
+			"within 2m (logErr=%v); logs:\n%s\ndiagnostics: %s",
+			logErr, logs, tmp256Diagnostic(cli, id))
+	}
+	if exitedDiagnostic != "" {
+		t.Fatalf("container exited before reporting the 256 MiB "+
+			"/tmp write; diagnostics: %s; logs:\n%s",
+			exitedDiagnostic, logs)
 	}
 	if !strings.Contains(logs, "TMP256_OK size=268435456") {
-		t.Fatalf("write result = logs %q, want the verified 268435456-byte file", logs)
+		t.Fatalf("write result = logs %q, want the verified "+
+			"268435456-byte file; diagnostics: %s",
+			logs, tmp256Diagnostic(cli, id))
 	}
 
 	// The size is verified a second time through an in-container exec, running
@@ -543,4 +572,155 @@ CMD ["sh", "-c", "dd if=/dev/zero of=/tmp/big bs=1048576 count=256 2>&1 || exit 
 		t.Errorf("volume mounts = %d, want exactly the baseline /tmp volume",
 			volumeMounts)
 	}
+}
+
+// tmp256Exited reports whether the writer container has left the running
+// state (and is not merely restarting), so the poll above can fail promptly
+// instead of waiting out its bound for a marker that will never arrive.
+func tmp256Exited(ctx context.Context, cli *client.Client, id string) bool {
+	insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil || insp.Container.State == nil {
+		return false
+	}
+	st := insp.Container.State
+	return !st.Running && !st.Restarting
+}
+
+// tmp256Diagnostic is a best-effort, failure-only snapshot for the 256 MiB
+// writer: container state, exit/OOM/error/restart fields, the effective
+// memory and swap configuration, the runtime /tmp mount, the writer's live
+// file size and process list when the container is running, and one cgroup
+// stats sample when the daemon offers one. Every probe degrades to an
+// inline note rather than failing the test differently. It uses a fresh,
+// short-lived context rather than the test's parent context, which may
+// already have expired by the time a failure is diagnosed.
+func tmp256Diagnostic(cli *client.Client, id string) string {
+	ctx, cancel := context.WithTimeout(
+		context.Background(), 30*time.Second)
+	defer cancel()
+	insp, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil {
+		return fmt.Sprintf("inspect error: %v", err)
+	}
+	var b strings.Builder
+	st := insp.Container.State
+	if st == nil {
+		b.WriteString("state=<nil>")
+	} else {
+		fmt.Fprintf(&b,
+			"state=%s running=%v restarting=%v paused=%v "+
+				"exitCode=%d oomKilled=%v dead=%v error=%q pid=%d "+
+				"startedAt=%s finishedAt=%s restartCount=%d",
+			st.Status, st.Running, st.Restarting, st.Paused,
+			st.ExitCode, st.OOMKilled, st.Dead, st.Error, st.Pid,
+			st.StartedAt, st.FinishedAt, insp.Container.RestartCount)
+	}
+	if hc := insp.Container.HostConfig; hc != nil {
+		fmt.Fprintf(&b,
+			"; memory=%d memorySwap=%d nanoCPUs=%d "+
+				"readonlyRootfs=%v tmpfs=%v",
+			hc.Memory, hc.MemorySwap, hc.NanoCPUs,
+			hc.ReadonlyRootfs, hc.Tmpfs)
+		if hc.MemorySwappiness != nil {
+			fmt.Fprintf(&b, " memorySwappiness=%d",
+				*hc.MemorySwappiness)
+		}
+		if hc.OomKillDisable != nil {
+			fmt.Fprintf(&b, " oomKillDisable=%v", *hc.OomKillDisable)
+		}
+	} else {
+		b.WriteString("; hostConfig=<nil>")
+	}
+	tmpMount := "<none>"
+	for _, mounted := range insp.Container.Mounts {
+		if mounted.Destination != tmpVolumeTarget {
+			continue
+		}
+		tmpMount = fmt.Sprintf(
+			"type=%s name=%q source=%q destination=%s rw=%v driver=%q",
+			mounted.Type, mounted.Name, mounted.Source,
+			mounted.Destination, mounted.RW, mounted.Driver)
+		break
+	}
+	fmt.Fprintf(&b, "; /tmp mount: %s", tmpMount)
+	if st != nil && st.Running && !st.Paused {
+		fmt.Fprintf(&b, "; writer: %s", tmp256WriterStatus(ctx, cli, id))
+	} else {
+		b.WriteString("; writer: unavailable " +
+			"(container not running; see logs for last chunk)")
+	}
+	fmt.Fprintf(&b, "; cgroup stats: %s", tmp256CgroupStats(ctx, cli, id))
+	return b.String()
+}
+
+// tmp256WriterStatus reads the live /tmp/big size and process list through
+// a short exec. It is diagnostic only and runs solely on a failure path
+// where the container is still running.
+func tmp256WriterStatus(
+	ctx context.Context, cli *client.Client, id string,
+) string {
+	execCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	created, err := cli.ExecCreate(execCtx, id, client.ExecCreateOptions{
+		AttachStdout: true,
+		AttachStderr: true,
+		Cmd: []string{"/bin/sh", "-c",
+			"stat -c %s /tmp/big 2>&1; ps 2>&1 | head -n 20"},
+	})
+	if err != nil {
+		return fmt.Sprintf("exec create: %v", err)
+	}
+	attached, err := cli.ExecAttach(execCtx, created.ID,
+		client.ExecAttachOptions{})
+	if err != nil {
+		return fmt.Sprintf("exec attach: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	_, copyErr := stdcopy.StdCopy(&stdout, &stderr, attached.Reader)
+	attached.Close()
+	out := strings.TrimSpace(stdout.String() + stderr.String())
+	if copyErr != nil {
+		return fmt.Sprintf("output=%q copyError=%v", out, copyErr)
+	}
+	return fmt.Sprintf("output=%q", out)
+}
+
+// tmp256CgroupStats takes one non-streaming stats sample. Stats for an
+// exited container may be unavailable; that is reported, not fatal.
+func tmp256CgroupStats(
+	ctx context.Context, cli *client.Client, id string,
+) string {
+	res, err := cli.ContainerStats(ctx, id,
+		client.ContainerStatsOptions{Stream: false})
+	if err != nil {
+		return fmt.Sprintf("unavailable (%v)", err)
+	}
+	defer res.Body.Close()
+	var stats containertypes.StatsResponse
+	if err := json.NewDecoder(res.Body).Decode(&stats); err != nil {
+		return fmt.Sprintf("unavailable (decode: %v)", err)
+	}
+	mem := stats.MemoryStats
+	var b strings.Builder
+	fmt.Fprintf(&b,
+		"usage=%d maxUsage=%d limit=%d failcnt=%d",
+		mem.Usage, mem.MaxUsage, mem.Limit, mem.Failcnt)
+	for _, key := range []string{
+		"anon", "file", "shmem", "unevictable",
+		"inactive_file", "active_file", "total_inactive_file",
+	} {
+		if value, ok := mem.Stats[key]; ok {
+			fmt.Fprintf(&b, " %s=%d", key, value)
+		}
+	}
+	var writeBytes uint64
+	for _, entry := range stats.BlkioStats.IoServiceBytesRecursive {
+		if entry.Op == "write" {
+			writeBytes += entry.Value
+		}
+	}
+	if writeBytes > 0 {
+		fmt.Fprintf(&b, " blkioWriteBytes=%d", writeBytes)
+	}
+	return b.String()
 }

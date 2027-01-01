@@ -836,6 +836,11 @@ func Run(parentCtx context.Context, logger *slog.Logger) (runErr error) {
 		manager,
 		logger,
 	)
+	// A published image removed out of band is invisible to an unchanged
+	// reconciler skip. The runner reports execution-time not-found failures as
+	// hints into the same serialized pump, which recovers through the normal
+	// prepare/publication path.
+	runWorker.SetImageNotFoundNotifier(rec.HintImageNotFound)
 	// Cluster reconciliation is authorized ONLY for the materialized generation.
 	// Install this before the watch starts so a local edit arriving immediately
 	// after startup can never be treated as desired.
