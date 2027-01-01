@@ -26,6 +26,14 @@ type ContainerInvalidator interface {
 	InvalidateImage(image string)
 }
 
+// imageRemovalOutcomeCleaner is the optional capability of a concrete cleaner
+// (the runtime Manager) that reports whether a successful removal found a
+// present image to remove (removed) or was an already-absent no-op. Cleaners
+// without it keep the historical error-only completion log.
+type imageRemovalOutcomeCleaner interface {
+	RemoveImageOutcome(ctx context.Context, image string) (removed bool, err error)
+}
+
 type ImageCleaner interface {
 	// RemoveImage removes a single relay-owned image, treating an already-gone
 	// image as success.
@@ -129,6 +137,9 @@ const (
 	imageCleanupReasonListFailed     = "list app image tags failed"
 	imageCleanupReasonShutdown       = "manager shutting down"
 	imageCleanupReasonServedAgain    = "image served again"
+
+	imageCleanupResultRemoved       = "removed"
+	imageCleanupResultAlreadyAbsent = "already_absent"
 )
 
 // imageCleanupLogAttrs builds the structured attributes shared by the
@@ -438,10 +449,19 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		)
 	}
 
-	if err := cleaner.RemoveImage(ctx, image); err != nil {
+	removed := false
+	removalOutcomeKnown := false
+	var removalErr error
+	if outcome, ok := cleaner.(imageRemovalOutcomeCleaner); ok {
+		removed, removalErr = outcome.RemoveImageOutcome(ctx, image)
+		removalOutcomeKnown = true
+	} else {
+		removalErr = cleaner.RemoveImage(ctx, image)
+	}
+	if removalErr != nil {
 		// Manager shutdown mid-attempt: terminal deferral, never a second
 		// removal against a closing client, never rescheduled.
-		if errors.Is(err, runtime.ErrManagerShuttingDown) {
+		if errors.Is(removalErr, runtime.ErrManagerShuttingDown) {
 			r.log.Debug("Image cleanup: manager shutting down; deferring to next boot",
 				imageCleanupLogAttrs(image, imageCleanupOutcomeDeferred, imageCleanupReasonShutdown)...)
 			return imageCleanupAbandoned
@@ -464,7 +484,7 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		// transitional state, not a failure: defer and retry rather than
 		// warning. The runtime's lease coordinator keeps the image committed
 		// to removal, so the next attempt resumes the drain.
-		if errors.Is(err, runtime.ErrImageRetiring) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(removalErr, runtime.ErrImageRetiring) || errors.Is(removalErr, context.DeadlineExceeded) {
 			return r.skipAndRetryImageCleanup(
 				image, cleaner, delays, imageCleanupReasonRetiring, attempt,
 			)
@@ -475,12 +495,19 @@ func (r *Runner) imageCleanupOnce(image string, cleaner ImageCleaner, delays []t
 		attrs := imageCleanupLogAttrs(
 			image, imageCleanupOutcomeFailed, imageCleanupReasonRemoveFailed,
 		)
-		attrs = append(attrs, "error", err)
+		attrs = append(attrs, "error", removalErr)
 		r.log.Warn("Image cleanup: remove retired failed", attrs...)
 		return imageCleanupDeferred
 	}
-	r.log.Info("Image cleanup: retired image removal completed",
-		imageCleanupLogAttrs(image, imageCleanupOutcomeCompleted, "")...)
+	attrs := imageCleanupLogAttrs(image, imageCleanupOutcomeCompleted, "")
+	if removalOutcomeKnown {
+		result := imageCleanupResultAlreadyAbsent
+		if removed {
+			result = imageCleanupResultRemoved
+		}
+		attrs = append(attrs, "result", result)
+	}
+	r.log.Info("Image cleanup: retired image removal completed", attrs...)
 
 	// The app image removal completed. This is the lifecycle
 	// moment a dependency layer may become orphaned: the removed app

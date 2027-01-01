@@ -354,7 +354,7 @@ func (m *Manager) resolveExecutionImageIdentity(ctx context.Context, ref, finger
 	if m.cli == nil {
 		return img, nil
 	}
-	id, labelFingerprint, present, err := m.inspectImageContent(ctx, ref)
+	id, labelFingerprint, _, err := m.inspectImageContent(ctx, ref)
 	if err != nil {
 		if errors.Is(err, ErrImageNotFound) {
 			return img, fmt.Errorf("inspect image %q: %w", ref, err)
@@ -362,9 +362,6 @@ func (m *Manager) resolveExecutionImageIdentity(ctx context.Context, ref, finger
 		m.Logger().Debug("Runtime: image identity inspect failed; using reference identity",
 			"image", ref, "error", err)
 		return img, nil
-	}
-	if !present {
-		return img, fmt.Errorf("inspect image %q: %w", ref, &imageInspectNotFoundError{err: fmt.Errorf("image %q not found", ref)})
 	}
 	img.id = id
 	if labelFingerprint != "" {
@@ -450,6 +447,18 @@ func (m *Manager) imageReferencedByManagedContainer(ctx context.Context, image s
 // ErrManagerShuttingDown without issuing any Docker call, and a removal already
 // in flight is cancelled and joined before the Docker client closes.
 func (m *Manager) RemoveImage(ctx context.Context, image string) error {
+	_, err := m.RemoveImageOutcome(ctx, image)
+	return err
+}
+
+// RemoveImageOutcome is RemoveImage with the removal outcome exposed: removed
+// is true when Docker accepted a removal request for a present image, and false
+// for a successful no-op (the image was already absent, or an empty image). It
+// makes no claim about Docker-level untagging versus physical removal; it is
+// the optional outcome capability the runner uses to log the evidence-backed
+// result (removed versus already_absent). Errors (deferred, shutdown, or
+// failed) are preserved exactly as RemoveImage reports them.
+func (m *Manager) RemoveImageOutcome(ctx context.Context, image string) (bool, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		// Defense: never block forever on a drain when the caller passed an
 		// unbounded context. Callers that need a longer bound pass a deadline.
@@ -457,8 +466,7 @@ func (m *Manager) RemoveImage(ctx context.Context, image string) error {
 		ctx, cancel = context.WithTimeout(ctx, retireBound)
 		defer cancel()
 	}
-	_, err := m.retireOwned(ctx, image, true)
-	return err
+	return m.retireOwned(ctx, image, true)
 }
 
 // RemoveImageNow is the NON-BLOCKING form of RemoveImage: it commits the image

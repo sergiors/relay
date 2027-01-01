@@ -193,53 +193,140 @@ func (r *Runner) executeWithRefs(
 	return err
 }
 
-// executionImageChecker is the optional executor capability that can prove the
-// app image is absent before an invocation claims an attempt. Executors without
-// it (test fakes, in-process executors, no-runtime apps) are treated as
-// available and keep their existing pre-dispatch behavior.
+// executionImageResolver is the optional executor capability that resolves and
+// proves the app image before an invocation claims an attempt, returning the
+// immutable content identity so the same invocation's Execute can reuse it.
+// executionImageChecker is the error-only older capability (test fakes).
+// Executors without either (fake/in-process executors, no-runtime apps) are
+// treated as available and keep their existing pre-dispatch behavior.
+type executionImageResolver interface {
+	ResolveExecutionImage(
+		ctx context.Context, prepared *runtime.Prepared,
+	) (runtime.ExecutionImageResolution, error)
+}
+
 type executionImageChecker interface {
 	CheckExecutionImage(ctx context.Context, prepared *runtime.Prepared) error
 }
 
-// missingAppImageBeforeClaim probes the app image through the executor's
-// optional checker. Only a positive image-not-found is returned so callers can
-// leave work pending without spending an attempt; an inconclusive Docker error
-// is logged and ignored so the normal execution path still decides the
-// outcome.
-func (r *Runner) missingAppImageBeforeClaim(
+type imagePreflightOutcome int
+
+const (
+	imagePreflightNotRun imagePreflightOutcome = iota
+	imagePreflightPassed
+	imagePreflightInconclusive
+	imagePreflightMissing
+	imagePreflightTimeout
+	imagePreflightCanceled
+)
+
+type imagePreflightResult struct {
+	outcome    imagePreflightOutcome
+	err        error
+	resolution runtime.ExecutionImageResolution
+}
+
+// satisfied reports whether a preflight that ran before admission already
+// established availability for execution. A path that skipped the gate (a local
+// terminal rejection proposal, or a terminal bypass) is NOT satisfied, so any
+// path that can still execute after descriptor adoption re-runs preflight.
+func (p imagePreflightResult) satisfied() bool {
+	return p.outcome == imagePreflightPassed || p.outcome == imagePreflightInconclusive
+}
+
+// preflightExecutionImage probes the app image through the executor's optional
+// resolver/checker under Relay's bounded infrastructure-preparation window.
+// Parent/lifecycle cancellation is reported as canceled; an internal timeout is
+// reported as timeout (pending without claim, never image missing); otherwise
+// only a positive image-not-found is missing and any other Docker error is
+// logged and treated as inconclusive so normal execution still decides.
+func (r *Runner) preflightExecutionImage(
 	ctx context.Context,
 	pf *PreparedApp,
-) error {
+) imagePreflightResult {
 	if pf == nil || pf.prepared == nil || pf.prepared.Image == "" {
-		return nil
+		return imagePreflightResult{outcome: imagePreflightPassed}
 	}
-	checker, ok := pf.executor.(executionImageChecker)
-	if !ok {
-		return nil
+	if ctx.Err() != nil {
+		return imagePreflightResult{outcome: imagePreflightCanceled, err: ctx.Err()}
 	}
-	err := checker.CheckExecutionImage(ctx, pf.prepared)
+	resolver, hasResolver := pf.executor.(executionImageResolver)
+	checker, hasChecker := pf.executor.(executionImageChecker)
+	if !hasResolver && !hasChecker {
+		return imagePreflightResult{outcome: imagePreflightPassed}
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, runtime.InfrastructurePreparationTimeout)
+	defer cancel()
+	var (
+		resolution runtime.ExecutionImageResolution
+		err        error
+	)
+	if hasResolver {
+		resolution, err = resolver.ResolveExecutionImage(checkCtx, pf.prepared)
+	} else {
+		err = checker.CheckExecutionImage(checkCtx, pf.prepared)
+	}
 	if err == nil {
-		return nil
+		return imagePreflightResult{
+			outcome:    imagePreflightPassed,
+			resolution: resolution,
+		}
+	}
+	if ctx.Err() != nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, runtime.ErrManagerShuttingDown) {
+		return imagePreflightResult{outcome: imagePreflightCanceled, err: err}
 	}
 	if errors.Is(err, runtime.ErrImageNotFound) {
-		return err
+		return imagePreflightResult{outcome: imagePreflightMissing, err: err}
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
+		return imagePreflightResult{outcome: imagePreflightTimeout, err: err}
 	}
 	r.log.Debug("App image preflight inconclusive; continuing",
 		"app", pf.fn.Name,
 		"image", pf.prepared.Image,
 		"error", err,
 	)
-	return nil
+	return imagePreflightResult{outcome: imagePreflightInconclusive, err: err}
+}
+
+// confirmedImageAbsentBeforeExecution reports whether err is the runtime's
+// positive confirmation that the app image was absent before handler user code
+// started (as distinct from an ambiguous create/start/handler failure that
+// happens to mention a not-found).
+func confirmedImageAbsentBeforeExecution(err error) bool {
+	return errors.Is(err, runtime.ErrImageAbsentBeforeExecution)
+}
+
+// imageNotFoundHintEligible narrows the image-loss hint: only ErrImageNotFound
+// qualifies, and a post-create/start/readiness/handshake infrastructure failure
+// is ambiguous about whether user code started, so its error text mentioning a
+// missing image is never treated as an image-loss hint.
+func imageNotFoundHintEligible(err error) bool {
+	if !errors.Is(err, runtime.ErrImageNotFound) {
+		return false
+	}
+	var infra *runtime.InfrastructureError
+	if errors.As(err, &infra) {
+		switch infra.Phase {
+		case runtime.PhaseStart, runtime.PhaseReadiness, runtime.PhaseHandshake:
+			return false
+		}
+	}
+	return true
 }
 
 // notifyImageNotFound forwards a positively identified missing app-image
 // execution failure as a recovery hint for the exact published generation. Only
 // the runtime's explicit image-inspect-not-found sentinel qualifies (wrapped
 // through InfrastructureError); another Docker not-found (network, container,
-// etc.) is not an image-loss signal. The hint never changes the execution
-// outcome, retry, exhaustion, or DLQ decision.
+// etc.) is not an image-loss signal, and a post-dispatch failure is never
+// reclassified as image loss. The hint never changes the execution outcome,
+// retry, exhaustion, or DLQ decision.
 func (r *Runner) notifyImageNotFound(pf *PreparedApp, err error) {
-	if pf == nil || err == nil || !errors.Is(err, runtime.ErrImageNotFound) {
+	if pf == nil || err == nil || !imageNotFoundHintEligible(err) {
 		return
 	}
 	published := pf.Prepared()
@@ -339,11 +426,12 @@ func (r *Runner) invokeOnce(
 	if err != nil {
 		// A create-time warm-budget saturation is BACKPRESSURE, not a failed
 		// execution: the caller leaves the occurrence pending without a retry,
-		// exhaustion, or DLQ entry (see schedules.go). It must therefore not be
-		// attributed as a handler failure either. The event and manual paths
-		// guard the same sentinel before recordHandlerFailure; this shared
-		// schedule core does the same so the telemetry contract is identical.
-		if warmSaturated(err) {
+		// exhaustion, or DLQ entry (see schedules.go). A positively confirmed
+		// pre-dispatch missing image is likewise availability backpressure and
+		// never a handler failure; the caller preserves the confirmed claim and
+		// leaves the occurrence pending. Neither is attributed as a handler
+		// failure, matching the event and manual paths.
+		if warmSaturated(err) || confirmedImageAbsentBeforeExecution(err) {
 			return err
 		}
 		r.recordHandlerFailure(pf.fn.Name, handler, elapsed)

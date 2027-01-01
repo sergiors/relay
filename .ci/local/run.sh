@@ -167,6 +167,21 @@ run_e2e_nats_cluster() {
     TEST_NATS_CLUSTER=1 go test -timeout 20m -count=1 -tags='e2e nats' -run '^TestWorkerNATSClustered' ./tests/e2e/nats
 }
 
+# The real-worker Redis E2E follows run_e2e_nats: it invokes the production
+# worker (BROKER=redis) as root so it can use Relay's fixed /apps and /run/relay
+# paths, drives the nested dockerd through DOCKER_HOST exactly like the other
+# Docker-backed suites, and relies on Compose for the explicit TEST_REDIS_URI
+# and TEST_DATABASE_URI endpoints.
+run_e2e_redis() {
+    start_docker
+    ensure_go_cache_ownership
+    export HOME=/root
+    export GOCACHE=/tmp/relay-e2e-gocache
+    go vet -tags='e2e redis' ./tests/e2e/redis
+    mkdir -p /apps /run/relay
+    go test -timeout 20m -count=1 -tags='e2e redis' ./tests/e2e/redis
+}
+
 # The real-worker runtime benchmark uses Relay's fixed /apps and /run/relay
 # paths and the nested dockerd (DOCKER_HOST), exactly like the real-worker NATS
 # E2E. Child workers create private tmpfs mounts, so benchmark setup must run as
@@ -225,6 +240,9 @@ case "${1:-all}" in
     e2e-nats-cluster)
         run_e2e_nats_cluster
         ;;
+    e2e-redis)
+        run_e2e_redis
+        ;;
     benchmark-runtime)
         run_benchmark_runtime
         ;;
@@ -251,7 +269,7 @@ case "${1:-all}" in
         run_node
         ;;
     *)
-        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|nats-cluster-test|e2e-nats|e2e-nats-cluster|benchmark-runtime|python|node|all|full]"
+        echo "Usage: run-ci [unit|integration|e2e|nats-test|nats-restart-test|nats-cluster-test|e2e-nats|e2e-nats-cluster|e2e-redis|benchmark-runtime|python|node|all|full]"
         exit 2
         ;;
 esac

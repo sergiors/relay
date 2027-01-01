@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -194,22 +195,79 @@ func (m *Manager) requireValidatedExecutionImage(
 // no-runtime app) or when no Docker client is configured. A positive
 // ImageInspect not-found for the exact reference wraps ErrImageNotFound; any
 // other inspect error is returned as unknown availability and never classified
-// as image loss.
+// as image loss. Callers that also want to avoid a duplicate successful
+// inspection use ResolveExecutionImage instead.
 func (m *Manager) CheckExecutionImage(
 	ctx context.Context,
 	prepared *Prepared,
 ) error {
-	if m == nil || m.cli == nil || prepared == nil || prepared.Image == "" {
-		return nil
+	_, err := m.ResolveExecutionImage(ctx, prepared)
+	return err
+}
+
+// postDispatchPhase reports whether phase names a step that can only run after
+// a container create (or after start/dispatch), so its failure cannot prove the
+// handler user code never started.
+func postDispatchPhase(phase InfrastructurePhase) bool {
+	switch phase {
+	case PhaseStart, PhaseReadiness, PhaseHandshake:
+		return true
+	default:
+		return false
 	}
-	_, _, present, err := m.imageInspectContent(ctx, prepared.Image)
+}
+
+// preDispatchImageAbsenceFailure reports whether err positively proves the app
+// image was absent before user code could start: it carries ErrImageNotFound
+// and is not a post-create/start/readiness/handshake failure. A start-phase
+// error remains ambiguous even if its text mentions a missing image.
+func preDispatchImageAbsenceFailure(err error) bool {
+	if !errors.Is(err, ErrImageNotFound) {
+		return false
+	}
+	var infra *InfrastructureError
+	if errors.As(err, &infra) && postDispatchPhase(infra.Phase) {
+		return false
+	}
+	return true
+}
+
+// ambiguousImageStartFailure reports whether a pre-dispatch failure is a
+// create-phase infrastructure failure whose root cause may be a vanished image.
+// PhaseStart and later phases are deliberately excluded: their daemon-side
+// outcome is ambiguous and user code may already have started. Deterministic
+// configuration/validation errors and arbitrary errors are not re-inspected.
+func ambiguousImageStartFailure(err error) bool {
+	var infra *InfrastructureError
+	if !errors.As(err, &infra) {
+		return false
+	}
+	return infra.Phase == PhaseCreate
+}
+
+// confirmExecutionImageAbsent performs a failure-only bounded inspection to
+// positively confirm that ref is absent before classifying a create/start
+// failure as missing image. It honors cancellation (a cancelled/lifecycle-closing
+// caller never reclassifies its failure) and returns false on any ambiguous
+// inspect result.
+func (m *Manager) confirmExecutionImageAbsent(
+	ctx context.Context, ref string,
+) (bool, error) {
+	if m == nil || m.cli == nil || ref == "" || ctx == nil || ctx.Err() != nil {
+		return false, nil
+	}
+	confirmCtx, cancel := context.WithTimeout(ctx, InfrastructurePreparationTimeout)
+	defer cancel()
+	// inspectImageContent reports confirmed absence as ErrImageNotFound, so a
+	// nil error means the image is present.
+	_, _, _, err := m.inspectImageContent(confirmCtx, ref)
 	if err != nil {
-		return fmt.Errorf("check image %q: %w", prepared.Image, err)
+		if errors.Is(err, ErrImageNotFound) {
+			return true, err
+		}
+		return false, err
 	}
-	if !present {
-		return fmt.Errorf("inspect image %q: %w", prepared.Image, ErrImageNotFound)
-	}
-	return nil
+	return false, nil
 }
 
 // containerOps returns the manager-owned lifecycle an execution container uses
@@ -397,8 +455,12 @@ func (m *Manager) Execute(
 	// image fails fast here, before the warm cache can lease, create, or evict a
 	// healthy container for another app; unrelated resolution failures still
 	// degrade to the reference identity rather than failing the invocation.
-	img, err := m.resolveExecutionImageIdentity(prepCtx, prepared.Image, prepared.Fingerprint)
+	img, err := m.executionImageIdentity(prepCtx, prepared)
 	if err != nil {
+		if errors.Is(err, ErrImageNotFound) {
+			return fmt.Errorf("execute %s: %w", prepared.Name,
+				markImageAbsentBeforeExecution(infrastructureError(PhaseCreate, err)))
+		}
 		return fmt.Errorf("execute %s: %w", prepared.Name, infrastructureError(PhaseCreate, err))
 	}
 	// Execution containers use the plan env plus Relay's worker-inherited
@@ -432,7 +494,26 @@ func (m *Manager) Execute(
 		// disappears between verification and create surfaces as a create error
 		// here; Relay never creates operator networks (its own control network is
 		// provisioned during startup preflight).
-		return m.startContainer(prepCtx, prepared.Name, img, containerEnv, limits, idMeta)
+		c, err := m.startContainer(prepCtx, prepared.Name, img, containerEnv, limits, idMeta)
+		if err == nil {
+			return c, nil
+		}
+		if preDispatchImageAbsenceFailure(err) {
+			return nil, markImageAbsentBeforeExecution(err)
+		}
+		// Only a PhaseCreate failure proves no user code could have started
+		// (no ContainerStart was issued). Confirm image absence only after such
+		// a failure, within a bounded context that still honors the invocation's
+		// lifecycle; a still-present image (or an inconclusive inspect) keeps
+		// the original infrastructure failure. Start/readiness/handshake/request
+		// failures are ambiguous daemon-side outcomes and are never
+		// reclassified by a later inspect.
+		if ambiguousImageStartFailure(err) {
+			if absent, inspectErr := m.confirmExecutionImageAbsent(ctx, prepared.Image); absent {
+				return nil, confirmImageAbsentBeforeExecution(prepared.Image, err, inspectErr)
+			}
+		}
+		return nil, err
 	}
 	// Prepared.Concurrency is populated by Prepare as the effective bound
 	// (template concurrency clipped to MAX_CONCURRENT_INVOCATIONS). A hand-built Prepared

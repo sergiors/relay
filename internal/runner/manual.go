@@ -201,6 +201,15 @@ func (r *Runner) InvokeApp(
 				)
 				return fmt.Errorf("app %q handler %q: warm-container budget saturated", name, rule.Handler)
 			}
+			if confirmedImageAbsentBeforeExecution(err) {
+				// Positive pre-execution image absence is not a handler failure;
+				// report the synchronous error without charging handler telemetry.
+				r.log.Debug("App invoke: app image absent before execution",
+					"app", name,
+					"handler", rule.Handler,
+				)
+				return fmt.Errorf("app %q handler %q: %w", name, rule.Handler, err)
+			}
 			if err != nil {
 				r.recordHandlerFailure(name, rule.Handler, elapsed)
 				r.log.Warn("App invoke: handler execution failed",
