@@ -681,6 +681,10 @@ func (g *gateBuilder) prepares() int {
 // order — the drifted app's report is never starved, the blocked app's
 // duplicate queued pass still runs (observable through the fingerprint seam)
 // and skips without a second build, and no duplicate drift request appears.
+// The duplicate drifted pass is held inside the fingerprint seam to expose
+// its transient pending window, and the final registry assertions wait for
+// an unauthorized sentinel to drain through the same serial pump, so they
+// cannot observe that pass's pending cleanup still in flight.
 func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 	root := t.TempDir()
 	writeFnDir(t, root, "01-blocked")
@@ -696,6 +700,15 @@ func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 		release:  make(chan struct{}),
 	}
 	fpCalls := make(chan string, 16)
+	// The duplicate zzz-drifted resolution is held inside the seam, exposing
+	// the window between the pending publication that precedes fingerprinting
+	// and the mismatch cleanup that follows it. releaseDriftGate is idempotent
+	// so both the happy path and the failure cleanup can call it.
+	driftGated := make(chan struct{}, 1)
+	releaseDrift := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseDriftGate := func() { releaseOnce.Do(func() { close(releaseDrift) }) }
+	driftFPs := 0
 	var drifts chan deploymentEvent
 	r, reg := newTestReconciler(t, root, gate,
 		[]*runner.PreparedApp{drifted}, func(cfg *Config) {
@@ -704,8 +717,17 @@ func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 				dir string, tmpl *app.Template,
 			) (*source.Selection, string, error) {
 				selection, fp, err := app.SelectAndFingerprintApp(dir, tmpl)
-				if err == nil {
-					fpCalls <- filepath.Base(dir)
+				if err != nil {
+					return selection, fp, err
+				}
+				name := filepath.Base(dir)
+				fpCalls <- name
+				if name == "zzz-drifted" {
+					driftFPs++
+					if driftFPs == 2 {
+						driftGated <- struct{}{}
+						<-releaseDrift
+					}
 				}
 				return selection, fp, err
 			}
@@ -719,6 +741,10 @@ func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 	}
 
 	launchSkeletonPump(t, r)
+	// Registered after the pump launch: cleanups run LIFO, so a failure
+	// between arming and releasing the fingerprint gate releases it before
+	// the pump join and teardown can never hang behind the parked pass.
+	t.Cleanup(releaseDriftGate)
 	// os.ReadDir sorts, so the queue starts with the app whose build blocks.
 	r.reconcileAll()
 
@@ -789,6 +815,19 @@ func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("duplicate queued work for the drifted app never ran")
 	}
+	// The pass publishes the desired rules as pending BEFORE fingerprinting
+	// and clears them only AFTER classifying the mismatch, so while the seam
+	// is gated the transient pending entry must be visible — the exact
+	// interleaving an ungated final HasPending assertion would race.
+	select {
+	case <-driftGated:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the duplicate zzz-drifted pass never reached the fingerprint gate")
+	}
+	if !reg.HasPending("zzz-drifted") {
+		t.Fatal("the duplicate drift pass must expose its pending desired rules " +
+			"while gated inside the fingerprint seam")
+	}
 
 	if gate.prepares() != 1 {
 		t.Fatalf("prepare calls = %d, want 1 (the duplicate pass skips unchanged, "+
@@ -804,6 +843,29 @@ func TestSerialPumpPreservesBacklogBehindBlockedBuild(t *testing.T) {
 		t.Fatalf("unexpected extra fingerprint resolution for %q after the drain", name)
 	default:
 	}
+	releaseDriftGate()
+
+	// Completion boundary: the serial pump reports the sentinel's drift only
+	// after the duplicate zzz-drifted pass in front of it has fully returned,
+	// including the pending cleanup that follows the fingerprint seam — so
+	// the final registry assertions below are deterministic. The sentinel is
+	// unauthorized and absent from disk, so its report leaves app state
+	// untouched and can never be mistaken for the deduplicated
+	// zzz-drifted content-drift request (a zzz-drifted event received here
+	// would be exactly that dedup violation).
+	const sentinel = "unauthorized-sentinel"
+	r.dispatch(sentinel)
+	select {
+	case got := <-drifts:
+		if got.name != sentinel ||
+			got.detail != "not part of the active deployment" {
+			t.Fatalf("drift while awaiting the sentinel = %+v, want the "+
+				"unauthorized-sentinel report", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the sentinel never drained behind the duplicate drifted pass")
+	}
+
 	if got := reg.GetByName("01-blocked"); got == nil || got.Prepared() == nil ||
 		got.Prepared().Image != "img-01-blocked" {
 		t.Fatalf("registry[01-blocked] = %+v, want the built generation published", got)

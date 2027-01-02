@@ -197,6 +197,18 @@ func (b *fixedImageBuilder) Execute(context.Context, *runtime.Prepared, string, 
 	return nil
 }
 
+// captureScheduleConvergence wires Config.UpdateSchedules to a buffered
+// channel. Schedule convergence runs only after a successful registry swap,
+// so receiving from the channel gives a pump-driven test a deterministic
+// post-publication boundary without polling.
+func captureScheduleConvergence(cfg *Config) <-chan string {
+	converged := make(chan string, 8)
+	cfg.UpdateSchedules = func(name string, _ *app.Template) {
+		converged <- name
+	}
+	return converged
+}
+
 // deploymentEvent is one captured DeploymentProgress or DeploymentDrift
 // callback invocation.
 type deploymentEvent struct {

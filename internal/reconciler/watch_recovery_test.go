@@ -840,7 +840,11 @@ func TestWatchRecoveryReconcilesChangeLandedDuringDegradation(t *testing.T) {
 	hotelPath := writeFnDir(t, root, "hotel")
 	hotel := initialFn("hotel", hotelPath)
 	b := &fakeBuilder{}
-	r, reg := newTestReconciler(t, root, b, []*runner.PreparedApp{hotel}, nil)
+	var recovered <-chan string
+	r, reg := newTestReconciler(t, root, b, []*runner.PreparedApp{hotel},
+		func(cfg *Config) {
+			recovered = captureScheduleConvergence(cfg)
+		})
 
 	// The desired generation is ALREADY in place while the site's registration
 	// is degraded: no watch ever delivered these bytes.
@@ -882,6 +886,19 @@ func TestWatchRecoveryReconcilesChangeLandedDuringDegradation(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- r.Start(ctx) }()
 	waitForPrepare(t, b, 1)
+	// waitForPrepare observes the counter at Prepare entry; the recorded
+	// skip-key identity (deliberately seeded stale above) is only rewritten
+	// after Prepare returns and the registry swap publishes. Schedule
+	// convergence fires after that record, so waiting on it pins the identity
+	// assertion below to post-publication state instead of racing the pump.
+	select {
+	case name := <-recovered:
+		if name != "hotel" {
+			t.Fatalf("schedule convergence = %q, want %q", name, "hotel")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the rebuilt generation never converged schedules after publication")
+	}
 	assertRegistryPrepared(t, reg, "hotel")
 
 	r.mu.Lock()

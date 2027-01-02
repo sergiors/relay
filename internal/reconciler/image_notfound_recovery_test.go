@@ -14,10 +14,11 @@ const imageHintApp = "image-app"
 
 // seededImageReconciler builds a reconciler whose one app is seeded as
 // unchanged and already published, so an execution-time image-loss hint can be
-// told apart from a normal content change. It returns the reconciler, the
-// registry, the recording builder, and the initial prepared entry whose
-// Prepared() handle is the exact published generation.
-func seededImageReconciler(t *testing.T, debounce time.Duration) (
+// told apart from a normal content change. Optional hooks run after the
+// default Config wiring. It returns the reconciler, the registry, the
+// recording builder, and the initial prepared entry whose Prepared() handle is
+// the exact published generation.
+func seededImageReconciler(t *testing.T, debounce time.Duration, hooks ...func(*Config)) (
 	*Reconciler, *runner.Registry, *fakeBuilder, *runner.PreparedApp,
 ) {
 	t.Helper()
@@ -30,6 +31,9 @@ func seededImageReconciler(t *testing.T, debounce time.Duration) (
 			if debounce > 0 {
 				cfg.Debounce = debounce
 			}
+			for _, hook := range hooks {
+				hook(cfg)
+			}
 		})
 	return r, reg, b, pf
 }
@@ -40,7 +44,10 @@ func seededImageReconciler(t *testing.T, debounce time.Duration) (
 // republishes a fresh available handle with no lingering pending entry.
 func TestImageNotFoundHintRecoversPublishedGeneration(t *testing.T) {
 	// Given an unchanged seeded app: the normal reconcile skips Prepare.
-	r, reg, b, pf := seededImageReconciler(t, 0)
+	var recovered <-chan string
+	r, reg, b, pf := seededImageReconciler(t, 0, func(cfg *Config) {
+		recovered = captureScheduleConvergence(cfg)
+	})
 	published := pf.Prepared()
 	r.reconcileApp(imageHintApp)
 	if got := b.prepares(); got != 0 {
@@ -55,6 +62,19 @@ func TestImageNotFoundHintRecoversPublishedGeneration(t *testing.T) {
 
 	// Then the normal Prepare path reruns and republishes the app.
 	waitForPrepare(t, b, 1)
+	// waitForPrepare observes the counter at Prepare entry, but the registry
+	// swap that publishes the fresh handle and clears the pending rules runs
+	// strictly after Prepare returns. Schedule convergence fires after that
+	// swap, so waiting on it pins the assertions below to post-publication
+	// state instead of racing the pump.
+	select {
+	case name := <-recovered:
+		if name != imageHintApp {
+			t.Fatalf("schedule convergence = %q, want %q", name, imageHintApp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the recovered generation never converged schedules after publication")
+	}
 	cur := reg.GetByName(imageHintApp)
 	if cur == nil || cur.Prepared() == nil {
 		t.Fatal("the recovered app must be published available")
