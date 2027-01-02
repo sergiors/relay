@@ -13,26 +13,6 @@ import (
 	"relay/internal/runtime"
 )
 
-// warmAdmitterResolver returns the runner's resolved warm-budget admitter, or
-// nil when no currently published executor implements it (fake executors in
-// tests, or an unbounded runtime). A positive result is cached; a miss is NOT,
-// because the registry is live-swappable and an early empty or non-capable
-// snapshot must not permanently disable pre-claim warm admission.
-func (r *Runner) warmAdmitterResolver() runtime.WarmAdmitter {
-	r.warmAdmitterMu.Lock()
-	defer r.warmAdmitterMu.Unlock()
-	if r.warmAdmitter != nil {
-		return r.warmAdmitter
-	}
-	for _, pf := range r.reg.snapshot() {
-		if adm, ok := pf.executor.(runtime.WarmAdmitter); ok {
-			r.warmAdmitter = adm
-			return adm
-		}
-	}
-	return nil
-}
-
 // warmSaturated reports whether err is the runtime's create-time warm-budget
 // saturation sentinel (a narrow race between admission and container create). It
 // is BACKPRESSURE, not a handler failure: the caller must leave the work pending
@@ -64,52 +44,6 @@ func lifecycleCancelled(ctx context.Context) bool {
 	return ctx.Err() != nil
 }
 
-// admitWarm pre-admits ctx against the worker-global warm-container budget
-// (MAX_WARM_CONTAINERS) BEFORE a handler attempt is claimed, returning a context
-// carrying the permit and whether admission succeeded. ok=false means every warm
-// execution container is busy and none can be evicted within warmAdmitWait
-// (backpressure): the caller MUST leave the work pending WITHOUT claiming a
-// handler attempt, so no retry budget is charged. When the executor exposes no
-// warm admitter (fake/in-process executors, an unbounded runtime) admission is
-// unconditional and the context is returned unchanged.
-//
-// The permit is released by Manager.Execute when it is not consumed (an idle
-// container was leased) or by the owning container on discard when it is; a
-// caller that admits and then does not execute must release it, which the
-// consume-aware WarmPermit.Release makes safe. The wait is bounded by
-// warmAdmitWait (not r.slotWait); it is added AFTER the concurrency-slot wait, so
-// the total wait may exceed the stream reclaim threshold, which is safe because
-// it happens before the claim (see slotWaitTimeout). Tests may shorten it via
-// r.warmWait.
-func (r *Runner) admitWarm(ctx context.Context, pf *PreparedApp) (context.Context, bool) {
-	adm := r.warmAdmitterResolver()
-	if adm == nil {
-		return ctx, true
-	}
-	wait := r.warmWait
-	if wait <= 0 {
-		wait = warmAdmitWait
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	var permit *runtime.WarmPermit
-	var err error
-	if reqAdm, ok := adm.(runtime.WarmRequestAdmitter); ok {
-		req := runtime.WarmRequest{}
-		if pf != nil {
-			req.App = pf.fn.Name
-			req.Image = toImage(pf)
-		}
-		permit, err = reqAdm.AcquireWarmPermitFor(waitCtx, req)
-	} else {
-		permit, err = adm.AcquireWarmPermit(waitCtx)
-	}
-	if err != nil {
-		return ctx, false
-	}
-	return runtime.WithWarmPermit(ctx, permit), true
-}
-
 // invocationExecutionContext builds the context handed to the executor. It is
 // created immediately after an invocation is claimed, before Relay resolves the
 // per-invocation env/secrets, so its deadline is the invocation's single bounded
@@ -123,6 +57,7 @@ func (r *Runner) admitWarm(ctx context.Context, pf *PreparedApp) (context.Contex
 func invocationExecutionContext(
 	parent context.Context, handlerTimeout time.Duration,
 ) (context.Context, context.CancelFunc) {
+	parent = contextWithoutAdmissionDeadlines{Context: parent}
 	ctx, cancel := context.WithTimeout(
 		parent, runtime.InvocationWallTimeout(handlerTimeout))
 	return runtime.WithExecutionTimeout(ctx, handlerTimeout), cancel
@@ -248,6 +183,12 @@ func (r *Runner) preflightExecutionImage(
 		return imagePreflightResult{outcome: imagePreflightPassed}
 	}
 	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return imagePreflightResult{
+				outcome: imagePreflightTimeout,
+				err:     ctx.Err(),
+			}
+		}
 		return imagePreflightResult{outcome: imagePreflightCanceled, err: ctx.Err()}
 	}
 	resolver, hasResolver := pf.executor.(executionImageResolver)
@@ -272,7 +213,7 @@ func (r *Runner) preflightExecutionImage(
 			resolution: resolution,
 		}
 	}
-	if ctx.Err() != nil ||
+	if errors.Is(ctx.Err(), context.Canceled) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, runtime.ErrManagerShuttingDown) {
 		return imagePreflightResult{outcome: imagePreflightCanceled, err: err}
@@ -280,7 +221,8 @@ func (r *Runner) preflightExecutionImage(
 	if errors.Is(err, runtime.ErrImageNotFound) {
 		return imagePreflightResult{outcome: imagePreflightMissing, err: err}
 	}
-	if errors.Is(err, context.DeadlineExceeded) ||
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
 		return imagePreflightResult{outcome: imagePreflightTimeout, err: err}
 	}
@@ -308,8 +250,7 @@ func imageNotFoundHintEligible(err error) bool {
 	if !errors.Is(err, runtime.ErrImageNotFound) {
 		return false
 	}
-	var infra *runtime.InfrastructureError
-	if errors.As(err, &infra) {
+	if infra, ok := errors.AsType[*runtime.InfrastructureError](err); ok {
 		switch infra.Phase {
 		case runtime.PhaseStart, runtime.PhaseReadiness, runtime.PhaseHandshake:
 			return false

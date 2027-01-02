@@ -56,12 +56,12 @@ func TestResolveManagerOptionsMaxWarmContainers(t *testing.T) {
 // in-package callers are unchanged and a nil permit is returned.
 func TestWarmBudgetUnboundedByDefault(t *testing.T) {
 	cc := newContainerCache()
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil {
-		t.Fatalf("reserveWarm (unbounded): %v", err)
+		t.Fatalf("reserveWarmFor (unbounded): %v", err)
 	}
 	if permit != nil {
-		t.Fatalf("reserveWarm (unbounded) = %+v, want nil permit", permit)
+		t.Fatalf("reserveWarmFor (unbounded) = %+v, want nil permit", permit)
 	}
 	if got := warmCount(cc); got != 0 {
 		t.Fatalf("warmCount (unbounded) = %d, want 0", got)
@@ -80,7 +80,7 @@ func TestWarmBudgetCountsAndReleases(t *testing.T) {
 		t.Fatalf("warm capacity gauge = %v, want 2", got)
 	}
 
-	p1, err := cc.reserveWarm(context.Background())
+	p1, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || p1 == nil {
 		t.Fatalf("reserve 1 = (%v, %v), want a permit", p1, err)
 	}
@@ -131,9 +131,9 @@ func TestWarmBudgetHardBoundAllBusyBackpressures(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
-	_, err := cc.reserveWarm(ctx)
+	_, err := cc.reserveWarmFor(ctx, WarmRequest{})
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("reserveWarm at bound = %v, want context.DeadlineExceeded", err)
+		t.Fatalf("reserveWarmFor at bound = %v, want context.DeadlineExceeded", err)
 	}
 	if got := warmCount(cc); got != 2 {
 		t.Fatalf("warmCount after blocked reserve = %d, want 2 (no over-commit)", got)
@@ -144,9 +144,9 @@ func TestWarmBudgetHardBoundAllBusyBackpressures(t *testing.T) {
 	if err := <-doneA; err != nil {
 		t.Fatalf("blockA execute: %v", err)
 	}
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permit == nil {
-		t.Fatalf("reserveWarm after release = (%v, %v), want a permit", permit, err)
+		t.Fatalf("reserveWarmFor after release = (%v, %v), want a permit", permit, err)
 	}
 	permit.Release()
 	close(blockB.release)
@@ -261,8 +261,9 @@ func TestWarmBudgetReservedCandidateExclusivityNoPostClaimSaturation(t *testing.
 	if got := warmCount(cc); got != 1 {
 		t.Fatalf("warmCount after seed = %d, want 1 (at bound)", got)
 	}
-	if !cc.anyIdleContainer() {
-		t.Fatal("seeded container is not idle")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 1 {
+		t.Fatalf("available idle candidates = %d, want 1 "+
+			"(seeded container idle)", got)
 	}
 
 	// When A reserves at capacity for the same app/image, it exclusively
@@ -292,14 +293,16 @@ func TestWarmBudgetReservedCandidateExclusivityNoPostClaimSaturation(t *testing.
 	// Then no other path can steal the reserved candidate: it does not
 	// count as available idle, a second reservation finds nothing to take,
 	// and opportunistic create-time eviction refuses rather than evicting it.
-	if cc.anyIdleContainer() {
-		t.Fatal("reserved candidate still reported as available idle")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 0 {
+		t.Fatalf("available idle candidates = %d, want none "+
+			"(reserved candidate excluded)", got)
 	}
-	if pool.hasIdle() {
-		t.Fatal("pool reports a reserved candidate as available idle")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 0 {
+		t.Fatalf("pool available idle candidates = %d, want none (a "+
+			"reserved candidate reported as available idle)", got)
 	}
-	if got, since := pool.oldestIdle(); got != nil || !since.IsZero() {
-		t.Fatalf("oldestIdle = (%p, %v), want none (candidate reserved)", got, since)
+	if got := pool.idleCandidateSnapshot().idleCount; got != 0 {
+		t.Fatalf("available candidate count = %d, want none (candidate reserved)", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
@@ -435,9 +438,9 @@ func TestWarmBudgetCandidateReleaseReturnsIdleWithoutDiscarding(t *testing.T) {
 	pool := cc.poolFor("fn-a", 1)
 	idlePC := mustIdle(t, pool, seeded)
 
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil {
-		t.Fatalf("reserveWarm: %v", err)
+		t.Fatalf("reserveWarmFor: %v", err)
 	}
 	if got := pcReservedBy(pool, idlePC); got != permit {
 		t.Fatalf("reservedBy = %p, want permit %p", got, permit)
@@ -448,8 +451,9 @@ func TestWarmBudgetCandidateReleaseReturnsIdleWithoutDiscarding(t *testing.T) {
 	if got := pcReservedBy(pool, idlePC); got != nil {
 		t.Fatalf("reservedBy after Release = %p, want nil", got)
 	}
-	if !cc.anyIdleContainer() {
-		t.Fatal("released candidate is not idle-available again")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 1 {
+		t.Fatalf("available idle candidates = %d, want 1 "+
+			"(released candidate idle-available again)", got)
 	}
 	if got := warmCount(cc); got != 1 {
 		t.Fatalf("warmCount after candidate Release = %d, want 1 (no slot added or freed)", got)
@@ -914,9 +918,9 @@ func TestWarmBudgetFailedCreationAfterEviction(t *testing.T) {
 		t.Fatalf("warmCount after failed create = %d, want 0 (reservation rolled back)", got)
 	}
 	// A later reserve fits the whole bound.
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permit == nil {
-		t.Fatalf("reserveWarm after failed create = (%v, %v), want a permit", permit, err)
+		t.Fatalf("reserveWarmFor after failed create = (%v, %v), want a permit", permit, err)
 	}
 	permit.Release()
 }
@@ -989,9 +993,9 @@ func TestWarmBudgetConfirmedRemovalReleasesSlot(t *testing.T) {
 		t.Fatalf("warmCount after confirmed eviction = %d, want 0 (slot released)", got)
 	}
 	// The bound now has room again.
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permit == nil {
-		t.Fatalf("reserveWarm after confirmed eviction = (%v, %v), want a permit", permit, err)
+		t.Fatalf("reserveWarmFor after confirmed eviction = (%v, %v), want a permit", permit, err)
 	}
 	permit.Release()
 }
@@ -1011,7 +1015,7 @@ func TestWarmBudgetCloseUnblocksWaiters(t *testing.T) {
 
 	reserveErr := make(chan error, 1)
 	go func() {
-		_, err := cc.reserveWarm(context.Background())
+		_, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 		reserveErr <- err
 	}()
 	// Give the waiter a moment to block at the bound, then close.
@@ -1038,9 +1042,9 @@ func TestWarmBudgetExecuteConsumesPermitAndReleasesOnDiscard(t *testing.T) {
 	cc, ff := newTestCache()
 	setWarm(cc, 2)
 
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permit == nil {
-		t.Fatalf("reserveWarm = (%v, %v), want a permit", permit, err)
+		t.Fatalf("reserveWarmFor = (%v, %v), want a permit", permit, err)
 	}
 	ctx := WithWarmPermit(context.Background(), permit)
 	if err := cc.execute(ctx, "fn-a", "img-1", 1, ff.start(), "h", []byte(`{}`), nil); err != nil {
@@ -1073,9 +1077,9 @@ func TestWarmBudgetExecuteReleasesPermitOnReuse(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	permit, err := cc.reserveWarm(context.Background())
+	permit, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permit == nil {
-		t.Fatalf("reserveWarm = (%v, %v), want a permit", permit, err)
+		t.Fatalf("reserveWarmFor = (%v, %v), want a permit", permit, err)
 	}
 	if got := warmCount(cc); got != 2 {
 		t.Fatalf("warmCount before execute = %d, want 2", got)

@@ -59,7 +59,7 @@ func (ml *MetricsLogger) Start(ctx context.Context) {
 			if s == "" {
 				continue
 			}
-			for _, line := range strings.Split(s, "\n") {
+			for line := range strings.SplitSeq(s, "\n") {
 				if ml.logf != nil {
 					ml.logf("Metrics %s", line)
 				}

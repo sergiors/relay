@@ -92,8 +92,10 @@
 //     Application stdout/stderr stay inside the container and are never
 //     forwarded by Relay. Healthy idle containers are evicted by a single
 //     maintenance loop once idle longer than the configured timeout, and a
-//     removed app's warm state is discarded (see container_cache.go,
-//     execution_channel.go, and warm_budget.go).
+//     removed app's warm state is discarded. Admission prefers compatible idle
+//     reuse, tracks lifecycle demand for active apps, and protects useful app
+//     coverage when the shared warm budget is under pressure (see
+//     container_cache.go, execution_channel.go, and warm_*.go).
 //     NewManager starts that
 //     loop eagerly; WithDeferredMaintenance suppresses it so a caller that must
 //     verify its own prerequisites first (the worker's NETWORKS preflight)

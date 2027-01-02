@@ -79,7 +79,7 @@ func (e *boundedPreflightExec) observedDeadline() time.Duration {
 	return e.deadline
 }
 
-// TestEventImagePreflightTimeoutLeavesPendingWithoutClaimOrImageLoss pins F1:
+// TestEventImagePreflightTimeoutLeavesPendingWithoutClaimOrImageLoss pins the contract:
 // the pre-claim inspection is bounded by InfrastructurePreparationTimeout; on
 // timeout the delivery stays pending without claiming an attempt, without ever
 // reporting image loss, and releases its concurrency slots so later work runs.
@@ -139,7 +139,7 @@ func TestEventImagePreflightTimeoutLeavesPendingWithoutClaimOrImageLoss(t *testi
 	})
 }
 
-// TestImagePreflightHonorsParentCancellation pins F1 cancellation handling: a
+// TestImagePreflightHonorsParentCancellation pins cancellation handling: a
 // parent/lifecycle cancellation during the bounded inspection leaves the work
 // pending without claiming, never reports image loss, and releases slots so
 // subsequent work can run.
@@ -192,7 +192,7 @@ func TestImagePreflightHonorsParentCancellation(t *testing.T) {
 	}
 }
 
-// TestScheduleLocalRejectionWithPinnedActiveDescriptorUsesReserveOnly pins F3 on
+// TestScheduleLocalRejectionWithPinnedActiveDescriptorUsesReserveOnly pins
 // the local-rejection path: an unadmitted local template proposes a terminal
 // obsolete rejection, but another replica already pinned an active descriptor.
 // The runner must use the reserve-only boundary (never TryStartScheduled), so it
@@ -282,7 +282,7 @@ func TestScheduleAdoptedDescriptorAfterTerminalBypassStillPassesPreflight(t *tes
 	}
 }
 
-// TestScheduleMissingImagePreservesReservedTerminalRejections pins F3's other
+// TestScheduleMissingImagePreservesReservedTerminalRejections pins the complementary
 // half: an unadmitted local terminal rejection (obsolete/invalid) must still be
 // reserved and dispositioned even when the image is missing; the gate is never
 // preempted into leaving it pending.
@@ -333,7 +333,7 @@ func runtimeConfirmedMissingExecutionError(image string) error {
 		runtime.ErrImageAbsentBeforeExecution, imageMissingExecutionError(image))
 }
 
-// TestPhaseStartImageNotFoundIsAmbiguousNotConfirmed pins the F4 phase boundary:
+// TestPhaseStartImageNotFoundIsAmbiguousNotConfirmed pins the phase boundary:
 // a PhaseStart infrastructure failure that mentions a missing image does not
 // prove user code never started, so it stays an ordinary failed attempt (zero
 // retries exhausts) and forwards no image-loss hint.
@@ -366,7 +366,7 @@ func TestPhaseStartImageNotFoundIsAmbiguousNotConfirmed(t *testing.T) {
 }
 
 // TestEventConfirmedPostClaimMissingImagePreservesClaimAndLeavesPending pins
-// F4 on the event path: positively confirmed image absence before user code
+// on the event path: positively confirmed image absence before user code
 // starts is availability backpressure, not a handler failure. With zero retries
 // the invocation must NOT exhaust/DLQ or record a failure backoff; the claim
 // already confirmed by TryStart is preserved (attempt 1, not rolled back) and
@@ -409,7 +409,7 @@ func TestEventConfirmedPostClaimMissingImagePreservesClaimAndLeavesPending(t *te
 }
 
 // TestScheduleConfirmedPostClaimMissingImagePreservesClaimAndLeavesPending pins
-// F4 on the schedule path with zero retries: the admitted descriptor and claim
+// on the schedule path with zero retries: the admitted descriptor and claim
 // are preserved, no retry/exhaustion/DLQ is charged, and the occurrence stays
 // pending with one image-loss hint.
 func TestScheduleConfirmedPostClaimMissingImagePreservesClaimAndLeavesPending(t *testing.T) {

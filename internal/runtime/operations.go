@@ -320,7 +320,8 @@ func (o *managerOps) beginTeardown(ctx context.Context) (context.Context, func()
 	o.lazyInitLocked()
 	if !o.teardownOpen || o.teardownClosed {
 		o.mu.Unlock()
-		return nil, nil, fmt.Errorf("manager teardown operation: %w", ErrManagerShuttingDown)
+		return nil, nil, fmt.Errorf(
+			"manager teardown operation: %w", ErrManagerShuttingDown)
 	}
 	if o.teardownOps == 0 {
 		o.teardownIdle = make(chan struct{})
@@ -385,7 +386,9 @@ func (o *managerOps) drainTeardown() {
 // when extra is done (extra nil skips the merge). A pre-cancelled parent is
 // propagated synchronously rather than waiting for an AfterFunc goroutine, so a
 // just-closed manager cancels the new operation before its first Docker call.
-func deriveOpContext(ctx context.Context, extra context.Context) (context.Context, context.CancelFunc) {
+func deriveOpContext(
+	ctx context.Context, extra context.Context,
+) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

@@ -364,7 +364,7 @@ func (r *Runner) Handle(
 			}
 			ruleResult := r.executeEventRule(
 				dispatch, task.pf, task.rule, task.invocation,
-				task.timeout, task.lease,
+				task.timeout, task.lease, nil,
 			)
 			if ruleResult.outcome == outcomeRetryable {
 				return ruleResult.err
@@ -377,7 +377,7 @@ func (r *Runner) Handle(
 		task := tasks[0]
 		outcomes.record(r.executeEventRule(
 			dispatch, task.pf, task.rule, task.invocation,
-			task.timeout, task.lease,
+			task.timeout, task.lease, nil,
 		))
 		return outcomes.result(dispatch, prepared)
 	}

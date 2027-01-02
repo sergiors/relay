@@ -50,8 +50,7 @@ func safeDatabaseEndpoint(dsn string) string {
 // authentication, TLS) are returned unchanged: their detail is what makes the
 // startup error actionable, and it does not quote the connection string.
 func safeDatabaseError(dsn string, err error) error {
-	var parseErr *pgconn.ParseConfigError
-	if errors.As(err, &parseErr) {
+	if _, ok := errors.AsType[*pgconn.ParseConfigError](err); ok {
 		return fmt.Errorf(
 			"invalid DATABASE_URI for %s (credentials not shown)",
 			safeDatabaseEndpoint(dsn),

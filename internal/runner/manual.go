@@ -98,40 +98,60 @@ func (r *Runner) InvokeApp(
 			timeout = cap
 		}
 
-		// Reserve the per-app and worker-global concurrency slots, exactly
-		// like the event path. A slot timeout is not an execution: record the
-		// first such error and keep trying the later rules (which may themselves
-		// be blocked, in which case they are reported the same way).
-		releaseSlots, _ := r.reserveSlots(ctx, name, pf.fn.Template.Concurrency)
-		if releaseSlots == nil {
-			r.log.Warn("App invoke: concurrency slot wait timed out",
+		// Image preflight before warm admission, exactly like the durable
+		// paths: a missing or timed-out image must not reserve warm capacity.
+		// A manual invocation is synchronous, so the failure is reported
+		// directly and later rules are still tried.
+		preflight := r.preflightExecutionImage(ctx, pf)
+		switch preflight.outcome {
+		case imagePreflightMissing:
+			r.notifyImageNotFound(pf, preflight.err)
+			r.log.Warn("App invoke: app image missing before execution",
+				"app", name,
+				"handler", rule.Handler,
+				"reason", preflight.err,
+			)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("app %q handler %q: %w", name, rule.Handler, preflight.err)
+			}
+			continue
+		case imagePreflightTimeout:
+			r.log.Warn("App invoke: app image preflight timed out",
+				"app", name,
+				"handler", rule.Handler,
+				"reason", preflight.err,
+			)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("app %q handler %q: %w", name, rule.Handler, preflight.err)
+			}
+			continue
+		case imagePreflightCanceled:
+			r.log.Debug("App invoke: lifecycle canceled during image check",
 				"app", name,
 				"handler", rule.Handler,
 			)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("app %q handler %q: concurrency slot wait timed out", name, rule.Handler)
+				firstErr = fmt.Errorf("app %q handler %q: %w", name, rule.Handler, preflight.err)
 			}
 			continue
 		}
 
-		// Pre-admit the worker-global warm-container budget before claiming an
-		// attempt. A manual invocation is an operator action, not a stream
-		// delivery, so a saturated budget is reported as an error (no pending
-		// semantics) and the later rules are still tried.
-		warmCtx, warmOK := r.admitWarm(ctx, pf)
-		if !warmOK {
-			releaseSlots()
-			r.log.Warn("App invoke: warm-container budget saturated",
-				"app", name,
-				"handler", rule.Handler,
-			)
+		warmCtx, releaseSlots, demand, admitted, _ := r.reserveExecutionResources(ctx, pf)
+		if !admitted {
+			r.log.Warn("App invoke: execution capacity unavailable",
+				"app", name, "handler", rule.Handler)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("app %q handler %q: warm-container budget saturated", name, rule.Handler)
+				firstErr = fmt.Errorf(
+					"app %q handler %q: execution capacity unavailable",
+					name, rule.Handler)
 			}
 			continue
 		}
 
 		err := func() error {
+			if demand != nil {
+				defer demand.Release()
+			}
 			defer releaseSlots()
 			defer runtime.WarmPermitFrom(warmCtx).Release()
 
@@ -146,6 +166,7 @@ func (r *Runner) InvokeApp(
 			// stalled provider run unbounded or consume the handler's timeout.
 			invokeCtx, cancel := invocationExecutionContext(warmCtx, timeout)
 			defer cancel()
+			invokeCtx = runtime.WithExecutionImageResolution(invokeCtx, preflight.resolution)
 
 			extraEnv, err := r.resolveInvocationExtraEnv(invokeCtx, pf.fn.Template)
 			if err != nil {

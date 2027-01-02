@@ -3,6 +3,7 @@ package event
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"testing"
@@ -500,7 +501,7 @@ func TestScalarKeyCollisionFree(t *testing.T) {
 			t.Fatalf("numeric kind %T(1) must share the numeric key of 1", v)
 		}
 	}
-	if mustKey(t, -0.0) != mustKey(t, 0.0) {
+	if mustKey(t, math.Copysign(0, -1)) != mustKey(t, 0.0) {
 		t.Fatal("-0 and +0 must share a key (numericEqual treats them equal)")
 	}
 	// Non-scalar values are rejected.
@@ -684,16 +685,16 @@ events:
 	rng := rand.New(rand.NewSource(20260929))
 	values := []any{
 		nil, true, false, "COMPLETED", "FAILED", "ENR#1", "x", "1", "true", "null",
-		0, 1, 10, 20, 1.5, float64(10), -0.0,
+		0, 1, 10, 20, 1.5, float64(10), math.Copysign(0, -1),
 		map[string]any{"status": "COMPLETED", "cnpj": nil},
 		map[string]any{"b": map[string]any{"c": "x"}},
 		[]any{}, []any{"x"},
 	}
 	fields := []string{"status", "count", "event_name", "id", "new_image", "field", "a", "b", "cnpj", "table_name"}
-	for i := 0; i < 3000; i++ {
+	for range 3000 {
 		event := map[string]any{}
 		n := rng.Intn(4)
-		for j := 0; j < n; j++ {
+		for range n {
 			event[fields[rng.Intn(len(fields))]] = values[rng.Intn(len(values))]
 		}
 		// Occasionally nest a map under new_image/a so nested paths are exercised.

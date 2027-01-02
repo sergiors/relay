@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -398,10 +399,8 @@ func (id imageArchiveIdentity) validateImageID(imageID string) error {
 		if imageID == id.configDigest {
 			return nil
 		}
-		for _, digest := range id.indexDigests {
-			if imageID == digest {
-				return nil
-			}
+		if slices.Contains(id.indexDigests, imageID) {
+			return nil
 		}
 		return fmt.Errorf(
 			"image archive index does not describe image %q", imageID)
@@ -504,7 +503,7 @@ func readImageArchiveWithCache(
 		if !isImageMetadataCandidate(name) {
 			continue
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		if _, ok := seen[name]; ok {

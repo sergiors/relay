@@ -12,6 +12,10 @@ import (
 	"relay/internal/schedule"
 )
 
+var errSchedulePublicationChanged = errors.New("schedule publication changed")
+
+const maxSchedulePublicationAttempts = 8
+
 // obsoleteOccurrence is the terminal error returned when a schedule occurrence
 // names an app or schedule that is no longer in the configuration. The
 // stream layer recognizes ErrInvocationObsolete and ACKs the message: an
@@ -224,6 +228,24 @@ func (r *Runner) invokeHandler(
 	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
 	validate func(tmpl *app.Template) error, handlerMessageID string,
 ) error {
+	ctx = r.withAdmissionDeadlines(ctx)
+	for retries := 0; ; retries++ {
+		err := r.invokeHandlerAttempt(
+			ctx, msgID, fnName, scheduleName, handler, payload,
+			validate, handlerMessageID)
+		if !errors.Is(err, errSchedulePublicationChanged) {
+			return err
+		}
+		if retries+1 >= maxSchedulePublicationAttempts {
+			return invstate.ErrInvocationNotEligible
+		}
+	}
+}
+
+func (r *Runner) invokeHandlerAttempt(
+	ctx context.Context, msgID, fnName, scheduleName, handler string, payload []byte,
+	validate func(tmpl *app.Template) error, handlerMessageID string,
+) error {
 	// Invocation state (when present) distinguishes the production stream path
 	// from direct callers/tests: obsolete-removal and descriptor pinning only
 	// apply on the production path. See the availability checks below.
@@ -253,8 +275,8 @@ func (r *Runner) invokeHandler(
 	// lease, acquired under the registry lock), held until this invocation
 	// returns, so a concurrent retirement cannot remove the image between this
 	// lookup and the handler's execution. An UNADMITTED schedule occurrence
-	// re-reads the current entry after the slot wait below and swaps in that
-	// entry's pin (see the refresh there); the closure releases whichever lease
+	// re-reads the current entry after capacity admission and swaps in that
+	// entry's pin; the closure releases whichever lease
 	// `pin` holds at return, so the stale lookup's lease is not leaked.
 	pf, pin := r.reg.getByNamePinned(fnName)
 	defer func() { pin.Release() }()
@@ -277,43 +299,23 @@ func (r *Runner) invokeHandler(
 		return fmt.Errorf("schedule invocation: app %q is not available", fnName)
 	}
 
-	// Reserve the per-app and worker-global concurrency slots BEFORE the
-	// admission claim so a blocked invocation is never counted as an attempt and
-	// does not persist state (same ordering as Handle's event path). A slot
-	// timeout means the invocation is unresolved: with invocation state it
-	// returns a "not eligible" skip (the stream leaves the message pending with no
-	// retry accounting); without state it preserves the legacy plain error. The
-	// reservation is made for both the state-free and state-carrying paths, so a
-	// held app slot also bounds a direct/no-state caller.
-	releaseSlots, _ := r.reserveSlots(ctx, fnName, pf.fn.Template.Concurrency)
-	if releaseSlots == nil {
-		r.log.Warn("Schedule: concurrency slot wait timed out", "app", fnName, "handler", handler)
-		if hasState {
-			return invstate.ErrInvocationNotEligible
-		}
-		return fmt.Errorf("schedule invocation: concurrency slot wait timed out")
-	}
-	defer releaseSlots()
-
-	// Pre-admit the worker-global warm-container budget (MAX_WARM_CONTAINERS)
-	// before any handler attempt is claimed, so a saturated warm budget leaves
-	// the occurrence pending (backpressure) instead of charging a retry. The
-	// permit rides the invocation context into Execute.
-	schedCtx, warmOK := r.admitWarm(ctx, pf)
-	if !warmOK {
-		r.log.Debug("Schedule: warm-container budget saturated; leaving pending",
-			"app", fnName, "handler", handler)
-		if hasState {
-			return invstate.ErrInvocationNotEligible
-		}
-		return fmt.Errorf("schedule invocation: warm-container budget saturated")
-	}
-	defer runtime.WarmPermitFrom(schedCtx).Release()
-
 	// The state-free path (direct callers/tests, DLQ replay) preserves the legacy
 	// single-attempt behavior exactly: resolve the current schedule, cap the
-	// timeout, and execute once. No descriptor, no broker lifecycle.
+	// timeout, and execute once. No descriptor, no broker lifecycle. The warm
+	// budget is pre-admitted immediately before execution (there is no image
+	// preflight on this path); a saturated budget is reported directly.
 	if !hasState {
+		schedCtx, releaseSlots, demand, admitted, _ := r.reserveExecutionResources(ctx, pf)
+		if !admitted {
+			r.log.Debug("Schedule: execution capacity unavailable; leaving pending",
+				"app", fnName, "handler", handler)
+			return fmt.Errorf("schedule invocation: execution capacity unavailable")
+		}
+		if demand != nil {
+			defer demand.Release()
+		}
+		defer releaseSlots()
+		defer runtime.WarmPermitFrom(schedCtx).Release()
 		desc := resolveScheduleDescriptor(pf.fn.Template, scheduleName, handler)
 		if cap := time.Duration(r.maxHandlerTimeout.Load()); cap > 0 && desc.Timeout > cap {
 			desc.Timeout = cap
@@ -351,7 +353,7 @@ func (r *Runner) invokeHandler(
 
 	// An UNADMITTED schedule occurrence (scheduleName != "" and no pinned
 	// descriptor) resolves its template by the stable schedule NAME, and it may
-	// have waited arbitrarily long for a concurrency slot while a reload
+	// have waited arbitrarily long for capacity while a reload
 	// hot-swapped or removed the app. The lookup above is stale for that
 	// occurrence: refresh it from the registry under the lock and pin the NEWEST
 	// entry, dropping the stale pin, so the descriptor proposed for the atomic
@@ -487,7 +489,9 @@ func (r *Runner) invokeHandler(
 	preflight := imagePreflightResult{outcome: imagePreflightNotRun}
 	preflightChecked := false
 	if rejection == invstate.ScheduleRejectionNone {
-		preflight = r.preflightExecutionImage(ctx, pf)
+		preflightCtx, cancel := r.withAdmissionDeadline(ctx)
+		preflight = r.preflightExecutionImage(preflightCtx, pf)
+		cancel()
 		preflightChecked = true
 		switch preflight.outcome {
 		case imagePreflightMissing:
@@ -598,6 +602,39 @@ func (r *Runner) invokeHandler(
 			"schedule", scheduleName,
 		)
 		return nil
+	}
+
+	// Pre-admit the worker-global warm-container budget (MAX_WARM_CONTAINERS)
+	// only AFTER the pre-admission image preflight succeeded (or was bypassed
+	// for a terminal marker) and before the atomic admission claim, so a failed
+	// preflight never reserves capacity and a saturated warm budget leaves the
+	// occurrence pending (backpressure) without charging a retry. The permit
+	// rides the invocation context into Execute.
+	schedCtx, releaseSlots, demand, admittedNow, _ := r.reserveExecutionResources(ctx, pf)
+	if !admittedNow {
+		r.log.Debug("Schedule: execution capacity unavailable; leaving pending",
+			"app", fnName, "handler", handler)
+		return invstate.ErrInvocationNotEligible
+	}
+	if demand != nil {
+		defer demand.Release()
+	}
+	defer releaseSlots()
+	defer runtime.WarmPermitFrom(schedCtx).Release()
+
+	if scheduleName != "" && !admitted {
+		fresh, freshPin := r.reg.getByNamePinned(fnName)
+		if fresh != pf {
+			pin.Release()
+			pin = nil
+			freshPin.Release()
+			return errSchedulePublicationChanged
+		}
+		freshPin.Release()
+	}
+
+	if lifecycleCancelled(ctx) {
+		return invstate.ErrInvocationNotEligible
 	}
 
 	// Atomically pin the descriptor (only when none is pinned) and claim the

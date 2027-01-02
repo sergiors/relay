@@ -3,8 +3,10 @@ package tracing
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -158,13 +160,13 @@ func ResolveManagedAppConfig(appName string, appEnv map[string]string) ManagedAp
 
 // resolveManagedAppConfig is ResolveManagedAppConfig with an injectable
 // environment for deterministic tests.
-func resolveManagedAppConfig(appName string, appEnv map[string]string, environ []string) ManagedAppConfig {
+func resolveManagedAppConfig(
+	appName string, appEnv map[string]string, environ []string,
+) ManagedAppConfig {
 	worker := collectManagedValuesFromEnviron(environ, managedAppWorkerKeys)
 
 	envValues := make(map[string]managedValue, len(worker)+1)
-	for name, value := range worker {
-		envValues[name] = value
-	}
+	maps.Copy(envValues, worker)
 	if appName != "" {
 		envValues[envServiceName] = managedValue{value: appName, present: true}
 	}
@@ -221,11 +223,8 @@ func ManagedAppInvocationEnvOverrides(appName string, inheritedTraceSpecific []s
 		if _, appGeneric := values[pair.generic]; !appGeneric {
 			continue
 		}
-		for _, name := range inheritedTraceSpecific {
-			if name == pair.traceSpecific {
-				overrides[pair.traceSpecific] = ""
-				break
-			}
+		if slices.Contains(inheritedTraceSpecific, pair.traceSpecific) {
+			overrides[pair.traceSpecific] = ""
 		}
 	}
 
@@ -343,7 +342,7 @@ func sanitizeCompression(raw string) string {
 // still apply; a non-empty one preserves standard Resource precedence over the
 // default. The value's exact form is the SDK's concern.
 func resourceAttributesHaveServiceName(raw string) bool {
-	for _, pair := range strings.Split(raw, ",") {
+	for pair := range strings.SplitSeq(raw, ",") {
 		key, value, ok := strings.Cut(pair, "=")
 		if !ok {
 			continue

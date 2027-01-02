@@ -17,11 +17,6 @@ import (
 	"relay/internal/app"
 )
 
-// ptr returns a pointer to v. It is a tiny helper for the pointer-typed fields
-// in the container HostConfig (e.g. PidsLimit) so the hardening values read as
-// literals rather than requiring a local variable.
-func ptr[T any](v T) *T { return &v }
-
 // resourceHostConfig maps an app's EFFECTIVE resource limits onto Docker's
 // HostConfig resource fields. It is the single conversion point for every Relay
 // container kind (event/schedule/manual invocation containers and both service

@@ -194,8 +194,9 @@ func TestScheduleClaimHorizonOutlivesHandlerTimeout(t *testing.T) {
 }
 
 // TestMaxManualAdmissionWaitPinsBoundedAdmission pins the pre-claim admission
-// budget the control socket adds to its manual-invocation deadline: the two
-// sequential 30s concurrency-slot waits plus the 5s warm-budget wait.
+// budget the control socket adds to its manual-invocation deadline. The
+// configured value remains a conservative upper bound after coordinated
+// admission began sharing its slot deadline across both semaphore acquisitions.
 func TestMaxManualAdmissionWaitPinsBoundedAdmission(t *testing.T) {
 	if got, want := MaxManualAdmissionWait, 65*time.Second; got != want {
 		t.Fatalf("MaxManualAdmissionWait = %s, want %s", got, want)

@@ -53,6 +53,22 @@ func (r *Runner) executeEventTasks(
 		workers = len(tasks)
 	}
 
+	// Register demand for every matched task before any worker executes, so
+	// warm admission can see all matched apps while choosing between covering
+	// an app and expanding one that already owns capacity.
+	adm := r.warmAdmitterResolver()
+	demands := make([]runtime.WarmDemandRegistration, len(tasks))
+	for i := range tasks {
+		demands[i] = beginWarmDemand(adm, tasks[i].pf)
+	}
+	defer func() {
+		for _, demand := range demands {
+			if demand != nil {
+				demand.Release()
+			}
+		}
+	}()
+
 	order := fairEventTaskOrder(tasks)
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -91,7 +107,7 @@ func (r *Runner) executeEventTasks(
 				task := tasks[index]
 				results[index] = r.executeEventRule(
 					dispatch, task.pf, task.rule, task.invocation,
-					task.timeout, task.lease,
+					task.timeout, task.lease, demands[index],
 				)
 			}
 		}()

@@ -103,7 +103,7 @@ func TestPoolMetricsConcurrentCold(t *testing.T) {
 
 	const max = 2
 	var wg sync.WaitGroup
-	for i := 0; i < max; i++ {
+	for range max {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -786,7 +786,7 @@ func TestPoolMetricsRaceSafety(t *testing.T) {
 		}
 	}()
 
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()

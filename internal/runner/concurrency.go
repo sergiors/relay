@@ -50,6 +50,9 @@ func (s *semaphore) acquire(ctx context.Context, wait time.Duration) (got bool, 
 		// Not immediately free: fall through to the blocking wait.
 	}
 	waited = true
+	if wait <= 0 {
+		return false, true
+	}
 	select {
 	case s.slots <- struct{}{}:
 		return true, true
@@ -172,12 +175,21 @@ func (r *Runner) RemoveAppSemaphore(fnName string) {
 // never holds a global slot. With concurrent event dispatch and high fan-out for
 // one app, that wait would otherwise occupy every global slot and starve
 // unrelated apps' work.
-func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency int) (release func(), waited bool) {
+func (r *Runner) reserveSlots(
+	ctx context.Context, fnName string, fnConcurrency int,
+) (release func(), waited bool) {
+	return r.reserveSlotsWithin(ctx, fnName, fnConcurrency, r.slotWait)
+}
+
+func (r *Runner) reserveSlotsWithin(
+	ctx context.Context, fnName string, fnConcurrency int, wait time.Duration,
+) (release func(), waited bool) {
 	global, fn := r.concurrencySems(fnName, fnConcurrency)
+	deadline := time.Now().Add(wait)
 
 	// Acquire the per-app slot first. A blocked acquire counts a wait, whether
 	// it eventually succeeds or not. On timeout no global slot was taken.
-	got, w := fn.acquire(ctx, r.slotWait)
+	got, w := fn.acquire(ctx, time.Until(deadline))
 	if w {
 		r.metrics.Inc(metrics.MetricConcurrencyWaits)
 	}
@@ -189,7 +201,7 @@ func (r *Runner) reserveSlots(ctx context.Context, fnName string, fnConcurrency 
 	// Then the global slot. A blocked acquire also counts a wait. If the global
 	// slot never frees, release the per-app slot so the app's capacity is not
 	// stranded while this caller returns empty-handed.
-	got, w = global.acquire(ctx, r.slotWait)
+	got, w = global.acquire(ctx, time.Until(deadline))
 	if w {
 		r.metrics.Inc(metrics.MetricConcurrencyWaits)
 	}
