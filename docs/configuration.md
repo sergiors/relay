@@ -233,12 +233,30 @@ larger warm pool can increase concurrent memory use.
 
 ### Warm-container bound
 
-`MAX_WARM_CONTAINERS` is a worker-wide cap on pooled execution containers, both
-idle and busy. Relay evicts the oldest idle container when it needs capacity; it
-does not stop a busy container. If all containers are busy at the limit, the
-invocation stays pending until capacity is available. Persistent service
-containers are outside this limit. Changing the setting requires a worker
-restart.
+`MAX_WARM_CONTAINERS` is a shared, worker-wide cap on pooled execution
+containers, both idle and busy. It is not a per-app allocation and does not
+require a fixed number of containers per app; Relay retains and starts
+containers from this budget as workload demand and available capacity dictate.
+Reuse is preferred: an invocation uses a compatible idle container for its app
+and image when one is available.
+
+When the budget is full and a new container is needed, Relay frees capacity
+from an idle container, preferring a surplus replica or an idle container from
+an app without active pending work over an app's last useful replica. Busy
+containers are never stopped for capacity. An app that already has execution
+capacity waits for its own container instead of taking another app's protected
+capacity while that capacity can still serve it. If no usable capacity is
+available within the admission wait, the invocation stays pending rather than
+claiming a handler attempt, so capacity backpressure does not consume a retry
+or create a dead-letter entry. Persistent service containers are outside this
+limit. Changing the setting requires a worker restart.
+
+Spare capacity can be used for extra replicas of an app, up to its configured
+concurrency. When the budget is smaller than the number of apps with active
+work, Relay continues rotating capacity among eligible apps so each progresses;
+cold starts and capacity-driven evictions are expected in that undersized
+working set. A larger budget reduces churn but does not guarantee zero
+evictions under every workload.
 
 Capacity accounting also includes in-flight container starts and reserved
 capacity permits. Reserving an idle container transfers its existing counted

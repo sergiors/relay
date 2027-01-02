@@ -64,7 +64,7 @@ func pinScheduleDescriptor(
 	prog.scheduleDesc = &desc
 }
 
-// TestScheduleLocalRejectionUsesReserveOnlyBoundary pins F3's reserve-only
+// TestScheduleLocalRejectionUsesReserveOnlyBoundary pins the reserve-only
 // contract for every local rejection outcome: no path calls TryStartScheduled
 // (never claims), the reservation/disposition matches ReserveScheduleRejection,
 // and a valid terminal rejection is preserved even while the image is missing.

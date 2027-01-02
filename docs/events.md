@@ -201,7 +201,12 @@ for concurrency and buffer limits.
 `MAX_WARM_CONTAINERS` are separate worker-local bounds. The buffer is the
 maximum number of deliveries held locally at the broker consumer boundary, not
 the Redis consumer group's pending-list backlog. With NATS, Relay does not
-currently expose a matching pending/backlog gauge. See
+currently expose a matching pending/backlog gauge. Relay reuses compatible idle
+containers and may retain extra replicas when warm capacity is spare; when the
+warm budget is smaller than the active app working set, capacity rotates among
+eligible apps and some cold starts or evictions can occur. Waiting for
+invocation slots or warm capacity stays before the handler claim, so it does
+not spend a retry. See
 [Configuration](configuration.md#concurrency-and-backpressure) for scopes and
 capacity planning.
 

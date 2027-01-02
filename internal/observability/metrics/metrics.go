@@ -269,9 +269,10 @@ const (
 	// pool series these are worker-global, unlabeled gauges: the capacity is the
 	// configured hard bound and the usage is the number of counted slots (live
 	// warm execution containers plus in-flight starts and pre-admitted counted
-	// permits). Waits counts admissions that had to block at the global bound
-	// when no slot or unreserved idle candidate was available, whether or not
-	// admission later succeeded. Persistent service containers are excluded.
+	// permits). Waits counts admissions that had to wait for warm capacity,
+	// including when the bound is reached or free slots are reserved for
+	// uncovered app demand, whether or not admission later succeeded. Persistent
+	// service containers are excluded.
 	MetricRuntimeWarmCapacity   = metricNamespacePrefix + "runtime_warm_capacity"
 	MetricRuntimeWarmContainers = metricNamespacePrefix + "runtime_warm_containers"
 	MetricRuntimeWarmWaits      = metricNamespacePrefix + "runtime_warm_waits_total"
@@ -359,7 +360,7 @@ var metricHelp = map[string]string{
 	MetricRuntimePoolCapacity:   "Current resolved per-app concurrency bound of the warm-container pool (template concurrency clipped to MAX_CONCURRENT_INVOCATIONS).",
 	MetricRuntimeWarmCapacity:   "Configured hard per-worker bound on warm execution containers across all apps (MAX_WARM_CONTAINERS). Persistent service containers are excluded.",
 	MetricRuntimeWarmContainers: "Current number of warm-budget slots counted against the worker-global MAX_WARM_CONTAINERS bound: live idle and busy regular pooled containers plus in-flight starts and pre-admitted counted permits not yet attached to a container. Persistent service containers and stale-version throwaway containers are excluded.",
-	MetricRuntimeWarmWaits:      "Invocations whose warm-budget admission had to block at the worker-global MAX_WARM_CONTAINERS bound because no slot or unreserved idle candidate was available, including when every warm execution container was busy or idle candidates were reserved by other admissions. Counted once per admission that blocks, even if it later succeeds; only an admission that remains blocked past its wait bound leaves the invocation pending without charging a handler attempt.",
+	MetricRuntimeWarmWaits:      "Invocations whose warm-budget admission had to wait because no slot or unreserved idle candidate was available, either at the worker-global MAX_WARM_CONTAINERS bound or while free slots were reserved to cover other apps' pending demand. Counted once per admission that waits, even if it later succeeds; only an admission that remains blocked past its wait bound leaves the invocation pending without charging a handler attempt.",
 
 	MetricAppStatus:                "Current public lifecycle status of the app as a one-hot gauge: exactly one status series is 1 and every other allowed status is 0.",
 	MetricRedisReadErrors:          "Failed Redis read commands by the finite operation that failed; one increment per failed command.",

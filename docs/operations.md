@@ -202,12 +202,22 @@ capacity gauge. Compare `relay_in_flight_invocations` with configured
 1. Compare warm and cold acquisition rates with `warm_eviction` and other
    discard reasons over the same window. High occupancy alone does not establish
    efficient reuse; a full pool can still churn during repeated fan-out.
+   Reuse is preferred when a compatible idle container exists, and idle capacity
+   is taken from surplus replicas or inactive apps before an active app's last
+   useful replica.
 2. Check per-app busy/starting gauges, effective pool capacity, and invocation
    slot waits. `relay_concurrency_waits_total` includes both per-app and
-   worker-global slot waits.
+   worker-global slot waits; `relay_runtime_warm_waits_total` counts admissions
+   that waited for warm capacity or coverage. These waits happen before a
+   handler attempt is claimed, so waiting messages stay pending without
+   spending retries.
 3. Compare the frequently active application working set with
-   `MAX_WARM_CONTAINERS`. Repeated cross-app fan-out can churn when that budget
-   cannot retain the active set.
+   `MAX_WARM_CONTAINERS`. Repeated cross-app fan-out, or more concurrently
+   active apps than the budget can hold, can churn when that budget cannot
+   retain the active set. Some evictions and cold starts are expected for an
+   undersized working set; size the budget from active app diversity,
+   concurrency, observed usage, and host memory rather than expecting a fixed
+   per-app count or zero evictions.
 4. Check host and container memory, CPU pressure, builds, and other host
    services. Configured per-container memory limits are not observed usage.
 5. If resources permit, adjust the warm budget, then reassess cold acquisitions,

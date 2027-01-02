@@ -12,7 +12,7 @@ import (
 	"relay/internal/testutil"
 )
 
-// TestResolveExecutionImageTransfersToSameInvocationExecute pins the F2
+// TestResolveExecutionImageTransfersToSameInvocationExecute pins the
 // contract: a successful pre-claim resolution is reused by Execute for the
 // exact same Manager and Prepared generation, so the invocation performs one
 // inspection (the pre-claim one) instead of repeating it. Direct callers without

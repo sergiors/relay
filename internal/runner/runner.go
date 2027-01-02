@@ -20,13 +20,12 @@ import (
 // cfg value).
 const DefaultMaxConcurrentInvocations = 8
 
-// slotWaitTimeout bounds how long Handle waits for a free concurrency slot
-// (per-app or global) before giving up. The two slots are acquired sequentially,
-// per-app then global, each with its own wait (see reserveSlots), so a single
-// delivery can wait up to roughly 2*slotWaitTimeout, and warm admission
-// (warmAdmitWait) can add more —
-// which may exceed the stream layer's default MinPendingIdle reclaim threshold
-// (1m). That overlap is safe: every wait here happens BEFORE TryStart, so a
+// slotWaitTimeout bounds the invocation-slot phase of coordinated admission.
+// The deadline is shared by per-app and global slot acquisition and is not
+// extended by retries. Warm admission has its own deadline; both begin when
+// coordinated admission starts, so the total wait is bounded by the longer
+// configured duration. That can exceed the stream layer's MinPendingIdle
+// threshold. Every wait happens BEFORE TryStart, so a
 // timed-out delivery claims no handler attempt, records no retry, ACKs nothing,
 // and leaves the message pending in the PEL. A reclaim that overlaps a
 // still-waiting local delivery therefore cannot cause a concurrent execution,
@@ -38,10 +37,8 @@ const slotWaitTimeout = 30 * time.Second
 
 // warmAdmitWait bounds how long Handle/InvokeHandler wait for a slot in the
 // worker-global warm-container budget (MAX_WARM_CONTAINERS) before leaving the
-// work pending. It is added AFTER the concurrency-slot wait, so the total wait
-// for one delivery can approach 60s (two sequential slot waits) plus this warm
-// wait — it is NOT a bound below the stream layer's MinPendingIdle reclaim
-// threshold (1m). That is safe because every wait happens BEFORE the handler
+// work pending. Its deadline is shared across retries and begins with the
+// invocation-slot deadline. That is safe because every wait happens BEFORE the handler
 // attempt is claimed (TryStart): a delivery that exhausts the wait claims no
 // attempt, records no retry, and stays pending in the PEL, so a reclaim
 // overlapping a still-waiting local delivery cannot execute the same invocation
@@ -50,11 +47,9 @@ const slotWaitTimeout = 30 * time.Second
 // overlap without ever charging a handler attempt.
 const warmAdmitWait = 5 * time.Second
 
-// MaxManualAdmissionWait is the bounded pre-claim admission a manual invocation
-// can spend for one handler: the two sequential concurrency-slot waits (per-app
-// then global) plus the warm-container budget wait. The control socket sizes
-// its end-to-end manual-invocation deadline from it so admission cannot consume
-// the handler's wall budget.
+// MaxManualAdmissionWait is a conservative upper bound for pre-claim admission
+// on a manual invocation. The control socket sizes its end-to-end deadline from
+// it so admission cannot consume the handler's wall budget.
 const MaxManualAdmissionWait = 2*slotWaitTimeout + warmAdmitWait
 
 // secretWaitTimeout bounds Relay's per-invocation env/secret resolution. It is

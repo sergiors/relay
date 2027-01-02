@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"relay/internal/app"
@@ -159,7 +161,9 @@ func (p *appPool) discardReserved(op *discardOp, pc *pooledContainer, reason str
 // operation count while later items' Docker teardowns are still outstanding, so
 // a Manager drain could observe zero and close the client between item calls.
 // The deferred release discharges on every return and panic path.
-func (p *appPool) discardReservedBatch(op *discardOp, items []*pooledContainer, reasonFor func(*pooledContainer) string) {
+func (p *appPool) discardReservedBatch(
+	op *discardOp, items []*pooledContainer, reasonFor func(*pooledContainer) string,
+) {
 	if op == nil {
 		return
 	}
@@ -216,6 +220,10 @@ type containerCache struct {
 	// mu guards pools, retiredImages, removedApps, and closed.
 	mu    sync.Mutex
 	pools map[string]*appPool
+	// poolIndex is a direct-read index for request-compatible idle reuse.
+	// pools remains authoritative; entries are published and detached alongside
+	// it while mu is held.
+	poolIndex sync.Map
 	// retiredImages is the cache-level retirement set. invalidateImage records
 	// an image here in the SAME critical section that snapshots the pools, and
 	// poolFor seeds every newly created pool from it. This closes the race where
@@ -267,10 +275,10 @@ type containerCache struct {
 	// the directly constructed cache's default). warmCount is the number of
 	// live regular pooled containers (idle + busy) plus in-flight creates that
 	// currently hold a slot; it is kept <= maxWarm. warmNotify is closed and
-	// replaced on every slot release/close to wake a blocked reserveWarm.
-	// warmClosed is set by closeWarm so a reserveWarm racing shutdown fails
+	// replaced on every slot release/close to wake a blocked warm admission.
+	// warmClosed is set by closeWarm so a warm admission racing shutdown fails
 	// immediately. All four are guarded by warmMu, which is a LEAF lock:
-	// warmMu -> cache.mu -> pool.mu is the allowed order (reserveWarm takes
+	// warmMu -> cache.mu -> pool.mu is the allowed order (warm admission takes
 	// cache.mu/pool.mu only while NOT holding warmMu), and no path takes warmMu
 	// while holding cache.mu or pool.mu. Persistent service containers and
 	// transient stale-version throwaways are deliberately outside this bound.
@@ -279,6 +287,20 @@ type containerCache struct {
 	warmCount  int
 	warmNotify chan struct{}
 	warmClosed bool
+	// warmAttaching counts counted warm slots held by permits that have not yet
+	// attached to a container (initial counted grants and confirmed candidate
+	// replacements). It is atomic because permit transitions run under pool
+	// locks, where the leaf warmMu must not be taken.
+	warmAttaching atomic.Int64
+
+	// warmTurnMu guards the bounded per-pool protected-donor turn queue. It is
+	// acquired without warmMu, cache.mu, or pool.mu held; queue mutations release
+	// it before signaling warm capacity. The queue orders only protected warm
+	// permit grants, never handler execution. Each ready pool rotates to the
+	// tail after a successful grant while it still has waiters, so N continuously
+	// queued eligible pools each receive an opportunity within N grants.
+	warmTurnMu    sync.Mutex
+	warmTurnQueue []*appPool
 
 	// idleTimeout is how long a healthy idle pooled container may stay before
 	// the maintenance sweep evicts it (see evictIdle). Set once at construction;
@@ -493,6 +515,21 @@ type appPool struct {
 	// on a snapshot of it plus ctx, so blocked acquires are woken by
 	// notification, never by polling and never by a goroutine per waiter.
 	notify chan struct{}
+
+	// pendingDemands counts runner-owned admissions waiting for their warm
+	// resource grant. grantedDemands counts preclaim admissions that own a warm
+	// permit but have not yet entered cache lease/create accounting. A successful
+	// lease/create reservation removes the grant as busy and creating state takes
+	// over; neither phase adds a second resource ledger.
+	pendingDemands int
+	grantedDemands int
+
+	// turnWaiters and turnInUse are guarded by cache.warmTurnMu. The cache queue
+	// has one entry per ready app, so turn state is bounded by active app pools.
+	// Each successful protected grant rotates the app behind other ready apps
+	// when it still has waiters.
+	turnWaiters int
+	turnInUse   *appWarmDemandRegistration
 }
 
 // pooledContainer is one reusable container in an app pool, with its image
@@ -656,8 +693,10 @@ func (cc *containerCache) poolFor(fnName string, max int) *appPool {
 	if cc.closed {
 		p.closed = true
 		close(p.notify)
+		return p
 	}
 	cc.pools[fnName] = p
+	cc.poolIndex.Store(fnName, p)
 	// Publish the pool's bound at registration, before it is shared through the
 	// map. Its bound is later updated in place by setAppConcurrency when
 	// Prepare reconciles a changed concurrency.
@@ -901,8 +940,8 @@ func (p *appPool) takeExcessIdleLocked(n int) []*pooledContainer {
 			// taken only when it is the remaining excess (its discard
 			// coordinates the slot transfer).
 			pick := len(g.idle) - 1
-			for i := len(g.idle) - 1; i >= 0; i-- {
-				if g.idle[i].reservedBy == nil {
+			for i, v := range slices.Backward(g.idle) {
+				if v.reservedBy == nil {
 					pick = i
 					break
 				}
@@ -991,6 +1030,9 @@ func (cc *containerCache) executeVersion(
 	if err != nil {
 		finishRuntimeSpan(acquireSpan, err)
 		return infrastructureError(PhaseAcquire, err)
+	}
+	if demand := WarmDemandRegistrationFrom(acquireCtx); demand != nil {
+		demand.Admit()
 	}
 	acquireSpan.End()
 	// The lease is always returned, even if the invocation panics: a panic
@@ -1094,7 +1136,7 @@ func (cc *containerCache) acquireVersion(
 	// the invocation context. It is consumed by a freshly created container
 	// (released on that container's discard) or released unused when an existing
 	// idle container is leased; a saturated budget with every container busy
-	// never reaches here because reserveWarm waits upstream. A nil permit
+	// never reaches here because warm admission waits upstream. A nil permit
 	// (unbounded cache, or a caller that did not pre-admit) makes Execute
 	// reserve its own at create time. The closure (not a method value) captures
 	// the variable so a create-time reserve assigned below is released too.
@@ -1179,6 +1221,10 @@ func (cc *containerCache) acquireVersion(
 			p.publishPoolGaugesLocked()
 			p.recordAcquireLocked(metrics.RuntimeOutcomeCold, time.Since(acquiredAt))
 			p.mu.Unlock()
+			// The throwaway container is outside the regular warm pool: release
+			// any reservation immediately rather than keeping it pinned for the
+			// caller's lease. The deferred Release remains the cleanup safety net.
+			permit.Release()
 			return &containerLease{pool: p, pc: pc}, nil
 		}
 
@@ -1272,6 +1318,19 @@ func (cc *containerCache) acquireVersion(
 			p.publishPoolGaugesLocked()
 		}
 
+		// This invocation's pre-admitted candidate reservation: lease it
+		// directly when it is the exact container matching this request's
+		// version. It takes precedence over the general idle scan so an admitted
+		// own-pool reservation is consumed rather than left pinned while a
+		// different idle container is leased.
+		if pc := p.takeReservedCandidateLocked(permit, image, config); pc != nil {
+			p.publishPoolGaugesLocked()
+			p.recordAcquireLocked(metrics.RuntimeOutcomeWarm, time.Since(acquiredAt))
+			p.mu.Unlock()
+			p.discardReaped(context.Background(), reaped)
+			return &containerLease{pool: p, pc: pc}, nil
+		}
+
 		// Prefer an idle matching container, skipping any container exclusively
 		// reserved as another invocation's admission candidate.
 		for i := len(p.active.idle) - 1; i >= 0; i-- {
@@ -1284,18 +1343,11 @@ func (cc *containerCache) acquireVersion(
 			p.publishPoolGaugesLocked()
 			p.recordAcquireLocked(metrics.RuntimeOutcomeWarm, time.Since(acquiredAt))
 			p.mu.Unlock()
-			p.discardReaped(context.Background(), reaped)
-			return &containerLease{pool: p, pc: pc}, nil
-		}
-
-		// This invocation's pre-admitted candidate reservation: lease it
-		// directly when it is the exact container matching this request's
-		// version. Only the owning permit can consume it, so no other lease can
-		// take it between admission and this point.
-		if pc := p.takeReservedCandidateLocked(permit, image, config); pc != nil {
-			p.publishPoolGaugesLocked()
-			p.recordAcquireLocked(metrics.RuntimeOutcomeWarm, time.Since(acquiredAt))
-			p.mu.Unlock()
+			// Leasing a different container leaves this admission's reservation
+			// unused; release it now so the reserved container is immediately
+			// available instead of staying pinned. The deferred Release remains
+			// the cleanup safety net.
+			permit.Release()
 			p.discardReaped(context.Background(), reaped)
 			return &containerLease{pool: p, pc: pc}, nil
 		}
@@ -1366,6 +1418,7 @@ func (cc *containerCache) acquireVersion(
 				return nil, errPoolClosed
 			}
 			pc := &pooledContainer{c: c, image: image, config: config}
+			attached := false
 			// Invalidation or transition landed while this start was in flight:
 			// serve the invocation, but never pool the container. The active
 			// generation serves the requested version only when no transition
@@ -1382,12 +1435,15 @@ func (cc *containerCache) acquireVersion(
 				// exactly once on discard. consume() makes the deferred Release
 				// a no-op and marks the permit as owned by the container.
 				pc.warm = permit
-				permit.consume()
+				attached = permit.consume()
 				p.active.busy[pc] = struct{}{}
 			}
 			p.publishPoolGaugesLocked()
 			p.recordAcquireLocked(metrics.RuntimeOutcomeCold, time.Since(acquiredAt))
 			p.mu.Unlock()
+			if attached {
+				p.cache.signalWarm()
+			}
 			return &containerLease{pool: p, pc: pc}, nil
 		}
 
@@ -1666,6 +1722,7 @@ func (cc *containerCache) activateApp(fnName, image string) {
 			// removed one. Its own maybeDeletePool becomes a no-op because the
 			// map no longer points at it.
 			delete(cc.pools, fnName)
+			cc.poolIndex.CompareAndDelete(fnName, p)
 		}
 	}
 }
@@ -1769,6 +1826,7 @@ func (cc *containerCache) maybeDeletePool(fnName string, p *appPool) {
 	p.mu.Unlock()
 	if empty {
 		delete(cc.pools, fnName)
+		cc.poolIndex.CompareAndDelete(fnName, p)
 	}
 }
 
@@ -1955,8 +2013,8 @@ func (cc *containerCache) closeContext(ctx context.Context) {
 		pools = append(pools, p)
 	}
 	cc.mu.Unlock()
-	// Wake any warm-budget waiter so a blocked reserveWarm fails immediately
-	// with errPoolClosed rather than waiting for the caller's context.
+	// Wake any warm-budget waiter so a blocked admission fails immediately with
+	// errPoolClosed rather than waiting for the caller's context.
 	cc.closeWarm()
 
 	var all []pooledDiscard

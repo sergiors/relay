@@ -28,6 +28,10 @@ type fakeContainer struct {
 	// entered, when non-nil, receives one signal per Invoke entry so a test can
 	// deterministically observe that an invocation reached the container.
 	entered chan struct{}
+	// gate, when non-nil, makes Invoke block until the gate is closed.
+	// Unlike release (permanent, closed once), a gate can be re-armed on
+	// an idle container so a later phase can barrier on entries again.
+	gate chan struct{}
 	// panicOnInvoke makes Invoke panic (to exercise panic-safe lease release).
 	panicOnInvoke bool
 	err           error
@@ -48,12 +52,17 @@ type fakeContainer struct {
 func (f *fakeContainer) Invoke(_ context.Context, _ string, _ []byte, _ map[string]string) error {
 	f.mu.Lock()
 	f.invocations++
+	gate := f.gate
+	entered := f.entered
 	f.mu.Unlock()
-	if f.entered != nil {
-		f.entered <- struct{}{}
+	if entered != nil {
+		entered <- struct{}{}
 	}
 	if f.panicOnInvoke {
 		panic("boom")
+	}
+	if gate != nil {
+		<-gate
 	}
 	if f.release != nil {
 		<-f.release

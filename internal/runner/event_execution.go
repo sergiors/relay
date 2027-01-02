@@ -64,8 +64,12 @@ func (r *Runner) executeEventRule(
 	invocation string,
 	timeout time.Duration,
 	lease *runtime.ImageLease,
+	preDemand runtime.WarmDemandRegistration,
 ) ruleExecutionResult {
 	ctx := dispatch.ctx
+	if preDemand != nil {
+		defer preDemand.Release()
+	}
 	msgID := dispatch.msgID
 	event := dispatch.event
 	deliveryAttempt := dispatch.deliveryAttempt
@@ -97,90 +101,14 @@ func (r *Runner) executeEventRule(
 		)
 		return ruleExecutionResult{outcome: outcomeCanceled}
 	}
-	// Reserve the per-app and worker-global concurrency slots BEFORE TryStart,
-	// so a blocked invocation is never counted as an attempt and does not
-	// persist state. reserveSlots acquires the per-app semaphore first and the
-	// global semaphore second, each with its own up-to-slotWait wait, so a
-	// waiter for one app's capacity holds no global slot; warm admission can
-	// then add warmAdmitWait, so the total wait may approach 60s + the warm
-	// wait —
-	// enough to overlap MinPendingIdle and let a reclaim redeliver this
-	// still-waiting message. That overlap is safe: TryStart is the only
-	// admission point and runs AFTER capacity is reserved, and invocation state
-	// prevents a concurrent second execution, so a reclaim cannot run the
-	// invocation while this delivery still waits. On a timeout this path claims
-	// nothing (pre-claim): it records no retry, ACKs nothing, and leaves the
-	// message pending in the PEL for reclaim. The slots are released via defer
-	// as soon as THIS invocation finishes.
-	releaseSlots, waited := r.reserveSlots(
-		ctx, pf.fn.Name, pf.fn.Template.Concurrency,
-	)
-	if releaseSlots == nil {
-		// No slot freed in time: skip this invocation without marking it
-		// failed, leave the message pending (reclaim replays it later).
-		r.log.Debug("App handler: concurrency slot wait timed out; leaving pending",
-			"app", pf.fn.Name,
-			"handler", rule.Handler,
-			"message_id", msgID,
-			"delivery_attempt", int(deliveryAttempt),
-		)
-		return ruleExecutionResult{outcome: admissionOutcome(ctx)}
-	}
-	if waited {
-		r.log.Debug("App handler: waiting for concurrency slot",
-			"app", pf.fn.Name,
-			"handler", rule.Handler,
-			"message_id", msgID,
-			"delivery_attempt", int(deliveryAttempt),
-		)
-	}
-	defer releaseSlots()
-	// Pre-admit the worker-global warm-container budget (MAX_WARM_CONTAINERS)
-	// BEFORE TryStart, so a saturated warm budget leaves the invocation pending
-	// (backpressure) without claiming a handler attempt or charging a retry.
-	// The permit is consumed by the container Execute creates (released on its
-	// discard) or released unused here when Execute reuses an idle container;
-	// the deferred Release below is the safety net for the paths that do not
-	// reach Execute.
-	warmCtx, warmOK := r.admitWarm(ctx, pf)
-	if !warmOK {
-		r.log.Debug("App handler: warm-container budget saturated; leaving pending",
-			"app", pf.fn.Name,
-			"handler", rule.Handler,
-			"message_id", msgID,
-			"delivery_attempt", int(deliveryAttempt),
-		)
-		return ruleExecutionResult{outcome: admissionOutcome(ctx)}
-	}
-	warmPermit := runtime.WarmPermitFrom(warmCtx)
-	defer warmPermit.Release()
-	// A lifecycle cancellation that landed while this invocation waited for
-	// capacity must not claim an attempt or start a handler: with no claim there
-	// is no retry budget or exhaustion to charge, and the message is left
-	// pending for a live consumer after restart (satisfying "shutdown leaves
-	// messages pending, not counted as attempts"). The concurrency slots and
-	// warm permit acquired above are released by the deferred releases on this
-	// return path. This check is deliberately BEFORE TryStart: a cancellation
-	// that races an already-confirmed claim is PRESERVED (the claim is spent,
-	// never rolled back) and handled by recordFailure's cancellation gate below.
-	// It applies without invocation state too, so a canceled parent context
-	// never starts handler work even when admission raced the cancellation.
-	if lifecycleCancelled(ctx) {
-		r.log.Debug("App handler: lifecycle canceled before claim; leaving pending without claiming an attempt",
-			"app", pf.fn.Name,
-			"handler", rule.Handler,
-			"message_id", msgID,
-			"delivery_attempt", int(deliveryAttempt),
-		)
-		return ruleExecutionResult{outcome: outcomeCanceled}
-	}
 	// A confirmed missing app image (or a bounded preflight timeout) is
-	// availability backpressure, not a handler failure. Gate it BEFORE TryStart
-	// so it spends no attempt and cannot exhaust a zero-retry invocation. A
-	// timeout is never classified as image loss and leaves pending without a
-	// claim; parent/lifecycle cancellation returns the cancellation outcome.
-	// Terminal invocations bypass the missing/timeout gate so an
-	// already-exhausted marker still drives the DLQ decision.
+	// availability backpressure, not a handler failure. Gate it BEFORE warm
+	// admission and TryStart so it spends no attempt, reserves no capacity, and
+	// cannot exhaust a zero-retry invocation. A timeout is never classified as
+	// image loss and leaves pending without a claim; parent/lifecycle
+	// cancellation returns the cancellation outcome. Terminal invocations bypass
+	// the missing/timeout gate so an already-exhausted marker still drives the
+	// DLQ decision.
 	var preflight imagePreflightResult
 	if hasState {
 		preflight = r.preflightExecutionImage(ctx, pf)
@@ -217,7 +145,8 @@ func (r *Runner) executeEventRule(
 			return ruleExecutionResult{outcome: outcomeCanceled}
 		}
 		// The image check may have awaited Docker; re-check cancellation
-		// before the claim so shutdown cannot spend an attempt here.
+		// before admission so shutdown cannot reserve capacity or spend an
+		// attempt here.
 		if lifecycleCancelled(ctx) {
 			r.log.Debug("App handler: lifecycle canceled during image check; leaving pending without claiming an attempt",
 				"app", pf.fn.Name,
@@ -227,6 +156,51 @@ func (r *Runner) executeEventRule(
 			)
 			return ruleExecutionResult{outcome: outcomeCanceled}
 		}
+	}
+	// Acquire both resources before TryStart without parking while holding one
+	// resource class. Image preflight remains outside admission.
+	warmCtx, releaseSlots, demand, admitted, waited := r.reserveExecutionResourcesWithDemand(ctx, pf, preDemand)
+	if demand != nil {
+		defer demand.Release()
+	}
+	if !admitted {
+		r.log.Debug("App handler: execution capacity unavailable; leaving pending",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(deliveryAttempt),
+		)
+		return ruleExecutionResult{outcome: admissionOutcome(ctx)}
+	}
+	// Release the warm reservation before the concurrency slots so a waiting
+	// invocation cannot acquire a slot and reserve another warm slot while
+	// this invocation's permit still counts.
+	defer releaseSlots()
+	warmPermit := runtime.WarmPermitFrom(warmCtx)
+	defer warmPermit.Release()
+	if waited {
+		r.log.Debug("App handler: waiting for concurrency slot",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(deliveryAttempt),
+		)
+	}
+	// A lifecycle cancellation that landed while this invocation waited for
+	// capacity must not claim an attempt or start a handler: with no claim there
+	// is no retry budget or exhaustion to charge, and the message is left
+	// pending for a live consumer after restart (satisfying "shutdown leaves
+	// messages pending, not counted as attempts"). The concurrency slots and
+	// warm permit acquired above are released by the deferred releases on this
+	// return path. This check is deliberately BEFORE TryStart.
+	if lifecycleCancelled(ctx) {
+		r.log.Debug("App handler: lifecycle canceled before claim; leaving pending without claiming an attempt",
+			"app", pf.fn.Name,
+			"handler", rule.Handler,
+			"message_id", msgID,
+			"delivery_attempt", int(deliveryAttempt),
+		)
+		return ruleExecutionResult{outcome: outcomeCanceled}
 	}
 	// Claim the invocation for this execution before running it. TryStart
 	// atomically persists an absolute running deadline (the claim protection

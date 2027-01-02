@@ -577,7 +577,7 @@ func TestExecuteAppOtelValuesStayOnFrame(t *testing.T) {
 }
 
 // TestExecuteFrameOverlayGatedOnManagedIdentity is the regression for the
-// overlay gate (F1): the standard-precedence frame overlays resolve values
+// overlay gate: the standard-precedence frame overlays resolve values
 // that ONLY a managed-provider execution injects (the app-name service
 // default, inherited trace-specific provenance). A non-managed execution — a
 // hand-built Prepared with no provider identity, such as a service-only

@@ -168,8 +168,9 @@ func TestPoolShrinkWhileCandidateReservedSparesReservation(t *testing.T) {
 	// Releasing the unused reservation returns the candidate to idle without
 	// changing the counted total.
 	permit.Release()
-	if !cc.anyIdleContainer() {
-		t.Fatal("released candidate is not idle-available again")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 1 {
+		t.Fatalf("available idle candidates = %d, want 1 "+
+			"(released candidate idle-available again)", got)
 	}
 	if got := warmCount(cc); got != 1 {
 		t.Fatalf("warmCount after candidate Release = %d, want 1", got)
@@ -479,9 +480,9 @@ func TestConfirmedMaintenanceCleanupRacingCacheCloseReleasesOnce(t *testing.T) {
 	setWarm(cc, 3)
 
 	// Given: three counted slots — a held permit P plus containers A and B.
-	permitP, err := cc.reserveWarm(context.Background())
+	permitP, err := cc.reserveWarmFor(context.Background(), WarmRequest{})
 	if err != nil || permitP == nil {
-		t.Fatalf("reserveWarm = (%v, %v), want a counted permit", permitP, err)
+		t.Fatalf("reserveWarmFor = (%v, %v), want a counted permit", permitP, err)
 	}
 	gateA := newGatedRemovalContainer()
 	startA := func() (reusableContainer, error) { return gateA, nil }
@@ -764,8 +765,9 @@ func TestWarmBudgetConcurrentContentionCancellationRecoversAtBound(t *testing.T)
 	// release against the single slot (unbounded contexts, so every admission
 	// must eventually succeed and every permit is released).
 	holder.Release()
-	if !cc.anyIdleContainer() {
-		t.Fatal("released holder did not return the candidate to idle")
+	if got := pool.idleCandidateSnapshot().idleCount; got != 1 {
+		t.Fatalf("available idle candidates = %d, want 1 "+
+			"(released holder returned the candidate)", got)
 	}
 	observe()
 
